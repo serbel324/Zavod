@@ -1,6 +1,9 @@
+from contextlib import contextmanager
 import os
+import selectors
 import sqlite3
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import unittest
@@ -400,16 +403,78 @@ class Harness(unittest.TestCase):
             self.assertTrue(ready.wait(8))
         return task
 
+    @contextmanager
+    def blocked_commit_hooks(self):
+        ready = self.root / "hook-ready"
+        release = self.root / "hook-release"
+        os.mkfifo(ready)
+        os.mkfifo(release)
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        git(self.repo, "config", "core.hooksPath", str(hook.parent))
+        hook.write_text(f"""#!{sys.executable}
+import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open({str(release)!r}, "rb") as gate:
+    with open({str(ready)!r}, "wb") as notify:
+        notify.write(b"R")
+    gate.read()
+""")
+        hook.chmod(0o755)
+        # Both ends stay open between notifications. Closing the release FIFO lets
+        # every surviving hook finish, including on an assertion failure.
+        with (
+            os.fdopen(os.open(ready, os.O_RDWR), "rb", buffering=0) as reader,
+            os.fdopen(os.open(release, os.O_RDWR), "wb"),
+            selectors.DefaultSelector() as selector,
+        ):
+            selector.register(reader, selectors.EVENT_READ)
+
+            def wait_for_hook():
+                self.assertTrue(selector.select(8), "Commit hook did not start")
+                self.assertEqual(reader.read(1), b"R")
+
+            try:
+                yield wait_for_hook
+            finally:
+                hook.unlink()
+
     def test_delete_interrupts_only_the_selected_task(self):
-        task = self.start_paused_author()
+        task = self.submit("delete during commit")
         other = self.submit("other task")
-        self.cmd("delete", task=task["id"])
+        self.cmd("config", limit=2)
+        with self.blocked_commit_hooks() as wait_for_hook:
+            self.service.start()
+            wait_for_hook()
+            wait_for_hook()
+            self.cmd("delete", task=task["id"])
+            self.wait(lambda: all(job["task"] != task["id"] for job, _ in self.service.active.values()))
         self.wait_idle()
-        self.assertEqual(self.cmd("show", task=other["id"])["state"], "delivered")
+        survivor = self.cmd("show", task=other["id"])
+        self.assertEqual(survivor["state"], "delivered", survivor["turns"])
+        self.assertEqual(survivor["turns"][0]["attempts"], 1)
         self.assertEqual({job["task"] for job in self.cmd("jobs")}, {other["id"]})
         self.assertEqual(self.store.chat(task["id"]), [])
         tree = self.ws.state / "worktrees" / str(task["id"])
-        self.assertEqual((tree / "partial").read_text(), "saved")
+        self.assertEqual((tree / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(tree, "rev-parse", "HEAD"), task["base"])
+
+    def test_restart_interrupts_commit_hook_and_resumes(self):
+        task = self.submit("restart during commit")
+        with self.blocked_commit_hooks() as wait_for_hook:
+            self.service.start()
+            wait_for_hook()
+            closing = threading.Thread(target=self.service.close)
+            closing.start()
+            closing.join(8)
+            self.assertFalse(closing.is_alive(), "Shutdown waited on the commit hook")
+        self.close_store()
+        self.open_store()
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        self.assertEqual(detail["turns"][0]["attempts"], 2)
+        self.assertEqual(git(self.repo, "show", detail["branch"] + ":feature"), "implemented")
 
     def test_deleted_helper_releases_its_slot_only_after_exit(self):
         task = self.cmd("draft", title="delete while helper runs")

@@ -44,6 +44,7 @@ class Store:
                 created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS task_messages ON messages(task,id);
+            CREATE INDEX IF NOT EXISTS job_messages ON messages(job);
             CREATE TABLE IF NOT EXISTS issues (
                 id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks,
                 opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open'

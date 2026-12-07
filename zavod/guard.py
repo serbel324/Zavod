@@ -1,4 +1,4 @@
-"""Stop a POSIX agent process group when the server closes its control pipe."""
+"""Stop a turn's POSIX command group when the server closes its control pipe."""
 import os
 import signal
 import subprocess
@@ -7,13 +7,13 @@ import threading
 
 
 def main():
-    with open(sys.argv[1], "rb") as prompt:
-        child = subprocess.Popen(sys.argv[2:], stdin=prompt, start_new_session=True)
+    control_fd = int(sys.argv[1])
+    child = subprocess.Popen(sys.argv[2:], start_new_session=True)
     # Main owns process reaping. The monitor also runs after an ungraceful server exit.
     exited = threading.Event()
 
     def monitor():
-        os.read(0, 1)
+        os.read(control_fd, 1)
         try:
             os.killpg(child.pid, signal.SIGTERM)
             if not exited.wait(2):
@@ -25,7 +25,7 @@ def main():
     try:
         return child.wait()
     finally:
-        # A shell command can outlive the CLI at the head of the process group.
+        # A hook or shell command can outlive the leader of the process group.
         try:
             os.killpg(child.pid, signal.SIGKILL)
         except ProcessLookupError:

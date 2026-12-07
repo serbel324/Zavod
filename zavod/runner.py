@@ -34,28 +34,34 @@ class Control:
     def __init__(self):
         self.lock = threading.Lock()
         self.stopped = False
-        self.process = None
+        self.cancel_pipe = None
 
     def cancel(self):
         with self.lock:
             self.stopped = True
-            if self.process:
-                self.process.stdin.close()
+            if self.cancel_pipe:
+                self.cancel_pipe.close()
 
     def check(self):
         if self.stopped:
             raise Interrupted()
 
-    def run(self, args, **kwargs):
-        with self.lock:
-            self.check()
-            self.process = subprocess.Popen(args, stdin=subprocess.PIPE, **kwargs)
-        try:
-            return self.process.wait()
-        finally:
+    def run(self, args, *, pass_fds, **kwargs):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
             with self.lock:
-                self.process.stdin.close()
-                self.process = None
+                self.check()
+                self.cancel_pipe = writer
+            try:
+                # Only the server holds the write end. Cancellation and server death both
+                # signal EOF, including when either races with starting the guard.
+                command = [sys.executable, str(Path(__file__).with_name("guard.py")),
+                           str(reader.fileno()), *args]
+                return subprocess.run(command, pass_fds=(*pass_fds, reader.fileno()),
+                                      start_new_session=True, **kwargs)
+            finally:
+                with self.lock:
+                    self.cancel_pipe = None
 
 
 def prompt(context):
@@ -102,14 +108,14 @@ class Runner:
     def run(self, context, control):
         job = context["turn"]
         state = self.workspace.state
-        # Git and the agent guard inherit this lock. Recovery waits for an interrupted writer to exit
+        # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
         # before re-entering the same turn after the server dies.
         lock_dir = state / "locks"
         lock_dir.mkdir(exist_ok=True)
         with (lock_dir / str(job["id"])).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             control.check()
-            run_git = partial(git, pass_fds=(lock.fileno(),))
+            run_git = partial(git, run=control.run, pass_fds=(lock.fileno(),))
             temp = state / "scratch" / str(job["id"])
             if temp.exists():
                 # This same turn was interrupted during a previous server lifetime.
@@ -117,7 +123,7 @@ class Runner:
             temp.mkdir(mode=0o700, parents=True)
             try:
                 stage = job["stage"]
-                repo = self.workspace.checkout(job["repository"])
+                repo = self.workspace.checkout(job["repository"], run_git)
                 if stage == "help":
                     path = repo
                 elif stage == "experiment":
@@ -148,19 +154,18 @@ class Runner:
         schema.write_text(json.dumps(result_schema(stage, editable_draft=editable)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
-        command = [sys.executable, str(Path(__file__).with_name("guard.py")), str(request),
-                   self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
+        command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output), "-"]
-        with log.open("wb") as stream:
-            code = control.run(command, cwd=path, pass_fds=(lock_fd,), stdout=stream,
-                               stderr=subprocess.STDOUT, start_new_session=True,
-                               env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
+        with request.open("rb") as prompt_file, log.open("wb") as stream:
+            process = control.run(command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
+                                  stderr=subprocess.STDOUT,
+                                  env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
         control.check()
-        if code:
+        if process.returncode:
             with log.open("rb") as stream:
                 stream.seek(max(0, log.stat().st_size - 3000))
                 detail = stream.read().decode(errors="replace").strip()
-            raise Invalid(f"Agent exited with code {code}. {detail}")
+            raise Invalid(f"Agent exited with code {process.returncode}. {detail}")
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))

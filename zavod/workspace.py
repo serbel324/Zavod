@@ -5,10 +5,10 @@ from pathlib import Path
 from .protocol import Invalid
 
 
-def git(cwd, *args, pass_fds=()):
-    result = subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True, pass_fds=pass_fds,
-                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+def git(cwd, *args, run=subprocess.run, pass_fds=()):
+    result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
+                 capture_output=True, text=True, pass_fds=pass_fds,
+                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode:
         raise Invalid(result.stderr.strip() or f"git {args[0]} failed ({result.returncode})")
     return result.stdout.strip()
@@ -18,16 +18,16 @@ class Workspace:
     def __init__(self, state):
         self.state = Path(state).expanduser().resolve()
 
-    def repository_path(self, path):
-        repo = Path(git(Path(path).expanduser(), "rev-parse", "--show-toplevel")).resolve()
+    def repository_path(self, path, run_git=git):
+        repo = Path(run_git(Path(path).expanduser(), "rev-parse", "--show-toplevel")).resolve()
         if self.state.is_relative_to(repo):
             raise Invalid("Choose a state directory outside the managed checkout")
         if any(repo.is_relative_to(self.state / name) for name in ("worktrees", "scratch")):
             raise Invalid("Register the source checkout outside Zavod's managed worktrees and scratch space")
         return str(repo)
 
-    def checkout(self, repository):
-        if self.repository_path(repository) != repository:
+    def checkout(self, repository, run_git=git):
+        if self.repository_path(repository, run_git) != repository:
             raise Invalid(f"The registered checkout has moved: {repository}")
         return Path(repository)
 
