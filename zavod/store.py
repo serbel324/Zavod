@@ -1,0 +1,339 @@
+import sqlite3
+import uuid
+from pathlib import Path
+
+from .protocol import Invalid, ROLES, draft_values, integer, nonempty
+
+
+class Store:
+    """One connection, serialized by the service condition. Each command/turn is atomic."""
+
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS repositories (
+                path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                id INTEGER PRIMARY KEY CHECK(id=1),
+                instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
+                criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
+                repository TEXT NOT NULL REFERENCES repositories(path)
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
+                revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
+                resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
+                repository TEXT NOT NULL REFERENCES repositories(path)
+            );
+            CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, job INTEGER REFERENCES jobs,
+                speaker TEXT NOT NULL, body TEXT NOT NULL, revision TEXT,
+                created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS task_messages ON messages(task,id);
+            CREATE TABLE IF NOT EXISTS issues (
+                id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks,
+                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open'
+            );
+        """)
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
+                            (uuid.uuid4().hex[:12],))
+            if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
+                self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
+            for table in ("tasks", "jobs"):
+                if "repository" not in {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}:
+                    # Only the single-checkout schema needs its original path imported.
+                    original = self.one("SELECT repository FROM settings WHERE id=1")["repository"]
+                    self.register(original)
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
+                    self.db.execute(f"UPDATE {table} SET repository=?", (original,))
+            self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+
+    def rows(self, sql, *args):
+        return [dict(row) for row in self.db.execute(sql, args)]
+
+    def one(self, sql, *args):
+        row = self.db.execute(sql, args).fetchone()
+        if row is None:
+            raise Invalid("No matching record")
+        return dict(row)
+
+    def config(self):
+        return self.one("""SELECT id,instance,parallelism,halted,
+                           (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
+                           FROM settings WHERE id=1""")
+
+    def register(self, repository):
+        self.db.execute("""INSERT INTO repositories(path) VALUES(?)
+                           ON CONFLICT(path) DO UPDATE SET registered=1""", (repository,))
+        return {"repository": repository}
+
+    def repositories(self):
+        return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
+
+    def select_repository(self, selector):
+        paths = self.repositories()
+        if not paths:
+            raise Invalid("Register a repository first")
+        if selector is not None:
+            selector = nonempty(selector, "repo")
+            if selector in paths:
+                return selector
+            paths = [path for path in paths if Path(path).name == selector]
+            if not paths:
+                raise Invalid(f"Unknown repository: {selector}")
+        if len(paths) != 1:
+            raise Invalid("Choose a repository by its registered path or a unique checkout name")
+        return paths[0]
+
+    def task(self, task_id):
+        return self.one("SELECT * FROM tasks WHERE id=?", integer(task_id, "task"))
+
+    def update_draft(self, task, values):
+        if task["state"] != "draft":
+            raise Invalid("Only a draft can be edited")
+        for key, value in draft_values(values).items():
+            self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
+
+    def job(self, job_id):
+        return self.one("SELECT * FROM jobs WHERE id=?", job_id)
+
+    def issues(self, task_id):
+        return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
+
+    def chat(self, task_id):
+        return self.rows("""SELECT m.*,j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
+                            WHERE m.task IS ? ORDER BY m.id""", task_id)
+
+    def message(self, task_id, speaker, body, revision=None, job=None):
+        self.db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(?,?,?,?,?)",
+                        (task_id, job, speaker, body, revision))
+
+    def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *, repository=None):
+        if task_id is not None:
+            repository = self.task(task_id)["repository"]
+        job_id = self.db.execute("""INSERT INTO jobs(task,stage,revision,request,pass_condition,resume_stage,repository)
+                                    VALUES(?,?,?,?,?,?,?)""",
+                                 (task_id, stage, revision, request, condition, resume, repository)).lastrowid
+        self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
+        return job_id
+
+    def new_issue(self, task, opener, body, job=None):
+        body = nonempty(body, "issue")
+        issue = self.db.execute("INSERT INTO issues(task,opener,body) VALUES(?,?,?)",
+                                (task, opener, body)).lastrowid
+        self.message(task, opener, f"Opened issue #{issue}: {body}", job=job)
+        return issue
+
+    def close_issue(self, task, issue, speaker, state, reason, job=None):
+        row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
+        if row["state"] != "open":
+            raise Invalid(f"Issue #{issue} is already {row['state']}")
+        if state == "dismissed" and row["opener"] != speaker:
+            raise Invalid(f"Only the {row['opener']} who opened issue #{issue} can dismiss it")
+        self.db.execute("UPDATE issues SET state=? WHERE id=?", (state, issue))
+        self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
+
+    def command(self, cmd, data, workspace):
+        if cmd == "repos":
+            return self.repositories()
+        if cmd == "add-repo":
+            path = Path(nonempty(data.get("path"), "path")).expanduser()
+            if not path.is_absolute():
+                raise Invalid("Enter an absolute checkout path on the server")
+            return self.register(workspace.repository_path(path))
+        if cmd == "remove-repo":
+            repository = self.select_repository(nonempty(data.get("repo"), "repo"))
+            self.db.execute("UPDATE repositories SET registered=0 WHERE path=?", (repository,))
+            return {"repository": repository}
+        if cmd == "config":
+            if "limit" in data:
+                limit = integer(data["limit"], "limit")
+                if limit < 1:
+                    raise Invalid("limit must be positive")
+                self.db.execute("UPDATE settings SET parallelism=?", (limit,))
+            return self.config()
+        if cmd in ("halt", "resume"):
+            self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))
+            return self.config()
+        if cmd in ("list", "jobs"):
+            query = ("SELECT id,title,state,priority,branch,revision,repository FROM tasks" if cmd == "list"
+                     else "SELECT * FROM jobs")
+            if data.get("repo") is not None:
+                return self.rows(query + " WHERE repository=? ORDER BY id", self.select_repository(data["repo"]))
+            return self.rows(query + " ORDER BY id")
+        if cmd == "draft":
+            title = nonempty(data.get("title"), "title")
+            repository = self.select_repository(data.get("repo"))
+            task = self.db.execute("INSERT INTO tasks(title,description,criteria,design,repository) VALUES(?,?,?,?,?)",
+                                   (title, "", "", False, repository)).lastrowid
+            return self.command("edit", {**data, "task": task}, workspace)
+        if cmd in ("helper", "chat") and data.get("task") is None:
+            if cmd == "chat":
+                return self.chat(None)
+            return self.queue_helper(None, data)
+        if cmd == "retry":
+            job = self.job(integer(data.get("job"), "job"))
+            if job["status"] != "failed":
+                raise Invalid("Only a failed turn can be retried")
+            self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
+            self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
+            return self.job(job["id"])
+        task = self.task(data.get("task"))
+        task_id = task["id"]
+        if data.get("repo") is not None and self.select_repository(data["repo"]) != task["repository"]:
+            raise Invalid("This task belongs to a different repository")
+        if cmd == "show":
+            return {**task, "issues": self.issues(task_id),
+                    "turns": self.rows("SELECT * FROM jobs WHERE task=? ORDER BY id", task_id)}
+        if cmd == "chat":
+            return self.chat(task_id)
+        if cmd == "edit":
+            self.update_draft(task, data)
+            return self.task(task_id)
+        if cmd in ("submit", "helper", "experiment"):
+            self.select_repository(task["repository"])
+        if cmd == "submit":
+            if task["state"] != "draft":
+                raise Invalid("Task is already submitted")
+            options = draft_values({key: data.get(key, task[key]) for key in ("priority", "revision")})
+            revision = workspace.resolve_revision(task["repository"], options["revision"])
+            branch = f"zavod/{self.config()['instance']}/{task_id}"
+            self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?
+                               WHERE id=?""", (options["priority"], revision, revision, branch, task_id))
+            self.enqueue(task_id, "design" if task["design"] else "implement", revision)
+        elif cmd == "helper":
+            return self.queue_helper(task_id, data)
+        elif cmd == "reply":
+            body = nonempty(data.get("message"), "message")
+            self.message(task_id, "user", body, task["revision"])
+            self.db.execute("UPDATE jobs SET status='queued' WHERE task=? AND status='waiting_input'",
+                            (task_id,))
+        elif cmd == "issue":
+            if task["state"] == "delivered":
+                raise Invalid("Open a new task for findings after delivery")
+            self.new_issue(task_id, "user", data.get("message"))
+        elif cmd in ("dismiss", "resolve"):
+            reason = nonempty(data.get("reason"), "reason")
+            self.close_issue(task_id, data.get("issue"), "user",
+                             "dismissed" if cmd == "dismiss" else "resolved", reason)
+        elif cmd == "experiment":
+            if task["state"] != "delivered":
+                raise Invalid("Follow-up experiments need a delivered revision")
+            self.enqueue(task_id, "experiment", task["revision"],
+                         nonempty(data.get("scenario"), "scenario"),
+                         nonempty(data.get("pass_condition"), "pass condition"))
+        else:
+            raise Invalid("Unknown command")
+        return self.task(task_id)
+
+    def queue_helper(self, task, data):
+        request = nonempty(data.get("message"), "message")
+        repository = None
+        if task is None:
+            selector = data.get("repo")
+            repository = self.select_repository(self.config()["repository"] if selector is None else selector)
+        job = self.enqueue(task, "help", request=request, repository=repository)
+        self.message(task, "user", request, job=job)
+        return self.job(job)
+
+    def claim(self, build_slots):
+        # A running helper still owns its slot after removal. Queued helpers in
+        # unregistered repositories yield their place to eligible requests.
+        row = self.db.execute("""
+            SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
+            JOIN repositories r ON r.path=j.repository
+            WHERE j.status='queued' AND r.registered=1
+              AND (j.stage!='help' OR NOT EXISTS (
+                 SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
+                 WHERE h.stage='help'
+                   AND (h.status='running' OR (h.status='queued' AND hr.registered=1 AND h.id<j.id))))
+              AND (j.stage!='experiment' OR
+                 (SELECT count(*) FROM jobs WHERE stage='experiment' AND status='running') < ?)
+            ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
+        """, (build_slots,)).fetchone()
+        if row is None:
+            return None
+        self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?", (row["id"],))
+        return self.job(row["id"])
+
+    def context(self, job):
+        task_id = job["task"]
+        history = self.chat(task_id)
+        if job["stage"] == "help":
+            # Share the helper's earlier conversation across requests, including draft consultations.
+            history = self.rows("""
+                SELECT m.*,j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
+                WHERE m.task IS ? OR (j.stage='help' AND j.id<=?) ORDER BY m.id
+            """, task_id, job["id"])
+        return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
+                "thread": history, "issues": self.issues(task_id)}
+
+    def finish(self, job, result, revision, *, draft_snapshot=None):
+        task = job["task"]
+        turn = job["id"]
+        stage = job["stage"]
+        action = result["action"]
+        message = result["message"]
+        role = ROLES[stage]
+        if action == "edit_draft":
+            if stage != "help" or not draft_snapshot or draft_snapshot["id"] != task or draft_snapshot["state"] != "draft":
+                raise Invalid("Only a helper working on the specified draft can edit it")
+            changes = {key: value for key, value in result["draft_changes"].items() if value is not None}
+            current = self.task(task)
+            # The human may submit or update the draft while the helper is running.
+            if current["state"] != "draft" or any(current[key] != draft_snapshot[key] for key in changes):
+                action = "reply"
+                proposal = "\n".join(f"{key}: {value}" for key, value in changes.items())
+                message = f"The draft changed during this turn. Proposed edits were not applied.\n{proposal}"
+            else:
+                self.update_draft(current, changes)
+        self.message(task, role, f"[{action}] {message}", revision, turn)
+        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
+                        (action, revision, turn))
+        if stage == "help":
+            return
+        if stage == "experiment":
+            if job["resume_stage"]:
+                self.enqueue(task, job["resume_stage"], revision)
+            return
+        self.db.execute("UPDATE tasks SET revision=? WHERE id=?", (revision, task))
+        for body in result.get("open_issues", []):
+            self.new_issue(task, role, body, turn)
+        for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
+            for issue in result.get(key, []):
+                self.close_issue(task, issue, role, state, message, turn)
+        if action == "input":
+            self.db.execute("UPDATE jobs SET status='waiting_input',revision=? WHERE id=?",
+                            (revision, turn))
+        elif action == "experiment":
+            self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage)
+        elif action == "submit":
+            self.enqueue(task, "design_review" if stage == "design" else "code_review", revision)
+        elif action == "propose_design":
+            self.enqueue(task, "design_review", revision)
+        elif action == "changes":
+            self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
+        elif action == "approve":
+            if self.rows("SELECT id FROM issues WHERE task=? AND state='open'", task):
+                # Includes findings a human opened while this review was running.
+                self.message(task, "scheduler", "Open issues require another review before approval.", revision, turn)
+                self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
+            elif stage == "design_review":
+                self.enqueue(task, "implement", revision)
+            else:
+                self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
+                self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)
+                if result.get("followup_scenario"):
+                    self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"])

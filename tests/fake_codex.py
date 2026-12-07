@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Deterministic stand-in for the Codex CLI, exercised in real Git worktrees."""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+
+def main():
+    context = json.loads(sys.stdin.read().splitlines()[-1])
+    job = context["turn"]
+    task = context["task"] or {}
+    title = task.get("title", "")
+    stage = job["stage"]
+    result = {}
+    schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
+    if stage == "help":
+        assert Path.cwd() == Path(job["repository"])
+        action, message = "reply", f"Suggested criteria for {title or 'the instance'}"
+        if "draft_changes" in schema["properties"]:
+            result["draft_changes"] = None
+            if job["request"] == "Add an empty-input criterion":
+                action, message = "edit_draft", "Added the empty-input criterion."
+                changes = dict.fromkeys(schema["properties"]["draft_changes"]["required"])
+                changes["criteria"] = task["criteria"] + "\nEmpty input returns an empty list."
+                result["draft_changes"] = changes
+    elif stage == "design":
+        result["pass_condition"] = ""
+        action, message = "submit", "Proposed design covering repository interfaces"
+    elif stage == "experiment":
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        assert revision == job["revision"]
+        Path("experiment-artifact").write_text("only in build checkout")
+        action, message = "pass", f"Verified {job['pass_condition']} at {revision}"
+    elif stage == "implement":
+        result["pass_condition"] = ""
+        if title == "pause" and job["attempts"] == 1:
+            Path("partial").write_text("saved")
+            Path(os.environ["ZAVOD_TEST_PIPE"]).write_text("started\n")
+            signal.pause()
+        if title == "broken" and job["attempts"] == 1:
+            print("simulated failure", file=sys.stderr)
+            return 7
+        answered = any(msg["speaker"] == "user" and msg["body"] == "use blue" for msg in context["thread"])
+        if title == "question" and not answered:
+            action, message = "input", "Which color?"
+        else:
+            findings = any(issue["state"] == "open" for issue in context["issues"])
+            Path("feature").write_text("revised\n" if findings else "implemented\n")
+            action, message = "submit", "Implementation ready for review"
+    else:
+        result.update(open_issues=[], resolve_issues=[], dismiss_issues=[], pass_condition="")
+        if stage == "code_review":
+            result["followup_scenario"] = ""
+        if stage == "code_review" and title == "cycle" and not context["issues"]:
+            action, message = "changes", "Please cover the boundary case."
+            result["open_issues"] = ["Boundary case"]
+        elif stage == "code_review" and title == "cycle" and not any(
+            msg["speaker"] == "experimenter" for msg in context["thread"]
+        ):
+            action, message = "experiment", "Exercise the boundary case"
+            result["pass_condition"] = "case passes"
+        else:
+            if title == "recover":
+                author = [m for m in context["thread"] if m["speaker"] == "author"]
+                assert author[-1]["revision"] == job["revision"]
+                assert author[-1]["body"].endswith("Implementation ready for review")
+            action, message = "approve", "Reviewed the revision and verified the fixes"
+            result["resolve_issues"] = [i["id"] for i in context["issues"] if i["state"] == "open"]
+            if title == "cycle" and stage == "code_review":
+                result.update(followup_scenario="Re-run after delivery", pass_condition="passes again")
+    result.update(action=action, message=message)
+    output = Path(sys.argv[sys.argv.index("-o") + 1])
+    assert set(result) == set(schema["required"])
+    output.write_text(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

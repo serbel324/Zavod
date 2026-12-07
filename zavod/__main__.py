@@ -1,0 +1,128 @@
+"""Command-line client for the Zavod agent harness."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.error
+import urllib.request
+import urllib.parse
+import webbrowser
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765"))
+    cli.add_argument("--token-file", type=Path, default=Path(os.environ.get(
+        "ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser())
+    cli.add_argument("--json", action="store_true", help="Machine-readable output")
+    commands = cli.add_subparsers(dest="command", required=True)
+
+    def command(name, help_text, task=False):
+        sub = commands.add_parser(name, help=help_text)
+        if task:
+            sub.add_argument("task", type=int)
+        return sub
+
+    command("ui", "Open the authenticated web client in your browser")
+    command("repos", "List registered checkout paths")
+    command("add-repo", "Register a checkout on the server").add_argument("path")
+    repo_help = "Registered path on the server or unique checkout name"
+    command("remove-repo", "Unregister a checkout and pause its queued work").add_argument("repo", help=repo_help)
+    for name in ("draft", "edit"):
+        sub = command(name, "Create a draft" if name == "draft" else "Update a draft", name == "edit")
+        if name == "draft":
+            sub.add_argument("title")
+            sub.add_argument("--repo", help=repo_help)
+        else:
+            sub.add_argument("--title")
+        sub.add_argument("--description")
+        sub.add_argument("--criteria", help="Acceptance criteria")
+        sub.add_argument("--priority", type=int, help="Higher priorities run first (default 0)")
+        sub.add_argument("--revision", help="Base branch, tag or commit (blank uses main at submission)")
+        sub.add_argument("--design", action=argparse.BooleanOptionalAction, default=None,
+                         help="Require a design review before implementation")
+    submit = command("submit", "Submit a draft for scheduling", True)
+    submit.add_argument("--priority", type=int, help="Override the saved draft priority")
+    submit.add_argument("--revision", help="Override the saved base revision")
+    command("list", "List tasks").add_argument("--repo", help=repo_help)
+    command("show", "Show a task, its issues and turns", True)
+    command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
+    command("chat", "Read the task thread or the global helper chat").add_argument("task", type=int, nargs="?")
+    helper = command("helper", "Ask the instance helper for assistance")
+    helper.add_argument("message")
+    helper.add_argument("--task", type=int, help="Include this task in the conversation")
+    helper.add_argument("--repo", help=repo_help)
+    command("reply", "Add a message and wake a turn waiting for human input", True).add_argument("message")
+    command("issue", "Open a blocking issue as the human", True).add_argument("message")
+    for name in ("resolve", "dismiss"):
+        sub = command(name, f"Record a human decision to {name} an issue", True)
+        sub.add_argument("issue", type=int)
+        sub.add_argument("reason")
+    experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
+    experiment.add_argument("scenario")
+    experiment.add_argument("--pass-condition", required=True)
+    command("config", "View settings or change the shared parallel-agent limit").add_argument("--limit", type=int)
+    command("halt", "Halt scheduling and interrupt active agent turns")
+    command("resume", "Resume scheduling")
+    command("retry", "Retry a failed turn").add_argument("job", type=int)
+    return cli
+
+
+def display(command, result):
+    if command == "chat":
+        for row in result:
+            revision = f" @{row['revision'][:12]}" if row['revision'] else ""
+            print(f"{row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
+    elif command == "repos":
+        for path in result:
+            print(path)
+    elif command == "list":
+        for row in result:
+            print(f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})")
+    elif command in ("config", "halt", "resume"):
+        print(f"Parallel agent limit {result['parallelism']}, "
+              f"scheduling {'halted' if result['halted'] else 'enabled'}")
+    else:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def main(argv=None):
+    args = vars(parser().parse_args(argv))
+    url = args.pop("url").rstrip("/")
+    token_file = args.pop("token_file")
+    command = args.pop("command")
+    raw = args.pop("json")
+    try:
+        token = os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
+        if command == "ui":
+            if not webbrowser.open(f"{url}/#" + urllib.parse.urlencode({"token": token})):
+                raise ValueError(f"Open {url}/ in your browser and enter the server token")
+            return 0
+        body = {key: value for key, value in args.items() if value is not None}
+        request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json",
+                                          "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            detail = json.load(error)["error"]
+        except (ValueError, KeyError):
+            detail = str(error)
+        finally:
+            error.close()
+        print(f"zavod: {detail}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as error:
+        print(f"zavod: {error}", file=sys.stderr)
+        return 1
+    if raw:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        display(command, result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

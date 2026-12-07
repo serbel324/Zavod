@@ -1,0 +1,128 @@
+"""The small structured envelope around each agent's human-readable message."""
+
+class Invalid(ValueError):
+    pass
+
+
+ROLES = {
+    "design": "author", "implement": "author",
+    "design_review": "reviewer", "code_review": "reviewer",
+    "experiment": "experimenter", "help": "helper",
+}
+ACTIONS = {
+    "design": ["submit", "input", "experiment"],
+    "implement": ["submit", "propose_design", "input", "experiment"],
+    "design_review": ["approve", "changes", "input", "experiment"],
+    "code_review": ["approve", "changes", "input", "experiment"],
+    "experiment": ["pass", "fail", "inconclusive"],
+    "help": ["reply"],
+}
+
+
+DRAFT_FIELDS = {"title": "string", "description": "string", "criteria": "string",
+                "design": "boolean", "priority": "integer", "revision": "string"}
+
+
+def draft_values(data):
+    values = {}
+    for key in DRAFT_FIELDS:
+        if key not in data:
+            continue
+        value = data[key]
+        if key == "priority":
+            if value is None or (isinstance(value, str) and not value.strip()):
+                value = 0
+            value = integer(value, key)
+        elif key == "design":
+            if type(value) is not bool:
+                raise Invalid("design must be a boolean")
+        elif key == "revision":
+            if value is not None and not isinstance(value, str):
+                raise Invalid("revision must be text")
+            value = (value or "").strip() or None
+        elif key == "title":
+            nonempty(value, key)
+        elif not isinstance(value, str):
+            raise Invalid(f"{key} must be text")
+        values[key] = value
+    return values
+
+
+def result_schema(stage, *, editable_draft=False):
+    fields = {
+        "action": {"type": "string", "enum": ACTIONS[stage]},
+        "message": {"type": "string"},
+    }
+    if "experiment" in ACTIONS[stage]:
+        fields["pass_condition"] = {"type": "string"}
+    if ROLES[stage] == "reviewer":
+        for key in ("open_issues", "resolve_issues", "dismiss_issues"):
+            fields[key] = {"type": "array", "items": {
+                "type": "string" if key == "open_issues" else "integer"}}
+    if stage == "code_review":
+        fields["followup_scenario"] = {"type": "string"}
+    if stage == "help" and editable_draft:
+        fields["action"]["enum"] = ["reply", "edit_draft"]
+        fields["draft_changes"] = {
+            "type": ["object", "null"],
+            "properties": {key: {"type": [kind, "null"]} for key, kind in DRAFT_FIELDS.items()},
+            "required": list(DRAFT_FIELDS), "additionalProperties": False,
+        }
+    return {"type": "object", "properties": fields, "required": list(fields),
+            "additionalProperties": False}
+
+
+def nonempty(value, name):
+    if not isinstance(value, str) or not value.strip():
+        raise Invalid(f"{name} must contain text")
+    return value.strip()
+
+
+def integer(value, name):
+    if type(value) is not int or not -(2**63) <= value < 2**63:
+        raise Invalid(f"{name} must be a signed 64-bit integer")
+    return value
+
+
+def validate_result(stage, result, *, editable_draft=False):
+    schema = result_schema(stage, editable_draft=editable_draft)
+    if not isinstance(result, dict) or set(result) != set(schema["required"]):
+        raise Invalid("Agent response fields do not match the turn schema")
+    if result["action"] not in schema["properties"]["action"]["enum"]:
+        raise Invalid("Invalid action for this role")
+    nonempty(result["message"], "message")
+    if result["action"] == "edit_draft":
+        changes = result["draft_changes"]
+        if not isinstance(changes, dict) or set(changes) != set(DRAFT_FIELDS):
+            raise Invalid("Invalid draft edit fields")
+        if not draft_values({key: value for key, value in changes.items() if value is not None}):
+            raise Invalid("An edit must specify at least one draft field")
+    elif result.get("draft_changes") is not None:
+        raise Invalid("A reply cannot modify a draft")
+    if "pass_condition" in result:
+        if not isinstance(result["pass_condition"], str):
+            raise Invalid("pass_condition must be a string")
+        if result["action"] == "experiment":
+            nonempty(result["pass_condition"], "experiment pass condition")
+    if "followup_scenario" in result:
+        if not isinstance(result["followup_scenario"], str):
+            raise Invalid("followup_scenario must be a string")
+        if result["followup_scenario"]:
+            if result["action"] != "approve":
+                raise Invalid("A follow-up scenario belongs to an approved review")
+            nonempty(result["followup_scenario"], "follow-up scenario")
+            nonempty(result["pass_condition"], "follow-up pass condition")
+    seen = set()
+    for key in ("open_issues", "resolve_issues", "dismiss_issues"):
+        if key not in result:
+            continue
+        if not isinstance(result[key], list):
+            raise Invalid(f"{key} must be an array")
+        for value in result[key]:
+            if key == "open_issues":
+                nonempty(value, "issue")
+            else:
+                integer(value, "issue id")
+                if value in seen:
+                    raise Invalid("A finding can have only one disposition per review")
+                seen.add(value)

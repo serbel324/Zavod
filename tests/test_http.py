@@ -1,0 +1,141 @@
+import json
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from zavod.workspace import git
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class HttpClientTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.state = self.root / "state"
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.email", "test@example.invalid")
+        git(self.repo, "config", "user.name", "Test")
+        git(self.repo, "commit", "--allow-empty", "-qm", "base")
+        self.env = {**os.environ, "ZAVOD_TOKEN_FILE": str(self.state / "token")}
+        self.env.pop("ZAVOD_TOKEN", None)
+        self.pipe = self.root / "ready"
+        os.mkfifo(self.pipe)
+        self.env["ZAVOD_TEST_PIPE"] = str(self.pipe)
+        self.server = None
+        self.addCleanup(self.stop)
+        self.start()
+
+    def start(self):
+        self.server = subprocess.Popen(
+            [sys.executable, "-m", "zavod.server", "--state", str(self.state),
+             "--port", "0", "--codex", str(ROOT / "tests" / "fake_codex.py"), "--build-slots", "1"],
+            cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        with selectors.DefaultSelector() as selector:
+            selector.register(self.server.stdout, selectors.EVENT_READ)
+            self.assertTrue(selector.select(10), "Server startup timed out")
+        line = self.server.stdout.readline()
+        if not line.startswith("Serving "):
+            self.fail(line + self.server.stderr.read())
+        self.url = line.split()[1]
+        self.env["ZAVOD_URL"] = self.url
+
+    def stop(self):
+        if self.server:
+            self.server.terminate()
+            self.server.communicate(timeout=10)
+            self.server = None
+
+    def cli(self, *args):
+        process = subprocess.run([sys.executable, "-m", "zavod", "--json", *args], cwd=ROOT,
+                                 env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return json.loads(process.stdout)
+
+    def view(self, **data):
+        token = (self.state / "token").read_text().strip()
+        request = Request(self.url + "/api/view", json.dumps(data).encode(), {"Authorization": f"Bearer {token}"})
+        with urlopen(request, timeout=25) as response:
+            return json.load(response)
+
+    def test_client_repository_list_survives_restart(self):
+        self.assertEqual(self.view()["repositories"], [])
+        self.cli("add-repo", str(self.repo))
+        first = self.cli("draft", "first")
+        second = self.root / "other"
+        git(self.repo, "clone", "--quiet", str(self.repo), str(second))
+        self.cli("add-repo", str(second))
+        self.assertCountEqual(self.cli("repos"), [str(second), str(self.repo)])
+        task = self.cli("draft", "second", "--repo", "other", "--priority", "8")
+        self.cli("halt")
+        submitted = self.cli("submit", str(task["id"]))
+        self.assertEqual(submitted["priority"], 8)
+        self.stop()
+        self.start()
+        self.assertEqual(self.cli("list", "--repo", "repo")[0]["id"], first["id"])
+        self.assertEqual(self.cli("jobs", "--repo", "other")[0]["repository"], str(second))
+        scoped = self.view(repo="repo", task=task["id"])
+        self.assertEqual(scoped["counts"]["queued"], 0)
+        self.assertEqual(scoped["detail"]["id"], first["id"])
+        self.cli("remove-repo", "repo")
+        self.cli("remove-repo", "other")
+        self.stop()
+        self.start()
+        self.assertEqual(self.cli("repos"), [])
+        self.assertIsNone(self.cli("config")["repository"])
+        stale = self.view(repo=str(second), task=task["id"])
+        self.assertIsNone(stale["repo"])
+        self.assertEqual(stale["detail"]["id"], task["id"])
+        self.assertEqual(stale["detail"]["turns"][0]["status"], "queued")
+        self.assertTrue((self.repo / ".git").exists())
+
+    def test_browser_api_cli_and_restart_during_active_author(self):
+        for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+            with urlopen(self.url + path) as response:
+                self.assertEqual(response.headers.get_content_type(), mime)
+        with self.assertRaises(HTTPError) as rejected:
+            urlopen(Request(self.url + "/api/list", data=b"{}"))
+        self.assertEqual(rejected.exception.code, 401)
+        rejected.exception.close()
+        self.cli("halt")
+        self.cli("add-repo", str(self.repo))
+        self.cli("config", "--limit", "2")
+        task = self.cli("draft", "pause", "--criteria", "Preserve partial edits")
+        self.cli("submit", str(task["id"]))
+        baseline = self.view()
+        self.assertEqual(baseline["counts"]["queued"], 1)
+        self.assertEqual(baseline["config"]["parallelism"], 2)
+
+        ready = threading.Event()
+        def started():
+            with self.pipe.open() as stream:
+                if stream.readline().strip() == "started":
+                    ready.set()
+        threading.Thread(target=started, daemon=True).start()
+        self.cli("resume")
+        self.assertTrue(ready.wait(8))
+        self.server.kill()
+        self.server.communicate(timeout=8)
+        self.server = None
+        self.start()
+        snapshot = self.view(after=baseline["version"])
+        deadline = time.monotonic() + 15
+        while snapshot["detail"]["state"] != "delivered":
+            self.assertLess(time.monotonic(), deadline, snapshot)
+            self.assertFalse(any(t["status"] == "failed" for t in snapshot["detail"]["turns"]), snapshot)
+            snapshot = self.view(after=snapshot["version"])
+        self.assertEqual(snapshot["detail"]["turns"][0]["attempts"], 2)
+        self.assertEqual(git(self.repo, "show", snapshot["detail"]["branch"] + ":partial"), "saved")
+        self.assertEqual(self.cli("show", str(task["id"]))["revision"], snapshot["detail"]["revision"])

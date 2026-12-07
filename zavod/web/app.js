@@ -1,0 +1,418 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
+  ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch]);
+const labels = {
+  implement: "Implementation", design: "Design", code_review: "Code review",
+  design_review: "Design review", experiment: "Experiment", help: "Helper",
+  waiting_input: "Waiting for input",
+};
+const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
+const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
+const action = (id, name, primary = false) =>
+  `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
+
+let token = sessionStorage.getItem("zavod.token") || "";
+let page = "tasks";
+let tab = "overview";
+let selected = null;
+let repoFilter = "";
+let view = null;
+let watching = null;
+let submitEditor = null;
+let submitError = null;
+
+const fragment = new URLSearchParams(location.hash.slice(1));
+if (fragment.has("token")) {
+  token = fragment.get("token");
+  history.replaceState(null, "", location.pathname + location.search);
+}
+
+async function api(command, data, signal) {
+  const response = await fetch(`/api/${command}`, {
+    method: "POST", signal, cache: "no-store",
+    headers: {"Authorization": `Bearer ${token}`, "Content-Type": "application/json"},
+    body: JSON.stringify(data),
+  });
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error ?? response.statusText);
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+function notice(message = "") {
+  $("#notice").textContent = message;
+  $("#notice").hidden = !message;
+}
+
+function disconnect(message = "") {
+  watching?.abort();
+  token = "";
+  view = null;
+  selected = null;
+  submitError = null;
+  repoFilter = "";
+  page = "tasks";
+  tab = "overview";
+  sessionStorage.removeItem("zavod.token");
+  $("#shell").hidden = true;
+  $("#connect").hidden = false;
+  $("#login-error").textContent = message;
+  if ($("#dialog").open) $("#dialog").close();
+  $("#login").elements.token.focus();
+}
+
+async function watch() {
+  watching?.abort();
+  const controller = new AbortController();
+  watching = controller;
+  let after;
+  while (!controller.signal.aborted) {
+    try {
+      const next = await api("view", {task: selected, repo: repoFilter || null, page, after}, controller.signal);
+      if (controller.signal.aborted) return;
+      notice();
+      after = next.version;
+      if (!next.config) continue;
+      view = next;
+      repoFilter = next.repo || "";
+      selected = next.detail?.id ?? null;
+      $("#connect").hidden = true;
+      $("#shell").hidden = false;
+      sessionStorage.setItem("zavod.token", token);
+      paint();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
+        disconnect(error.message);
+        return;
+      }
+      notice("Connection interrupted. Reconnecting…");
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+function metric(title, value) {
+  return `<div class="metric"><span>${title}</span><strong>${value}</strong></div>`;
+}
+
+function repoName(path) {
+  const name = path.split("/").pop();
+  return view.repositories.some(other => other !== path && other.split("/").pop() === name) ? path : name;
+}
+
+function repoOptions(selectedPath, emptyLabel) {
+  const options = view.repositories.map(path =>
+    `<option value="${escapeHTML(path)}" title="${escapeHTML(path)}"${path === selectedPath ? " selected" : ""}>${escapeHTML(repoName(path))}</option>`);
+  return `<option value="">${emptyLabel}</option>` + options.join("");
+}
+
+function repoField(defaultPath = "") {
+  const choice = repoFilter || defaultPath || (view.repositories.length === 1 ? view.repositories[0] : "");
+  return `<label>Repository<select name="repo" required>${repoOptions(choice, "Choose checkout")}</select></label>`;
+}
+
+function overview(task) {
+  const refs = [
+    ["Repository", task.repository],
+    ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
+    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
+  ].filter(([, value]) => value !== null);
+  const draft = task.state === "draft";
+  let html = `<div class="sections">
+    <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
+    <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
+    <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
+  if (view.repositories.includes(task.repository)) {
+    if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
+    if (task.state === "delivered") html += `<div>${action("experiment", "Schedule experiment")}</div>`;
+  }
+  const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
+  if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending)}</section>`;
+  return html + "</div>";
+}
+
+function thread(messages) {
+  if (!messages.length) return '<p class="hint">No messages yet.</p>';
+  return messages.map(msg => {
+    const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
+    const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
+    const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
+    return `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+  }).join("");
+}
+
+function issues(task) {
+  let html = task.state === "delivered" ? "" : action("issue", "Open issue");
+  if (!task.issues.length) return html + '<p class="hint">No issues recorded.</p>';
+  for (const issue of task.issues) {
+    html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
+      <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
+    if (issue.state === "open") {
+      html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
+      if (issue.opener === "user") html += `<button data-issue="${issue.id}" data-decision="dismiss">Dismiss</button>`;
+      html += "</div>";
+    }
+    html += "</article>";
+  }
+  return html;
+}
+
+function turnList(turns) {
+  if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
+  return [...turns].reverse().map(turn => {
+    const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
+      repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
+    let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
+      ${badge(turn.status)}</div><span class="meta">${escapeHTML(refs.join(" · "))}</span>`;
+    if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
+    if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
+    if (turn.status === "queued" && !view.repositories.includes(turn.repository))
+      html += '<p class="hint">Paused until the repository is added again.</p>';
+    else if (turn.stage === "experiment" && turn.status === "queued" && !view.build_slots)
+      html += '<p class="hint">Waiting for a build slot. Start the server with --build-slots to enable experiments.</p>';
+    if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
+    if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
+    if (turn.status === "waiting_input") html += `<div class="actions"><button data-answer="${turn.task}">Reply to agent</button></div>`;
+    return html + "</article>";
+  }).join("");
+}
+
+function detail(task) {
+  if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
+  if (!task) return `<section class="panel blank"><h2>Draft your first task</h2>
+    <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p>
+    <div>${action("new", "Create draft", true)}</div></section>`;
+  const draft = task.state === "draft";
+  const registered = view.repositories.includes(task.repository);
+  const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
+  const names = tabs.map(([key, name]) =>
+    `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
+  let body;
+  if (tab === "overview") body = overview(task);
+  if (tab === "issues") body = issues(task);
+  if (tab === "turns") body = turnList(task.turns);
+  if (tab === "discussion") body = `<div class="actions">${action("reply", "Add message")}${registered ? action("task-helper", "Ask helper") : ""}</div>${thread(view.thread)}`;
+  return `<section class="panel"><div class="detail-head"><div class="item-head">
+    <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
+    ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
+    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${registered ? action("submit", "Submit task", true) : ""}</div>` : ""}
+    ${draft && submitError?.task === task.id ? `<p class="error" role="alert">${escapeHTML(submitError.message)}</p>` : ""}
+    </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
+}
+
+function taskBoard() {
+  const tasks = [...view.tasks].reverse();
+  const metrics = metric("Queued turns", view.counts.queued) +
+    metric(repoFilter ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
+    metric("Waiting for input", view.counts.waiting) +
+    metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
+  const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
+    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
+    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
+  return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
+    <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
+    <div class="queue">${rows || '<p class="empty">No tasks yet.</p>'}</div></section>${detail(view.detail)}</div>`;
+}
+
+function paint() {
+  $("#page-title").textContent = label(page);
+  $("#scope-label").hidden = page === "helper" || !view.repositories.length;
+  $('[data-action="remove-repo"]').hidden = !view.repositories.length;
+  $("#repo-filter").innerHTML = repoOptions(repoFilter, "All repositories");
+  $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
+  $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
+  for (const button of document.querySelectorAll("[data-page]")) {
+    if (button.dataset.page === page) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  const header = page === "tasks" && view.tasks.length && view.repositories.length ? action("new", "+ New task", true)
+    : page === "helper" && view.repositories.length ? action("helper", "Ask helper", true) : "";
+  $("#page-actions").innerHTML = header;
+  if (page === "tasks") $("#content").innerHTML = taskBoard();
+  if (page === "turns") $("#content").innerHTML = `<section class="panel panel-pad">${turnList(view.jobs)}</section>`;
+  if (page === "helper") $("#content").innerHTML = `<section class="panel"><div class="panel-head">
+    <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
+}
+
+function field(name, title, value = "", type = "text", required = false) {
+  const must = required ? " required" : "";
+  const content = escapeHTML(value);
+  return `<label>${title}` + (type === "textarea"
+    ? `<textarea name="${name}"${must}>${content}</textarea>`
+    : `<input name="${name}" type="${type}" value="${content}"${must}>`) + "</label>";
+}
+
+function modal(title, fields, submitText, callback) {
+  $("#dialog-title").textContent = title;
+  $("#fields").innerHTML = fields;
+  $("#save").textContent = submitText;
+  $("#save").disabled = false;
+  $("#form-error").textContent = "";
+  submitEditor = callback;
+  $("#dialog").showModal();
+  ($("#fields").querySelector("input,textarea,select,button") ?? $("#save")).focus();
+}
+
+function taskForm(edit) {
+  const task = edit ? view.detail : {};
+  const fields = field("title", "Title", task.title, "text", true) +
+    (edit ? "" : repoField()) +
+    field("description", "Description", task.description, "textarea") +
+    field("criteria", "Acceptance criteria", task.criteria, "textarea") +
+    `<div class="draft-settings">${field("priority", "Priority (optional)", task.priority, "number")}
+      ${field("revision", "Starting revision (optional)", task.revision)}</div>` +
+    '<p class="hint">Defaults to priority 0 and the latest local main commit at submission.</p>' +
+    `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>`;
+  modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
+    const values = {...Object.fromEntries(form), design: form.has("design"),
+      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null};
+    // Send only the fields the human edited so a helper can update other fields concurrently.
+    if (edit) {
+      const original = {...task, design: Boolean(task.design)};
+      for (const key of Object.keys(values)) {
+        if (values[key] === original[key]) delete values[key];
+      }
+    }
+    if ("priority" in values && !Number.isSafeInteger(values.priority)) {
+      throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
+    }
+    const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
+    submitError = null;
+    selected = result.id;
+    if (repoFilter) repoFilter = result.repository;
+    tab = "overview";
+    page = "tasks";
+  });
+}
+
+function messageForm(kind, task) {
+  const names = {issue: ["Open issue", "Finding", "Open issue"], helper: ["Ask helper", "Request", "Send request"],
+    reply: ["Message the task thread", "Message", "Send message"]};
+  const [title, name, submit] = names[kind];
+  const draftHelp = kind === "helper" && task && view.detail?.state === "draft";
+  const fields = (kind === "helper" && !task ? repoField(view.config.repository) : "") +
+    field("message", name, "", "textarea", true) +
+    (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
+  modal(title, fields, submit, async form => {
+    await api(kind, {task, ...Object.fromEntries(form)});
+    if (task) {
+      page = "tasks";
+      selected = task;
+      tab = kind === "issue" ? "issues" : "discussion";
+    }
+  });
+}
+
+function handleAction(id) {
+  const task = view.detail?.id;
+  if (id === "close") return $("#dialog").close();
+  if (id === "disconnect") return disconnect();
+  if (id === "remove-repo") {
+    return modal("Remove repository", repoField() +
+      '<p class="hint">Active turns finish. Queued work pauses until you add this checkout again. Task history stays available.</p>',
+      "Remove repository", form => api("remove-repo", {repo: form.get("repo")}));
+  }
+  if (id === "add-repo") {
+    return modal("Add repository", field("path", "Checkout path on the server", "", "text", true),
+      "Add repository", async form => {
+        const result = await api("add-repo", {path: form.get("path")});
+        repoFilter = result.repository;
+        selected = null;
+        page = "tasks";
+        tab = "overview";
+      });
+  }
+  if (id === "new" || id === "edit") return taskForm(id === "edit");
+  if (id === "helper" || id === "task-helper") return messageForm("helper", id === "helper" ? null : task);
+  if (id === "reply" || id === "issue") return messageForm(id, task);
+  if (id === "experiment") {
+    modal("Schedule experiment", field("scenario", "Scenario", "", "textarea", true) +
+      field("pass_condition", "Pass condition", "", "textarea", true), "Schedule experiment",
+      form => api("experiment", {task, ...Object.fromEntries(form)}));
+  }
+  if (id === "config") {
+    const halted = Boolean(view.config.halted);
+    modal("Scheduler", field("limit", "Parallel agent limit", view.config.parallelism, "number", true) +
+      `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
+      <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
+      ${halted ? "Resume work" : "Halt work"}</button></div>
+      <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>
+      <button type="button" class="mobile-disconnect" data-action="disconnect">Disconnect client</button>`,
+      "Save limit", form => api("config", {limit: Number(form.get("limit"))}));
+    $('#fields input[name="limit"]').min = "1";
+  }
+}
+
+document.addEventListener("click", async event => {
+  const button = event.target.closest("button");
+  if (!button || !view) return;
+  const data = button.dataset;
+  try {
+    if (data.page) { page = data.page; watch(); }
+    else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
+    else if (data.tab) { tab = data.tab; paint(); }
+    else if (data.action === "submit") {
+      const task = view.detail.id;
+      button.disabled = true;
+      submitError = null;
+      try {
+        await api("submit", {task});
+        watch();
+      } catch (error) {
+        submitError = {task, message: error.message};
+        paint();
+      }
+    } else if (data.action) handleAction(data.action);
+    else if (data.answer) messageForm("reply", Number(data.answer));
+    else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
+    else if (data.schedule) {
+      await api(data.schedule, {});
+      $("#dialog").close();
+      watch();
+    } else if (data.decision) {
+      const task = view.detail.id;
+      modal(`${label(data.decision)} issue #${data.issue}`, field("reason", "Reason", "", "textarea", true),
+        label(data.decision), form => api(data.decision, {task, issue: Number(data.issue), reason: form.get("reason")}));
+    }
+  } catch (error) {
+    if ($("#dialog").open) $("#form-error").textContent = error.message;
+    else notice(error.message);
+  }
+});
+
+$("#repo-filter").addEventListener("change", event => {
+  repoFilter = event.target.value;
+  selected = null;
+  tab = "overview";
+  watch();
+});
+
+$("#editor").addEventListener("submit", async event => {
+  event.preventDefault();
+  if ($("#save").disabled) return;
+  $("#save").disabled = true;
+  try {
+    await submitEditor(new FormData(event.currentTarget));
+    $("#dialog").close();
+    watch();
+  } catch (error) {
+    $("#form-error").textContent = error.message;
+  } finally {
+    $("#save").disabled = false;
+  }
+});
+
+$("#login").addEventListener("submit", event => {
+  event.preventDefault();
+  token = event.currentTarget.elements.token.value.trim();
+  event.currentTarget.reset();
+  watch();
+});
+if (token) watch();

@@ -1,0 +1,85 @@
+import os
+import subprocess
+from pathlib import Path
+
+from .protocol import Invalid
+
+
+def git(cwd, *args, pass_fds=()):
+    result = subprocess.run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, pass_fds=pass_fds,
+                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if result.returncode:
+        raise Invalid(result.stderr.strip() or f"git {args[0]} failed ({result.returncode})")
+    return result.stdout.strip()
+
+
+class Workspace:
+    def __init__(self, state):
+        self.state = Path(state).expanduser().resolve()
+
+    def repository_path(self, path):
+        repo = Path(git(Path(path).expanduser(), "rev-parse", "--show-toplevel")).resolve()
+        if self.state.is_relative_to(repo):
+            raise Invalid("Choose a state directory outside the managed checkout")
+        if any(repo.is_relative_to(self.state / name) for name in ("worktrees", "scratch")):
+            raise Invalid("Register the source checkout outside Zavod's managed worktrees and scratch space")
+        return str(repo)
+
+    def checkout(self, repository):
+        if self.repository_path(repository) != repository:
+            raise Invalid(f"The registered checkout has moved: {repository}")
+        return Path(repository)
+
+    def resolve_revision(self, repository, revision):
+        checkout = self.checkout(repository)
+        ref = revision or "refs/heads/main"
+        try:
+            return git(checkout, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+        except Invalid as error:
+            if revision is None:
+                raise Invalid(f"The local main branch in {checkout} has no commit. "
+                              "Create main with a commit, or set an existing revision in Edit draft.") from error
+            raise Invalid(f"Could not resolve {revision!r} to a commit in {checkout}. "
+                          "Check the branch, tag, or commit in Edit draft.") from error
+
+    def prepare(self, task, job, run_git):
+        path = self.state / "worktrees" / str(task["id"])
+        path.parent.mkdir(exist_ok=True)
+        branch = task["branch"]
+        repo = Path(task["repository"])
+        if not path.exists():
+            existing = run_git(repo, "branch", "--list", branch)
+            if existing:
+                run_git(repo, "worktree", "add", str(path), branch)
+            else:
+                run_git(repo, "worktree", "add", "-b", branch, str(path), task["base"])
+        if Path(run_git(path, "rev-parse", "--show-toplevel")).resolve() != path:
+            raise Invalid("Unexpected task worktree location")
+        source_git = repo / run_git(repo, "rev-parse", "--git-common-dir")
+        worktree_git = path / run_git(path, "rev-parse", "--git-common-dir")
+        if source_git.resolve() != worktree_git.resolve():
+            raise Invalid("The task worktree belongs to another repository")
+        self.check(path, task, job, run_git)
+        return path
+
+    def check(self, path, task, job, run_git):
+        if run_git(path, "symbolic-ref", "--short", "HEAD") != task["branch"]:
+            raise Invalid("The task worktree is on a different branch")
+        head = run_git(path, "rev-parse", "HEAD")
+        if job["stage"] == "implement":
+            # A stopped author may already have made a commit in its private branch.
+            run_git(path, "merge-base", "--is-ancestor", job["revision"], head)
+        elif head != job["revision"] or run_git(path, "status", "--porcelain"):
+            raise Invalid("Review requires the clean worktree at the assigned revision")
+        return head
+
+    def checkpoint(self, path, task, job, run_git):
+        head = self.check(path, task, job, run_git)
+        run_git(path, "add", "--all")
+        if run_git(path, "diff", "--cached", "--name-only"):
+            run_git(path, "commit", "-m", f"Task {task['id']}: {task['title']}")
+            head = run_git(path, "rev-parse", "HEAD")
+        if run_git(path, "status", "--porcelain"):
+            raise Invalid("The task worktree still contains uncommitted changes")
+        return head

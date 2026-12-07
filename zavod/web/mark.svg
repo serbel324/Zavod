@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <title>Zavod factory</title>
+  <rect width="32" height="32" rx="8" fill="#b7e5aa"/>
+  <path fill="#223a31" d="M4 26V15l8-5v6l8-5v6h2l1-12h4l1 14v7H4Z"/>
+  <path fill="#b7e5aa" d="M7 20h4v3H7zm7 0h4v3h-4zm7 0h4v3h-4z"/>
+</svg>
