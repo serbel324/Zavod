@@ -46,7 +46,7 @@ class Control:
         if self.stopped:
             raise Interrupted()
 
-    def run(self, args, *, pass_fds, **kwargs):
+    def run(self, kind, args, *, pass_fds, **kwargs):
         read_fd, write_fd = os.pipe()
         with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
             with self.lock:
@@ -56,7 +56,7 @@ class Control:
                 # Only the server holds the write end. Cancellation and server death both
                 # signal EOF, including when either races with starting the guard.
                 command = [sys.executable, str(Path(__file__).with_name("guard.py")),
-                           str(reader.fileno()), *args]
+                           str(reader.fileno()), kind, *args]
                 return subprocess.run(command, pass_fds=(*pass_fds, reader.fileno()),
                                       start_new_session=True, **kwargs)
             finally:
@@ -115,7 +115,7 @@ class Runner:
         with (lock_dir / str(job["id"])).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             control.check()
-            run_git = partial(git, run=control.run, pass_fds=(lock.fileno(),))
+            run_git = partial(git, run=partial(control.run, "git"), pass_fds=(lock.fileno(),))
             temp = state / "scratch" / str(job["id"])
             if temp.exists():
                 # This same turn was interrupted during a previous server lifetime.
@@ -157,7 +157,7 @@ class Runner:
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output), "-"]
         with request.open("rb") as prompt_file, log.open("wb") as stream:
-            process = control.run(command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
+            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
                                   stderr=subprocess.STDOUT,
                                   env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
         control.check()

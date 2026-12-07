@@ -476,6 +476,32 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual(detail["turns"][0]["attempts"], 2)
         self.assertEqual(git(self.repo, "show", detail["branch"] + ":feature"), "implemented")
 
+    def test_post_commit_notification_can_finish_after_delivery(self):
+        notification = self.root / "notification"
+        os.mkfifo(notification)
+        hook = self.repo / ".git" / "hooks" / "post-commit"
+        git(self.repo, "config", "core.hooksPath", str(hook.parent))
+        hook.write_text("""#!/bin/sh
+exec </dev/null >/dev/null 2>&1
+printf N > "$ZAVOD_TEST_NOTIFICATION" &
+""")
+        hook.chmod(0o755)
+        task = self.submit("notify after commit")
+        with patch.dict(os.environ, {"ZAVOD_TEST_NOTIFICATION": str(notification)}):
+            self.service.start()
+            try:
+                self.wait_idle()
+            finally:
+                # The hook's background writer cannot send until this reader opens the FIFO.
+                reader = os.open(notification, os.O_RDONLY | os.O_NONBLOCK)
+                self.addCleanup(os.close, reader)
+            detail = self.cmd("show", task=task["id"])
+            self.assertEqual(detail["state"], "delivered", detail["turns"])
+            with selectors.DefaultSelector() as selector:
+                selector.register(reader, selectors.EVENT_READ)
+                self.assertTrue(selector.select(5), "Background post-commit notification was lost")
+                self.assertEqual(os.read(reader, 1), b"N")
+
     def test_deleted_helper_releases_its_slot_only_after_exit(self):
         task = self.cmd("draft", title="delete while helper runs")
         first = self.cmd("helper", task=task["id"], message="inspect draft")
