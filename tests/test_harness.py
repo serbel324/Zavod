@@ -404,15 +404,22 @@ class Harness(unittest.TestCase):
         return task
 
     @contextmanager
-    def blocked_commit_hooks(self):
+    def blocked_commit_hooks(self, *, detached_helper=False):
         ready = self.root / "hook-ready"
         release = self.root / "hook-release"
         os.mkfifo(ready)
         os.mkfifo(release)
-        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook_name = "post-commit" if detached_helper else "pre-commit"
+        hook = self.repo / ".git" / "hooks" / hook_name
         git(self.repo, "config", "core.hooksPath", str(hook.parent))
         hook.write_text(f"""#!{sys.executable}
+import os
 import signal
+if {detached_helper!r}:
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+    os.close(1)  # Keep Git's captured stderr open after the hook exits.
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 with open({str(release)!r}, "rb") as gate:
     with open({str(ready)!r}, "wb") as notify:
@@ -458,15 +465,18 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual((tree / "feature").read_text(), "implemented\n")
         self.assertEqual(git(tree, "rev-parse", "HEAD"), task["base"])
 
+    def stop_service_during_hook(self):
+        closing = threading.Thread(target=self.service.close)
+        closing.start()
+        closing.join(8)
+        self.assertFalse(closing.is_alive(), "Shutdown waited on the commit hook")
+
     def test_restart_interrupts_commit_hook_and_resumes(self):
         task = self.submit("restart during commit")
         with self.blocked_commit_hooks() as wait_for_hook:
             self.service.start()
             wait_for_hook()
-            closing = threading.Thread(target=self.service.close)
-            closing.start()
-            closing.join(8)
-            self.assertFalse(closing.is_alive(), "Shutdown waited on the commit hook")
+            self.stop_service_during_hook()
         self.close_store()
         self.open_store()
         self.service.start()
@@ -475,6 +485,23 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual(detail["state"], "delivered", detail["turns"])
         self.assertEqual(detail["turns"][0]["attempts"], 2)
         self.assertEqual(git(self.repo, "show", detail["branch"] + ":feature"), "implemented")
+
+    def test_detached_hook_stderr_does_not_block_delete_or_restart(self):
+        deleted = self.submit("delete with detached helper")
+        resumed = self.submit("restart with detached helper")
+        with self.blocked_commit_hooks(detached_helper=True) as wait_for_hook:
+            self.service.start()
+            wait_for_hook()
+            self.cmd("delete", task=deleted["id"])
+            wait_for_hook()  # The second author has acquired the only slot.
+            self.stop_service_during_hook()
+            self.close_store()
+            self.open_store()
+            self.service.start()
+            self.wait_idle()
+            detail = self.cmd("show", task=resumed["id"])
+            self.assertEqual(detail["state"], "delivered", detail["turns"])
+            self.assertEqual(detail["turns"][0]["attempts"], 2)
 
     def test_post_commit_notification_can_finish_after_delivery(self):
         notification = self.root / "notification"
@@ -512,8 +539,7 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
         def delayed_helper(context, control):
             if context["turn"]["id"] == first["id"]:
                 entered.set()
-                if not release.wait(10):
-                    raise RuntimeError("Helper timed out")
+                release.wait()
                 control.check()
             return run(context, control)
 
