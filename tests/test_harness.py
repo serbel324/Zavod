@@ -260,6 +260,39 @@ class Harness(unittest.TestCase):
         finally:
             store.db.close()
 
+    def test_delete_discards_task_history_and_reserves_ids_across_restart(self):
+        keep = self.cmd("draft", title="keep")
+        global_helper = self.cmd("helper", message="general advice")
+        task = self.submit("question")
+        task_id = task["id"]
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        self.cmd("issue", task=task_id, message="clarify the requirement")
+        helper = self.cmd("helper", task=task_id, message="help with the question")
+        self.cmd("remove-repo", repo=str(self.repo))
+        self.assertEqual(self.cmd("delete", task=task_id), {"id": task_id})
+        self.close_store()
+        self.open_store()
+
+        with self.assertRaises(Invalid):
+            self.cmd("show", task=task_id)
+        self.assertEqual(self.store.chat(task_id), [])
+        self.assertEqual(self.store.issues(task_id), [])
+        self.assertEqual([job["id"] for job in self.cmd("jobs")], [global_helper["id"]])
+        self.assertTrue(self.store.chat(None))
+        self.assertEqual(self.service.view({"task": task_id})["detail"]["id"], keep["id"])
+        tree = self.ws.state / "worktrees" / str(task_id)
+        self.assertEqual(git(tree, "symbolic-ref", "--short", "HEAD"), task["branch"])
+
+        self.cmd("add-repo", path=str(self.repo))
+        next_task = self.submit("new task")
+        self.assertGreater(next_task["id"], task_id)
+        self.assertGreater(self.cmd("jobs")[-1]["id"], helper["id"])
+        with self.assertRaises(Invalid):
+            self.cmd("delete", task=task_id)
+        self.assertEqual(self.cmd("show", task=next_task["id"])["state"], "active")
+
     def test_restart_at_committed_handoff(self):
         task = self.submit("recover")
         with self.store.db:
@@ -350,7 +383,7 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("config", limit=0)
 
-    def test_halt_interrupts_agent_and_resume_preserves_work(self):
+    def start_paused_author(self):
         task = self.submit("pause")
         pipe = self.root / "ready"
         os.mkfifo(pipe)
@@ -365,15 +398,60 @@ class Harness(unittest.TestCase):
         with patch.dict(os.environ, {"ZAVOD_TEST_PIPE": str(pipe)}):
             self.service.start()
             self.assertTrue(ready.wait(8))
-            self.cmd("halt")
-            self.wait(lambda: not self.service.active)
-            self.assertEqual(self.cmd("show", task=task["id"])["turns"][0]["status"], "queued")
-            self.close_store()
-            self.open_store()
-            self.assertTrue(self.cmd("config")["halted"])
+        return task
+
+    def test_delete_interrupts_only_the_selected_task(self):
+        task = self.start_paused_author()
+        other = self.submit("other task")
+        self.cmd("delete", task=task["id"])
+        self.wait_idle()
+        self.assertEqual(self.cmd("show", task=other["id"])["state"], "delivered")
+        self.assertEqual({job["task"] for job in self.cmd("jobs")}, {other["id"]})
+        self.assertEqual(self.store.chat(task["id"]), [])
+        tree = self.ws.state / "worktrees" / str(task["id"])
+        self.assertEqual((tree / "partial").read_text(), "saved")
+
+    def test_deleted_helper_releases_its_slot_only_after_exit(self):
+        task = self.cmd("draft", title="delete while helper runs")
+        first = self.cmd("helper", task=task["id"], message="inspect draft")
+        entered = threading.Event()
+        release = threading.Event()
+        run = self.runner.run
+
+        def delayed_helper(context, control):
+            if context["turn"]["id"] == first["id"]:
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError("Helper timed out")
+                control.check()
+            return run(context, control)
+
+        with patch.object(self.runner, "run", delayed_helper):
+            self.cmd("config", limit=3)
             self.service.start()
-            self.cmd("resume")
+            try:
+                self.assertTrue(entered.wait(5))
+                self.cmd("delete", task=task["id"])
+                next_helper = self.cmd("helper", message="general advice")
+                other = self.submit("other task")
+                self.wait(lambda: self.store.task(other["id"])["state"] == "delivered")
+                self.assertEqual(self.store.job(next_helper["id"])["status"], "queued")
+            finally:
+                release.set()
             self.wait_idle()
+        self.assertEqual(self.store.job(next_helper["id"])["outcome"], "reply")
+
+    def test_halt_interrupts_agent_and_resume_preserves_work(self):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.assertEqual(self.cmd("show", task=task["id"])["turns"][0]["status"], "queued")
+        self.close_store()
+        self.open_store()
+        self.assertTrue(self.cmd("config")["halted"])
+        self.service.start()
+        self.cmd("resume")
+        self.wait_idle()
         state = self.cmd("show", task=task["id"])
         self.assertEqual(state["state"], "delivered")
         self.assertEqual(state["turns"][0]["attempts"], 2)

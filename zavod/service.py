@@ -5,6 +5,10 @@ from .protocol import Invalid, nonempty
 from .runner import Control, Interrupted
 
 
+class ShuttingDown(Invalid):
+    pass
+
+
 class Service:
     def __init__(self, store, runner, workspace, build_slots):
         self.store = store
@@ -24,12 +28,13 @@ class Service:
     def command(self, name, data):
         with self.changed:
             if self.closing:
-                raise Invalid("Server is shutting down")
+                raise ShuttingDown("Server is shutting down")
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
-            if name == "halt":
-                for control in self.active.values():
-                    control.cancel()
+            if name in ("halt", "delete"):
+                for job, control in self.active.values():
+                    if name == "halt" or job["task"] == result["id"]:
+                        control.cancel()
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
             return result
@@ -47,7 +52,7 @@ class Service:
             if data.get("after") == self.version():
                 self.changed.wait_for(lambda: self.closing or data["after"] != self.version(), timeout=20)
             if self.closing:
-                raise Invalid("Server is shutting down")
+                raise ShuttingDown("Server is shutting down")
             version = self.version()
             if version == data.get("after"):
                 return {"version": version}
@@ -80,11 +85,13 @@ class Service:
             while not self.closing:
                 config = self.store.config()
                 if not config["halted"] and len(self.active) < config["parallelism"]:
+                    # A deleted turn still owns its slots until its worker exits.
+                    active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
-                        job = self.store.claim(self.build_slots)
+                        job = self.store.claim(self.build_slots, active_stages)
                     if job:
                         control = Control()
-                        self.active[job["id"]] = control
+                        self.active[job["id"]] = (job, control)
                         threading.Thread(target=self.work, args=(job, control),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
@@ -95,6 +102,7 @@ class Service:
         turn = job["id"]
         try:
             with self.changed:
+                control.check()
                 context = self.store.context(job)
                 context["build_slots"] = self.build_slots
             result, revision = self.runner.run(context, control)
@@ -104,9 +112,10 @@ class Service:
         except Exception as error:
             with self.changed, self.store.db:
                 if isinstance(error, Interrupted) or control.stopped:
-                    self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=?", (turn,))
-                    self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
-                                       job["revision"], turn)
+                    updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=?", (turn,))
+                    if updated.rowcount:
+                        self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
+                                           job["revision"], turn)
                 else:
                     self.store.db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",
                                           (str(error), turn))
@@ -120,7 +129,7 @@ class Service:
     def close(self):
         with self.changed:
             self.closing = True
-            for control in self.active.values():
+            for _, control in self.active.values():
                 control.cancel()
             self.changed.notify_all()
             self.changed.wait_for(lambda: not self.active)

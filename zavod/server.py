@@ -13,7 +13,7 @@ import sys
 
 from .protocol import Invalid
 from .runner import Runner
-from .service import Service
+from .service import Service, ShuttingDown
 from .store import Store
 from .workspace import Workspace
 
@@ -40,6 +40,7 @@ class ApiServer(ThreadingHTTPServer):
     def __init__(self, address, service, token):
         self.service = service
         self.token = token
+        self.restart_requested = False
         super().__init__(address, Handler)
 
 
@@ -97,8 +98,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise Invalid("Request must be a JSON object")
             if self.path == "/api/view":
                 result = self.server.service.view(data)
+            elif self.path == "/api/restart":
+                self.server.restart_requested = True
+                self.server.shutdown()
+                self.respond(202, {"restarting": True})
+                return
             else:
                 result = self.server.service.command(self.path[5:], data)
+        except ShuttingDown as error:
+            self.respond(503, {"error": str(error)})
         except (ValueError, UnicodeError) as error:
             self.respond(400, {"error": str(error)})
         except Exception:
@@ -140,7 +148,13 @@ def main(argv=None):
             try:
                 http.serve_forever()
             except KeyboardInterrupt:
-                pass
+                return 0
+        if http.restart_requested:
+            arguments = sys.orig_argv[1:] if argv is None else ["-m", "zavod.server", *argv]
+            if args.port == 0:
+                # Clients must reconnect to the port assigned at the first launch.
+                arguments = [*arguments, "--port", str(http.server_port)]
+            os.execv(sys.executable, [sys.executable, *arguments])
     except (OSError, Invalid) as error:
         print(f"zavod: {error}", file=sys.stderr)
         return 1

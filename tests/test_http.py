@@ -43,14 +43,21 @@ class HttpClientTest(unittest.TestCase):
             [sys.executable, "-m", "zavod.server", "--state", str(self.state),
              "--port", "0", "--codex", str(ROOT / "tests" / "fake_codex.py"), "--build-slots", "1"],
             cwd=ROOT, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.url = self.startup_url()
+        self.env["ZAVOD_URL"] = self.url
+
+    def startup_url(self):
         with selectors.DefaultSelector() as selector:
             selector.register(self.server.stdout, selectors.EVENT_READ)
             self.assertTrue(selector.select(10), "Server startup timed out")
         line = self.server.stdout.readline()
         if not line.startswith("Serving "):
             self.fail(line + self.server.stderr.read())
-        self.url = line.split()[1]
-        self.env["ZAVOD_URL"] = self.url
+        return line.split()[1]
+
+    def restart_from_client(self):
+        self.assertEqual(self.cli("restart"), {"restarting": True})
+        self.assertEqual(self.startup_url(), self.url)
 
     def stop(self):
         if self.server:
@@ -82,8 +89,7 @@ class HttpClientTest(unittest.TestCase):
         self.cli("halt")
         submitted = self.cli("submit", str(task["id"]))
         self.assertEqual(submitted["priority"], 8)
-        self.stop()
-        self.start()
+        self.restart_from_client()
         self.assertEqual(self.cli("list", "--repo", "repo")[0]["id"], first["id"])
         self.assertEqual(self.cli("jobs", "--repo", "other")[0]["repository"], str(second))
         scoped = self.view(repo="repo", task=task["id"])
@@ -100,15 +106,26 @@ class HttpClientTest(unittest.TestCase):
         self.assertEqual(stale["detail"]["id"], task["id"])
         self.assertEqual(stale["detail"]["turns"][0]["status"], "queued")
         self.assertTrue((self.repo / ".git").exists())
+        self.assertEqual(self.cli("delete", str(task["id"])), {"id": task["id"]})
+        self.assertEqual(self.view(task=task["id"])["detail"]["id"], first["id"])
+        self.cli("delete", str(first["id"]))
+        self.assertIsNone(self.view()["detail"])
 
     def test_browser_api_cli_and_restart_during_active_author(self):
         for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
-        with self.assertRaises(HTTPError) as rejected:
-            urlopen(Request(self.url + "/api/list", data=b"{}"))
-        self.assertEqual(rejected.exception.code, 401)
-        rejected.exception.close()
+        for command in ("list", "delete", "restart"):
+            with self.assertRaises(HTTPError) as rejected:
+                urlopen(Request(self.url + "/api/" + command, data=b"{}"))
+            self.assertEqual(rejected.exception.code, 401)
+            rejected.exception.close()
+        self.check_active_author_recovery(crash=True)
+
+    def test_client_restart_during_active_author(self):
+        self.check_active_author_recovery(crash=False)
+
+    def check_active_author_recovery(self, *, crash):
         self.cli("halt")
         self.cli("add-repo", str(self.repo))
         self.cli("config", "--limit", "2")
@@ -126,11 +143,16 @@ class HttpClientTest(unittest.TestCase):
         threading.Thread(target=started, daemon=True).start()
         self.cli("resume")
         self.assertTrue(ready.wait(8))
-        self.server.kill()
-        self.server.communicate(timeout=8)
-        self.server = None
-        self.start()
+        if crash:
+            self.server.kill()
+            self.server.communicate(timeout=8)
+            self.server = None
+            self.start()
+        else:
+            self.restart_from_client()
         snapshot = self.view(after=baseline["version"])
+        self.assertNotEqual(snapshot["version"].split("-")[0], baseline["version"].split("-")[0])
+        self.assertEqual(snapshot["build_slots"], 1)
         deadline = time.monotonic() + 15
         while snapshot["detail"]["state"] != "delivered":
             self.assertLess(time.monotonic(), deadline, snapshot)

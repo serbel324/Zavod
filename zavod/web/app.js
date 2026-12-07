@@ -202,7 +202,8 @@ function detail(task) {
   return `<section class="panel"><div class="detail-head"><div class="item-head">
     <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
-    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${registered ? action("submit", "Submit task", true) : ""}</div>` : ""}
+    <div class="actions">${draft ? action("edit", "Edit draft") : ""}
+      ${draft && registered ? action("submit", "Submit task", true) : ""}${action("delete", "Delete task")}</div>
     ${draft && submitError?.task === task.id ? `<p class="error" role="alert">${escapeHTML(submitError.message)}</p>` : ""}
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
@@ -257,7 +258,7 @@ function modal(title, fields, submitText, callback) {
   $("#form-error").textContent = "";
   submitEditor = callback;
   $("#dialog").showModal();
-  ($("#fields").querySelector("input,textarea,select,button") ?? $("#save")).focus();
+  ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
 }
 
 function taskForm(edit) {
@@ -330,6 +331,16 @@ function handleAction(id) {
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
+  if (id === "delete") {
+    return modal(`Delete task #${task}?`, `<p>${escapeHTML(view.detail.title)}</p>
+      <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
+      You can still access any Git branch and worktree on the server.</p>`, "Delete task", async () => {
+        await api("delete", {task});
+        selected = null;
+        tab = "overview";
+        submitError = null;
+      });
+  }
   if (id === "helper" || id === "task-helper") return messageForm("helper", id === "helper" ? null : task);
   if (id === "reply" || id === "issue") return messageForm(id, task);
   if (id === "experiment") {
@@ -342,11 +353,18 @@ function handleAction(id) {
     modal("Scheduler", field("limit", "Parallel agent limit", view.config.parallelism, "number", true) +
       `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
       <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
-      ${halted ? "Resume work" : "Halt work"}</button></div>
+      ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
       <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>
       <button type="button" class="mobile-disconnect" data-action="disconnect">Disconnect client</button>`,
       "Save limit", form => api("config", {limit: Number(form.get("limit"))}));
     $('#fields input[name="limit"]').min = "1";
+  }
+  if (id === "restart") {
+    modal("Restart server?", "<p>Restarting interrupts active turns across all repositories. " +
+      "The server retries them when scheduling is enabled.</p>", "Restart server", async () => {
+        await api("restart", {});
+        notice("Server restarting. Reconnecting…");
+      });
   }
 }
 

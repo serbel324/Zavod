@@ -47,6 +47,7 @@ def parser():
     submit.add_argument("--revision", help="Override the saved base revision")
     command("list", "List tasks").add_argument("--repo", help=repo_help)
     command("show", "Show a task, its issues and turns", True)
+    command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
     command("chat", "Read the task thread or the global helper chat").add_argument("task", type=int, nargs="?")
     helper = command("helper", "Ask the instance helper for assistance")
@@ -65,6 +66,7 @@ def parser():
     command("config", "View settings or change the shared parallel-agent limit").add_argument("--limit", type=int)
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
+    command("restart", "Restart the server on the same port")
     command("retry", "Retry a failed turn").add_argument("job", type=int)
     return cli
 
@@ -74,6 +76,10 @@ def display(command, result):
         for row in result:
             revision = f" @{row['revision'][:12]}" if row['revision'] else ""
             print(f"{row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
+    elif command == "delete":
+        print(f"Deleted task #{result['id']}.")
+    elif command == "restart":
+        print("Server is restarting.")
     elif command == "repos":
         for path in result:
             print(path)

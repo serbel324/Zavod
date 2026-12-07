@@ -21,6 +21,9 @@ class Store:
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS id_sequences (
+                name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS tasks (
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
@@ -52,6 +55,10 @@ class Store:
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             for table in ("tasks", "jobs"):
+                # Task branches, worktrees and turn handles outlive deleted rows.
+                self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
+                                    VALUES(?,(SELECT coalesce(max(id),0) FROM {table}))
+                                    ON CONFLICT(name) DO UPDATE SET last_id=max(last_id,excluded.last_id)""", (table,))
                 if "repository" not in {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}:
                     # Only the single-checkout schema needs its original path imported.
                     original = self.one("SELECT repository FROM settings WHERE id=1")["repository"]
@@ -120,12 +127,17 @@ class Store:
         self.db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(?,?,?,?,?)",
                         (task_id, job, speaker, body, revision))
 
+    def next_id(self, name):
+        self.db.execute("UPDATE id_sequences SET last_id=last_id+1 WHERE name=?", (name,))
+        return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
+
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *, repository=None):
         if task_id is not None:
             repository = self.task(task_id)["repository"]
-        job_id = self.db.execute("""INSERT INTO jobs(task,stage,revision,request,pass_condition,resume_stage,repository)
-                                    VALUES(?,?,?,?,?,?,?)""",
-                                 (task_id, stage, revision, request, condition, resume, repository)).lastrowid
+        job_id = self.next_id("jobs")
+        self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (job_id, task_id, stage, revision, request, condition, resume, repository))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
@@ -176,8 +188,9 @@ class Store:
         if cmd == "draft":
             title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
-            task = self.db.execute("INSERT INTO tasks(title,description,criteria,design,repository) VALUES(?,?,?,?,?)",
-                                   (title, "", "", False, repository)).lastrowid
+            task = self.next_id("tasks")
+            self.db.execute("INSERT INTO tasks(id,title,description,criteria,design,repository) VALUES(?,?,?,?,?,?)",
+                            (task, title, "", "", False, repository))
             return self.command("edit", {**data, "task": task}, workspace)
         if cmd in ("helper", "chat") and data.get("task") is None:
             if cmd == "chat":
@@ -194,6 +207,12 @@ class Store:
         task_id = task["id"]
         if data.get("repo") is not None and self.select_repository(data["repo"]) != task["repository"]:
             raise Invalid("This task belongs to a different repository")
+        if cmd == "delete":
+            self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
+            self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
+            self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
+            self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+            return {"id": task_id}
         if cmd == "show":
             return {**task, "issues": self.issues(task_id),
                     "turns": self.rows("SELECT * FROM jobs WHERE task=? ORDER BY id", task_id)}
@@ -248,21 +267,20 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots):
-        # A running helper still owns its slot after removal. Queued helpers in
-        # unregistered repositories yield their place to eligible requests.
+    def claim(self, build_slots, active_stages=None):
+        if active_stages is None:
+            active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
+        # Queued helpers in unregistered repositories yield their place to eligible requests.
         row = self.db.execute("""
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1
-              AND (j.stage!='help' OR NOT EXISTS (
+              AND (j.stage!='help' OR (? AND NOT EXISTS (
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
-                 WHERE h.stage='help'
-                   AND (h.status='running' OR (h.status='queued' AND hr.registered=1 AND h.id<j.id))))
-              AND (j.stage!='experiment' OR
-                 (SELECT count(*) FROM jobs WHERE stage='experiment' AND status='running') < ?)
+                 WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id)))
+              AND (j.stage!='experiment' OR ?)
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
-        """, (build_slots,)).fetchone()
+        """, ("help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
         self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?", (row["id"],))
