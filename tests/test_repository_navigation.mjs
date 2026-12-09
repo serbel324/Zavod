@@ -201,7 +201,9 @@ test("Show merged works in All tasks and keeps the selected checkout on Tasks", 
 test("saving a new draft keeps its checkout when the Overview poll resolves at the same time", async () => {
   const first = "/checkouts/first";
   const second = "/checkouts/second";
-  const {element, views, drafts, clickButton, renderView} = mockWorkspace([first, second]);
+  const otherDraft = {id: 1, title: "Other draft", repository: second, state: "draft", experiments: 1, turns: []};
+  const tasks = [otherDraft];
+  const {element, views, drafts, clickButton, renderView} = mockWorkspace([first, second], tasks);
 
   await renderView();
   await clickButton({repository: second});
@@ -209,18 +211,28 @@ test("saving a new draft keeps its checkout when the Overview poll resolves at t
   const overviewPoll = views.at(-1);
   assert.equal(overviewPoll.request.page, "repositories");
   await clickButton({action: "new"});
+  assert.match(element("#fields").innerHTML, /Repository <code>\/checkouts\/second<\/code>/);
+  assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  // Leave Allow experiments unchecked on submission.
   const form = new Map(Object.entries({title: "New draft", priority: "", revision: ""}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
-  assert.equal(drafts[0].request.repo, second);
-  drafts[0].resolve({id: 1});
+  const {request, resolve} = drafts[0];
+  assert.equal(request.repo, second);
+  assert.equal(request.experiments, false);
+  const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
+    experiments: Number(request.experiments), turns: []};
+  tasks.push(newDraft);
+  resolve(newDraft);
   // Let the save response start processing, then deliver the outgoing poll's response.
   await Promise.resolve();
   await renderView(overviewPoll);
   await saved;
 
   assert.equal(views.at(-1).request.page, "tasks");
-  assert.equal(views.at(-1).request.task, 1);
+  assert.equal(views.at(-1).request.task, newDraft.id);
   assert.equal(views.at(-1).request.repo, second);
   await renderView();
   assert.equal(element("#page-title").textContent, "second");
+  assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
+  assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
 });

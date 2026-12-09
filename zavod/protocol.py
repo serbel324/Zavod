@@ -21,12 +21,12 @@ ACTIONS = {
 
 
 DRAFT_FIELDS = {"title": "string", "description": "string", "criteria": "string",
-                "design": "boolean", "priority": "integer", "revision": "string"}
+                "design": "boolean", "priority": "integer", "revision": "string", "experiments": "boolean"}
 
 
 def draft_values(data):
     values = {}
-    for key in DRAFT_FIELDS:
+    for key, kind in DRAFT_FIELDS.items():
         if key not in data:
             continue
         value = data[key]
@@ -34,9 +34,9 @@ def draft_values(data):
             if value is None or (isinstance(value, str) and not value.strip()):
                 value = 0
             value = integer(value, key)
-        elif key == "design":
+        elif kind == "boolean":
             if type(value) is not bool:
-                raise Invalid("design must be a boolean")
+                raise Invalid(f"{key} must be a boolean")
         elif key == "revision":
             if value is not None and not isinstance(value, str):
                 raise Invalid("revision must be text")
@@ -49,12 +49,13 @@ def draft_values(data):
     return values
 
 
-def result_schema(stage, *, editable_draft=False, resolve_conflicts=False):
+def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False):
+    actions = [action for action in ACTIONS[stage] if experiments or action != "experiment"]
     fields = {
-        "action": {"type": "string", "enum": ACTIONS[stage]},
+        "action": {"type": "string", "enum": actions},
         "message": {"type": "string"},
     }
-    if "experiment" in ACTIONS[stage]:
+    if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
     if resolve_conflicts:
         fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}
@@ -62,7 +63,7 @@ def result_schema(stage, *, editable_draft=False, resolve_conflicts=False):
         for key in ("open_issues", "resolve_issues", "dismiss_issues"):
             fields[key] = {"type": "array", "items": {
                 "type": "string" if key == "open_issues" else "integer"}}
-    if stage == "code_review":
+    if stage == "code_review" and experiments:
         fields["followup_scenario"] = {"type": "string"}
     if stage == "help" and editable_draft:
         fields["action"]["enum"] = ["reply", "edit_draft"]
@@ -87,8 +88,9 @@ def integer(value, name):
     return value
 
 
-def validate_result(stage, result, *, editable_draft=False, resolve_conflicts=False):
-    schema = result_schema(stage, editable_draft=editable_draft, resolve_conflicts=resolve_conflicts)
+def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False):
+    schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
+                           resolve_conflicts=resolve_conflicts)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
         raise Invalid("Agent response fields do not match the turn schema")
     if result["action"] not in schema["properties"]["action"]["enum"]:

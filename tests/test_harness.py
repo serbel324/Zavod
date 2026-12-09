@@ -26,7 +26,7 @@ FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
 class ReviewPrompt(unittest.TestCase):
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
-            "task": {"base": "base-commit"},
+            "task": {"base": "base-commit", "experiments": True},
             "turn": {"stage": "code_review", "revision": "reviewed-commit"},
             "thread": [{"speaker": "user", "body": "Include naïve inputs.\nCheck the boundary."}],
         }
@@ -44,18 +44,42 @@ class ReviewPrompt(unittest.TestCase):
     def test_both_review_stages_route_findings_and_evidence_through_harness(self):
         for stage in ("design_review", "code_review"):
             with self.subTest(stage=stage):
-                instructions = prompt({"turn": {"stage": stage}, "build_slots": 0})
+                instructions = prompt({"task": {"experiments": True}, "turn": {"stage": stage}, "build_slots": 0})
                 self.assertIn("read-only worktree", instructions)
                 self.assertIn("Do not edit files, run builds or tests", instructions)
                 self.assertIn("only new, established blockers in open_issues", instructions)
                 self.assertIn("resolve_issues only for verified fixes", instructions)
                 self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
+                self.assertIn("request a focused experiment with setup", instructions)
                 self.assertIn("put the scenario in message and its pass condition in pass_condition", instructions)
                 self.assertIn("When build_slots is zero, an experiment waits", instructions)
-        design = prompt({"turn": {"stage": "design_review"}})
+        design = prompt({"task": {"experiments": True}, "turn": {"stage": "design_review"}})
         self.assertIn("latest design proposal", design)
         self.assertNotIn("git diff", design)
         self.assertNotIn("followup_scenario", design)
+
+    def test_review_prompt_omits_experiment_instructions_when_disabled(self):
+        for stage in ("design_review", "code_review"):
+            with self.subTest(stage=stage):
+                instructions, _ = prompt({"task": {"experiments": False}, "turn": {"stage": stage}}).rsplit("\n", 1)
+                self.assertIn("Scheduled experiments are disabled for this task", instructions)
+                self.assertNotIn("request a focused experiment", instructions)
+                self.assertNotIn("pass_condition", instructions)
+                self.assertNotIn("followup_scenario", instructions)
+
+
+class ExperimentProtocol(unittest.TestCase):
+    def test_disabled_tasks_reject_agent_experiment_responses(self):
+        for stage, response in (
+            ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass"}),
+            ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
+                             "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
+                             "dismiss_issues": []}),
+        ):
+            with self.subTest(stage=stage):
+                validate_result(stage, response)
+                with self.assertRaises(Invalid):
+                    validate_result(stage, response, experiments=False)
 
 
 class Harness(unittest.TestCase):
@@ -421,7 +445,9 @@ class Harness(unittest.TestCase):
         (self.repo / ".gitattributes").write_text("feature -diff merge=text conflict-marker-size=11\n")
         git(self.repo, "add", ".gitattributes")
         git(self.repo, "commit", "-qm", "Use text merges for a file with diffs disabled")
-        task = self.submit("conflict")
+        draft = self.cmd("draft", title="conflict", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.build_slots = 0
         self.service.start()
         self.wait_idle()
         status = self.cmd("repository-status", repo="source")
@@ -493,6 +519,7 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         resolved = self.cmd("show", task=task["id"])
         self.assertEqual(resolved["state"], "delivered")
+        self.assertFalse(resolved["experiments"])
         self.assertEqual(resolved["base"], target)
         review = resolved["turns"][-1]
         self.assertEqual((review["stage"], review["revision"], review["outcome"]),
@@ -1011,6 +1038,7 @@ signal.pause()
             self.assertEqual(store.config()["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
+            self.assertTrue(store.task(9)["experiments"])
             for turn in (12, 13):
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
@@ -1123,8 +1151,40 @@ signal.pause()
             self.assertEqual((turn["outcome"], turn["revision"]), ("pass", state["revision"]))
         reviews = [t["revision"] for t in state["turns"] if t["stage"] == "code_review"]
         self.assertNotEqual(reviews[0], reviews[1])
+        self.cmd("experiment", task=task["id"], scenario="Run on request", pass_condition="passes on request")
+        self.wait_idle()
+        manual = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((manual["stage"], manual["outcome"], manual["revision"]),
+                         ("experiment", "pass", state["revision"]))
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
+
+    def test_disabling_experiments_allows_delivery_without_a_build_slot(self):
+        task_id = self.cmd("draft", title="cycle", design=True)["id"]
+        self.cmd("edit", task=task_id, experiments=False)
+        self.assertFalse(self.cmd("submit", task=task_id)["experiments"])
+        self.close_store()
+        self.open_store()
+        self.service.build_slots = 0
+        self.service.start()
+        self.wait_idle()
+
+        task = self.cmd("show", task=task_id)
+        self.assertEqual(task["state"], "delivered")
+        self.assertFalse(task["experiments"])
+        self.assertEqual([turn["stage"] for turn in task["turns"]],
+                         ["design", "design_review", "implement", "code_review", "implement", "code_review"])
+        with self.assertRaisesRegex(Invalid, "Experiments are disabled"):
+            self.cmd("experiment", task=task_id, scenario="Run again", pass_condition="Passes")
+        self.assertEqual(self.cmd("show", task=task_id)["turns"], task["turns"])
+
+        self.cmd("merge-branch", repo="source", task=task_id, revision=task["revision"], base="main", project=None)
+        merged = self.cmd("show", task=task_id)
+        self.assertEqual(merged["state"], "merged")
+        self.assertFalse(merged["experiments"])
+        with self.assertRaisesRegex(Invalid, "Experiments are disabled"):
+            self.cmd("experiment", task=task_id, scenario="Run after merge", pass_condition="Passes")
+        self.assertEqual(self.cmd("show", task=task_id)["turns"], merged["turns"])
 
     def test_role_models_are_passed_to_codex_when_turns_start(self):
         other = self.make_repo("other")
