@@ -108,6 +108,11 @@ class Store:
     def task(self, task_id):
         return self.one("SELECT * FROM tasks WHERE id=?", integer(task_id, "task"))
 
+    def mark_merged(self, repository, branch, revision):
+        return self.db.execute("""UPDATE tasks SET state='merged'
+                                  WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
+                               (repository, branch, revision)).rowcount
+
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
@@ -183,9 +188,20 @@ class Store:
         if cmd in ("list", "jobs"):
             query = ("SELECT id,title,state,priority,branch,revision,repository FROM tasks" if cmd == "list"
                      else "SELECT * FROM jobs")
+            conditions = []
+            args = []
+            if cmd == "list":
+                include_merged = data.get("include_merged", False)
+                if type(include_merged) is not bool:
+                    raise Invalid("include_merged must be a boolean")
+                if not include_merged:
+                    conditions.append("state!='merged'")
             if data.get("repo") is not None:
-                return self.rows(query + " WHERE repository=? ORDER BY id", self.select_repository(data["repo"]))
-            return self.rows(query + " ORDER BY id")
+                conditions.append("repository=?")
+                args.append(self.select_repository(data["repo"]))
+            if conditions:
+                query += " WHERE " + " AND ".join(conditions)
+            return self.rows(query + " ORDER BY id", *args)
         if cmd == "draft":
             title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
@@ -241,7 +257,7 @@ class Store:
             self.db.execute("UPDATE jobs SET status='queued' WHERE task=? AND status='waiting_input'",
                             (task_id,))
         elif cmd == "issue":
-            if task["state"] == "delivered":
+            if task["state"] in ("delivered", "merged"):
                 raise Invalid("Open a new task for findings after delivery")
             self.new_issue(task_id, "user", data.get("message"))
         elif cmd in ("dismiss", "resolve"):
@@ -249,7 +265,7 @@ class Store:
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
         elif cmd == "experiment":
-            if task["state"] != "delivered":
+            if task["state"] not in ("delivered", "merged"):
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),

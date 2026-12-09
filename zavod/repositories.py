@@ -96,23 +96,23 @@ class Repository:
 
     def previously_merged(self, task, base):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        owner = self.project.split("/")[1]
-        revisions = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
-                                "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
-                                ".[] | select(.merged_at != null) | .head.sha")
-        return task["revision"] in revisions.splitlines()
+        name = self.project.split("/", 1)[1]
+        owner = name.split("/", 1)[0]
+        rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
+                           "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
+                           ".[] | select(.merged_at != null) | {source:.head.repo.full_name,revision:.head.sha} | @json")
+        return any(pr["revision"] == task["revision"] and (pr["source"] or "").casefold() == name.casefold()
+                   for pr in map(json.loads, rows.splitlines()))
 
-    def ready_branches(self, tasks, base, pulls):
+    def branch_status(self, tasks, base, pulls):
+        if not tasks:
+            return [], []
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
         published = set()
         if self.project:
             name = self.project.split("/", 1)[1].casefold()
             published = {pr["head"] for pr in pulls if (pr["source"] or "").casefold() == name}
-        candidates = [task for task in tasks if task["branch"] not in published and
-                      heads.get("refs/heads/" + task["branch"]) == task["revision"]]
-        if not candidates:
-            return []
         base_ref = f"refs/heads/{base}"
         if self.project:
             tracking_ref = f"refs/remotes/{self.remote}/{base}"
@@ -121,17 +121,22 @@ class Repository:
             base_ref = tracking_ref
         tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
         ready = []
-        for task in candidates:
+        merged = []
+        for task in tasks:
             revision = task["revision"]
-            common = git(self.path, "merge-base", tip, revision, absent_status=1)
-            if not common or common == revision:
+            approved_head = heads.get(f"refs/heads/{task['branch']}") == revision
+            common = None
+            if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
+                common = git(self.path, "merge-base", tip, revision, absent_status=1)
+            if common == revision or (self.project and self.previously_merged(task, base)):
+                merged.append(task)
+                continue
+            if not approved_head or task["branch"] in published or not common:
                 continue
             if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
                 continue
-            if self.project and self.previously_merged(task, base):
-                continue
             ready.append(task)
-        return ready
+        return ready, merged
 
     def status(self, tasks):
         status = {
@@ -146,21 +151,22 @@ class Repository:
             self.check_destination()
         except Invalid as error:
             status["branch_error"] = str(error)
-            return status
+            return status, []
         if self.project:
             try:
                 status["pulls"] = self.open_pulls()
             except Invalid as error:
                 status["pull_error"] = str(error)
+        merged = []
         try:
             status["base"] = self.base_branch()
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                status["branches"] = self.ready_branches(tasks, status["base"], status["pulls"])
+                status["branches"], merged = self.branch_status(tasks, status["base"], status["pulls"])
         except Invalid as error:
             status["branch_error"] = str(error)
-        return status
+        return status, merged
 
     def check_destination(self):
         if self.connection == "multiple":
@@ -175,7 +181,8 @@ class Repository:
         if self.base_branch() != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        if not self.ready_branches([task], base, pulls):
+        ready, _ = self.branch_status([task], base, pulls)
+        if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if self.project:
             return self.create_pr(task, base)
@@ -209,16 +216,19 @@ class Repository:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
         pull = json.loads(self.github(endpoint, "--jq",
-                                     "{state,draft,base:.base.ref,revision:.head.sha,mergeable}"))
+                                     "{state,draft,base:.base.ref,head:.head.ref,source:.head.repo.full_name,"
+                                     "revision:.head.sha,mergeable}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
-        method = self.github("", "--jq", 'if .allow_merge_commit then "merge" '
-                             'elif .allow_squash_merge then "squash" '
-                             'elif .allow_rebase_merge then "rebase" else empty end')
+        settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
+                                         'method:(if .allow_merge_commit then "merge" '
+                                         'elif .allow_squash_merge then "squash" '
+                                         'elif .allow_rebase_merge then "rebase" else null end)}'))
+        method = settings["method"]
         if method not in ("merge", "squash", "rebase"):
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
         # GitHub compares the expected head again as part of the merge itself.
@@ -226,7 +236,10 @@ class Repository:
                                        "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         if result.get("merged") is not True:
             raise Invalid(result.get("message") or "GitHub did not merge the pull request.")
-        return {"number": number, "revision": result["sha"]}
+        branch = None
+        if base == settings["base"] and (pull["source"] or "").casefold() == self.project.split("/", 1)[1].casefold():
+            branch = pull["head"]
+        return {"number": number, "revision": result["sha"]}, branch
 
 
 def merge_in_checkout(checkout, task, base):

@@ -206,11 +206,51 @@ class Harness(unittest.TestCase):
         git(worktree, "reset", "--soft", branch["revision"])
         self.assertEqual(status()["branches"], [branch])
         self.cmd("merge-branch", **request)
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), branch["revision"])
         self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
         self.assertEqual(status()["branches"], [])
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
+
+    def test_refresh_detects_external_merge_after_task_branch_deletion(self):
+        task = self.submit("merge outside Zavod")
+        self.service.start()
+        self.wait_idle()
+        approved = self.cmd("show", task=task["id"])
+        git(self.repo, "branch", "integration", approved["revision"])
+        git(self.repo, "worktree", "remove", str(self.ws.state / "worktrees" / str(task["id"])))
+        git(self.repo, "branch", "-D", task["branch"])
+        self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+
+        other = self.make_repo("other")
+        self.cmd("add-repo", path=str(other))
+        draft = self.cmd("draft", title="still queued", repo="other")
+        git(self.repo, "merge", "--ff-only", "integration")
+        before = self.service.view({})["version"]
+        self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        self.assertNotEqual(self.service.view({})["version"], before)
+        snapshot = self.service.view({"after": before, "task": task["id"]})
+        self.assertEqual([row["id"] for row in snapshot["tasks"]], [draft["id"]])
+        self.assertEqual(snapshot["detail"]["id"], draft["id"])
+        self.assertEqual(self.cmd("list", repo="source"), [])
+        self.assertEqual([row["id"] for row in self.cmd("list", repo="other", include_merged=True)], [draft["id"]])
+        archived = self.service.view({"repo": "source", "include_merged": True})
+        self.assertEqual([(row["id"], row["state"]) for row in archived["tasks"]], [(task["id"], "merged")])
+        self.assertEqual(archived["detail"]["revision"], approved["revision"])
+        self.assertTrue(archived["thread"])
+        self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        self.assertEqual(self.service.view({})["version"], snapshot["version"])
+
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        with self.assertRaises(Invalid):
+            self.cmd("issue", task=task["id"], message="open a new task instead")
+        self.cmd("experiment", task=task["id"], scenario="rerun the checks", pass_condition="passes")
+        followup = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((followup["stage"], followup["revision"]), ("experiment", approved["revision"]))
 
     def test_conflicting_delivery_keeps_main_and_index_intact(self):
         task = self.submit("conflict")
@@ -224,6 +264,7 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", repo="source", task=task["id"], base="main",
                      revision=self.store.task(task["id"])["revision"])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
@@ -261,11 +302,16 @@ class Harness(unittest.TestCase):
         self.assertIn("branch_error", status)
 
     def test_merge_pull_pins_reviewed_request_and_rechecks_provider_state(self):
+        task = self.submit("merge the approved GitHub pull request")
+        self.service.start()
+        self.wait_idle()
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        revision = "1" * 40
+        revision = self.cmd("show", task=task["id"])["revision"]
         merge_revision = "2" * 40
         request = dict(repo="source", number=7, project="github.com/team/project", base="stable", revision=revision)
-        pull = dict(state="open", draft=False, base="stable", revision=revision, mergeable=True)
+        pull = dict(state="open", draft=False, base="stable", revision=revision, mergeable=True,
+                    head=task["branch"], source="team/project")
+        settings = {"base": "stable", "method": "squash"}
         outcome = {"merged": True, "sha": merge_revision}
         writes = []
 
@@ -273,7 +319,7 @@ class Harness(unittest.TestCase):
             if endpoint == "/pulls/7":
                 return json.dumps(pull)
             if not endpoint:
-                return "squash"
+                return json.dumps(settings)
             self.assertEqual(endpoint, "/pulls/7/merge")
             writes.append(args)
             return json.dumps(outcome)
@@ -296,9 +342,21 @@ class Harness(unittest.TestCase):
             with self.assertRaises(Invalid):
                 self.cmd("merge-pr", **request)
             self.assertEqual(self.service.view({})["repository_version"], before["repository_version"])
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
             outcome["merged"] = True
-            self.assertEqual(self.cmd("merge-pr", **request), {"number": 7, "revision": merge_revision})
-            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 2)
+            expected = {"number": 7, "revision": merge_revision}
+            writes.clear()
+            for record, field, value in ((pull, "source", "fork/project"), (settings, "base", "main"),
+                                         (pull, "head", "other-branch")):
+                with self.subTest(field=field):
+                    original = record[field]
+                    record[field] = value
+                    self.assertEqual(self.cmd("merge-pr", **request), expected)
+                    self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+                    record[field] = original
+            self.assertEqual(self.cmd("merge-pr", **request), expected)
+            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
 
     def test_create_pr_pushes_pinned_branch_and_recovers_after_api_failure(self):
@@ -327,7 +385,8 @@ class Harness(unittest.TestCase):
                 return "\n".join(json.dumps(pr) for pr in pulls)
             if "state=closed" in args:
                 self.assertIn(f"head=team:{task['branch']}", args)
-                return "\n".join(merged)
+                self.assertIn("base=stable", args)
+                return "\n".join(json.dumps(pr) for pr in merged)
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
             self.assertIn(f"head={task['branch']}", args)
@@ -358,8 +417,13 @@ class Harness(unittest.TestCase):
                 self.cmd("create-pr", **request)
             self.assertEqual(len(posts), 2)
             pulls.pop()
-            merged.append(request["revision"])
+            merged.extend([dict(source="team/project", revision=task["base"]),
+                           dict(source="team/fork", revision=request["revision"])])
+            self.assertEqual(self.cmd("repository-status", repo="source")["branches"], status["branches"])
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+            merged.append(dict(source="team/project", revision=request["revision"]))
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")

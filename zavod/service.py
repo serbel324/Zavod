@@ -68,18 +68,29 @@ class Service:
                             task["revision"] != data.get("revision")):
                         raise Invalid("Choose a delivered branch at its approved revision in this repository.")
             repository = Repository(self.workspace.checkout(path))
+            merged = []
             if name == "repository-status":
-                return repository.status(tasks)
-            if name == "merge-pr":
+                result, landed = repository.status(tasks)
+                merged = [(task["branch"], task["revision"]) for task in landed]
+            elif name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
-                result = repository.merge_pull(number, data.get("project"), data.get("base"), data.get("revision"))
+                revision = data.get("revision")
+                result, branch = repository.merge_pull(number, data.get("project"), data.get("base"), revision)
+                if branch is not None:
+                    merged.append((branch, revision))
             else:
                 result = repository.integrate(name, task, data.get("project"), data.get("base"))
+                if name == "merge-branch":
+                    merged.append((task["branch"], task["revision"]))
             with self.changed:
-                self.repository_version += 1
-                self.notify()
+                with self.store.db:
+                    updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
+                if name != "repository-status":
+                    self.repository_version += 1
+                if updated or name != "repository-status":
+                    self.notify()
             return result
 
     def notify(self):
@@ -107,7 +118,8 @@ class Service:
                 if not self.store.rows("SELECT 1 FROM repositories WHERE path=? AND registered=0", selector):
                     repository = self.store.select_repository(selector)
             scope = {"repo": repository}
-            tasks = self.store.command("list", scope, self.workspace)
+            tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
+                                       self.workspace)
             task_id = data.get("task")
             if not any(task["id"] == task_id for task in tasks):
                 task_id = tasks[-1]["id"] if tasks else None

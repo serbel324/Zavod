@@ -12,6 +12,7 @@ const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1))
 const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
+const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
@@ -71,6 +72,7 @@ function disconnect(message = "") {
   repositoryPanel = null;
   repositoryMessages.clear();
   repoFilter = "";
+  $("#merged-filter").checked = false;
   page = "tasks";
   tab = "overview";
   sessionStorage.removeItem("zavod.token");
@@ -88,7 +90,8 @@ async function watch() {
   let after;
   while (!controller.signal.aborted) {
     try {
-      const next = await api("view", {task: selected, repo: repoFilter || null, page, after}, controller.signal);
+      const next = await api("view", {task: selected, repo: repoFilter || null, page, after,
+        include_merged: $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
@@ -187,7 +190,7 @@ function overview(task) {
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
   if (view.repositories.includes(task.repository)) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
-    if (task.state === "delivered") html += `<div>${action("experiment", "Schedule experiment")}</div>`;
+    if (hasApprovedRevision(task)) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending)}</section>`;
@@ -206,7 +209,7 @@ function thread(messages) {
 }
 
 function issues(task) {
-  let html = task.state === "delivered" ? "" : action("issue", "Open issue");
+  let html = hasApprovedRevision(task) ? "" : action("issue", "Open issue");
   if (!task.issues.length) return html + '<p class="hint">No issues recorded.</p>';
   for (const issue of task.issues) {
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
@@ -243,7 +246,7 @@ function turnList(turns) {
 
 function detail(task) {
   if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Draft your first task</h2>
+  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p>
     <div>${action("new", "Create draft", true)}</div></section>`;
   const draft = task.state === "draft";
@@ -276,7 +279,7 @@ function taskBoard() {
     ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
   return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
     <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks yet.</p>'}</div></section>${detail(view.detail)}</div>`;
+    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -415,6 +418,7 @@ function paint() {
   $("#page-title").textContent = label(page);
   const showFilter = (page === "tasks" || page === "turns") && view.repositories.length > 0;
   $("#scope-label").hidden = !showFilter;
+  $("#merged-label").hidden = page !== "tasks";
   if (showFilter) $("#repo-filter").innerHTML = repoOptions(repoFilter, "All repositories");
   $('[data-action="remove-repo"]').hidden = !view.repositories.length;
   if (!view.repositories.includes(selectedRepository)) selectedRepository = view.repositories[0] || "";
@@ -609,6 +613,11 @@ document.addEventListener("click", async event => {
 $("#repo-filter").addEventListener("change", event => {
   repoFilter = event.target.value;
   selected = null;
+  tab = "overview";
+  watch();
+});
+
+$("#merged-filter").addEventListener("change", () => {
   tab = "overview";
   watch();
 });
