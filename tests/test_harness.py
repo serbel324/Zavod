@@ -263,7 +263,7 @@ class Harness(unittest.TestCase):
             self.cmd("resolve-conflicts", **request)
 
         git(self.repo, "config", "merge.conflictStyle", "diff3")
-        incoming = "independent implementation\n\nHeading\n=======\n\n<<<<<<<<<<< HEAD\n"
+        incoming = "independent implementation\n\nHeading\n=======\n\n<<<<<<<<<<< HEAD\n<<<<<<<<<<< ours\n"
         (self.repo / "feature").write_text(incoming)
         example = "<<<<<<< current\nours\n=======\ntheirs\n>>>>>>> incoming\n"
         (self.repo / "example").write_text(example)
@@ -307,7 +307,13 @@ class Harness(unittest.TestCase):
         git(worktree, "add", "feature")
         with self.assertRaisesRegex(Invalid, "leftover conflict markers"):
             self.ws.checkpoint(worktree, task, job, git)
-        git(worktree, "checkout", "-m", "--", "feature")
+        for style in ("merge", "diff3", "zdiff3"):
+            git(worktree, "-c", f"merge.conflictStyle={style}", "checkout", "-m", "--", "feature")
+            with self.assertRaises(Invalid, msg=style):
+                self.ws.checkpoint(worktree, task, job, git, resolved_conflicts=["feature"])
+            self.assertEqual(git(worktree, "rev-parse", "HEAD", "MERGE_HEAD").splitlines(),
+                             [branch["revision"], target])
+            self.assertEqual(git(worktree, "ls-files", "--unmerged"), unmerged)
 
         self.cmd("retry", job=job["id"])
         self.wait_idle()

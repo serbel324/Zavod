@@ -60,8 +60,7 @@ class Service:
                     raise ShuttingDown("Server is shutting down")
                 self.store.select_repository(path)
                 if name == "repository-status":
-                    tasks = self.store.rows("""SELECT id,title,branch,revision,conflict_pull FROM tasks
-                                               WHERE repository=? AND state='delivered' ORDER BY id DESC""", path)
+                    tasks = self.store.delivered_tasks(path)
                 elif name != "merge-pr":
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))

@@ -11,15 +11,15 @@ from .protocol import Invalid
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), null_terminated=False):
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                 capture_output=True, text=not null_terminated, pass_fds=pass_fds,
+                 capture_output=True, text=not preserve_output, pass_fds=pass_fds,
                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode == absent_status:
         return None
     if result.returncode not in ok_status:
         raise Invalid(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed ({result.returncode})")
-    if null_terminated:
+    if preserve_output:
         return os.fsdecode(result.stdout)
     return result.stdout.strip()
 
@@ -165,11 +165,12 @@ class Workspace:
     def check_merge_resolution(self, path, head, target, run_git, resolved_conflicts):
         unmerged = conflict_paths(path, "--unmerged", run_git)
         conflicted = sorted(unmerged | conflict_paths(path, "--resolve-undo", run_git))
-        # A bare separator is also valid text. Look for labeled markers added relative to
-        # both parents, so an example already present on either side can be kept.
+        # A bare separator is also valid text. Compare labeled markers from merge and
+        # checkout -m against both parents so examples already on either side can be kept.
         marker = re.compile(
-            rf"^([+-])((?:<+ HEAD|>+ {target}|\|+ (?:[0-9a-f]{{4,64}}|empty tree|merged common ancestors))"
-            r"(?::[^\r\n]*)?)\r?$", re.MULTILINE
+            r"^([+-])("
+            rf"(?:<+ HEAD|>+ {target}|\|+ (?:[0-9a-f]{{4,64}}|empty tree|merged common ancestors))"
+            r"(?::[^\r\n]*)?|<+ ours|\|+ base|>+ theirs)\r?$", re.MULTILINE
         )
         for name in conflicted:
             added = added_markers(path, head, name, marker, run_git)
@@ -183,13 +184,13 @@ class Workspace:
 
 
 def conflict_paths(path, option, run_git):
-    entries = run_git(path, "ls-files", option, "-z", null_terminated=True)
+    entries = run_git(path, "ls-files", option, "-z", preserve_output=True)
     return {entry.split("\t", 1)[1] for entry in entries.split("\0") if entry}
 
 
 def untracked_paths(path, run_git):
     # Include ignored paths so recovery can tell pre-existing files from merge output.
-    return set(run_git(path, "ls-files", "--others", "-z", null_terminated=True).split("\0")) - {""}
+    return set(run_git(path, "ls-files", "--others", "-z", preserve_output=True).split("\0")) - {""}
 
 
 def parent_paths(names):
@@ -201,7 +202,7 @@ def check_merge_overwrites(path, head, target, untracked, run_git):
     preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", "HEAD", target, ok_status=(0, 1))
     tree = preview.split("\n", 1)[0]
     paths = run_git(path, "diff", "--name-only", "--diff-filter=A", "--no-renames", "--ignore-submodules=none",
-                    "-z", head, tree, "--", null_terminated=True)
+                    "-z", head, tree, "--", preserve_output=True)
     added = set(paths.split("\0")) - {""}
     existing = {name.rstrip("/") for name in untracked}
     if run_git(path, "config", "--type=bool", "--get", "core.ignoreCase", absent_status=1) == "true":
@@ -218,7 +219,7 @@ def added_markers(path, revision, name, marker, run_git):
     diff = run_git(path, "--no-optional-locks", "--literal-pathspecs", "diff",
                    "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0",
                    "--output-indicator-new=+", "--output-indicator-old=-", revision, "--", name,
-                   null_terminated=True)
+                   preserve_output=True)
     counts = Counter()
     for sign, line in marker.findall(diff):
         counts[line] += 1 if sign == "+" else -1

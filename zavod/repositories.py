@@ -129,8 +129,7 @@ class Repository:
                 pull = {"number": pr["number"], "revision": pr["revision"]}
                 if pull["revision"] != revision:
                     # A PR can still be at the head pinned when this task went back to the author.
-                    pinned = json.loads(task.get("conflict_pull") or "null")
-                    if pinned != {**pull, "project": self.project, "base": base}:
+                    if task.get("conflict_pull") != {**pull, "project": self.project, "base": base}:
                         continue
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
