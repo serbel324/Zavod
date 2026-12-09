@@ -342,7 +342,7 @@ function pullRequests(result) {
   else if (!pulls.length) html += '<p class="meta">No open pull requests.</p>';
   else for (const pr of pulls) {
     const url = `https://${project}/pull/${pr.number}`;
-    const source = pr.source && pr.source_id !== pr.base_id ? `${pr.source}:` : "";
+    const source = pr.source && !pr.same_repository ? `${pr.source}:` : "";
     html += `<article class="entry"><div class="repository-row"><div>
       <a class="pr-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">#${escapeHTML(pr.number)} · ${escapeHTML(pr.title)}</a>
       <p class="meta mono">${escapeHTML(source + pr.head)} → ${escapeHTML(pr.base)}</p>

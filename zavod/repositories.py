@@ -98,7 +98,8 @@ class Repository:
         rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
-        return [json.loads(row) for row in rows.splitlines()]
+        return [{**pull, "same_repository": same_repository(pull)}
+                for pull in map(json.loads, rows.splitlines())]
 
     def integration_target(self):
         if not self.project:
@@ -117,12 +118,12 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def branch_status(self, tasks, base, owner, pulls):
+    def branch_status(self, tasks, base, owner, pulls, *, history_start=None):
         if not tasks:
-            return [], [], None
+            return [], [], None, None
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
-        published = {pr["head"] for pr in pulls if same_repository(pr)}
+        published = {pr["head"] for pr in pulls if pr["same_repository"]}
         base_ref = f"refs/heads/{base}"
         if self.project:
             tracking_ref = f"refs/remotes/{self.remote}/{base}"
@@ -133,8 +134,14 @@ class Repository:
         ready = []
         merged = []
         history_error = None
+        next_history_start = None
+        start_index = 0
+        if self.project and history_start is not None:
+            # Tasks arrive newest first. Resume at the next older task if the deferred task disappeared.
+            start_index = next((index for index, task in enumerate(tasks) if task["id"] <= history_start), 0)
+            tasks = tasks[start_index:] + tasks[:start_index]
         # Bound remote history checks while still checking ancestry for every task.
-        history_deadline = monotonic() + GITHUB_TIMEOUT
+        history_deadline = None
         for task in tasks:
             revision = task["revision"]
             approved_head = heads.get(f"refs/heads/{task['branch']}") == revision
@@ -145,8 +152,14 @@ class Repository:
                 merged.append(task)
                 continue
             if self.project:
-                remaining = history_deadline - monotonic()
+                now = monotonic()
+                first_request = history_deadline is None
+                if first_request:
+                    history_deadline = now + GITHUB_TIMEOUT
+                remaining = history_deadline - now
                 if remaining <= 0:
+                    if next_history_start is None:
+                        next_history_start = task["id"]
                     if history_error is None:
                         history_error = Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
                     continue
@@ -158,15 +171,20 @@ class Repository:
                     # This task's merge status is unknown. Keep checking the other tasks.
                     if history_error is None:
                         history_error = error
+                    if not first_request and monotonic() >= history_deadline:
+                        # Give a failed check that used the remaining budget one full-budget attempt.
+                        next_history_start = task["id"]
                     continue
             if not approved_head or task["branch"] in published or not common:
                 continue
             if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
                 continue
             ready.append(task)
-        return ready, merged, history_error
+        if start_index:
+            ready.sort(key=lambda task: task["id"], reverse=True)
+        return ready, merged, history_error, next_history_start
 
-    def status(self, tasks):
+    def status(self, tasks, *, history_start=None):
         status = {
             "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
             "host": self.host, "project": self.project,
@@ -179,25 +197,26 @@ class Repository:
             self.check_destination()
         except Invalid as error:
             status["branch_error"] = str(error)
-            return status, []
+            return status, [], history_start
         if self.project:
             try:
                 status["pulls"] = self.open_pulls()
             except Invalid as error:
                 status["pull_error"] = str(error)
         merged = []
+        next_history_start = history_start
         try:
             status["base"], owner = self.integration_target()
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                status["branches"], merged, history_error = self.branch_status(
-                    tasks, status["base"], owner, status["pulls"])
+                status["branches"], merged, history_error, next_history_start = self.branch_status(
+                    tasks, status["base"], owner, status["pulls"], history_start=history_start)
                 if history_error is not None:
                     status["branch_error"] = str(history_error)
         except Invalid as error:
             status["branch_error"] = str(error)
-        return status, merged
+        return status, merged, next_history_start
 
     def check_destination(self):
         if self.connection == "multiple":
@@ -213,7 +232,7 @@ class Repository:
         if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        ready, _, history_error = self.branch_status([task], base, owner, pulls)
+        ready, _, history_error, _ = self.branch_status([task], base, owner, pulls)
         if history_error is not None:
             raise history_error
         if not ready:

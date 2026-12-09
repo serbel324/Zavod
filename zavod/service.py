@@ -22,6 +22,7 @@ class Service:
         self.changed = threading.Condition()
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
+        self.repository_history_starts = {}
         self.repository_version = 0
         self.closing = False
         self.epoch = uuid.uuid4().hex
@@ -62,6 +63,7 @@ class Service:
                 if name == "repository-status":
                     tasks = self.store.rows("""SELECT id,title,branch,revision FROM tasks
                                                WHERE repository=? AND state='delivered' ORDER BY id DESC""", path)
+                    history_start = self.repository_history_starts.get(path)
                 elif name != "merge-pr":
                     task = self.store.task(data.get("task"))
                     if (task["repository"] != path or task["state"] != "delivered" or
@@ -70,7 +72,7 @@ class Service:
             repository = Repository(self.workspace.checkout(path))
             merged = []
             if name == "repository-status":
-                result, landed = repository.status(tasks)
+                result, landed, next_history_start = repository.status(tasks, history_start=history_start)
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "merge-pr":
                 number = integer(data.get("number"), "number")
@@ -87,7 +89,12 @@ class Service:
             with self.changed:
                 with self.store.db:
                     updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
-                if name != "repository-status":
+                if name == "repository-status":
+                    if next_history_start is None:
+                        self.repository_history_starts.pop(path, None)
+                    else:
+                        self.repository_history_starts[path] = next_history_start
+                else:
                     self.repository_version += 1
                 if updated or name != "repository-status":
                     self.notify()

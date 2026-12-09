@@ -317,6 +317,8 @@ class Harness(unittest.TestCase):
 
     def test_refresh_shares_a_deadline_across_github_history_requests(self):
         ancestral = self.submit("merged by ancestry, checked after the deadline")
+        older_ready = self.submit("ready after deferred history is checked")
+        older_squashed = self.submit("merged by squash, with deferred history")
         skipped = self.submit("would also time out")
         stalled = self.submit("history stalls")
         squashed = self.submit("merged by squash, checked before the deadline")
@@ -325,7 +327,8 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         git(self.repo, "update-ref", "refs/remotes/origin/stable", self.store.task(ancestral["id"])["revision"])
-        squash_revision = self.store.task(squashed["id"])["revision"]
+        squash_revisions = {f"head=team:{task['branch']}": self.store.task(task["id"])["revision"]
+                            for task in (squashed, older_squashed)}
         history_calls = []
         now = 100.0
 
@@ -343,9 +346,12 @@ class Harness(unittest.TestCase):
                 if head == f"head=team:{ready['branch']}":
                     now += 10
                     output = ""
-                elif head == f"head=team:{squashed['branch']}":
+                elif head in squash_revisions:
                     now += 5
-                    output = json.dumps(dict(source_id=1, base_id=1, revision=squash_revision))
+                    output = json.dumps(dict(source_id=1, base_id=1, revision=squash_revisions[head]))
+                elif head == f"head=team:{older_ready['branch']}":
+                    now += timeout
+                    output = ""
                 else:
                     now += timeout
                     raise subprocess.TimeoutExpired(command, timeout)
@@ -353,15 +359,26 @@ class Harness(unittest.TestCase):
 
         with patch("zavod.repositories.network_git"), patch("zavod.repositories.monotonic", side_effect=lambda: now), \
                 patch("zavod.repositories.subprocess.run", side_effect=run_gh):
-            status = self.cmd("repository-status", repo="source")
-        self.assertEqual(history_calls, [(f"head=team:{task['branch']}", timeout) for task, timeout in
-                                         ((ready, 60), (squashed, 50), (stalled, 45))])
-        self.assertIn("branch_error", status)
-        self.assertEqual([branch["id"] for branch in status["branches"]], [ready["id"]])
+            initial = self.cmd("repository-status", repo="source")
+            self.assertEqual(self.cmd("show", task=ancestral["id"])["state"], "merged")
+            self.assertEqual(self.cmd("show", task=squashed["id"])["state"], "merged")
+            self.assertEqual(self.cmd("show", task=older_squashed["id"])["state"], "delivered")
+            retried = self.cmd("repository-status", repo="source")
+            next_stall = self.cmd("repository-status", repo="source")
+            resumed = self.cmd("repository-status", repo="source")
+            self.assertEqual(self.cmd("show", task=older_squashed["id"])["state"], "merged")
+            wrapped = self.cmd("repository-status", repo="source")
+
+        self.assertEqual(history_calls, [(f"head=team:{task['branch']}", timeout) for task, timeout in (
+            (ready, 60), (squashed, 50), (stalled, 45), (stalled, 60), (skipped, 60),
+            (older_squashed, 60), (older_ready, 55), (ready, 60), (stalled, 50),
+        )])
+        for status, expected in ((initial, [ready]), (retried, []), (next_stall, []),
+                                 (resumed, [older_ready]), (wrapped, [ready])):
+            self.assertIn("branch_error", status)
+            self.assertEqual([branch["id"] for branch in status["branches"]], [task["id"] for task in expected])
         self.assertCountEqual([row["id"] for row in self.cmd("list", repo="source")],
-                              [ready["id"], stalled["id"], skipped["id"]])
-        for task in (ancestral, squashed):
-            self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+                              [ready["id"], stalled["id"], skipped["id"], older_ready["id"]])
 
     def test_conflicting_delivery_keeps_main_and_index_intact(self):
         task = self.submit("conflict")
@@ -454,28 +471,20 @@ class Harness(unittest.TestCase):
                 with self.subTest(changed=changed), self.assertRaises(Invalid):
                     self.cmd("merge-pr", **{**request, **changed})
             for field, rejected in (("draft", True), ("state", "closed"), ("mergeable", False)):
-                original = pull[field]
-                pull[field] = rejected
-                with self.subTest(field=field), self.assertRaises(Invalid):
+                with self.subTest(field=field), patch.dict(pull, {field: rejected}), self.assertRaises(Invalid):
                     self.cmd("merge-pr", **request)
-                pull[field] = original
             self.assertEqual(writes, [])
-            outcome["merged"] = False
-            with self.assertRaises(Invalid):
+            with patch.dict(outcome, merged=False), self.assertRaises(Invalid):
                 self.cmd("merge-pr", **request)
             self.assertEqual(self.service.view({})["repository_version"], before["repository_version"])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
-            outcome["merged"] = True
 
             # A retarget can leave the head SHA intact while changing where GitHub merges it.
             for field, rejected in (("base", "release"), ("merged", False), ("revision", task["base"])):
-                with self.subTest(field=field):
-                    original = confirmation[field]
-                    confirmation[field] = rejected
+                with self.subTest(field=field), patch.dict(confirmation, {field: rejected}):
                     with self.assertRaises(Invalid):
                         self.cmd("merge-pr", **request)
                     self.assertEqual(self.cmd("list", repo="source")[0]["state"], "delivered")
-                    confirmation[field] = original
             confirmation_unavailable = True
             with self.assertRaises(Invalid):
                 self.cmd("merge-pr", **request)
@@ -486,12 +495,9 @@ class Harness(unittest.TestCase):
             writes.clear()
             for record, field, value in ((pull, "source_id", 2), (settings, "base", "main"),
                                          (pull, "head", "other-branch")):
-                with self.subTest(field=field):
-                    original = record[field]
-                    record[field] = value
+                with self.subTest(field=field), patch.dict(record, {field: value}):
                     self.assertEqual(self.cmd("merge-pr", **request), expected)
                     self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
-                    record[field] = original
             self.assertEqual(self.cmd("merge-pr", **request), expected)
             self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
@@ -554,7 +560,7 @@ class Harness(unittest.TestCase):
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
             status = self.cmd("repository-status", repo="source")
             self.assertEqual(status["project"], request["project"])
-            self.assertEqual(status["pulls"], pulls)
+            self.assertEqual(status["pulls"], [{**pulls[0], "same_repository": False}])
             self.assertEqual([branch["id"] for branch in status["branches"]], [task["id"]])
             with self.assertRaises(Invalid):
                 self.cmd("merge-branch", **request)
@@ -564,7 +570,9 @@ class Harness(unittest.TestCase):
                 self.cmd("create-pr", **request)
             self.assertEqual(git(remote, "rev-parse", task["branch"]), request["revision"])
             self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
-            self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+            published = self.cmd("repository-status", repo="source")
+            self.assertEqual(published["branches"], [])
+            self.assertEqual([pr["same_repository"] for pr in published["pulls"]], [False, True])
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **request)
             self.assertEqual(len(posts), 2)
