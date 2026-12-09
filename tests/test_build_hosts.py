@@ -4,6 +4,7 @@ import select
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,7 +58,7 @@ class SshProbeTest(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("tcsh"), "Requires tcsh")
     def test_reads_metrics_with_a_tcsh_login_shell(self):
-        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ZAVOD_BUILD_HOST_LOCK_DIR=directory):
             command = ["tcsh", "-fc", ssh_command(SSH_HOST)[-1]]
             with patch("zavod.build_hosts.ssh_command", return_value=command):
                 result = probe_host(SSH_HOST)
@@ -66,12 +67,49 @@ class SshProbeTest(unittest.TestCase):
         self.assertIsInstance(result["disk_available_kib"], int)
         self.assertIsInstance(result["disk_used_percent"], int)
 
+    def test_uses_a_stable_private_lock_with_an_unusable_shared_tmp_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            home.mkdir(mode=0o700)
+            shared_tmp = Path(directory) / "tmp"
+            shared_tmp.mkdir()
+            shared_tmp.chmod(0o1777)
+            legacy_lock = shared_tmp / f"zavod-build-host-{os.geteuid()}.lock"
+            legacy_lock.symlink_to(shared_tmp / "missing")
+            env = {**os.environ, "HOME": str(home), "TMPDIR": str(shared_tmp), "ZAVOD_BUILD_HOST_LOCK_DIR": ""}
+            command = ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]]
+            lock_dir = home / ".zavod-build-hosts"
+            inodes = []
+            for _ in range(2):
+                result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(PROBE_MARKER, result.stdout.splitlines())
+                self.assertEqual(stat.S_IMODE(lock_dir.stat().st_mode), 0o700)
+                lock_stat = (lock_dir / "probe.lock").stat()
+                self.assertEqual(lock_stat.st_uid, os.geteuid())
+                inodes.append(lock_stat.st_ino)
+            self.assertEqual(inodes[0], inodes[1])
+            self.assertEqual(legacy_lock.readlink(), shared_tmp / "missing")
+
+    def test_rejects_nonprivate_or_symlink_lock_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            public = Path(directory) / "public"
+            public.mkdir()
+            public.chmod(0o755)
+            symlink = Path(directory) / "symlink"
+            symlink.symlink_to(directory, target_is_directory=True)
+            command = ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]]
+            for lock_dir in (str(public), f"{symlink}/"):
+                with self.subTest(lock_dir=lock_dir):
+                    env = {**os.environ, "ZAVOD_BUILD_HOST_LOCK_DIR": lock_dir}
+                    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn(PROBE_MARKER, result.stdout)
+            self.assertFalse((public / "probe.lock").exists())
+            self.assertFalse((Path(directory) / "probe.lock").exists())
+
     def test_remote_probe_timeout_kills_stalled_metrics(self):
-        with (
-            tempfile.TemporaryDirectory() as directory,
-            patch("zavod.build_hosts.REMOTE_CHECK_TIMEOUT", 1),
-            patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory),
-        ):
+        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_CHECK_TIMEOUT", 1):
             result = subprocess.run(
                 ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]], capture_output=True, text=True, timeout=5,
                 env=self.stalled_metrics_env(Path(directory)),
@@ -81,7 +119,7 @@ class SshProbeTest(unittest.TestCase):
             self.assertEqual((Path(directory) / "starts").read_text().count("\n"), 1)
 
     def test_repeated_checks_cannot_start_metrics_while_an_orphan_is_stalled(self):
-        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory):
+        with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             os.mkfifo(path / "ready")
             env = self.stalled_metrics_env(path, ready=True)
@@ -125,7 +163,8 @@ with Path({ready_path!r}).open("w") as lifetime:
         df = path / "df"
         df.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(code)}\n")
         df.chmod(0o700)
-        return {**os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}"}
+        return {**os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}",
+                "HOME": str(path / "missing-home"), "ZAVOD_BUILD_HOST_LOCK_DIR": str(path)}
 
     def test_stalled_probe_exits_when_its_owner_is_killed(self):
         with tempfile.TemporaryDirectory() as directory:

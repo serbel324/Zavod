@@ -16,7 +16,6 @@ from .protocol import Invalid, integer, nonempty
 CHECK_INTERVAL = 60
 CHECK_TIMEOUT = 8
 REMOTE_CHECK_TIMEOUT = 6
-REMOTE_LOCK_DIR = "/tmp"
 CHECK_WORKERS = 4
 OUTPUT_LIMIT = 8192
 PROBE_MARKER = "zavod-build-host-v1"
@@ -37,15 +36,40 @@ import stat
 import subprocess
 import sys
 
-lock_dir, timeout, script = sys.argv[1:]
+timeout, script = sys.argv[1:]
 uid = os.geteuid()
-# Keep the inode stable across checks and off the filesystem being measured.
-lock_path = os.path.join(lock_dir, "zavod-build-host-%d.lock" % uid)
-flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-with os.fdopen(os.open(lock_path, flags, 0o600), "rb") as lock:
+configured_dir = os.environ.get("ZAVOD_BUILD_HOST_LOCK_DIR")
+lock_dir = configured_dir or os.path.expanduser("~/.zavod-build-hosts")
+if not os.path.isabs(lock_dir):
+    sys.exit("Build host monitoring requires an absolute lock directory")
+if not configured_dir:
+    home_stat = os.stat(os.path.dirname(lock_dir))
+    if home_stat.st_uid != uid or home_stat.st_mode & 0o022:
+        sys.exit("Set ZAVOD_BUILD_HOST_LOCK_DIR to a private directory on a local filesystem")
+    try:
+        os.mkdir(lock_dir, 0o700)
+    except FileExistsError:
+        pass
+
+# Keep one inode across SSH sessions, including after a session with a stalled
+# probe ends. The directory must be private and persist on a local filesystem.
+lock_dir = lock_dir.rstrip("/") or "/"
+try:
+    directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError as error:
+    sys.exit("Cannot open build host monitoring directory " + lock_dir + ": " + error.strerror)
+try:
+    directory_stat = os.fstat(directory)
+    if directory_stat.st_uid != uid or directory_stat.st_mode & 0o077:
+        sys.exit("Build host monitoring requires an account-private directory: " + lock_dir)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    lock_fd = os.open("probe.lock", flags, 0o600, dir_fd=directory)
+finally:
+    os.close(directory)
+with os.fdopen(lock_fd, "rb") as lock:
     lock_stat = os.fstat(lock.fileno())
     if lock_stat.st_uid != uid or not stat.S_ISREG(lock_stat.st_mode):
-        sys.exit("Invalid build host monitoring lock: " + lock_path)
+        sys.exit("Invalid build host monitoring lock in " + lock_dir)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -101,7 +125,7 @@ def ssh_command(host):
     # SSH passes the command through the login shell. The Python source stays
     # on one line for csh, and the metrics script still runs under /bin/sh.
     remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({REMOTE_GUARD!r})",
-                         REMOTE_LOCK_DIR, str(REMOTE_CHECK_TIMEOUT), PROBE_SCRIPT))
+                         str(REMOTE_CHECK_TIMEOUT), PROBE_SCRIPT))
     return [*command, "--", host["hostname"], remote]
 
 
