@@ -112,6 +112,8 @@ The scheduler wakes on submissions, replies, configuration changes and turn comp
 
 The author edits a dedicated worktree based on the commit pinned at submission. The server commits its changes. Reviewers inspect the pinned revision in read-only mode. Approval delivers the local branch and commit shown in the task overview. The branch and worktree remain available after integration.
 
+Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout in **Repositories** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. Use **Show merged** in **Tasks** or `python3 -m zavod list --include-merged` to see them again.
+
 With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
 
 ## Verification

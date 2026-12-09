@@ -86,7 +86,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .blank { min-height: 240px; display: grid; place-content: center; text-align: center; gap: 6px; padding: 32px }
 .badge { display: inline-block; border-radius: 4px; background: #e8ebe6; padding: 2px 7px; font-size: .72rem; color: #435149; font-weight: 580 }
 .badge.active,.badge.running { background: #e0ebe0; color: #365841 }
-.badge.delivered,.badge.done,.badge.resolved { background: #d8efd1; color: #2a5b35 }
+.badge.delivered,.badge.merged,.badge.done,.badge.resolved { background: #d8efd1; color: #2a5b35 }
 .badge.waiting_input,.badge.open,.badge.queued { background: #f4e9cf; color: #785825 }
 .badge.failed { background: #f7ded8; color: #873e34 }
 .badge.connected { background: #d8efd1; color: #2a5b35 }

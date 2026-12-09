@@ -81,6 +81,8 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_task_branches
+                               ON tasks(repository, branch, revision) WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def rows(self, sql, *args):
@@ -185,6 +187,11 @@ class Store:
         self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
+    def mark_merged(self, repository, branch, revision):
+        return self.db.execute("""UPDATE tasks SET state='merged'
+                                  WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
+                               (repository, branch, revision)).rowcount
+
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
@@ -263,9 +270,20 @@ class Store:
         if cmd in ("list", "jobs"):
             query = ("SELECT id,title,state,priority,branch,revision,repository FROM tasks" if cmd == "list"
                      else "SELECT * FROM jobs")
+            conditions = []
+            args = []
+            if cmd == "list":
+                include_merged = data.get("include_merged", False)
+                if type(include_merged) is not bool:
+                    raise Invalid("include_merged must be a boolean")
+                if not include_merged:
+                    conditions.append("state!='merged'")
             if data.get("repo") is not None:
-                return self.rows(query + " WHERE repository=? ORDER BY id", self.select_repository(data["repo"]))
-            return self.rows(query + " ORDER BY id")
+                conditions.append("repository=?")
+                args.append(self.select_repository(data["repo"]))
+            if conditions:
+                query += " WHERE " + " AND ".join(conditions)
+            return self.rows(query + " ORDER BY id", *args)
         if cmd == "draft":
             title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
@@ -321,7 +339,7 @@ class Store:
             self.db.execute("UPDATE jobs SET status='queued' WHERE task=? AND status='waiting_input'",
                             (task_id,))
         elif cmd == "issue":
-            if task["state"] == "delivered":
+            if task["state"] in ("delivered", "merged"):
                 raise Invalid("Open a new task for findings after delivery")
             self.new_issue(task_id, "user", data.get("message"))
         elif cmd in ("dismiss", "resolve"):
@@ -329,7 +347,7 @@ class Store:
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
         elif cmd == "experiment":
-            if task["state"] != "delivered":
+            if task["state"] not in ("delivered", "merged"):
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),
