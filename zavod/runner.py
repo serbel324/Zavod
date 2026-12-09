@@ -101,6 +101,16 @@ class Control:
 def prompt(context):
     stage = context["turn"]["stage"]
     instructions = DIRECTIONS[stage]
+    if stage == "implement" and context["turn"].get("merge_target"):
+        instructions += (
+            " This author turn was requested to resolve merge conflicts. See turn.request for the target. "
+            "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
+            "Inspect the conflicts, reconcile both sides, and run relevant checks. List every path still "
+            "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "
+            "Use exact paths relative to the worktree root, including paths whose current contents you chose "
+            "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
+            "resolved_conflicts array and ask for the decision you need."
+        )
     if stage == "help" and context["task"] and context["task"]["state"] == "draft":
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
@@ -166,7 +176,11 @@ class Runner:
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
-                    revision = self.workspace.checkpoint(path, context["task"], job, run_git)
+                    # Preserve the pending merge and its index while waiting for the human.
+                    if not job["merge_target"] or result["action"] != "input":
+                        revision = self.workspace.checkpoint(
+                            path, context["task"], job, run_git, resolved_conflicts=result.get("resolved_conflicts", ())
+                        )
                 elif stage in ("code_review", "design_review", "design"):
                     self.workspace.check(path, context["task"], job, run_git)
                 return result, revision
@@ -180,7 +194,8 @@ class Runner:
         output = temp / "answer.json"
         log = temp / "agent.log"
         editable = stage == "help" and context["task"] is not None and context["task"]["state"] == "draft"
-        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable)))
+        resolving = stage == "implement" and bool(context["turn"]["merge_target"])
+        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
@@ -201,5 +216,5 @@ class Runner:
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
-        validate_result(stage, result, editable_draft=editable)
+        validate_result(stage, result, editable_draft=editable, resolve_conflicts=resolving)
         return result

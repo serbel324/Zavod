@@ -142,7 +142,8 @@ class HttpClientTest(unittest.TestCase):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
         for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
-                        "provider-quotas", "add-build-host", "edit-build-host", "remove-build-host", "check-build-host"):
+                        "resolve-conflicts", "update-pr", "provider-quotas", "add-build-host", "edit-build-host",
+                        "remove-build-host", "check-build-host"):
             with self.assertRaises(HTTPError) as rejected:
                 urlopen(Request(self.url + "/api/" + command, data=b"{}"))
             self.assertEqual(rejected.exception.code, 401)
