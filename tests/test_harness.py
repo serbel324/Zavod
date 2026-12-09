@@ -415,6 +415,7 @@ class Harness(unittest.TestCase):
             self.assertEqual(store.config()["repository"], str(second))
             self.assertEqual(store.config()["parallelism"], 3)
             self.assertEqual(store.config()["halted"], 1)
+            self.assertEqual(store.config()["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             for turn in (12, 13):
@@ -531,6 +532,52 @@ class Harness(unittest.TestCase):
         self.assertNotEqual(reviews[0], reviews[1])
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
+
+    def test_role_models_are_passed_to_codex_when_turns_start(self):
+        other = self.make_repo("other")
+        self.cmd("add-repo", path=str(other))
+        task = self.submit("cycle", design=True, repo="source")
+        helper = self.cmd("helper", repo="other", message="Use the configured helper")
+        self.cmd("config", models={"author": "author-test", "reviewer": "review-test",
+                                   "experimenter": "build-test", "helper": "--helper-test"})
+
+        log = self.root / "models.jsonl"
+        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log)}):
+            self.service.start()
+            self.wait_idle()
+            self.cmd("config", models={"helper": " "})
+            default_helper = self.cmd("helper", repo="other", message="Use the default helper")
+            self.wait_idle()
+
+        state = self.cmd("show", task=task["id"])
+        self.assertEqual(state["state"], "delivered", state["turns"])
+        models_by_stage = {"design": "author-test", "implement": "author-test", "design_review": "review-test",
+                           "code_review": "review-test", "experiment": "build-test"}
+        self.assertEqual({turn["stage"] for turn in state["turns"]}, set(models_by_stage))
+        expected = {turn["id"]: [f"--model={models_by_stage[turn['stage']]}"] for turn in state["turns"]}
+        expected.update({helper["id"]: ["--model=--helper-test"], default_helper["id"]: []})
+        actual = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(actual), len(expected))
+        self.assertEqual(dict(actual), expected)
+        self.assertTrue(all(turn["status"] == "done" for turn in self.cmd("jobs")))
+
+    def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
+        self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
+        configured = self.cmd("config")
+        self.assertEqual(configured["models"], {"author": "provider/author:v2", "reviewer": "review-test",
+                                                "experimenter": None, "helper": None})
+        for invalid in (None, [], {"implement": "wrong-key"}, {"helper": 3}, {"helper": "two words"},
+                        {"reviewer": "bad\0id"}, {"reviewer": "bad\ud800id"},
+                        {"author": "changed", "reviewer": True}):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.cmd("config", limit=2, models=invalid)
+            self.assertEqual(self.cmd("config"), configured)
+
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("config"), configured)
+        models = self.cmd("config", models={"author": None, "helper": "helper-test"})["models"]
+        self.assertEqual(models, {**configured["models"], "author": None, "helper": "helper-test"})
 
     def test_issue_dismissal_belongs_to_opener_and_approval_race(self):
         task = self.submit("issue")["id"]
@@ -735,12 +782,12 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
         release = threading.Event()
         run = self.runner.run
 
-        def delayed_helper(context, control):
+        def delayed_helper(context, control, *, model):
             if context["turn"]["id"] == first["id"]:
                 entered.set()
                 release.wait()
                 control.check()
-            return run(context, control)
+            return run(context, control, model=model)
 
         with patch.object(self.runner, "run", delayed_helper):
             self.cmd("config", limit=3)
@@ -778,7 +825,7 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
             def __init__(self):
                 self.gates = {title: threading.Event() for title in ("a", "b", "c")}
 
-            def run(self, context, control):
+            def run(self, context, control, *, model):
                 title = context["task"]["title"]
                 if not self.gates[title].wait(10):
                     raise RuntimeError("Gate timed out")

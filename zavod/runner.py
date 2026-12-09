@@ -105,7 +105,7 @@ class Runner:
         self.workspace = workspace
         self.codex = codex
 
-    def run(self, context, control):
+    def run(self, context, control, *, model=None):
         job = context["turn"]
         state = self.workspace.state
         # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
@@ -133,7 +133,7 @@ class Runner:
                     run_git(path, "checkout", "--detach", job["revision"])
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
-                result = self.invoke(path, temp, context, control, lock.fileno())
+                result = self.invoke(path, temp, context, control, lock.fileno(), model=model)
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
@@ -144,7 +144,7 @@ class Runner:
             finally:
                 shutil.rmtree(temp)
 
-    def invoke(self, path, temp, context, control, lock_fd):
+    def invoke(self, path, temp, context, control, lock_fd, *, model):
         stage = context["turn"]["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
@@ -155,7 +155,10 @@ class Runner:
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
-                   "--output-schema", str(schema), "-o", str(output), "-"]
+                   "--output-schema", str(schema), "-o", str(output)]
+        if model is not None:
+            command.append(f"--model={model}")
+        command.append("-")
         with request.open("rb") as prompt_file, log.open("wb") as stream:
             process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
                                   stderr=subprocess.STDOUT,

@@ -9,6 +9,7 @@ ROLES = {
     "design_review": "reviewer", "code_review": "reviewer",
     "experiment": "experimenter", "help": "helper",
 }
+AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
 ACTIONS = {
     "design": ["submit", "input", "experiment"],
     "implement": ["submit", "propose_design", "input", "experiment"],

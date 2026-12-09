@@ -9,6 +9,8 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
+from .protocol import AGENT_ROLES
+
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
@@ -63,7 +65,11 @@ def parser():
     experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
     experiment.add_argument("scenario")
     experiment.add_argument("--pass-condition", required=True)
-    command("config", "View settings or change the shared parallel-agent limit").add_argument("--limit", type=int)
+    config = command("config", "View or update the shared scheduler and agent model settings")
+    config.add_argument("--limit", type=int)
+    for role in AGENT_ROLES:
+        config.add_argument(f"--{role}-model", metavar="MODEL",
+                            help=f"Codex model for the {role} (empty uses the Codex default)")
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
@@ -89,6 +95,9 @@ def display(command, result):
     elif command in ("config", "halt", "resume"):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
+        if command == "config":
+            for role, model in result["models"].items():
+                print(f"{role.capitalize()} model: {model or 'Codex default'}")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -106,6 +115,10 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "config":
+            models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
+            if models:
+                body["models"] = models
         request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
                                          {"Content-Type": "application/json",
                                           "Authorization": f"Bearer {token}"})
