@@ -43,6 +43,11 @@ def network_git(checkout, *args):
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
 
 
+def same_repository(pull):
+    # GitHub keeps repository IDs stable across renames. A deleted head repository has no ID.
+    return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
+
+
 class Repository:
     def __init__(self, path):
         self.path = path
@@ -88,7 +93,7 @@ class Repository:
     def open_pulls(self):
         rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
-                           'source:.head.repo.full_name,base:.base.ref} | @json')
+                           'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [json.loads(row) for row in rows.splitlines()]
 
     def base_branch(self):
@@ -96,12 +101,12 @@ class Repository:
 
     def previously_merged(self, task, base):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        name = self.project.split("/", 1)[1]
-        owner = name.split("/", 1)[0]
+        _, owner, _ = self.project.split("/", 2)
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
-                           ".[] | select(.merged_at != null) | {source:.head.repo.full_name,revision:.head.sha} | @json")
-        return any(pr["revision"] == task["revision"] and (pr["source"] or "").casefold() == name.casefold()
+                           ".[] | select(.merged_at != null) | "
+                           "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json")
+        return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
     def branch_status(self, tasks, base, pulls):
@@ -109,10 +114,7 @@ class Repository:
             return [], [], None
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
-        published = set()
-        if self.project:
-            name = self.project.split("/", 1)[1].casefold()
-            published = {pr["head"] for pr in pulls if (pr["source"] or "").casefold() == name}
+        published = {pr["head"] for pr in pulls if same_repository(pr)}
         base_ref = f"refs/heads/{base}"
         if self.project:
             tracking_ref = f"refs/remotes/{self.remote}/{base}"
@@ -132,15 +134,17 @@ class Repository:
             if common == revision:
                 merged.append(task)
                 continue
-            if self.project and history_error is None:
+            if self.project:
                 try:
                     if self.previously_merged(task, base):
                         merged.append(task)
                         continue
                 except Invalid as error:
-                    # Preserve ancestry checks for the remaining tasks during a provider failure.
-                    history_error = error
-            if history_error is not None or not approved_head or task["branch"] in published or not common:
+                    # This task's merge status is unknown. Keep checking the other tasks.
+                    if history_error is None:
+                        history_error = error
+                    continue
+            if not approved_head or task["branch"] in published or not common:
                 continue
             if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
                 continue
@@ -172,10 +176,8 @@ class Repository:
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                ready, merged, history_error = self.branch_status(tasks, status["base"], status["pulls"])
-                if history_error is None:
-                    status["branches"] = ready
-                else:
+                status["branches"], merged, history_error = self.branch_status(tasks, status["base"], status["pulls"])
+                if history_error is not None:
                     status["branch_error"] = str(history_error)
         except Invalid as error:
             status["branch_error"] = str(error)
@@ -231,7 +233,7 @@ class Repository:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
         pull = json.loads(self.github(endpoint, "--jq",
-                                     "{state,draft,base:.base.ref,head:.head.ref,source:.head.repo.full_name,"
+                                     "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,base_id:.base.repo.id,"
                                      "revision:.head.sha,mergeable}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
@@ -263,7 +265,7 @@ class Repository:
             raise Invalid(f"GitHub merged PR #{number} into {landed['base']}. The requested target was {base}.")
 
         branch = None
-        if base == settings["base"] and (pull["source"] or "").casefold() == self.project.split("/", 1)[1].casefold():
+        if base == settings["base"] and same_repository(pull):
             branch = pull["head"]
         return {"number": number, "revision": result["sha"]}, branch
 

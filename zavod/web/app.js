@@ -320,10 +320,10 @@ function repositoriesPage(path) {
 function readyBranches(result) {
   const branches = result.branches;
   let html = `<section class="panel"><div class="panel-head"><h2>Ready to merge</h2>
-    ${result.branch_error ? "" : `<span class="count">${branches.length}</span>`}</div><div class="panel-pad">`;
+    ${branches.length || !result.branch_error ? `<span class="count">${branches.length}</span>` : ""}</div><div class="panel-pad">`;
   if (result.branch_error) html += `<p class="error" role="alert">${escapeHTML(result.branch_error)}</p>`;
   else if (!branches.length) html += '<p class="meta">No approved branches are ready to merge.</p>';
-  else for (const branch of branches) {
+  for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
       <strong>${escapeHTML(branch.title)}</strong>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}</p></div>
@@ -342,7 +342,7 @@ function pullRequests(result) {
   else if (!pulls.length) html += '<p class="meta">No open pull requests.</p>';
   else for (const pr of pulls) {
     const url = `https://${project}/pull/${pr.number}`;
-    const source = pr.source && !project.toLowerCase().endsWith("/" + pr.source.toLowerCase()) ? `${pr.source}:` : "";
+    const source = pr.source && pr.source_id !== pr.base_id ? `${pr.source}:` : "";
     html += `<article class="entry"><div class="repository-row"><div>
       <a class="pr-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">#${escapeHTML(pr.number)} · ${escapeHTML(pr.title)}</a>
       <p class="meta mono">${escapeHTML(source + pr.head)} → ${escapeHTML(pr.base)}</p>
