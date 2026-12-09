@@ -85,6 +85,12 @@ Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helpe
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 
+Open **Build Hosts** to save and monitor SSH connections across repositories. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.
+
+Zavod checks saved hosts about once a minute and displays the last connection result, uptime and load, and disk usage for the SSH login directory. Use **Check now** to check a host after changing its SSH setup. The tab also shows local experiment capacity, active experiments, and queued experiments.
+
+Monitoring requires `python3` on the remote account's PATH and a lock directory on a local filesystem. By default Zavod creates `~/.zavod-build-hosts` in the SSH account's home directory. If the home is on network storage or writable by other accounts, set `ZAVOD_BUILD_HOST_LOCK_DIR` in the remote SSH environment to the absolute path of an existing directory on a local filesystem, owned by the SSH account with mode `0700`. Use the same directory for every session and keep its lock file in place while probes may still be running.
+
 The same workflow is available in the terminal.
 
 ```sh
@@ -110,7 +116,7 @@ The author edits a dedicated worktree based on the commit pinned at submission. 
 
 Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout in **Repositories** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. Use **Show merged** in **Tasks** or `python3 -m zavod list --include-merged` to see them again.
 
-With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity. A separate pool of remote workers is outside this version.
+With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
 
 To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. Authors can still run checks in their worktree.
 
