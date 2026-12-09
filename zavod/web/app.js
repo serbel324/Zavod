@@ -184,6 +184,7 @@ function overview(task) {
   const refs = [
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
+    ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
@@ -193,7 +194,7 @@ function overview(task) {
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
   if (view.repositories.includes(task.repository)) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
-    if (hasApprovedRevision(task)) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
+    if (hasApprovedRevision(task) && task.experiments) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending)}</section>`;
@@ -545,7 +546,7 @@ function modal(title, fields, submitText, callback) {
 }
 
 function taskForm(edit) {
-  const task = edit ? view.detail : {};
+  const task = edit ? view.detail : {experiments: true};
   const fields = field("title", "Title", task.title, "text", true) +
     (edit ? "" : repoField()) +
     field("description", "Description", task.description, "textarea") +
@@ -553,13 +554,15 @@ function taskForm(edit) {
     `<div class="draft-settings">${field("priority", "Priority (optional)", task.priority, "number")}
       ${field("revision", "Starting revision (optional)", task.revision)}</div>` +
     '<p class="hint">Defaults to priority 0 and the latest local main commit at submission.</p>' +
-    `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>`;
+    `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
+    <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
+      experiments: form.has("experiments"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
-      const original = {...task, design: Boolean(task.design)};
+      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments)};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
