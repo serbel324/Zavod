@@ -9,6 +9,7 @@ ROLES = {
     "design_review": "reviewer", "code_review": "reviewer",
     "experiment": "experimenter", "help": "helper",
 }
+AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
 ACTIONS = {
     "design": ["submit", "input", "experiment"],
     "implement": ["submit", "propose_design", "input", "experiment"],
@@ -48,7 +49,7 @@ def draft_values(data):
     return values
 
 
-def result_schema(stage, *, editable_draft=False, experiments=True):
+def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False):
     actions = [action for action in ACTIONS[stage] if experiments or action != "experiment"]
     fields = {
         "action": {"type": "string", "enum": actions},
@@ -56,6 +57,8 @@ def result_schema(stage, *, editable_draft=False, experiments=True):
     }
     if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
+    if resolve_conflicts:
+        fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}
     if ROLES[stage] == "reviewer":
         for key in ("open_issues", "resolve_issues", "dismiss_issues"):
             fields[key] = {"type": "array", "items": {
@@ -85,8 +88,9 @@ def integer(value, name):
     return value
 
 
-def validate_result(stage, result, *, editable_draft=False, experiments=True):
-    schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments)
+def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False):
+    schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
+                           resolve_conflicts=resolve_conflicts)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
         raise Invalid("Agent response fields do not match the turn schema")
     if result["action"] not in schema["properties"]["action"]["enum"]:
@@ -105,6 +109,10 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True):
             raise Invalid("pass_condition must be a string")
         if result["action"] == "experiment":
             nonempty(result["pass_condition"], "experiment pass condition")
+    if resolve_conflicts:
+        paths = result["resolved_conflicts"]
+        if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+            raise Invalid("resolved_conflicts must be an array of nonempty paths")
     if "followup_scenario" in result:
         if not isinstance(result["followup_scenario"], str):
             raise Invalid("followup_scenario must be a string")

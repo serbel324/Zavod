@@ -2,7 +2,8 @@ from collections import defaultdict
 import threading
 import uuid
 
-from .protocol import Invalid, integer, nonempty
+from .protocol import ROLES, Invalid, integer, nonempty
+from .quotas import ProviderQuotas
 from .repositories import Repository
 from .runner import Control, Interrupted
 
@@ -17,6 +18,7 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.provider_quotas = ProviderQuotas(runner.codex)
         self.changed = threading.Condition()
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
@@ -30,7 +32,9 @@ class Service:
         self.scheduler.start()
 
     def command(self, name, data):
-        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr"):
+        if name == "provider-quotas":
+            return self.provider_quotas.read()
+        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr", "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
         with self.changed:
             if self.closing:
@@ -56,23 +60,37 @@ class Service:
                     raise ShuttingDown("Server is shutting down")
                 self.store.select_repository(path)
                 if name == "repository-status":
-                    tasks = self.store.rows("""SELECT id,title,branch,revision FROM tasks
-                                               WHERE repository=? AND state='delivered' ORDER BY id DESC""", path)
+                    tasks = self.store.delivered_tasks(path)
                 elif name != "merge-pr":
-                    task = self.store.task(data.get("task"))
-                    if (task["repository"] != path or task["state"] != "delivered" or
-                            task["revision"] != data.get("revision")):
-                        raise Invalid("Choose a delivered branch at its approved revision in this repository.")
+                    task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
             if name == "repository-status":
                 return repository.status(tasks)
+            if name == "resolve-conflicts":
+                base = data.get("base")
+                target, pull = repository.conflict_target(task, data.get("project"), base)
+                with self.changed:
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down")
+                    self.store.select_repository(path)
+                    task = self.store.delivered_task(task["id"], path, task["revision"])
+                    with self.store.db:
+                        job = self.store.queue_conflict_resolution(task, base, target, pull)
+                    self.repository_version += 1
+                    self.notify()
+                    return job
             if name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
                 result = repository.merge_pull(number, data.get("project"), data.get("base"), data.get("revision"))
             else:
-                result = repository.integrate(name, task, data.get("project"), data.get("base"))
+                expected_pull = None
+                if name == "update-pr":
+                    expected_pull = {"number": integer(data.get("number"), "number"),
+                                     "revision": data.get("pull_revision")}
+                result = repository.integrate(name, task, data.get("project"), data.get("base"),
+                                              expected_pull=expected_pull)
             with self.changed:
                 self.repository_version += 1
                 self.notify()
@@ -132,20 +150,21 @@ class Service:
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
-                        threading.Thread(target=self.work, args=(job, control),
+                        model = config["models"][ROLES[job["stage"]]]
+                        threading.Thread(target=self.work, args=(job, control, model),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
                 self.changed.wait()
 
-    def work(self, job, control):
+    def work(self, job, control, model):
         turn = job["id"]
         try:
             with self.changed:
                 control.check()
                 context = self.store.context(job)
                 context["build_slots"] = self.build_slots
-            result, revision = self.runner.run(context, control)
+            result, revision = self.runner.run(context, control, model=model)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])

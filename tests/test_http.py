@@ -145,12 +145,35 @@ class HttpClientTest(unittest.TestCase):
         for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
-        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr"):
+        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
+                        "resolve-conflicts", "update-pr", "provider-quotas"):
             with self.assertRaises(HTTPError) as rejected:
                 urlopen(Request(self.url + "/api/" + command, data=b"{}"))
             self.assertEqual(rejected.exception.code, 401)
             rejected.exception.close()
         self.check_active_author_recovery(crash=True)
+
+    def test_browser_reads_provider_quotas_without_a_repository(self):
+        provider, = self.api("provider-quotas")["providers"]
+        self.assertEqual(provider["name"], "Codex")
+        self.assertEqual([window["used_percent"] for window in provider["buckets"][0]["windows"]], [24, 68])
+        self.assertEqual(self.view()["repositories"], [])
+
+    def test_cli_and_browser_share_role_model_settings(self):
+        before = self.view()
+        self.assertEqual(before["config"]["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
+        configured = self.cli("config", "--limit", "2", "--author-model", "author-test",
+                              "--reviewer-model", "review-test", "--experimenter-model", "build-test",
+                              "--helper-model", "helper-test")
+        self.assertEqual(configured["models"], {"author": "author-test", "reviewer": "review-test",
+                                                "experimenter": "build-test", "helper": "helper-test"})
+        self.assertEqual(self.view(after=before["version"])["config"], configured)
+        self.restart_from_client()
+        self.assertEqual(self.view()["config"], configured)
+        browser = self.api("config", models={"author": "new-author"})
+        self.assertEqual(browser["models"], {**configured["models"], "author": "new-author"})
+        self.cli("config", "--reviewer-model", "")
+        self.assertEqual(self.view()["config"]["models"], {**browser["models"], "reviewer": None})
 
     def test_client_restart_during_active_author(self):
         self.check_active_author_recovery(crash=False)

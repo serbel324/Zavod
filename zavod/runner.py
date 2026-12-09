@@ -18,12 +18,51 @@ DIRECTIONS = {
     "implement": "Implement the task and address feedback in this private worktree. Run relevant checks. "
                  "If the work warrants a design review first, choose propose_design with the proposal "
                  "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.",
-    "design_review": "Review the author's latest design proposal in the task thread.",
-    "code_review": "Review the full diff from the task base to your assigned revision and verify the "
-                   "acceptance criteria. Inspect relevant callers and tests.",
+    "design_review": (
+        "Review the author's latest design proposal in the task thread against the task and acceptance "
+        "criteria. Inspect relevant repository interfaces and constraints to assess feasibility, scope, "
+        "dependencies, alternatives, compatibility, failure modes, and the proposed verification."
+    ),
+    "code_review": (
+        "Review the entire committed change in this worktree using `git diff <base> <revision>` with "
+        "task.base and turn.revision. Include all changed paths, including renames, deletions, build "
+        "declarations, and tests. Check the change against the task requirements and acceptance "
+        "criteria, and look for regressions. Report using these four passes in order.\n"
+        "1. Code quality and dependencies. Assess scope, duplication, unnecessary complexity, and "
+        "the need for new dependencies. Trace new public or build dependencies to their consumers.\n"
+        "2. Algorithms, protocols, and data structures. Summarize the approach and check its "
+        "assumptions. Evaluate existing alternatives against the same constraints when relevant.\n"
+        "3. Correctness. Trace changed behavior through callers and supported inputs. Check contracts, "
+        "errors, compatibility, lifetimes, and concurrency where relevant. Seek evidence that could "
+        "disprove each candidate finding.\n"
+        "4. Tests. Map changed behavior to actual assertions. Check coverage of boundaries, failures, "
+        "and interactions, along with test cost and suite placement where relevant.\n"
+        "Identify the reviewed revision, mark passes with no findings, and disclose coverage gaps. "
+        "Report each finding in its most relevant pass, ordered by severity and then certainty. "
+        "Attribute reported checks to the author or experimenter as appropriate."
+    ),
     "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
                   "the pass condition. Report the commands and evidence, including any limitations.",
 }
+
+
+REVIEW_DIRECTIONS = (
+    "Review statically in the supplied read-only worktree. Do not edit files, run builds or tests, "
+    "or change the checkout. Read applicable repository instructions and use the thread, prior "
+    "experiment results for the assigned revision, and current issue states.\n\n"
+    "Make each finding actionable. Give its severity and certainty independently, a repository-relative "
+    "path and line or symbol (or proposal section), the evidence, and the consequence. Major findings "
+    "would block approval if established, Medium findings call for human attention, and Minor findings "
+    "are optional improvements. Use Certain when evidence establishes the finding, Possible when "
+    "evidence favors it but a specific premise remains unproved, and Unsure for a hypothesis with "
+    "limited or mixed evidence. Name any unresolved premise.\n\n"
+    "Put only new, established blockers in open_issues, one self-contained entry per finding. Summarize "
+    "blockers and report nonblocking observations in message. Reassess existing open findings using "
+    "their IDs. Use resolve_issues only for verified fixes and dismiss_issues only for findings opened "
+    "by the reviewer that you explicitly agree to dismiss. Explain each disposition in message and "
+    "leave unused issue arrays empty. Choose changes when the author must revise. Approve only when "
+    "the requirements are satisfied and no open issues will remain after your dispositions."
+)
 
 
 class Interrupted(Exception):
@@ -68,6 +107,16 @@ def prompt(context):
     stage = context["turn"]["stage"]
     task = context["task"]
     instructions = DIRECTIONS[stage]
+    if stage == "implement" and context["turn"].get("merge_target"):
+        instructions += (
+            " This author turn was requested to resolve merge conflicts. See turn.request for the target. "
+            "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
+            "Inspect the conflicts, reconcile both sides, and run relevant checks. List every path still "
+            "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "
+            "Use exact paths relative to the worktree root, including paths whose current contents you chose "
+            "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
+            "resolved_conflicts array and ask for the decision you need."
+        )
     if stage == "help" and task is not None and task["state"] == "draft":
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
@@ -76,18 +125,18 @@ def prompt(context):
             "Summarize your edits in message. For questions or suggestions, reply with draft_changes null."
         )
     if ROLES[stage] == "reviewer":
-        instructions += (
-            " Assess correctness, complexity and scope. List new blocking findings in open_issues. "
-            "Use resolve_issues only for verified fixes. Use dismiss_issues only for issues you "
-            "opened and explicitly agree to dismiss. Explain each disposition in the message. "
-            "Choose changes for a revision and approve when all findings have been dealt with."
-        )
+        instructions += "\n\n" + REVIEW_DIRECTIONS
     if stage not in ("help", "experiment"):
         instructions += (
             " Use input for a material question requiring the human. A resumed turn receives the answer in the thread. "
             "After interruption, inspect any partial work before continuing."
         )
         if task["experiments"]:
+            if ROLES[stage] == "reviewer":
+                instructions += (
+                    " For evidence needed before approval, request a focused experiment with setup, action, "
+                    "and an observable pass condition that addresses the unresolved question."
+                )
             instructions += (
                 " Use experiment when evidence is needed: put the scenario in message and its pass condition "
                 "in pass_condition. Leave pass_condition empty for actions that request no testing. "
@@ -110,7 +159,7 @@ class Runner:
         self.workspace = workspace
         self.codex = codex
 
-    def run(self, context, control):
+    def run(self, context, control, *, model=None):
         job = context["turn"]
         state = self.workspace.state
         # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
@@ -138,18 +187,22 @@ class Runner:
                     run_git(path, "checkout", "--detach", job["revision"])
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
-                result = self.invoke(path, temp, context, control, lock.fileno())
+                result = self.invoke(path, temp, context, control, lock.fileno(), model=model)
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
-                    revision = self.workspace.checkpoint(path, context["task"], job, run_git)
+                    # Preserve the pending merge and its index while waiting for the human.
+                    if not job["merge_target"] or result["action"] != "input":
+                        revision = self.workspace.checkpoint(
+                            path, context["task"], job, run_git, resolved_conflicts=result.get("resolved_conflicts", ())
+                        )
                 elif stage in ("code_review", "design_review", "design"):
                     self.workspace.check(path, context["task"], job, run_git)
                 return result, revision
             finally:
                 shutil.rmtree(temp)
 
-    def invoke(self, path, temp, context, control, lock_fd):
+    def invoke(self, path, temp, context, control, lock_fd, *, model):
         stage = context["turn"]["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
@@ -158,11 +211,16 @@ class Runner:
         task = context["task"]
         editable = stage == "help" and task is not None and task["state"] == "draft"
         experiments = task is None or bool(task["experiments"])
-        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, experiments=experiments)))
+        resolving = stage == "implement" and bool(context["turn"]["merge_target"])
+        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, experiments=experiments,
+                                                   resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
-                   "--output-schema", str(schema), "-o", str(output), "-"]
+                   "--output-schema", str(schema), "-o", str(output)]
+        if model is not None:
+            command.append(f"--model={model}")
+        command.append("-")
         with request.open("rb") as prompt_file, log.open("wb") as stream:
             process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
                                   stderr=subprocess.STDOUT,
@@ -176,5 +234,5 @@ class Runner:
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
-        validate_result(stage, result, editable_draft=editable, experiments=experiments)
+        validate_result(stage, result, editable_draft=editable, experiments=experiments, resolve_conflicts=resolving)
         return result

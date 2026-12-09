@@ -1,8 +1,9 @@
+import json
 import sqlite3
 import uuid
 from pathlib import Path
 
-from .protocol import Invalid, ROLES, draft_values, integer, nonempty
+from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
 class Store:
@@ -21,6 +22,9 @@ class Store:
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS agent_models (
+                role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
             );
@@ -28,6 +32,7 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
+                conflict_pull TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1
             );
@@ -36,6 +41,7 @@ class Store:
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
+                merge_target TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -58,6 +64,10 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
+            if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
+            if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN conflict_pull TEXT")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -81,9 +91,29 @@ class Store:
         return dict(row)
 
     def config(self):
-        return self.one("""SELECT id,instance,parallelism,halted,
-                           (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
-                           FROM settings WHERE id=1""")
+        config = self.one("""SELECT id,instance,parallelism,halted,
+                             (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
+                             FROM settings WHERE id=1""")
+        models = dict(self.db.execute("SELECT role,model FROM agent_models"))
+        config["models"] = {role: models.get(role) for role in AGENT_ROLES}
+        return config
+
+    def update_models(self, models):
+        if not isinstance(models, dict):
+            raise Invalid("models must be an object keyed by agent role")
+        for role, model in models.items():
+            if role not in AGENT_ROLES:
+                raise Invalid("Choose an agent role: " + ", ".join(AGENT_ROLES))
+            if model is not None and not isinstance(model, str):
+                raise Invalid(f"Model for {role} must be a model ID or null")
+            model = (model or "").strip()
+            if not model:
+                self.db.execute("DELETE FROM agent_models WHERE role=?", (role,))
+                continue
+            if not model.isprintable() or any(char.isspace() for char in model):
+                raise Invalid(f"Model for {role} must be a single model ID")
+            self.db.execute("""INSERT INTO agent_models(role,model) VALUES(?,?)
+                               ON CONFLICT(role) DO UPDATE SET model=excluded.model""", (role, model))
 
     def register(self, repository):
         self.db.execute("""INSERT INTO repositories(path) VALUES(?)
@@ -109,7 +139,33 @@ class Store:
         return paths[0]
 
     def task(self, task_id):
-        return self.one("SELECT * FROM tasks WHERE id=?", integer(task_id, "task"))
+        return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
+                                  experiments
+                           FROM tasks WHERE id=?""", integer(task_id, "task"))
+
+    def delivered_tasks(self, repository):
+        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull FROM tasks
+                             WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
+        for task in tasks:
+            task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+        return tasks
+
+    def delivered_task(self, task_id, repository, revision):
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull
+                           FROM tasks WHERE id=?""", integer(task_id, "task"))
+        if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
+            raise Invalid("Choose a delivered branch at its approved revision in this repository.")
+        task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+        return task
+
+    def queue_conflict_resolution(self, task, base, target, pull):
+        task_id = task["id"]
+        request = f"Resolve the merge conflicts with {base} at commit {target}."
+        self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
+                        (json.dumps(pull) if pull else None, task_id))
+        job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
+        self.message(task_id, "user", request, task["revision"], job_id)
+        return self.job(job_id)
 
     def update_draft(self, task, values):
         if task["state"] != "draft":
@@ -135,16 +191,17 @@ class Store:
         self.db.execute("UPDATE id_sequences SET last_id=last_id+1 WHERE name=?", (name,))
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
-    def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *, repository=None):
+    def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
+                repository=None, merge_target=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
                 raise Invalid("Experiments are disabled for this task")
             repository = task["repository"]
         job_id = self.next_id("jobs")
-        self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository)
-                           VALUES(?,?,?,?,?,?,?,?)""",
-                        (job_id, task_id, stage, revision, request, condition, resume, repository))
+        self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
+                                            merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
@@ -182,6 +239,8 @@ class Store:
                 if limit < 1:
                     raise Invalid("limit must be positive")
                 self.db.execute("UPDATE settings SET parallelism=?", (limit,))
+            if "models" in data:
+                self.update_models(data["models"])
             return self.config()
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))
@@ -334,6 +393,9 @@ class Store:
                 self.enqueue(task, job["resume_stage"], revision)
             return
         self.db.execute("UPDATE tasks SET revision=? WHERE id=?", (revision, task))
+        if job["merge_target"] and action != "input":
+            # Review the resolved task against the target it now includes.
+            self.db.execute("UPDATE tasks SET base=? WHERE id=?", (job["merge_target"], task))
         for body in result.get("open_issues", []):
             self.new_issue(task, role, body, turn)
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
