@@ -155,6 +155,22 @@ class HttpClientTest(unittest.TestCase):
         self.assertEqual([window["used_percent"] for window in provider["buckets"][0]["windows"]], [24, 68])
         self.assertEqual(self.view()["repositories"], [])
 
+    def test_cli_and_browser_share_role_model_settings(self):
+        before = self.view()
+        self.assertEqual(before["config"]["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
+        configured = self.cli("config", "--limit", "2", "--author-model", "author-test",
+                              "--reviewer-model", "review-test", "--experimenter-model", "build-test",
+                              "--helper-model", "helper-test")
+        self.assertEqual(configured["models"], {"author": "author-test", "reviewer": "review-test",
+                                                "experimenter": "build-test", "helper": "helper-test"})
+        self.assertEqual(self.view(after=before["version"])["config"], configured)
+        self.restart_from_client()
+        self.assertEqual(self.view()["config"], configured)
+        browser = self.api("config", models={"author": "new-author"})
+        self.assertEqual(browser["models"], {**configured["models"], "author": "new-author"})
+        self.cli("config", "--reviewer-model", "")
+        self.assertEqual(self.view()["config"]["models"], {**browser["models"], "reviewer": None})
+
     def test_client_restart_during_active_author(self):
         self.check_active_author_recovery(crash=False)
 

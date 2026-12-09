@@ -2,7 +2,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from .protocol import Invalid, ROLES, draft_values, integer, nonempty
+from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
 class Store:
@@ -20,6 +20,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS agent_models (
+                role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
@@ -78,9 +81,29 @@ class Store:
         return dict(row)
 
     def config(self):
-        return self.one("""SELECT id,instance,parallelism,halted,
-                           (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
-                           FROM settings WHERE id=1""")
+        config = self.one("""SELECT id,instance,parallelism,halted,
+                             (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
+                             FROM settings WHERE id=1""")
+        models = dict(self.db.execute("SELECT role,model FROM agent_models"))
+        config["models"] = {role: models.get(role) for role in AGENT_ROLES}
+        return config
+
+    def update_models(self, models):
+        if not isinstance(models, dict):
+            raise Invalid("models must be an object keyed by agent role")
+        for role, model in models.items():
+            if role not in AGENT_ROLES:
+                raise Invalid("Choose an agent role: " + ", ".join(AGENT_ROLES))
+            if model is not None and not isinstance(model, str):
+                raise Invalid(f"Model for {role} must be a model ID or null")
+            model = (model or "").strip()
+            if not model:
+                self.db.execute("DELETE FROM agent_models WHERE role=?", (role,))
+                continue
+            if not model.isprintable() or any(char.isspace() for char in model):
+                raise Invalid(f"Model for {role} must be a single model ID")
+            self.db.execute("""INSERT INTO agent_models(role,model) VALUES(?,?)
+                               ON CONFLICT(role) DO UPDATE SET model=excluded.model""", (role, model))
 
     def register(self, repository):
         self.db.execute("""INSERT INTO repositories(path) VALUES(?)
@@ -176,6 +199,8 @@ class Store:
                 if limit < 1:
                     raise Invalid("limit must be positive")
                 self.db.execute("UPDATE settings SET parallelism=?", (limit,))
+            if "models" in data:
+                self.update_models(data["models"])
             return self.config()
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))

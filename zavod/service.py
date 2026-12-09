@@ -2,7 +2,7 @@ from collections import defaultdict
 import threading
 import uuid
 
-from .protocol import Invalid, integer, nonempty
+from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import Repository
 from .runner import Control, Interrupted
@@ -136,20 +136,21 @@ class Service:
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
-                        threading.Thread(target=self.work, args=(job, control),
+                        model = config["models"][ROLES[job["stage"]]]
+                        threading.Thread(target=self.work, args=(job, control, model),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
                 self.changed.wait()
 
-    def work(self, job, control):
+    def work(self, job, control, model):
         turn = job["id"]
         try:
             with self.changed:
                 control.check()
                 context = self.store.context(job)
                 context["build_slots"] = self.build_slots
-            result, revision = self.runner.run(context, control)
+            result, revision = self.runner.run(context, control, model=model)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])

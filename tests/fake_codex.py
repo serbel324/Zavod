@@ -37,6 +37,11 @@ def main():
     task = context["task"] or {}
     title = task.get("title", "")
     stage = job["stage"]
+    model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
+    if model_log:
+        options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
+        with open(model_log, "a") as log:
+            print(json.dumps([job["id"], options]), file=log)
     result = {}
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
     if stage == "help":

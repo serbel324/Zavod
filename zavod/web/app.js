@@ -504,6 +504,37 @@ function messageForm(kind, task) {
   });
 }
 
+function schedulerForm() {
+  const {halted, parallelism, models} = view.config;
+  const modelEntries = Object.entries(models ?? {});
+  const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
+    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
+    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    : '<p class="hint">Restart the server to enable agent model settings.</p>';
+  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+    `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
+    ${modelSettings}
+    <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
+    ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
+    <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
+    models ? "Save settings" : "Save limit", async form => {
+      const settings = {};
+      const limit = Number(form.get("limit"));
+      if (limit !== parallelism) settings.limit = limit;
+      const edits = {};
+      for (const [role, model] of modelEntries) {
+        const value = form.get(role).trim() || null;
+        if (value !== model) edits[role] = value;
+      }
+      if (Object.keys(edits).length) settings.models = edits;
+      const result = await api("config", settings);
+      if (settings.models && !result.models) {
+        throw new Error("Restart the server to enable agent model settings.");
+      }
+    });
+  $('#fields input[name="limit"]').min = "1";
+}
+
 function handleAction(id) {
   const task = view.detail?.id;
   if (id === "close") return $("#dialog").close();
@@ -547,16 +578,7 @@ function handleAction(id) {
       field("pass_condition", "Pass condition", "", "textarea", true), "Schedule experiment",
       form => api("experiment", {task, ...Object.fromEntries(form)}));
   }
-  if (id === "config") {
-    const halted = Boolean(view.config.halted);
-    modal("Scheduler", field("limit", "Parallel agent limit", view.config.parallelism, "number", true) +
-      `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
-      <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
-      ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
-      <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
-      "Save limit", form => api("config", {limit: Number(form.get("limit"))}));
-    $('#fields input[name="limit"]').min = "1";
-  }
+  if (id === "config") return schedulerForm();
   if (id === "restart") {
     modal("Restart server?", "<p>Restarting interrupts active turns across all repositories. " +
       "The server retries them when scheduling is enabled.</p>", "Restart server", async () => {
