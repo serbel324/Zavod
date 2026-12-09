@@ -8,7 +8,30 @@ import subprocess
 import sys
 
 
+def app_server():
+    assert sys.argv[2:] == ["--listen", "stdio://"]
+    initialize = json.loads(sys.stdin.readline())
+    assert initialize["method"] == "initialize"
+    if os.environ.get("ZAVOD_TEST_QUOTA") == "timeout":
+        # A readable pipe with an incomplete response must still obey the deadline.
+        print('{"id":', end="", flush=True)
+        signal.pause()
+    print(json.dumps({"id": initialize["id"], "result": {}}), flush=True)
+    assert json.loads(sys.stdin.readline()) == {"method": "initialized"}
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] == "account/rateLimits/read"
+    limits = {"limitId": "codex", "primary": {"usedPercent": 24, "windowDurationMins": 300, "resetsAt": 1893463200},
+              "secondary": {"usedPercent": 68, "windowDurationMins": 10080, "resetsAt": 1893808800}}
+    extra = {"limitName": "Extra model", "primary": {"usedPercent": 0, "windowDurationMins": 300}}
+    print(json.dumps({"method": "account/rateLimits/updated", "params": {"rateLimits": limits}}), flush=True)
+    response = {"rateLimits": limits, "rateLimitsByLimitId": {"extra": extra, "codex": limits}}
+    print(json.dumps({"id": request["id"], "result": response}), flush=True)
+    return 0
+
+
 def main():
+    if sys.argv[1] == "app-server":
+        return app_server()
     context = json.loads(sys.stdin.read().splitlines()[-1])
     job = context["turn"]
     task = context["task"] or {}

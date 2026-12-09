@@ -3,6 +3,7 @@ import threading
 import uuid
 
 from .protocol import Invalid, integer, nonempty
+from .quotas import ProviderQuotas
 from .repositories import Repository
 from .runner import Control, Interrupted
 
@@ -17,6 +18,7 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.provider_quotas = ProviderQuotas(runner.codex)
         self.changed = threading.Condition()
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
@@ -30,6 +32,8 @@ class Service:
         self.scheduler.start()
 
     def command(self, name, data):
+        if name == "provider-quotas":
+            return self.provider_quotas.read()
         if name in ("repository-status", "merge-branch", "create-pr", "merge-pr"):
             return self.repository_command(name, data)
         with self.changed:

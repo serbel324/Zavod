@@ -141,12 +141,19 @@ class HttpClientTest(unittest.TestCase):
         for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
-        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr"):
+        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
+                        "provider-quotas"):
             with self.assertRaises(HTTPError) as rejected:
                 urlopen(Request(self.url + "/api/" + command, data=b"{}"))
             self.assertEqual(rejected.exception.code, 401)
             rejected.exception.close()
         self.check_active_author_recovery(crash=True)
+
+    def test_browser_reads_provider_quotas_without_a_repository(self):
+        provider, = self.api("provider-quotas")["providers"]
+        self.assertEqual(provider["name"], "Codex")
+        self.assertEqual([window["used_percent"] for window in provider["buckets"][0]["windows"]], [24, 68])
+        self.assertEqual(self.view()["repositories"], [])
 
     def test_client_restart_during_active_author(self):
         self.check_active_author_recovery(crash=False)

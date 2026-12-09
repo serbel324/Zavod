@@ -24,7 +24,12 @@ let submitEditor = null;
 let submitError = null;
 let selectedRepository = "";
 let repositoryPanel = null;
+let quotaRequest = null;
+let quotaRefreshAt = 0;
 const repositoryMessages = new Map();
+const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
+});
 
 const fragment = new URLSearchParams(location.hash.slice(1));
 if (fragment.has("token")) {
@@ -54,6 +59,10 @@ function notice(message = "") {
 
 function disconnect(message = "") {
   watching?.abort();
+  quotaRequest?.abort();
+  quotaRequest = null;
+  quotaRefreshAt = 0;
+  $("#provider-quotas").textContent = "Loading…";
   token = "";
   view = null;
   selected = null;
@@ -82,6 +91,7 @@ async function watch() {
       const next = await api("view", {task: selected, repo: repoFilter || null, page, after}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
+      refreshQuotas();
       after = next.version;
       if (!next.config) continue;
       view = next;
@@ -99,6 +109,46 @@ async function watch() {
       }
       notice("Connection interrupted. Reconnecting…");
       await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+}
+
+function quotaWindow({minutes, used_percent: used, resets_at: resetsAt, kind}) {
+  let duration = label(kind);
+  if (minutes > 0) {
+    if (minutes % 1440 === 0) duration = `${minutes / 1440}d`;
+    else if (minutes % 60 === 0) duration = `${minutes / 60}h`;
+    else duration = `${minutes}m`;
+  }
+  const reset = new Date(resetsAt * 1000);
+  const time = resetsAt && Number.isFinite(reset.getTime())
+    ? ` <span>Resets <time datetime="${reset.toISOString()}">${escapeHTML(quotaResetFormat.format(reset))}</time></span>` : "";
+  return `<span class="quota-window">${escapeHTML(duration)} <meter min="0" max="100" value="${escapeHTML(used)}" aria-hidden="true"></meter>
+    <strong>${escapeHTML(used)}% used</strong>${time}</span>`;
+}
+
+function providerQuota(provider) {
+  const name = `<strong>${escapeHTML(provider.name)}</strong>`;
+  const buckets = provider.buckets.map(bucket => {
+    const title = bucket.name ? `<span>${escapeHTML(bucket.name)}</span>` : "";
+    return `<div class="quota-bucket">${title}${bucket.windows.map(quotaWindow).join("")}</div>`;
+  }).join("");
+  return `<div class="provider-quota">${name}${buckets || "<span>Quota usage unavailable</span>"}</div>`;
+}
+
+async function refreshQuotas() {
+  if (quotaRequest || performance.now() < quotaRefreshAt) return;
+  const controller = new AbortController();
+  quotaRequest = controller;
+  try {
+    const {providers} = await api("provider-quotas", {}, controller.signal);
+    if (!controller.signal.aborted) $("#provider-quotas").innerHTML = providers.map(providerQuota).join("");
+  } catch {
+    if (!controller.signal.aborted) $("#provider-quotas").textContent = "Quota usage unavailable";
+  } finally {
+    if (!controller.signal.aborted) {
+      quotaRequest = null;
+      quotaRefreshAt = performance.now() + 60_000;
     }
   }
 }
