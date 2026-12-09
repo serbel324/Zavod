@@ -22,6 +22,7 @@ class Service:
         self.changed = threading.Condition()
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
+        self.repository_history_starts = {}
         self.repository_version = 0
         self.closing = False
         self.epoch = uuid.uuid4().hex
@@ -61,12 +62,15 @@ class Service:
                 self.store.select_repository(path)
                 if name == "repository-status":
                     tasks = self.store.delivered_tasks(path)
+                    history_start = self.repository_history_starts.get(path)
                 elif name != "merge-pr":
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
+            merged = []
             if name == "repository-status":
-                return repository.status(tasks)
-            if name == "resolve-conflicts":
+                result, landed, next_history_start = repository.status(tasks, history_start=history_start)
+                merged = [(task["branch"], task["revision"]) for task in landed]
+            elif name == "resolve-conflicts":
                 base = data.get("base")
                 target, pull = repository.conflict_target(task, data.get("project"), base)
                 with self.changed:
@@ -79,11 +83,14 @@ class Service:
                     self.repository_version += 1
                     self.notify()
                     return job
-            if name == "merge-pr":
+            elif name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
-                result = repository.merge_pull(number, data.get("project"), data.get("base"), data.get("revision"))
+                revision = data.get("revision")
+                result, branch = repository.merge_pull(number, data.get("project"), data.get("base"), revision)
+                if branch is not None:
+                    merged.append((branch, revision))
             else:
                 expected_pull = None
                 if name == "update-pr":
@@ -91,9 +98,20 @@ class Service:
                                      "revision": data.get("pull_revision")}
                 result = repository.integrate(name, task, data.get("project"), data.get("base"),
                                               expected_pull=expected_pull)
+                if name == "merge-branch":
+                    merged.append((task["branch"], task["revision"]))
             with self.changed:
-                self.repository_version += 1
-                self.notify()
+                with self.store.db:
+                    updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
+                if name == "repository-status":
+                    if next_history_start is None:
+                        self.repository_history_starts.pop(path, None)
+                    else:
+                        self.repository_history_starts[path] = next_history_start
+                else:
+                    self.repository_version += 1
+                if updated or name != "repository-status":
+                    self.notify()
             return result
 
     def notify(self):
@@ -121,7 +139,8 @@ class Service:
                 if not self.store.rows("SELECT 1 FROM repositories WHERE path=? AND registered=0", selector):
                     repository = self.store.select_repository(selector)
             scope = {"repo": repository}
-            tasks = self.store.command("list", scope, self.workspace)
+            tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
+                                       self.workspace)
             task_id = data.get("task")
             if not any(task["id"] == task_id for task in tasks):
                 task_id = tasks[-1]["id"] if tasks else None

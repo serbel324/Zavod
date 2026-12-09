@@ -6,13 +6,15 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
-function mockWorkspace(repositories) {
+function mockWorkspace(repositories, tasks = []) {
   const elements = new Map();
   const views = [];
+  const drafts = [];
   let click;
   const element = selector => {
     if (!elements.has(selector)) {
       elements.set(selector, {
+        checked: false,
         inert: false,
         querySelector: () => null,
         querySelectorAll: () => [],
@@ -36,26 +38,33 @@ function mockWorkspace(repositories) {
     sessionStorage: {getItem: () => "test-token", setItem() {}},
     location: {hash: ""},
     AbortController, URLSearchParams, performance,
+    FormData: function (form) { return form; },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/repository-status") return Promise.resolve(response({
         connection: "local", remotes: [], branches: [],
       }));
+      if (path === "/api/draft") {
+        return new Promise(resolve => drafts.push({request: JSON.parse(body), resolve: data => resolve(response(data))}));
+      }
       assert.equal(path, "/api/view");
       return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal}));
     },
   });
   const clickButton = dataset => click({target: {closest: () => ({dataset})}});
   async function renderView(view = views.at(-1), registered = repositories) {
+    const repo = registered.includes(view.request.repo) ? view.request.repo : null;
+    const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
+      (view.request.include_merged || task.state !== "merged"));
     view.resolve(response({
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
-      config: {parallelism: 1, repository: registered[0]}, tasks: [], jobs: [], helper: [],
-      repo: registered.includes(view.request.repo) ? view.request.repo : null,
+      config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, jobs: [], helper: [], repo,
+      detail: visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1),
       counts: {queued: 0, waiting: 0}, active: 0,
     }));
     await setImmediate();
   }
-  return {element, views, clickButton, renderView};
+  return {element, views, drafts, clickButton, renderView};
 }
 
 test("repository actions wait for the latest checkout to render", async () => {
@@ -134,4 +143,84 @@ test("standalone Helper preselects the checkout in context or the configured def
 
   await renderView(views.at(-1), [defaultRepository, remaining]);
   await checkHelperCheckout(defaultRepository);
+});
+
+test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {
+  const first = "/checkouts/first";
+  const removed = "/checkouts/removed";
+  const tasks = [
+    {id: 1, repository: first, title: "First draft", state: "draft", turns: []},
+    {id: 2, repository: first, title: "First merged task", state: "merged", turns: []},
+    {id: 3, repository: removed, title: "Removed checkout history", state: "merged", turns: []},
+  ];
+  const {element, views, clickButton, renderView} = mockWorkspace([first], tasks);
+  const toggleMerged = checked => {
+    const checkbox = element("#merged-filter");
+    checkbox.checked = checked;
+    checkbox.listeners.get("change")();
+  };
+
+  assert.equal(views.at(-1).request.include_merged, false);
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, false);
+  assert.equal(element("#merged-label").hidden, false);
+  assert.equal(element("#scope-label").hidden, true);
+  assert.doesNotMatch(element("#content").innerHTML, /First merged task|Removed checkout history/);
+
+  toggleMerged(true);
+  assert.equal(views.at(-1).request.include_merged, true);
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  assert.match(element("#content").innerHTML, /Removed checkout history/);
+
+  await clickButton({repository: first});
+  assert.equal(views.at(-1).request.include_merged, false);
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, true);
+  await clickButton({repositoryPage: "tasks"});
+  assert.equal(views.at(-1).request.include_merged, true);
+  assert.equal(views.at(-1).request.repo, first);
+  await renderView();
+  assert.match(element("#content").innerHTML, /First merged task/);
+  assert.doesNotMatch(element("#content").innerHTML, /Removed checkout history/);
+
+  toggleMerged(false);
+  assert.equal(views.at(-1).request.include_merged, false);
+  assert.equal(views.at(-1).request.repo, first);
+  await renderView();
+  assert.match(element("#content").innerHTML, /First draft/);
+  assert.doesNotMatch(element("#content").innerHTML, /First merged task/);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, false);
+  assert.equal(element("#merged-label").hidden, true);
+  assert.equal(element("#scope-label").hidden, false);
+});
+
+test("saving a new draft keeps its checkout when the Overview poll resolves at the same time", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const {element, views, drafts, clickButton, renderView} = mockWorkspace([first, second]);
+
+  await renderView();
+  await clickButton({repository: second});
+  await renderView();
+  const overviewPoll = views.at(-1);
+  assert.equal(overviewPoll.request.page, "repositories");
+  await clickButton({action: "new"});
+  const form = new Map(Object.entries({title: "New draft", priority: "", revision: ""}));
+  const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
+  assert.equal(drafts[0].request.repo, second);
+  drafts[0].resolve({id: 1});
+  // Let the save response start processing, then deliver the outgoing poll's response.
+  await Promise.resolve();
+  await renderView(overviewPoll);
+  await saved;
+
+  assert.equal(views.at(-1).request.page, "tasks");
+  assert.equal(views.at(-1).request.task, 1);
+  assert.equal(views.at(-1).request.repo, second);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "second");
 });

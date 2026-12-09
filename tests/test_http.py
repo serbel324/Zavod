@@ -101,6 +101,17 @@ class HttpClientTest(unittest.TestCase):
         self.assertEqual(result["revision"], branch["revision"])
         self.assertEqual(git(self.repo, "branch", "--show-current"), "personal")
         self.assertEqual((self.repo / "notes").read_text(), "unfinished")
+        self.assertEqual(self.view(task=task["id"])["tasks"], [])
+        self.assertEqual(self.cli("list"), [])
+        merged, = self.cli("list", "--include-merged", "--repo", "repo")
+        self.assertEqual((merged["id"], merged["state"]), (task["id"], "merged"))
+        snapshot = self.view(task=task["id"], include_merged=True)
+        self.assertEqual(snapshot["tasks"], [merged])
+        self.assertEqual(snapshot["detail"]["revision"], branch["revision"])
+        self.assertTrue(snapshot["thread"])
+        self.restart_from_client()
+        self.assertEqual(self.cli("show", str(task["id"]))["state"], "merged")
+        self.assertIsNone(self.view()["detail"])
         self.assertEqual(self.api("repository-status", repo=str(self.repo))["branches"], [])
 
     def test_client_repository_list_survives_restart(self):

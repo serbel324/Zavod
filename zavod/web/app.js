@@ -12,6 +12,7 @@ const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1))
 const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
+const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
@@ -71,6 +72,7 @@ function disconnect(message = "") {
   repositoryPanel = null;
   repositoryMessages.clear();
   turnsRepository = "";
+  $("#merged-filter").checked = false;
   page = "tasks";
   tab = "overview";
   sessionStorage.removeItem("zavod.token");
@@ -99,7 +101,8 @@ async function watch() {
       let repo = null;
       if (page === "tasks") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
-      const next = await api("view", {task: selected, repo, page, after}, controller.signal);
+      const next = await api("view", {task: selected, repo, page, after,
+        include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
@@ -201,7 +204,7 @@ function overview(task) {
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
   if (view.repositories.includes(task.repository)) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
-    if (task.state === "delivered") html += `<div>${action("experiment", "Schedule experiment")}</div>`;
+    if (hasApprovedRevision(task)) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending)}</section>`;
@@ -220,7 +223,7 @@ function thread(messages) {
 }
 
 function issues(task) {
-  let html = task.state === "delivered" ? "" : action("issue", "Open issue");
+  let html = hasApprovedRevision(task) ? "" : action("issue", "Open issue");
   if (!task.issues.length) return html + '<p class="hint">No issues recorded.</p>';
   for (const issue of task.issues) {
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
@@ -258,7 +261,7 @@ function turnList(turns) {
 function detail(task) {
   if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
   if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Draft your first task</h2>
+  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
@@ -290,7 +293,7 @@ function taskBoard() {
     ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
   return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
     <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks yet.</p>'}</div></section>${detail(view.detail)}</div>`;
+    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -338,10 +341,10 @@ function repositoriesPage(path) {
 
 function branchPanel(title, branches, {error, empty, button}) {
   let html = `<section class="panel"><div class="panel-head"><h2>${escapeHTML(title)}</h2>
-    ${error ? "" : `<span class="count">${branches.length}</span>`}</div><div class="panel-pad">`;
+    ${branches.length || !error ? `<span class="count">${branches.length}</span>` : ""}</div><div class="panel-pad">`;
   if (error) html += `<p class="error" role="alert">${escapeHTML(error)}</p>`;
   else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
-  else for (const branch of branches) {
+  for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
       <strong>${escapeHTML(branch.title)}</strong>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
@@ -360,7 +363,7 @@ function pullRequests(result) {
   else if (!pulls.length) html += '<p class="meta">No open pull requests.</p>';
   else for (const pr of pulls) {
     const url = `https://${project}/pull/${pr.number}`;
-    const source = pr.source && !project.toLowerCase().endsWith("/" + pr.source.toLowerCase()) ? `${pr.source}:` : "";
+    const source = pr.source && !pr.same_repository ? `${pr.source}:` : "";
     html += `<article class="entry"><div class="repository-row"><div>
       <a class="pr-link" href="${escapeHTML(url)}" target="_blank" rel="noopener noreferrer">#${escapeHTML(pr.number)} · ${escapeHTML(pr.title)}</a>
       <p class="meta mono">${escapeHTML(source + pr.head)} → ${escapeHTML(pr.base)}</p>
@@ -441,6 +444,8 @@ function mergePull(number) {
 }
 
 function selectTasks(repository, task = null, detailTab = "overview") {
+  // A dialog callback can change the selection before its caller restarts the poll.
+  watching?.abort();
   page = "tasks";
   selectedRepository = repository;
   selected = task;
@@ -481,9 +486,12 @@ function paint() {
   if (allTasks) title = "All tasks";
   $("#page-title").textContent = title;
   $("#repository-nav").hidden = !activeRepository;
-  const showFilter = page === "turns" && view.repositories.length > 0;
-  $("#repo-tools").hidden = !showFilter;
-  if (showFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
+  const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
+  const showMergedFilter = page === "tasks";
+  $("#repo-tools").hidden = !showRepositoryFilter && !showMergedFilter;
+  $("#scope-label").hidden = !showRepositoryFilter;
+  $("#merged-label").hidden = !showMergedFilter;
+  if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
   paintRepositorySidebar(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
@@ -709,6 +717,11 @@ document.addEventListener("click", async event => {
 
 $("#repo-filter").addEventListener("change", event => {
   turnsRepository = event.target.value;
+  watch();
+});
+
+$("#merged-filter").addEventListener("change", () => {
+  tab = "overview";
   watch();
 });
 
