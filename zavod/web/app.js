@@ -518,7 +518,9 @@ function paint() {
     if (button.dataset.page === page) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-  const header = page === "tasks" && view.tasks.length && view.repositories.length ? action("new", "+ New task", true)
+  const canCreateTask = view.repositories.length > 0 &&
+    (page === "repositories" || (page === "tasks" && view.tasks.length > 0));
+  const header = canCreateTask ? action("new", "+ New task", true)
     : page === "helper" && view.repositories.length ? action("helper", "Ask helper", true) : "";
   if (page === "build-hosts") {
     if (!$('[data-action="add-build-host"]')) $("#page-actions").innerHTML = action("add-build-host", "Add build host", true);
@@ -579,6 +581,8 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
+    // Cancel any refresh for the previous task and repository filter before selecting the saved draft.
+    watching?.abort();
     submitError = null;
     selected = result.id;
     if (repoFilter) repoFilter = result.repository;
