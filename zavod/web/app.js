@@ -313,22 +313,28 @@ function repositoriesPage(path) {
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
     </dl></div></section>`;
   const showPulls = result.connection === "network";
+  const ready = branchPanel("Ready to merge", result.branches, {
+    error: result.branch_error, empty: "No approved branches are ready to merge.",
+    button: branch => `<button type="button" class="primary" data-integrate="${branch.id}">${integrationAction(result, branch).label}</button>`,
+  });
+  const conflicts = result.conflicts?.length ? branchPanel("Branches with conflicts", result.conflicts, {
+    button: branch => `<button type="button" data-resolve-conflicts="${branch.id}">Resolve conflicts</button>`,
+  }) : "";
   return summary + `<div class="repository-lists${showPulls ? " with-pulls" : ""}">
-    ${readyBranches(result)}${showPulls ? pullRequests(result) : ""}</div>`;
+    <div class="repository-lists">${ready}${conflicts}</div>${showPulls ? pullRequests(result) : ""}</div>`;
 }
 
-function readyBranches(result) {
-  const branches = result.branches;
-  let html = `<section class="panel"><div class="panel-head"><h2>Ready to merge</h2>
-    ${branches.length || !result.branch_error ? `<span class="count">${branches.length}</span>` : ""}</div><div class="panel-pad">`;
-  if (result.branch_error) html += `<p class="error" role="alert">${escapeHTML(result.branch_error)}</p>`;
-  else if (!branches.length) html += '<p class="meta">No approved branches are ready to merge.</p>';
+function branchPanel(title, branches, {error, empty, button}) {
+  let html = `<section class="panel"><div class="panel-head"><h2>${escapeHTML(title)}</h2>
+    ${branches.length || !error ? `<span class="count">${branches.length}</span>` : ""}</div><div class="panel-pad">`;
+  if (error) html += `<p class="error" role="alert">${escapeHTML(error)}</p>`;
+  else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
   for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
       <strong>${escapeHTML(branch.title)}</strong>
-      <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}</p></div>
-      <button type="button" class="primary" data-integrate="${branch.id}">${result.project ? "Create PR" : "Merge"}</button>
-      </div></article>`;
+      <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
+        ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
+      ${button(branch)}</div></article>`;
   }
   return html + "</div></section>";
 }
@@ -366,6 +372,12 @@ async function repositoryAction(path, command, request, success) {
   }
 }
 
+function integrationAction(result, branch) {
+  if (branch.pull) return {command: "update-pr", label: "Update PR"};
+  if (result.project) return {command: "create-pr", label: "Create PR"};
+  return {command: "merge-branch", label: "Merge"};
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
@@ -374,11 +386,32 @@ function integrateBranch(id) {
   const request = {task: id, revision: branch.revision, project, base};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
-  const command = project ? "create-pr" : "merge-branch";
-  const verb = project ? "Create PR" : "Merge branch";
-  modal(`${verb}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, verb, () =>
-    repositoryAction(path, command, request, outcome =>
-      project ? `Created PR #${outcome.number}.` : `Merged ${branch.branch} into local ${base}.`));
+  const {command, label} = integrationAction(result, branch);
+  let title = project ? label : "Merge branch";
+  if (branch.pull) {
+    request.number = branch.pull.number;
+    request.pull_revision = branch.pull.revision;
+    title = `Update PR #${request.number}`;
+  }
+  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
+    repositoryAction(path, command, request, outcome => {
+      if (branch.pull) return `Updated PR #${outcome.number}.`;
+      if (project) return `Created PR #${outcome.number}.`;
+      return `Merged ${branch.branch} into local ${base}.`;
+    }));
+}
+
+function resolveConflicts(id) {
+  const {path, result} = repositoryPanel;
+  const branch = result.conflicts.find(item => item.id === id);
+  if (!branch) return;
+  const {project, base} = result;
+  modal("Resolve conflicts?", `<p>${escapeHTML(branch.title)}</p>
+    <p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
+    in ${escapeHTML(project || repoName(path))}</p>
+    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>`,
+    "Resolve conflicts", () => repositoryAction(path, "resolve-conflicts",
+      {task: id, revision: branch.revision, project, base}, () => `Queued conflict resolution for task #${id}.`));
 }
 
 function mergePull(number) {
@@ -508,6 +541,37 @@ function messageForm(kind, task) {
   });
 }
 
+function schedulerForm() {
+  const {halted, parallelism, models} = view.config;
+  const modelEntries = Object.entries(models ?? {});
+  const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
+    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
+    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    : '<p class="hint">Restart the server to enable agent model settings.</p>';
+  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+    `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
+    ${modelSettings}
+    <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
+    ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
+    <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
+    models ? "Save settings" : "Save limit", async form => {
+      const settings = {};
+      const limit = Number(form.get("limit"));
+      if (limit !== parallelism) settings.limit = limit;
+      const edits = {};
+      for (const [role, model] of modelEntries) {
+        const value = form.get(role).trim() || null;
+        if (value !== model) edits[role] = value;
+      }
+      if (Object.keys(edits).length) settings.models = edits;
+      const result = await api("config", settings);
+      if (settings.models && !result.models) {
+        throw new Error("Restart the server to enable agent model settings.");
+      }
+    });
+  $('#fields input[name="limit"]').min = "1";
+}
+
 function handleAction(id) {
   const task = view.detail?.id;
   if (id === "close") return $("#dialog").close();
@@ -551,16 +615,7 @@ function handleAction(id) {
       field("pass_condition", "Pass condition", "", "textarea", true), "Schedule experiment",
       form => api("experiment", {task, ...Object.fromEntries(form)}));
   }
-  if (id === "config") {
-    const halted = Boolean(view.config.halted);
-    modal("Scheduler", field("limit", "Parallel agent limit", view.config.parallelism, "number", true) +
-      `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
-      <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
-      ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
-      <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
-      "Save limit", form => api("config", {limit: Number(form.get("limit"))}));
-    $('#fields input[name="limit"]').min = "1";
-  }
+  if (id === "config") return schedulerForm();
   if (id === "restart") {
     modal("Restart server?", "<p>Restarting interrupts active turns across all repositories. " +
       "The server retries them when scheduling is enabled.</p>", "Restart server", async () => {
@@ -578,6 +633,7 @@ document.addEventListener("click", async event => {
     if (data.page) { page = data.page; repositoryPanel = null; watch(); }
     else if (data.repository) { selectedRepository = data.repository; paint(); }
     else if (data.integrate) integrateBranch(Number(data.integrate));
+    else if (data.resolveConflicts) resolveConflicts(Number(data.resolveConflicts));
     else if (data.mergePr) mergePull(Number(data.mergePr));
     else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
     else if (data.tab) { tab = data.tab; paint(); }

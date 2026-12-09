@@ -137,6 +137,9 @@ label { display: grid; font-size: .88rem; font-weight: 600; gap: 5px; margin-top
 input, textarea { max-width: 100%; width: 100%; padding: 9px 11px; border: 1px solid #bcc8ba; border-radius: 6px; background: white; color: var(--ink) }
 textarea { min-height: 80px; resize: vertical }
 .draft-settings { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px }
+.agent-models { border: 0; padding: 0; margin: 18px 0; min-width: 0 }
+.agent-models legend { padding: 0; font-weight: 600 }
+.agent-models > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px }
 label.check { display: flex; align-items: center; gap: 9px }
 .check input { width: auto; accent-color: var(--pine) }
 .hint { margin-top: 9px }
