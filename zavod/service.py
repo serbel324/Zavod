@@ -75,26 +75,56 @@ class Service:
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
                     with self.store.db:
-                        job = self.store.queue_conflict_resolution(task, base, target, pull)
+                        job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull)
                     self.repository_version += 1
                     self.notify()
                     return job
+            base = data.get("base")
             if name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
-                result = repository.merge_pull(number, data.get("project"), data.get("base"), data.get("revision"))
+                result = repository.merge_pull(number, data.get("project"), base, data.get("revision"))
             else:
                 expected_pull = None
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
-                result = repository.integrate(name, task, data.get("project"), data.get("base"),
-                                              expected_pull=expected_pull)
+                result = repository.integrate(name, task, data.get("project"), base, expected_pull=expected_pull)
+            if name in ("merge-branch", "merge-pr"):
+                result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"]))
             with self.changed:
                 self.repository_version += 1
                 self.notify()
             return result
+
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision):
+        with self.changed:
+            if not self.store.config()["auto_resolve_conflicts"]:
+                return {}
+            tasks = self.store.delivered_tasks(path)
+        if not tasks:
+            return {}
+        try:
+            conflicts, target = repository.conflicts_after_merge(tasks, base, merged_revision)
+        except Invalid as error:
+            return {"conflict_check_error": str(error)}
+        if not conflicts:
+            return {}
+
+        with self.changed, self.store.db:
+            if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
+                return {}
+            # Tasks can be deleted or change state while Git and GitHub are being queried.
+            delivered = {task["id"]: task["revision"] for task in self.store.delivered_tasks(path)}
+            queued = []
+            for task in conflicts:
+                if delivered.get(task["id"]) != task["revision"]:
+                    continue
+                self.store.queue_conflict_resolution(task, repository.project, base, target, task.get("pull"),
+                                                     automatic=True)
+                queued.append(task["id"])
+            return {"conflict_resolution_tasks": queued} if queued else {}
 
     def notify(self):
         self.serial += 1

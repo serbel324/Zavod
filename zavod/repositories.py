@@ -213,10 +213,17 @@ class Repository:
         _, conflicts, tip = self.delivery_status(task, project, base)
         if not conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
-        pull = conflicts[0].get("pull")
-        if pull:
-            pull = {**pull, "project": project, "base": base}
-        return tip, pull
+        return tip, conflicts[0].get("pull")
+
+    def conflicts_after_merge(self, tasks, base, merged_revision):
+        # Delivered branches integrate into the default target. Other PR bases are independent.
+        if self.base_branch() != base:
+            return [], None
+        pulls = self.open_pulls() if self.project else []
+        _, conflicts, tip = self.branch_status(tasks, base, pulls)
+        if tip and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
+            raise Invalid(f"The current {base} tip does not contain the merged commit. Refresh the repository to check conflicts.")
+        return conflicts, tip
 
     def integrate(self, command, task, project, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):

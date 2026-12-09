@@ -360,7 +360,15 @@ function pullRequests(result) {
 async function repositoryAction(path, command, request, success) {
   try {
     const outcome = await api(command, {repo: path, ...request});
-    if (view) repositoryMessages.set(path, success(outcome));
+    let message = success(outcome);
+    if (outcome.conflict_resolution_tasks?.length) {
+      const tasks = outcome.conflict_resolution_tasks.map(id => `#${id}`).join(", ");
+      message += ` Queued conflict resolution for ${tasks}.`;
+    }
+    if (outcome.conflict_check_error) {
+      message += ` Automatic conflict check failed. ${outcome.conflict_check_error}`;
+    }
+    if (view) repositoryMessages.set(path, message);
   } finally {
     if (repositoryPanel?.path === path) {
       repositoryPanel = null;
@@ -538,7 +546,11 @@ function messageForm(kind, task) {
 }
 
 function schedulerForm() {
-  const {halted, parallelism, models} = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
+  const conflictSetting = supportsAutoResolution ? `<label class="check">
+    <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
+    Automatically schedule conflict resolution after merges</label>` : "";
   const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
     <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
@@ -546,14 +558,18 @@ function schedulerForm() {
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
+    ${conflictSetting}
     ${modelSettings}
     <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
     ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
     <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
-    models ? "Save settings" : "Save limit", async form => {
+    models || supportsAutoResolution ? "Save settings" : "Save limit", async form => {
       const settings = {};
       const limit = Number(form.get("limit"));
       if (limit !== parallelism) settings.limit = limit;
+      if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
+        settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
+      }
       const edits = {};
       for (const [role, model] of modelEntries) {
         const value = form.get(role).trim() || null;

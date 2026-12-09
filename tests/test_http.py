@@ -171,6 +171,22 @@ class HttpClientTest(unittest.TestCase):
         self.cli("config", "--reviewer-model", "")
         self.assertEqual(self.view()["config"]["models"], {**browser["models"], "reviewer": None})
 
+    def test_automatic_conflict_setting_defaults_on_and_persists_across_restart(self):
+        before = self.view()
+        self.assertIs(before["config"]["auto_resolve_conflicts"], True)
+        configured = self.cli("config", "--no-auto-resolve-conflicts")
+        self.assertIs(configured["auto_resolve_conflicts"], False)
+        self.assertEqual(self.view(after=before["version"])["config"], configured)
+        self.restart_from_client()
+        self.assertEqual(self.view()["config"], configured)
+        with self.assertRaises(HTTPError) as rejected:
+            self.api("config", limit=2, auto_resolve_conflicts="true")
+        self.assertEqual(rejected.exception.code, 400)
+        rejected.exception.close()
+        self.assertEqual(self.view()["config"], configured)
+        self.assertIs(self.api("config", auto_resolve_conflicts=True)["auto_resolve_conflicts"], True)
+        self.assertIs(self.cli("config")["auto_resolve_conflicts"], True)
+
     def test_client_restart_during_active_author(self):
         self.check_active_author_recovery(crash=False)
 
