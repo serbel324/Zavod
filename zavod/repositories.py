@@ -6,10 +6,14 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from time import monotonic
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
 from .workspace import git
+
+
+GITHUB_TIMEOUT = 60
 
 
 def remote_location(url):
@@ -44,7 +48,7 @@ def network_git(checkout, *args):
 
 
 def same_repository(pull):
-    # GitHub keeps repository IDs stable across renames. A deleted head repository has no ID.
+    # GitHub keeps repository IDs stable across renames and transfers. A deleted head repository has no ID.
     return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
 
 
@@ -67,7 +71,7 @@ class Repository:
             self.connection, self.host, project_path = remote_location(url)
             self.project = hosted_project(self.host, project_path)
 
-    def github(self, endpoint="", *args):
+    def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT):
         host, name = self.project.split("/", 1)
         env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         # A registered Git remote can point to any host. gh's stored logins are host-specific,
@@ -81,7 +85,7 @@ class Repository:
         try:
             result = subprocess.run(
                 ["gh", "api", "--hostname", host, f"repos/{name}{endpoint}", *args],
-                cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=env)
+                cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
         except FileNotFoundError as error:
             raise Invalid("Install GitHub CLI (gh) on the server and run gh auth login.") from error
         except subprocess.TimeoutExpired as error:
@@ -96,20 +100,24 @@ class Repository:
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [json.loads(row) for row in rows.splitlines()]
 
-    def base_branch(self):
-        return self.github("", "--jq", ".default_branch") if self.project else "main"
+    def integration_target(self):
+        if not self.project:
+            return "main", None
+        # A transferred repository can still be reached through an old remote URL.
+        repository = json.loads(self.github("", "--jq", "{base:.default_branch,owner:.owner.login}"))
+        return repository["base"], repository["owner"]
 
-    def previously_merged(self, task, base):
+    def previously_merged(self, task, base, owner, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        _, owner, _ = self.project.split("/", 2)
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
-                           "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json")
+                           "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
+                           timeout=timeout)
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def branch_status(self, tasks, base, pulls):
+    def branch_status(self, tasks, base, owner, pulls):
         if not tasks:
             return [], [], None
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
@@ -125,6 +133,8 @@ class Repository:
         ready = []
         merged = []
         history_error = None
+        # Bound remote history checks while still checking ancestry for every task.
+        history_deadline = monotonic() + GITHUB_TIMEOUT
         for task in tasks:
             revision = task["revision"]
             approved_head = heads.get(f"refs/heads/{task['branch']}") == revision
@@ -135,8 +145,13 @@ class Repository:
                 merged.append(task)
                 continue
             if self.project:
+                remaining = history_deadline - monotonic()
+                if remaining <= 0:
+                    if history_error is None:
+                        history_error = Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+                    continue
                 try:
-                    if self.previously_merged(task, base):
+                    if self.previously_merged(task, base, owner, timeout=remaining):
                         merged.append(task)
                         continue
                 except Invalid as error:
@@ -172,11 +187,12 @@ class Repository:
                 status["pull_error"] = str(error)
         merged = []
         try:
-            status["base"] = self.base_branch()
+            status["base"], owner = self.integration_target()
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                status["branches"], merged, history_error = self.branch_status(tasks, status["base"], status["pulls"])
+                status["branches"], merged, history_error = self.branch_status(
+                    tasks, status["base"], owner, status["pulls"])
                 if history_error is not None:
                     status["branch_error"] = str(history_error)
         except Invalid as error:
@@ -193,10 +209,11 @@ class Repository:
         self.check_destination()
         if project != self.project or (command == "create-pr") != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
-        if self.base_branch() != base:
+        target, owner = self.integration_target()
+        if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        ready, _, history_error = self.branch_status([task], base, pulls)
+        ready, _, history_error = self.branch_status([task], base, owner, pulls)
         if history_error is not None:
             raise history_error
         if not ready:

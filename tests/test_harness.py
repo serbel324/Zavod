@@ -293,9 +293,9 @@ class Harness(unittest.TestCase):
         squash_revision = self.store.task(squashed["id"])["revision"]
         failures = []
 
-        def github(endpoint="", *args):
+        def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return "stable"
+                return json.dumps(dict(base="stable", owner="team"))
             if endpoint.startswith("/pulls?"):
                 return json.dumps(dict(head=published["branch"], source="team/project", source_id=1, base_id=1))
             if f"head=team:{squashed['branch']}" in args:
@@ -312,6 +312,54 @@ class Harness(unittest.TestCase):
         self.assertEqual([branch["id"] for branch in status["branches"]], [ready_before["id"], ready_after["id"]])
         self.assertCountEqual([(row["id"], row["state"]) for row in self.cmd("list", repo="source")],
                               [(task["id"], "delivered") for task in (ready_before, ready_after, published, unresolved)])
+        for task in (ancestral, squashed):
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_refresh_shares_a_deadline_across_github_history_requests(self):
+        ancestral = self.submit("merged by ancestry, checked after the deadline")
+        skipped = self.submit("would also time out")
+        stalled = self.submit("history stalls")
+        squashed = self.submit("merged by squash, checked before the deadline")
+        ready = self.submit("ready before the deadline")
+        self.service.start()
+        self.wait_idle()
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        git(self.repo, "update-ref", "refs/remotes/origin/stable", self.store.task(ancestral["id"])["revision"])
+        squash_revision = self.store.task(squashed["id"])["revision"]
+        history_calls = []
+        now = 100.0
+
+        def run_gh(command, *, timeout, **kwargs):
+            nonlocal now
+            endpoint = command[4]
+            if endpoint == "repos/team/project":
+                output = json.dumps(dict(base="stable", owner="team"))
+            elif endpoint == "repos/team/project/pulls?state=open&per_page=100":
+                output = ""
+            else:
+                self.assertEqual(endpoint, "repos/team/project/pulls")
+                head = next(arg for arg in command if arg.startswith("head="))
+                history_calls.append((head, timeout))
+                if head == f"head=team:{ready['branch']}":
+                    now += 10
+                    output = ""
+                elif head == f"head=team:{squashed['branch']}":
+                    now += 5
+                    output = json.dumps(dict(source_id=1, base_id=1, revision=squash_revision))
+                else:
+                    now += timeout
+                    raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, stdout=output)
+
+        with patch("zavod.repositories.network_git"), patch("zavod.repositories.monotonic", side_effect=lambda: now), \
+                patch("zavod.repositories.subprocess.run", side_effect=run_gh):
+            status = self.cmd("repository-status", repo="source")
+        self.assertEqual(history_calls, [(f"head=team:{task['branch']}", timeout) for task, timeout in
+                                         ((ready, 60), (squashed, 50), (stalled, 45))])
+        self.assertIn("branch_error", status)
+        self.assertEqual([branch["id"] for branch in status["branches"]], [ready["id"]])
+        self.assertCountEqual([row["id"] for row in self.cmd("list", repo="source")],
+                              [ready["id"], stalled["id"], skipped["id"]])
         for task in (ancestral, squashed):
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
@@ -335,11 +383,11 @@ class Harness(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", "https://git.example.test/team/project.git")
         repository = Repository(self.repo)
         tokens = dict.fromkeys(("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"), "fixture")
-        response = subprocess.CompletedProcess([], 0, stdout="main", stderr="")
+        response = subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(base="main", owner="team")))
         for host in ("another.example.test", "git.example.test"):
             with self.subTest(host=host), patch.dict(os.environ, {**tokens, "GH_HOST": host}), \
                     patch("zavod.repositories.subprocess.run", return_value=response) as request:
-                self.assertEqual(repository.base_branch(), "main")
+                self.assertEqual(repository.integration_target(), ("main", "team"))
                 for key in tokens:
                     self.assertEqual(key in request.call_args.kwargs["env"], host == "git.example.test")
 
@@ -482,9 +530,9 @@ class Harness(unittest.TestCase):
             args = [str(remote) if arg == "origin" else arg for arg in args]
             return git(checkout, *args)
 
-        def github(endpoint="", *args):
+        def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return "stable"
+                return json.dumps(dict(base="stable", owner="team"))
             if endpoint.startswith("/pulls?"):
                 return "\n".join(json.dumps(pr) for pr in pulls)
             if "state=closed" in args:
@@ -533,6 +581,35 @@ class Harness(unittest.TestCase):
             merged.append(dict(source_id=1, base_id=1, revision=request["revision"]))
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_refresh_detects_squash_merge_after_repository_transfer(self):
+        task = self.submit("merged after the repository transfer")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        origin = "git@github.com:old-team/project.git"
+        git(self.repo, "remote", "add", "origin", origin)
+        git(self.repo, "merge", "--squash", revision)
+        git(self.repo, "commit", "-qm", "Squash from GitHub after transfer")
+        git(self.repo, "update-ref", "refs/remotes/origin/stable", "HEAD")
+        self.assertIsNone(git(self.repo, "merge-base", "--is-ancestor", revision, "HEAD", absent_status=1))
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="new-team"))
+            if endpoint.startswith("/pulls?"):
+                return ""
+            self.assertIn("state=closed", args)
+            self.assertIn("base=stable", args)
+            self.assertIn(f"head=new-team:{task['branch']}", args)
+            return json.dumps(dict(source_id=1, base_id=1, revision=revision))
+
+        with patch("zavod.repositories.network_git"), patch.object(Repository, "github", side_effect=github):
+            status = self.cmd("repository-status", repo="source")
+        self.assertEqual(status["project"], "github.com/old-team/project")
+        self.assertEqual(git(self.repo, "remote", "get-url", "origin"), origin)
+        self.assertEqual(status["branches"], [])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")
