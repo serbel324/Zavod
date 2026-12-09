@@ -77,19 +77,21 @@ def main():
             target = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).strip()
             assert target == job["merge_target"]
             assert subprocess.check_output(["git", "ls-files", "--unmerged"])
-            if job["attempts"] == 1:
+            keep_both = any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"])
+            if title == "conflict" and job["attempts"] == 1:
                 result["resolved_conflicts"] = ["feature"]
                 action, message = "submit", "Forgot to resolve the conflict"
-            elif any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"]):
-                assert Path("feature").read_text() == "partial resolution\n"
+            elif title == "conflict" and not keep_both:
+                Path("feature").write_text("partial resolution\n")
+                action, message = "input", "Which changes should be kept?"
+            else:
+                if title == "conflict":
+                    assert Path("feature").read_text() == "partial resolution\n"
                 ours = subprocess.check_output(["git", "show", "HEAD:feature"], text=True)
                 theirs = subprocess.check_output(["git", "show", f"{target}:feature"], text=True)
                 Path("feature").write_text(ours.rstrip("\n") + "\n" + theirs.rstrip("\n") + "\n")
                 result["resolved_conflicts"] = ["feature"]
                 action, message = "submit", "Resolved the conflict and preserved both changes"
-            else:
-                Path("feature").write_text("partial resolution\n")
-                action, message = "input", "Which changes should be kept?"
         elif title == "question" and not answered:
             action, message = "input", "Which color?"
         else:

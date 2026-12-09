@@ -136,10 +136,12 @@ class Store:
         return paths[0]
 
     def task(self, task_id):
-        return self.one("SELECT * FROM tasks WHERE id=?", integer(task_id, "task"))
+        return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository
+                           FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_task(self, task_id, repository, revision):
-        task = self.task(task_id)
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull
+                           FROM tasks WHERE id=?""", integer(task_id, "task"))
         if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
         return task

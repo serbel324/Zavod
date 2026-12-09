@@ -249,6 +249,9 @@ class Harness(unittest.TestCase):
             self.cmd("merge-branch", **request)
 
     def test_conflicting_delivery_returns_to_the_author_and_is_reviewed_again(self):
+        (self.repo / ".gitattributes").write_text("feature -diff merge=text conflict-marker-size=11\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-qm", "Use text merges for a file with diffs disabled")
         task = self.submit("conflict")
         self.service.start()
         self.wait_idle()
@@ -260,7 +263,6 @@ class Harness(unittest.TestCase):
             self.cmd("resolve-conflicts", **request)
 
         git(self.repo, "config", "merge.conflictStyle", "diff3")
-        (self.repo / ".git" / "info" / "attributes").write_text("feature conflict-marker-size=11\n")
         incoming = "independent implementation\n\nHeading\n=======\n\n<<<<<<<<<<< HEAD\n"
         (self.repo / "feature").write_text(incoming)
         example = "<<<<<<< current\nours\n=======\ntheirs\n>>>>>>> incoming\n"
@@ -297,6 +299,11 @@ class Harness(unittest.TestCase):
         self.assertIn("leftover conflict markers", failed["error"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
         self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
+        unmerged = git(worktree, "ls-files", "--unmerged")
+        self.assertEqual(unmerged.splitlines(), [
+            f"100644 {git(worktree, 'rev-parse', revision + ':feature')} {stage}\tfeature"
+            for stage, revision in ((2, branch["revision"]), (3, target))
+        ])
         git(worktree, "add", "feature")
         with self.assertRaisesRegex(Invalid, "leftover conflict markers"):
             self.ws.checkpoint(worktree, task, job, git)
@@ -387,12 +394,8 @@ signal.pause()
         self.service.start()
         self.cmd("resume")
         self.wait_idle()
-        self.assertEqual(self.store.job(job["id"])["status"], "waiting_input", self.store.job(job["id"]))
-        self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
         self.assertEqual((worktree / "local-cache").read_text(), "ignored notes\n")
 
-        self.cmd("reply", task=task["id"], message="keep both")
-        self.wait_idle()
         resolved = self.cmd("show", task=task["id"])
         self.assertEqual(resolved["state"], "delivered", resolved["turns"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [approved, target])
@@ -629,16 +632,13 @@ signal.pause()
             conflict, = status()["conflicts"]
             self.assertEqual(conflict["pull"], {"number": 8, "revision": approved})
             self.assertEqual(status()["branches"], [])
+            self.cmd("halt")
             job = self.cmd("resolve-conflicts", **request)
             self.assertEqual((job["revision"], job["merge_target"]), (approved, target))
-            self.wait_idle()
-            self.assertEqual(self.store.job(job["id"])["status"], "failed")
-            self.cmd("retry", job=job["id"])
-            self.wait_idle()
-            self.assertEqual(self.store.job(job["id"])["status"], "waiting_input")
             self.assertEqual(status()["branches"], [])
+            self.assertNotIn("conflict_pull", self.cmd("show", task=task["id"]))
             self.assertEqual(git(remote, "rev-parse", ref), approved)
-            self.cmd("reply", task=task["id"], message="keep both")
+            self.cmd("resume")
             self.wait_idle()
 
             resolved = self.cmd("show", task=task["id"])

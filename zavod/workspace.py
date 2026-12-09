@@ -214,8 +214,9 @@ def check_merge_overwrites(path, head, target, untracked, run_git):
 
 
 def added_markers(path, revision, name, marker, run_git):
+    # The merge driver can write text markers even when attributes disable text diffs.
     diff = run_git(path, "--no-optional-locks", "--literal-pathspecs", "diff",
-                   "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0",
+                   "--text", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0",
                    "--output-indicator-new=+", "--output-indicator-old=-", revision, "--", name,
                    null_terminated=True)
     counts = Counter()
