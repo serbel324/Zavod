@@ -12,6 +12,7 @@ button, input, textarea, select { font: inherit }
 button { cursor: pointer; border: 1px solid var(--line); border-radius: 7px; padding: 8px 13px; background: var(--paper); color: var(--ink); font-size: .88rem; font-weight: 600 }
 button:hover { background: var(--soft); border-color: #9fae9f }
 button:disabled { opacity: .55; cursor: wait }
+[inert] button, [inert] select { opacity: .55 }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid #78a981; outline-offset: 2px }
 .primary { background: var(--pine); color: #fff; border-color: var(--pine) }
 .primary:hover { color: white; background: #355846 }

@@ -72,10 +72,18 @@ function disconnect(message = "") {
   $("#login").elements.token.focus();
 }
 
+function setViewPending(pending) {
+  $(".page-tools").inert = pending;
+  $("#repo-tools").inert = pending;
+  $("#content").inert = pending;
+}
+
 async function watch() {
   watching?.abort();
   const controller = new AbortController();
   watching = controller;
+  // The old controls stay visible until the response matches the new selection.
+  setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
     try {
@@ -96,6 +104,7 @@ async function watch() {
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
+      setViewPending(false);
       paint();
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -378,6 +387,7 @@ function paintRepositorySidebar(activeRepository) {
 }
 
 function paint() {
+  if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
   }
