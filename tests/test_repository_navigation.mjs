@@ -47,6 +47,18 @@ function mockWorkspace(repositories, tasks = []) {
       if (path === "/api/draft") {
         return new Promise(resolve => drafts.push({request: JSON.parse(body), resolve: data => resolve(response(data))}));
       }
+      if (path === "/api/add-repo") {
+        const {path: repository} = JSON.parse(body);
+        repositories.push(repository);
+        return Promise.resolve(response({repository}));
+      }
+      if (path === "/api/remove-repo") {
+        const {repo} = JSON.parse(body);
+        const index = repositories.indexOf(repo);
+        assert.notEqual(index, -1);
+        repositories.splice(index, 1);
+        return Promise.resolve(response({repository: repo}));
+      }
       assert.equal(path, "/api/view");
       return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal}));
     },
@@ -143,6 +155,51 @@ test("standalone Helper preselects the checkout in context or the configured def
 
   await renderView(views.at(-1), [defaultRepository, remaining]);
   await checkHelperCheckout(defaultRepository);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: defaultRepository}});
+  await renderView();
+  await clickButton({repository: other});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  await clickButton({page: "turns"});
+  assert.equal(views.at(-1).request.repo, other);
+  await renderView();
+  await clickButton({page: "helper"});
+  await renderView();
+  await checkHelperCheckout(other);
+});
+
+test("registering and removing a checkout from its Overview preserves its task history", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const history = {id: 1, title: "Saved checkout history", repository: second, state: "draft", turns: []};
+  const {element, clickButton, renderView} = mockWorkspace([first], [history]);
+  function submitDialog(fields) {
+    return element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map(fields)});
+  }
+
+  await renderView();
+  await clickButton({action: "add-repo"});
+  await submitDialog([["path", second]]);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "second");
+  assert.match(element("#repository-list").innerHTML, /data-repository="\/checkouts\/second"/);
+
+  await clickButton({action: "remove-repo"});
+  assert.equal(element("#dialog-title").textContent, "Remove repository?");
+  assert.match(element("#fields").innerHTML, /<p class="mono">\/checkouts\/second<\/p>/);
+  await submitDialog([]);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "first");
+  assert.match(element("#repository-list").innerHTML, /data-repository="\/checkouts\/first"/);
+  assert.doesNotMatch(element("#repository-list").innerHTML, /data-repository="\/checkouts\/second"/);
+
+  await clickButton({action: "all-tasks"});
+  await renderView();
+  assert.match(element("#content").innerHTML, /<h2>Saved checkout history<\/h2>/);
 });
 
 test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {

@@ -134,7 +134,7 @@ class Repository:
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
         ) is None
 
-    def branch_status(self, tasks, base, owner, pulls, *, history_start=None):
+    def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None):
         result = BranchStatus()
         if not tasks:
             return result
@@ -152,6 +152,9 @@ class Repository:
             base_ref = tracking_ref
         tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
         result.tip = tip
+        conflicts_only = merged_revision is not None
+        if conflicts_only and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
+            raise Invalid(f"The current {base} tip does not contain the merged commit. Refresh the repository to check conflicts.")
         start_index = 0
         if self.project and history_start is not None:
             # Tasks arrive newest first. Resume at the next older task if the deferred task disappeared.
@@ -167,6 +170,10 @@ class Repository:
                 common = git(self.path, "merge-base", tip, revision, absent_status=1)
             if common == revision:
                 result.merged.append(task)
+                continue
+            can_integrate = approved_head and common is not None
+            # Only conflicting branches need GitHub history for post-merge scheduling.
+            if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common)):
                 continue
             if self.project:
                 now = monotonic()
@@ -193,7 +200,7 @@ class Repository:
                         # Give a failed check that used the remaining budget one full-budget attempt.
                         result.next_history_start = task["id"]
                     continue
-            if not approved_head or not common:
+            if not can_integrate:
                 continue
             pull = None
             if branch in published:
@@ -208,7 +215,7 @@ class Repository:
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
                         continue
-            has_conflicts = self.has_merge_conflicts(tip, revision, common)
+            has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
             if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
@@ -284,10 +291,15 @@ class Repository:
         result = self.delivery_status(task, project, base)
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
-        pull = result.conflicts[0].get("pull")
-        if pull:
-            pull = {**pull, "project": project, "base": base}
-        return result.tip, pull
+        return result.tip, result.conflicts[0].get("pull")
+
+    def conflicts_after_merge(self, tasks, base, merged_revision):
+        # Delivered branches integrate into the default target. Other PR bases are independent.
+        target, owner = self.integration_target()
+        if target != base:
+            return BranchStatus()
+        pulls = self.open_pulls() if self.project else []
+        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
 
     def integrate(self, command, task, project, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):

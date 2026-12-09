@@ -71,6 +71,8 @@ def parser():
     experiment.add_argument("--pass-condition", required=True)
     config = command("config", "View or update the shared scheduler and agent model settings")
     config.add_argument("--limit", type=int)
+    config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
+                        help="Automatically schedule conflict resolution after merges")
     for role in AGENT_ROLES:
         config.add_argument(f"--{role}-model", metavar="MODEL",
                             help=f"Codex model for the {role} (empty uses the Codex default)")
@@ -100,6 +102,8 @@ def display(command, result):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
+            if "auto_resolve_conflicts" in result:
+                print(f"Automatic conflict resolution after merges {'enabled' if result['auto_resolve_conflicts'] else 'disabled'}")
             for role, model in result.get("models", {}).items():
                 print(f"{role.capitalize()} model: {model or 'Codex default'}")
     else:
@@ -113,9 +117,10 @@ def request_json(url, command, token, body):
         return json.load(response)
 
 
-def require_agent_models(config):
-    if "models" not in config:
-        raise ValueError("Restart the Zavod server to enable agent model settings.")
+def require_config_fields(config, fields):
+    for field, description in fields.items():
+        if field not in config:
+            raise ValueError(f"Restart the Zavod server to enable {description}.")
 
 
 def main(argv=None):
@@ -131,16 +136,19 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        config_fields = {}
         if command == "config":
             models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
             if models:
-                # Older servers ignore models but would still apply the limit.
-                if "limit" in body:
-                    require_agent_models(request_json(url, command, token, {}))
                 body["models"] = models
+                config_fields["models"] = "agent model settings"
+            if "auto_resolve_conflicts" in body:
+                config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
+            if config_fields and len(body) > 1:
+                # Older servers ignore unknown settings and would apply only part of the update.
+                require_config_fields(request_json(url, command, token, {}), config_fields)
         result = request_json(url, command, token, body)
-        if command == "config" and "models" in body:
-            require_agent_models(result)
+        require_config_fields(result, config_fields)
         if command in ("draft", "edit") and "experiments" in body:
             if "experiments" not in result:
                 raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")

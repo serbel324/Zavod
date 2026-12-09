@@ -3,6 +3,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
@@ -20,10 +21,15 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
-                instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL
+                instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL,
+                auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS agent_models (
                 role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS build_hosts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
+                ssh_user TEXT, port INTEGER
             );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
@@ -60,6 +66,8 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
+            if "auto_resolve_conflicts" not in {row["name"] for row in self.rows("PRAGMA table_info(settings)")}:
+                self.db.execute("ALTER TABLE settings ADD COLUMN auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1")
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
@@ -93,11 +101,12 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,halted,
+        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
         models = dict(self.db.execute("SELECT role,model FROM agent_models"))
         config["models"] = {role: models.get(role) for role in AGENT_ROLES}
+        config["auto_resolve_conflicts"] = bool(config["auto_resolve_conflicts"])
         return config
 
     def update_models(self, models):
@@ -124,6 +133,23 @@ class Store:
 
     def repositories(self):
         return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
+
+    def build_hosts(self):
+        return self.rows("SELECT * FROM build_hosts ORDER BY id")
+
+    def configure_build_host(self, cmd, data):
+        if cmd == "add-build-host":
+            host = self.db.execute("INSERT INTO build_hosts(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
+                                   host_values(data)).lastrowid
+        else:
+            host = integer(data.get("host"), "host")
+            current = self.one("SELECT * FROM build_hosts WHERE id=?", host)
+            if cmd == "remove-build-host":
+                self.db.execute("DELETE FROM build_hosts WHERE id=?", (host,))
+                return {"id": host}
+            self.db.execute("UPDATE build_hosts SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?",
+                            (*host_values({**current, **data}), host))
+        return self.one("SELECT * FROM build_hosts WHERE id=?", host)
 
     def select_repository(self, selector):
         paths = self.repositories()
@@ -160,13 +186,19 @@ class Store:
         task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
         return task
 
-    def queue_conflict_resolution(self, task, base, target, pull):
+    def queue_conflict_resolution(self, task, project, base, target, pull, *, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
+        if pull:
+            pull = {**pull, "project": project, "base": base}
         self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
                         (json.dumps(pull) if pull else None, task_id))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
-        self.message(task_id, "user", request, task["revision"], job_id)
+        if automatic:
+            self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",
+                         task["revision"], job_id)
+        else:
+            self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
     def mark_merged(self, repository, branch, revision):
@@ -248,6 +280,11 @@ class Store:
                 self.db.execute("UPDATE settings SET parallelism=?", (limit,))
             if "models" in data:
                 self.update_models(data["models"])
+            if "auto_resolve_conflicts" in data:
+                enabled = data["auto_resolve_conflicts"]
+                if type(enabled) is not bool:
+                    raise Invalid("auto_resolve_conflicts must be a boolean")
+                self.db.execute("UPDATE settings SET auto_resolve_conflicts=?", (enabled,))
             return self.config()
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))

@@ -95,6 +95,16 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .badge.delivered,.badge.merged,.badge.done,.badge.resolved { background: #d8efd1; color: #2a5b35 }
 .badge.waiting_input,.badge.open,.badge.queued { background: #f4e9cf; color: #785825 }
 .badge.failed { background: #f7ded8; color: #873e34 }
+.badge.connected { background: #d8efd1; color: #2a5b35 }
+.badge.ssh_failed,.badge.probe_failed { background: #f7ded8; color: #873e34 }
+.host-local { margin-bottom: 24px }
+.host-local > p, .host-card > p, .host-card > .actions { margin-top: 6px }
+.host-section > h2 { margin-bottom: 12px }
+.host-grid { display: grid; align-items: start; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)) }
+.host-card h3, .host-card dd { overflow-wrap: anywhere }
+.host-card .badge { flex: none }
+.host-card .host-metrics { margin: 12px 0 }
+.host-card [aria-disabled="true"] { opacity: .55; cursor: wait }
 .detail-head h2 { font-size: 1.64rem; overflow-wrap: anywhere; margin: 10px 0 4px }
 .detail-head .actions { margin-top: 13px }
 .actions { flex-wrap: wrap; justify-content: flex-start }
@@ -157,7 +167,7 @@ label.check { display: flex; align-items: center; gap: 9px }
   .board { grid-template-columns: minmax(160px,.65fr) minmax(260px,1.35fr); gap: 10px }
   .panel-head,.panel-pad,.detail-head { padding: 16px }
 }
-@media (max-width: 820px) {
+@media (max-width: 920px) {
   .topbar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px; padding: 8px 12px }
   .topbar .brand { font-size: 1.3rem }
   .topbar .brand img { width: 26px; height: 26px }

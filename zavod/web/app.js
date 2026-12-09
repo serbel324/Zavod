@@ -6,7 +6,8 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
   design_review: "Design review", experiment: "Experiment", help: "Helper",
-  waiting_input: "Waiting for input",
+  waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
+  pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
 const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
@@ -25,6 +26,7 @@ let submitEditor = null;
 let submitError = null;
 let selectedRepository = "";
 let repositoryPanel = null;
+let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
 const repositoryMessages = new Map();
@@ -70,6 +72,7 @@ function disconnect(message = "") {
   submitError = null;
   selectedRepository = "";
   repositoryPanel = null;
+  buildHostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
   $("#merged-filter").checked = false;
@@ -379,7 +382,15 @@ function pullRequests(result) {
 async function repositoryAction(path, command, request, success) {
   try {
     const outcome = await api(command, {repo: path, ...request});
-    if (view) repositoryMessages.set(path, success(outcome));
+    let message = success(outcome);
+    if (outcome.conflict_resolution_tasks?.length) {
+      const tasks = outcome.conflict_resolution_tasks.map(id => `#${id}`).join(", ");
+      message += ` Queued conflict resolution for ${tasks}.`;
+    }
+    if (outcome.conflict_check_error) {
+      message += ` Automatic conflict check failed. ${outcome.conflict_check_error}`;
+    }
+    if (view) repositoryMessages.set(path, message);
   } finally {
     if (repositoryPanel?.path === path) {
       repositoryPanel = null;
@@ -475,6 +486,49 @@ function paintRepositorySidebar(activeRepository) {
   }
 }
 
+function buildHostCard(host) {
+  const hostname = host.port && host.hostname.includes(":") ? `[${host.hostname}]` : host.hostname;
+  const destination = `${host.ssh_user ? host.ssh_user + "@" : ""}${hostname}${host.port ? ":" + host.port : ""}`;
+  const checked = host.checked_at && new Date(host.checked_at * 1000);
+  const status = host.checking && host.status === "pending" ? "checking" : host.status;
+  const disk = host.disk_available_kib == null ? "Unavailable"
+    : `${host.disk_used_percent}% used · ${(host.disk_available_kib / 1048576).toFixed(1)} GiB available`;
+  const metrics = host.status === "connected" ? `<dl class="refs host-metrics">
+    <dt>Uptime and load</dt><dd>${escapeHTML(host.uptime || "Unavailable")}</dd>
+    <dt>Login disk</dt><dd>${escapeHTML(disk)}</dd></dl>` : "";
+  return `<article class="panel panel-pad host-card"><div class="item-head">
+    <h3>${escapeHTML(host.name)}</h3>${badge(status)}</div>
+    <p class="meta mono">${escapeHTML(destination)}</p>
+    ${metrics}
+    ${host.error ? `<p class="error">${escapeHTML(host.error)}</p>` : ""}
+    ${checked ? `<p class="meta">Last checked <time datetime="${checked.toISOString()}">${escapeHTML(checked.toLocaleString())}</time></p>` : ""}
+    <div class="actions">
+      <button type="button" data-host="${host.id}" data-host-action="check" aria-disabled="${host.checking}">${host.checking ? "Checking…" : "Check now"}</button>
+      <button type="button" data-host="${host.id}" data-host-action="edit">Edit</button>
+      <button type="button" data-host="${host.id}" data-host-action="remove">Remove</button>
+    </div></article>`;
+}
+
+function paintBuildHosts() {
+  const hosts = view.build_hosts ?? [];
+  const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
+    <p>${view.active_experiments ?? 0} / ${view.build_slots} in use · ${view.queued_experiments ?? 0} queued</p>
+    ${view.build_slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to run experiments locally.</p>'}
+    </section>
+    <section class="host-section"><h2>SSH connections</h2>
+    ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
+    : '<p class="hint">Add a build host to check its SSH connection, load, and disk usage.</p>'}
+    </section>`;
+  if (html === buildHostsMarkup) return;
+  const content = $("#content");
+  const {host, hostAction} = document.activeElement?.dataset ?? {};
+  content.innerHTML = html;
+  buildHostsMarkup = html;
+  if (host && hostAction) {
+    content.querySelector(`[data-host="${host}"][data-host-action="${hostAction}"]`)?.focus({preventScroll: true});
+  }
+}
+
 function paint() {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
@@ -502,6 +556,12 @@ function paint() {
         (allTasks && button.dataset.action === "all-tasks")) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
+  if (page === "build-hosts") {
+    if (!$('[data-action="add-build-host"]')) $("#page-actions").innerHTML = action("add-build-host", "Add build host", true);
+    paintBuildHosts();
+    return;
+  }
+  buildHostsMarkup = null;
   let header = "";
   if (activeRepository) header = action("new", "+ New task", true);
   if (page === "helper" && view.repositories.length) header = action("helper", "Ask helper", true);
@@ -565,6 +625,26 @@ function taskForm(edit) {
   });
 }
 
+function buildHostForm(host) {
+  const fields = field("name", "Display name", host?.name, "text", true) +
+    field("hostname", "Hostname, IP address, or SSH alias", host?.hostname, "text", true) +
+    `<div class="draft-settings">
+      ${field("ssh_user", "SSH user (optional)", host?.ssh_user)}
+      <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" value="${escapeHTML(host?.port)}"></label>
+    </div><p class="hint">Leave user and port blank to use the SSH defaults. The Zavod server account supplies credentials and trusted host keys.</p>`;
+  modal(host ? "Edit build host" : "Add build host", fields, "Save build host", form => {
+    const port = form.get("port");
+    const values = {name: form.get("name"), hostname: form.get("hostname"),
+      ssh_user: form.get("ssh_user").trim() || null, port: port ? Number(port) : null};
+    if (host) {
+      for (const key of Object.keys(values)) {
+        if (values[key] === host[key]) delete values[key];
+      }
+    }
+    return api(host ? "edit-build-host" : "add-build-host", {host: host?.id, ...values});
+  });
+}
+
 function messageForm(kind, task) {
   const names = {issue: ["Open issue", "Finding", "Open issue"], helper: ["Ask helper", "Request", "Send request"],
     reply: ["Message the task thread", "Message", "Send message"]};
@@ -581,7 +661,11 @@ function messageForm(kind, task) {
 }
 
 function schedulerForm() {
-  const {halted, parallelism, models} = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
+  const conflictSetting = supportsAutoResolution ? `<label class="check">
+    <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
+    Automatically schedule conflict resolution after merges</label>` : "";
   const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
     <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
@@ -589,14 +673,18 @@ function schedulerForm() {
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
+    ${conflictSetting}
     ${modelSettings}
     <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
     ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
     <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
-    models ? "Save settings" : "Save limit", async form => {
+    models || supportsAutoResolution ? "Save settings" : "Save limit", async form => {
       const settings = {};
       const limit = Number(form.get("limit"));
       if (limit !== parallelism) settings.limit = limit;
+      if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
+        settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
+      }
       const edits = {};
       for (const [role, model] of modelEntries) {
         const value = form.get(role).trim() || null;
@@ -619,6 +707,7 @@ function handleAction(id) {
     selectTasks("");
     return watch();
   }
+  if (id === "add-build-host") return buildHostForm();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;
@@ -675,6 +764,7 @@ document.addEventListener("click", async event => {
   const data = button.dataset;
   try {
     if (data.page) {
+      if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
       if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
       page = data.page;
       watch();
@@ -687,6 +777,16 @@ document.addEventListener("click", async event => {
     else if (data.integrate) integrateBranch(Number(data.integrate));
     else if (data.resolveConflicts) resolveConflicts(Number(data.resolveConflicts));
     else if (data.mergePr) mergePull(Number(data.mergePr));
+    else if (data.hostAction) {
+      const host = view.build_hosts?.find(item => item.id === Number(data.host));
+      if (!host) return;
+      if (data.hostAction === "edit") buildHostForm(host);
+      if (data.hostAction === "remove") {
+        modal("Remove build host?", `<p>${escapeHTML(host.name)}</p>`, "Remove build host",
+          () => api("remove-build-host", {host: host.id}));
+      }
+      if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
+    }
     else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
     else if (data.tab) { tab = data.tab; paint(); }
     else if (data.action === "submit") {

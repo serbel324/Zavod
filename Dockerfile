@@ -1,7 +1,7 @@
 FROM node:22-bookworm-slim
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bubblewrap ca-certificates gh git python3 ripgrep \
+    && apt-get install -y --no-install-recommends bubblewrap ca-certificates gh git openssh-client python3 ripgrep \
     && rm -rf /var/lib/apt/lists/* \
     && npm install --global @openai/codex@0.167.0 \
     && codex --version \

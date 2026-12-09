@@ -2,6 +2,7 @@ from collections import defaultdict
 import threading
 import uuid
 
+from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import Repository
@@ -19,7 +20,10 @@ class Service:
         self.workspace = workspace
         self.build_slots = build_slots
         self.provider_quotas = ProviderQuotas(runner.codex)
-        self.changed = threading.Condition()
+        # A Build Hosts view reads scheduler and probe state under the same lock.
+        lock = threading.RLock()
+        self.changed = threading.Condition(lock)
+        self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
@@ -27,10 +31,14 @@ class Service:
         self.closing = False
         self.epoch = uuid.uuid4().hex
         self.serial = 0
+        self.build_hosts_serial = 0
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
+        self.build_hosts = BuildHostMonitor(self.build_hosts_changed, self.notify_build_hosts,
+                                            lambda: self.closing, store.build_hosts())
 
     def start(self):
         self.scheduler.start()
+        self.build_hosts.start()
 
     def command(self, name, data):
         if name == "provider-quotas":
@@ -40,6 +48,17 @@ class Service:
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if name in ("add-build-host", "edit-build-host", "remove-build-host"):
+                with self.store.db:
+                    result = self.store.configure_build_host(name, data)
+                self.build_hosts.configure(self.store.build_hosts())
+                self.notify_build_hosts()
+                return result
+            if name == "check-build-host":
+                host = integer(data.get("host"), "host")
+                self.build_hosts.refresh(host)
+                self.build_hosts_changed.notify_all()
+                return {"id": host}
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name in ("halt", "delete"):
@@ -66,12 +85,12 @@ class Service:
                 elif name != "merge-pr":
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
+            base = data.get("base")
             merged = []
             if name == "repository-status":
                 result, landed, next_history_start = repository.status(tasks, history_start=history_start)
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
-                base = data.get("base")
                 target, pull = repository.conflict_target(task, data.get("project"), base)
                 with self.changed:
                     if self.closing:
@@ -79,7 +98,7 @@ class Service:
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
                     with self.store.db:
-                        job = self.store.queue_conflict_resolution(task, base, target, pull)
+                        job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull)
                     self.repository_version += 1
                     self.notify()
                     return job
@@ -88,7 +107,7 @@ class Service:
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
                 revision = data.get("revision")
-                result, branch = repository.merge_pull(number, data.get("project"), data.get("base"), revision)
+                result, branch = repository.merge_pull(number, data.get("project"), base, revision)
                 if branch is not None:
                     merged.append((branch, revision))
             else:
@@ -96,8 +115,7 @@ class Service:
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
-                result = repository.integrate(name, task, data.get("project"), data.get("base"),
-                                              expected_pull=expected_pull)
+                result = repository.integrate(name, task, data.get("project"), base, expected_pull=expected_pull)
                 if name == "merge-branch":
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
@@ -108,27 +126,77 @@ class Service:
                         self.repository_history_starts.pop(path, None)
                     else:
                         self.repository_history_starts[path] = next_history_start
-                else:
+                    if updated:
+                        self.notify()
+                    return result
+            try:
+                # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
+                if name in ("merge-branch", "merge-pr"):
+                    result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"]))
+            finally:
+                with self.changed:
                     self.repository_version += 1
-                if updated or name != "repository-status":
                     self.notify()
             return result
+
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision):
+        with self.changed:
+            if not self.store.config()["auto_resolve_conflicts"]:
+                return {}
+            tasks = self.store.delivered_tasks(path)
+        if not tasks:
+            return {}
+        try:
+            status = repository.conflicts_after_merge(tasks, base, merged_revision)
+        except Invalid as error:
+            return {"conflict_check_error": str(error)}
+        result = {}
+        if status.history_error is not None:
+            result["conflict_check_error"] = str(status.history_error)
+        if not status.conflicts:
+            return result
+
+        with self.changed, self.store.db:
+            if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
+                return result
+            # Tasks can be deleted or change state while Git and GitHub are being queried.
+            delivered = {task["id"]: task["revision"] for task in self.store.delivered_tasks(path)}
+            queued = []
+            for task in status.conflicts:
+                if delivered.get(task["id"]) != task["revision"]:
+                    continue
+                self.store.queue_conflict_resolution(task, repository.project, base, status.tip, task.get("pull"),
+                                                     automatic=True)
+                queued.append(task["id"])
+            if queued:
+                result["conflict_resolution_tasks"] = queued
+        return result
 
     def notify(self):
         self.serial += 1
         self.changed.notify_all()
+        self.build_hosts_changed.notify_all()
 
-    def version(self):
-        return f"{self.epoch}-{self.serial}"
+    def notify_build_hosts(self):
+        self.build_hosts_serial += 1
+        self.build_hosts_changed.notify_all()
+
+    def version(self, page):
+        version = f"{self.epoch}-{self.serial}"
+        if page == "build-hosts":
+            return f"{version}-build-hosts-{self.build_hosts_serial}"
+        return version
 
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
-        with self.changed:
-            if data.get("after") == self.version():
-                self.changed.wait_for(lambda: self.closing or data["after"] != self.version(), timeout=20)
+        page = data.get("page", "tasks")
+        changed = self.build_hosts_changed if page == "build-hosts" else self.changed
+        with changed:
+            if data.get("after") == self.version(page):
+                changed.wait_for(lambda: self.closing or data["after"] != self.version(page), timeout=20)
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
-            version = self.version()
+            version = self.version(page)
             if version == data.get("after"):
                 return {"version": version}
             config = self.store.config()
@@ -139,13 +207,24 @@ class Service:
                 if not self.store.rows("SELECT 1 FROM repositories WHERE path=? AND registered=0", selector):
                     repository = self.store.select_repository(selector)
             scope = {"repo": repository}
-            tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
-                                       self.workspace)
-            task_id = data.get("task")
-            if not any(task["id"] == task_id for task in tasks):
-                task_id = tasks[-1]["id"] if tasks else None
-            detail = self.store.command("show", {"task": task_id}, self.workspace) if task_id is not None else None
-            page = data.get("page", "tasks")
+            tasks = []
+            detail = None
+            build_hosts = {}
+            if page == "build-hosts":
+                build_hosts = {
+                    "build_hosts": self.build_hosts.snapshot(),
+                    "active_experiments": sum(job["stage"] == "experiment" for job, _ in self.active.values()),
+                    "queued_experiments": self.store.one(
+                        "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
+                }
+            else:
+                tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
+                                           self.workspace)
+                task_id = data.get("task")
+                if not any(task["id"] == task_id for task in tasks):
+                    task_id = tasks[-1]["id"] if tasks else None
+                if task_id is not None:
+                    detail = self.store.command("show", {"task": task_id}, self.workspace)
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
@@ -153,9 +232,10 @@ class Service:
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),
                     "active": len(self.active), "build_slots": self.build_slots,
-                    "thread": self.store.chat(task_id) if page == "tasks" and detail else [],
+                    "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
-                    "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else []}
+                    "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else [],
+                    **build_hosts}
 
     def dispatch(self):
         with self.changed:
@@ -210,5 +290,7 @@ class Service:
             for _, control in self.active.values():
                 control.cancel()
             self.changed.notify_all()
+            self.build_hosts_changed.notify_all()
             self.changed.wait_for(lambda: not self.active)
         self.scheduler.join()
+        self.build_hosts.join()

@@ -55,6 +55,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, stderr, bodies), (0, "", [{}, {"limit": 2, "models": {"author": "test-model"}}]))
         self.assertEqual(json.loads(stdout), after)
 
+    def test_cli_sends_and_displays_automatic_conflict_resolution_setting(self):
+        for enabled, flag in ((True, "--auto-resolve-conflicts"), (False, "--no-auto-resolve-conflicts")):
+            with self.subTest(enabled=enabled):
+                settings = {"auto_resolve_conflicts": enabled}
+                code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
+                self.assertEqual((code, stderr, bodies), (0, "", [settings]))
+                self.assertIn(f"Automatic conflict resolution after merges {'enabled' if enabled else 'disabled'}", stdout)
+
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
         for args, body in ((["draft", "Task"], {"title": "Task"}), (["edit", "1"], {"task": 1})):
