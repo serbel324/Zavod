@@ -15,6 +15,8 @@ from .protocol import Invalid, integer, nonempty
 
 CHECK_INTERVAL = 60
 CHECK_TIMEOUT = 8
+REMOTE_CHECK_TIMEOUT = 6
+REMOTE_LOCK_DIR = "/tmp"
 CHECK_WORKERS = 4
 OUTPUT_LIMIT = 8192
 PROBE_MARKER = "zavod-build-host-v1"
@@ -26,8 +28,42 @@ PROBE_SCRIPT = (
     "df -Pk . 2>/dev/null | awk 'NR == 2 && match($0, /[[:space:]]-?[0-9]+[[:space:]]+[0-9]+%[[:space:]]/) "
     "{ print substr($0, RSTART, RLENGTH) }'"
 )
-# SSH runs the outer command through the login shell. csh requires the quoted script on one line.
-PROBE_COMMAND = f"/bin/sh -c {shlex.quote(PROBE_SCRIPT)}"
+
+REMOTE_GUARD = """
+import fcntl
+import os
+import signal
+import stat
+import subprocess
+import sys
+
+lock_dir, timeout, script = sys.argv[1:]
+uid = os.geteuid()
+# Keep the inode stable across checks and off the filesystem being measured.
+lock_path = os.path.join(lock_dir, "zavod-build-host-%d.lock" % uid)
+flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+with os.fdopen(os.open(lock_path, flags, 0o600), "rb") as lock:
+    lock_stat = os.fstat(lock.fileno())
+    if lock_stat.st_uid != uid or not stat.S_ISREG(lock_stat.st_mode):
+        sys.exit("Invalid build host monitoring lock: " + lock_path)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("A previous monitoring check is still running on this SSH account")
+
+    # Keep the lock in the metrics processes. A process blocked in kernel I/O
+    # can keep running after SIGKILL and must exclude subsequent checks.
+    with subprocess.Popen(["/bin/sh", "-c", script], pass_fds=(lock.fileno(),),
+                          start_new_session=True) as probe:
+        try:
+            sys.exit(probe.wait(timeout=float(timeout)))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(probe.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            sys.exit("Remote monitoring check timed out after " + timeout + " seconds")
+"""
 
 
 def host_values(data):
@@ -62,7 +98,11 @@ def ssh_command(host):
         command.extend(("-l", host["ssh_user"]))
     if host["port"] is not None:
         command.extend(("-p", str(host["port"])))
-    return [*command, "--", host["hostname"], PROBE_COMMAND]
+    # SSH passes the command through the login shell. The Python source stays
+    # on one line for csh, and the metrics script still runs under /bin/sh.
+    remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({REMOTE_GUARD!r})",
+                         REMOTE_LOCK_DIR, str(REMOTE_CHECK_TIMEOUT), PROBE_SCRIPT))
+    return [*command, "--", host["hostname"], remote]
 
 
 def read_output(process):

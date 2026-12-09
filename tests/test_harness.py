@@ -50,7 +50,7 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertIn("resolve_issues only for verified fixes", instructions)
                 self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
                 self.assertIn("put the scenario in message and its pass condition in pass_condition", instructions)
-                self.assertIn("When build_slots is zero, an experiment waits", instructions)
+                self.assertIn("When build_slots is zero, an experiment waits for a local build slot", instructions)
         design = prompt({"turn": {"stage": "design_review"}})
         self.assertIn("latest design proposal", design)
         self.assertNotIn("git diff", design)

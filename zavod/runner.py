@@ -115,7 +115,7 @@ def prompt(context):
             " Use input for a material question requiring the human. Use experiment when evidence "
             "is needed: put the scenario in message and its pass condition in pass_condition. "
             "Leave pass_condition empty for actions that request no testing. "
-            "When build_slots is zero, an experiment waits for a configured build host. "
+            "When build_slots is zero, an experiment waits for a local build slot on the Zavod server. "
             "A resumed turn receives the answer in the thread. "
             "After interruption, inspect any partial work before continuing."
         )

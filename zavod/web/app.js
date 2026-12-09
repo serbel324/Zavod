@@ -99,7 +99,7 @@ async function watch() {
       if (!next.config) continue;
       view = next;
       repoFilter = next.repo || "";
-      selected = next.detail?.id ?? null;
+      if (page !== "build-hosts") selected = next.detail?.id ?? null;
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);

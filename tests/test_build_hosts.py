@@ -1,7 +1,9 @@
 import os
 from pathlib import Path
 import select
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,9 @@ from zavod.runner import Runner
 from zavod.service import Service
 from zavod.store import Store
 from zavod.workspace import Workspace
+
+
+SSH_HOST = {"hostname": "build-alias", "ssh_user": None, "port": None}
 
 
 class SshProbeTest(unittest.TestCase):
@@ -41,26 +46,86 @@ class SshProbeTest(unittest.TestCase):
         self.assertEqual(self.run_probe("print('x' * 9000)")["status"], "probe_failed")
 
     def test_uses_noninteractive_verified_ssh_and_optional_overrides(self):
-        config = {"hostname": "build-alias", "ssh_user": None, "port": None}
-        defaults = ssh_command(config)
+        defaults = ssh_command(SSH_HOST)
         self.assertIn("BatchMode=yes", defaults)
         self.assertIn("StrictHostKeyChecking=yes", defaults)
         self.assertNotIn("-p", defaults)
         self.assertNotIn("-l", defaults)
-        command = ssh_command({**config, "hostname": "::1", "ssh_user": "builder", "port": 2222})
+        command = ssh_command({**SSH_HOST, "hostname": "::1", "ssh_user": "builder", "port": 2222})
         self.assertEqual(command[-7:-1], ["-l", "builder", "-p", "2222", "--", "::1"])
         self.assertEqual(command[-1], defaults[-1])
 
     @unittest.skipUnless(shutil.which("tcsh"), "Requires tcsh")
     def test_reads_metrics_with_a_tcsh_login_shell(self):
-        config = {"hostname": "build-alias", "ssh_user": None, "port": None}
-        command = ["tcsh", "-fc", ssh_command(config)[-1]]
-        with patch("zavod.build_hosts.ssh_command", return_value=command):
-            result = probe_host(config)
+        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory):
+            command = ["tcsh", "-fc", ssh_command(SSH_HOST)[-1]]
+            with patch("zavod.build_hosts.ssh_command", return_value=command):
+                result = probe_host(SSH_HOST)
         self.assertEqual(result["status"], "connected", result)
         self.assertTrue(result["uptime"], result)
         self.assertIsInstance(result["disk_available_kib"], int)
         self.assertIsInstance(result["disk_used_percent"], int)
+
+    def test_remote_probe_timeout_kills_stalled_metrics(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("zavod.build_hosts.REMOTE_CHECK_TIMEOUT", 1),
+            patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory),
+        ):
+            result = subprocess.run(
+                ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]], capture_output=True, text=True, timeout=5,
+                env=self.stalled_metrics_env(Path(directory)),
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("Remote monitoring check timed out", result.stderr)
+            self.assertEqual((Path(directory) / "starts").read_text().count("\n"), 1)
+
+    def test_repeated_checks_cannot_start_metrics_while_an_orphan_is_stalled(self):
+        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_LOCK_DIR", directory):
+            path = Path(directory)
+            os.mkfifo(path / "ready")
+            env = self.stalled_metrics_env(path, ready=True)
+            command = ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]]
+            with (
+                os.fdopen(os.open(path / "ready", os.O_RDONLY | os.O_NONBLOCK), "rb", buffering=0) as reader,
+                (path / "ready").open("wb") as setup_writer,
+                subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as first,
+            ):
+                stalled_pid = None
+                try:
+                    self.assertTrue(select.select([reader], [], [], 5)[0], "Stalled df did not start")
+                    stalled_pid = int(reader.readline())
+                    setup_writer.close()
+                    first.kill()
+                    first.wait(timeout=5)
+                    for _ in range(3):
+                        repeated = subprocess.run(command, env=env, capture_output=True, text=True, timeout=5)
+                        self.assertEqual(repeated.returncode, 1)
+                        self.assertIn("A previous monitoring check is still running", repeated.stderr)
+                    self.assertEqual((path / "starts").read_text().splitlines(), [str(stalled_pid)])
+                finally:
+                    if stalled_pid is not None:
+                        os.kill(stalled_pid, signal.SIGKILL)
+                first.communicate(timeout=5)
+
+    def stalled_metrics_env(self, path, *, ready=False):
+        ready_path = str(path / "ready") if ready else os.devnull
+        code = f"""
+import os
+from pathlib import Path
+import signal
+
+signal.alarm(12)
+with Path({str(path / "starts")!r}).open("a") as started:
+    print(os.getpid(), file=started)
+with Path({ready_path!r}).open("w") as lifetime:
+    print(os.getpid(), file=lifetime, flush=True)
+    signal.pause()
+"""
+        df = path / "df"
+        df.write_text(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(code)}\n")
+        df.chmod(0o700)
+        return {**os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}"}
 
     def test_stalled_probe_exits_when_its_owner_is_killed(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -174,6 +239,13 @@ class BuildHostsTest(unittest.TestCase):
         self.command("config", limit=2)
         self.assertNotEqual(self.snapshot()["version"], connected["version"])
         self.assertNotEqual(self.service.view({"page": "turns"})["version"], turns["version"])
+
+    def test_build_hosts_snapshot_skips_task_queries(self):
+        with patch.object(self.store, "command", wraps=self.store.command) as command:
+            snapshot = self.snapshot()
+        command.assert_not_called()
+        self.assertEqual(snapshot["tasks"], [])
+        self.assertIsNone(snapshot["detail"])
 
     def test_checks_hosts_independently_and_discards_the_sample_for_an_edited_connection(self):
         release_old = threading.Event()

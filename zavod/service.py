@@ -136,11 +136,8 @@ class Service:
                 if not self.store.rows("SELECT 1 FROM repositories WHERE path=? AND registered=0", selector):
                     repository = self.store.select_repository(selector)
             scope = {"repo": repository}
-            tasks = self.store.command("list", scope, self.workspace)
-            task_id = data.get("task")
-            if not any(task["id"] == task_id for task in tasks):
-                task_id = tasks[-1]["id"] if tasks else None
-            detail = self.store.command("show", {"task": task_id}, self.workspace) if task_id is not None else None
+            tasks = []
+            detail = None
             build_hosts = {}
             if page == "build-hosts":
                 build_hosts = {
@@ -149,6 +146,13 @@ class Service:
                     "queued_experiments": self.store.one(
                         "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
                 }
+            else:
+                tasks = self.store.command("list", scope, self.workspace)
+                task_id = data.get("task")
+                if not any(task["id"] == task_id for task in tasks):
+                    task_id = tasks[-1]["id"] if tasks else None
+                if task_id is not None:
+                    detail = self.store.command("show", {"task": task_id}, self.workspace)
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
@@ -156,7 +160,7 @@ class Service:
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),
                     "active": len(self.active), "build_slots": self.build_slots,
-                    "thread": self.store.chat(task_id) if page == "tasks" and detail else [],
+                    "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
                     "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else [],
                     **build_hosts}
