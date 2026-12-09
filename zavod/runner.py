@@ -18,12 +18,53 @@ DIRECTIONS = {
     "implement": "Implement the task and address feedback in this private worktree. Run relevant checks. "
                  "If the work warrants a design review first, choose propose_design with the proposal "
                  "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.",
-    "design_review": "Review the author's latest design proposal in the task thread.",
-    "code_review": "Review the full diff from the task base to your assigned revision and verify the "
-                   "acceptance criteria. Inspect relevant callers and tests.",
+    "design_review": (
+        "Review the author's latest design proposal in the task thread against the task and acceptance "
+        "criteria. Inspect relevant repository interfaces and constraints to assess feasibility, scope, "
+        "dependencies, alternatives, compatibility, failure modes, and the proposed verification."
+    ),
+    "code_review": (
+        "Review the entire committed change in this worktree using `git diff <base> <revision>` with "
+        "task.base and turn.revision. Include all changed paths, including renames, deletions, build "
+        "declarations, and tests. Check the change against the task requirements and acceptance "
+        "criteria, and look for regressions. Report using these four passes in order.\n"
+        "1. Code quality and dependencies. Assess scope, duplication, unnecessary complexity, and "
+        "the need for new dependencies. Trace new public or build dependencies to their consumers.\n"
+        "2. Algorithms, protocols, and data structures. Summarize the approach and check its "
+        "assumptions. Evaluate existing alternatives against the same constraints when relevant.\n"
+        "3. Correctness. Trace changed behavior through callers and supported inputs. Check contracts, "
+        "errors, compatibility, lifetimes, and concurrency where relevant. Seek evidence that could "
+        "disprove each candidate finding.\n"
+        "4. Tests. Map changed behavior to actual assertions. Check coverage of boundaries, failures, "
+        "and interactions, along with test cost and suite placement where relevant.\n"
+        "Identify the reviewed revision, mark passes with no findings, and disclose coverage gaps. "
+        "Report each finding in its most relevant pass, ordered by severity and then certainty. "
+        "Attribute reported checks to the author or experimenter as appropriate."
+    ),
     "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
                   "the pass condition. Report the commands and evidence, including any limitations.",
 }
+
+
+REVIEW_DIRECTIONS = (
+    "Review statically in the supplied read-only worktree. Do not edit files, run builds or tests, "
+    "or change the checkout. Read applicable repository instructions and use the thread, prior "
+    "experiment results for the assigned revision, and current issue states.\n\n"
+    "Make each finding actionable. Give its severity and certainty independently, a repository-relative "
+    "path and line or symbol (or proposal section), the evidence, and the consequence. Major findings "
+    "would block approval if established, Medium findings call for human attention, and Minor findings "
+    "are optional improvements. Use Certain when evidence establishes the finding, Possible when "
+    "evidence favors it but a specific premise remains unproved, and Unsure for a hypothesis with "
+    "limited or mixed evidence. Name any unresolved premise.\n\n"
+    "Put only new, established blockers in open_issues, one self-contained entry per finding. Summarize "
+    "blockers and report nonblocking observations in message. Reassess existing open findings using "
+    "their IDs. Use resolve_issues only for verified fixes and dismiss_issues only for findings opened "
+    "by the reviewer that you explicitly agree to dismiss. Explain each disposition in message and "
+    "leave unused issue arrays empty. Choose changes when the author must revise. Approve only when "
+    "the requirements are satisfied and no open issues will remain after your dispositions.\n\n"
+    "For evidence needed before approval, request a focused experiment with setup, action, and an "
+    "observable pass condition that addresses the unresolved question."
+)
 
 
 class Interrupted(Exception):
@@ -75,12 +116,7 @@ def prompt(context):
             "Summarize your edits in message. For questions or suggestions, reply with draft_changes null."
         )
     if ROLES[stage] == "reviewer":
-        instructions += (
-            " Assess correctness, complexity and scope. List new blocking findings in open_issues. "
-            "Use resolve_issues only for verified fixes. Use dismiss_issues only for issues you "
-            "opened and explicitly agree to dismiss. Explain each disposition in the message. "
-            "Choose changes for a revision and approve when all findings have been dealt with."
-        )
+        instructions += "\n\n" + REVIEW_DIRECTIONS
     if stage not in ("help", "experiment"):
         instructions += (
             " Use input for a material question requiring the human. Use experiment when evidence "

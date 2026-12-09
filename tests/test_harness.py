@@ -13,13 +13,48 @@ from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
 from zavod.repositories import Repository
-from zavod.runner import Control, Runner
+from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
 from zavod.workspace import Workspace, git
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
+
+
+class ReviewPrompt(unittest.TestCase):
+    def test_code_review_covers_the_pinned_diff_in_four_passes(self):
+        context = {
+            "task": {"base": "base-commit"},
+            "turn": {"stage": "code_review", "revision": "reviewed-commit"},
+            "thread": [{"speaker": "user", "body": "Include naïve inputs.\nCheck the boundary."}],
+        }
+        instructions, serialized = prompt(context).rsplit("\n", 1)
+        self.assertEqual(json.loads(serialized), context)
+        self.assertIn("`git diff <base> <revision>`", instructions)
+        self.assertIn("task.base and turn.revision", instructions)
+        self.assertIn("1. Code quality and dependencies", instructions)
+        self.assertIn("2. Algorithms, protocols, and data structures", instructions)
+        self.assertIn("3. Correctness", instructions)
+        self.assertIn("4. Tests", instructions)
+        self.assertIn("nonblocking follow-up experiment", instructions)
+        self.assertIn("followup_scenario and pass_condition together", instructions)
+
+    def test_both_review_stages_route_findings_and_evidence_through_harness(self):
+        for stage in ("design_review", "code_review"):
+            with self.subTest(stage=stage):
+                instructions = prompt({"turn": {"stage": stage}, "build_slots": 0})
+                self.assertIn("read-only worktree", instructions)
+                self.assertIn("Do not edit files, run builds or tests", instructions)
+                self.assertIn("only new, established blockers in open_issues", instructions)
+                self.assertIn("resolve_issues only for verified fixes", instructions)
+                self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
+                self.assertIn("put the scenario in message and its pass condition in pass_condition", instructions)
+                self.assertIn("When build_slots is zero, an experiment waits", instructions)
+        design = prompt({"turn": {"stage": "design_review"}})
+        self.assertIn("latest design proposal", design)
+        self.assertNotIn("git diff", design)
+        self.assertNotIn("followup_scenario", design)
 
 
 class Harness(unittest.TestCase):
