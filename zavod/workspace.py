@@ -5,10 +5,12 @@ from pathlib import Path
 from .protocol import Invalid
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=()):
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
                  capture_output=True, text=True, pass_fds=pass_fds,
                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    if result.returncode == absent_status:
+        return None
     if result.returncode:
         raise Invalid(result.stderr.strip() or f"git {args[0]} failed ({result.returncode})")
     return result.stdout.strip()

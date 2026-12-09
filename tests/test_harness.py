@@ -1,7 +1,9 @@
 from contextlib import contextmanager
+import json
 import os
 import selectors
 import sqlite3
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
+from zavod.repositories import Repository
 from zavod.runner import Control, Runner
 from zavod.service import Service
 from zavod.store import Store
@@ -161,6 +164,202 @@ class Harness(unittest.TestCase):
         self.assertTrue(all(turn["repository"] == str(second) for turn in scoped["jobs"]))
         self.assertEqual(sum(turn["outcome"] == "pass" for turn in scoped["jobs"]), 2)
         self.assertEqual(self.store.job(global_helper["id"])["outcome"], "reply")
+
+    def test_merge_uses_approved_tip_and_preserves_checkout_edits(self):
+        task = self.submit("approved change")
+        def status():
+            return self.cmd("repository-status", repo="source")
+
+        self.assertEqual(status()["connection"], "local")
+        self.assertEqual(status()["branches"], [])
+        self.service.start()
+        self.wait_idle()
+        branch, = status()["branches"]
+        self.assertEqual(branch["id"], task["id"])
+        request = dict(repo="source", task=branch["id"], revision=branch["revision"], base="main", project=None)
+        git(self.repo, "remote", "add", "origin", str(self.root / "imported-checkout"))
+        self.assertIsNone(status()["project"])
+        self.assertEqual(status()["connection"], "filesystem")
+        self.assertEqual(status()["remote"], "origin")
+        other = self.make_repo("other")
+        self.cmd("add-repo", path=str(other))
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **{**request, "repo": "other"})
+        with self.assertRaises(Invalid):
+            self.cmd("create-pr", **request)
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **{**request, "revision": task["base"]})
+        (self.repo / "notes").write_text("local edits")
+        self.assertTrue(status()["dirty"])
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **request)
+        self.assertEqual((self.repo / "notes").read_text(), "local edits")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+        git(self.repo, "add", "notes")
+        git(self.repo, "commit", "-qm", "advance main independently")
+
+        worktree = self.ws.state / "worktrees" / str(task["id"])
+        git(worktree, "commit", "--allow-empty", "-qm", "unreviewed follow-up")
+        self.assertEqual(status()["branches"], [])
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **request)
+        git(worktree, "reset", "--soft", branch["revision"])
+        self.assertEqual(status()["branches"], [branch])
+        self.cmd("merge-branch", **request)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), branch["revision"])
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+        self.assertEqual(status()["branches"], [])
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **request)
+
+    def test_conflicting_delivery_keeps_main_and_index_intact(self):
+        task = self.submit("conflict")
+        self.service.start()
+        self.wait_idle()
+        (self.repo / "feature").write_text("independent implementation")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "conflict on main")
+        before = git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", repo="source", task=task["id"], base="main",
+                     revision=self.store.task(task["id"])["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_enterprise_token_is_scoped_to_its_configured_host(self):
+        git(self.repo, "remote", "add", "origin", "https://git.example.test/team/project.git")
+        repository = Repository(self.repo)
+        tokens = dict.fromkeys(("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"), "fixture")
+        response = subprocess.CompletedProcess([], 0, stdout="main", stderr="")
+        for host in ("another.example.test", "git.example.test"):
+            with self.subTest(host=host), patch.dict(os.environ, {**tokens, "GH_HOST": host}), \
+                    patch("zavod.repositories.subprocess.run", return_value=response) as request:
+                self.assertEqual(repository.base_branch(), "main")
+                for key in tokens:
+                    self.assertEqual(key in request.call_args.kwargs["env"], host == "git.example.test")
+
+    def test_remote_status_retains_checkout_details_when_github_is_unavailable(self):
+        git(self.repo, "remote", "add", "origin", "https://user:fixture@github.com/team/project.git")
+        with patch.object(Repository, "github", side_effect=Invalid("GitHub unavailable")):
+            status = self.cmd("repository-status", repo="source")
+        self.assertEqual(status["connection"], "network")
+        self.assertEqual(status["project"], "github.com/team/project")
+        self.assertEqual(status["host"], "github.com")
+        self.assertEqual(status["checkout_branch"], "main")
+        self.assertFalse(status["dirty"])
+        self.assertNotIn("fixture", json.dumps(status))
+        self.assertIn("pull_error", status)
+        self.assertIn("branch_error", status)
+
+        git(self.repo, "remote", "rename", "origin", "upstream")
+        git(self.repo, "remote", "add", "fork", "git@github.com:someone/project.git")
+        status = self.cmd("repository-status", repo="source")
+        self.assertEqual(status["connection"], "multiple")
+        self.assertCountEqual(status["remotes"], ["upstream", "fork"])
+        self.assertIsNone(status["base"])
+        self.assertIn("branch_error", status)
+
+    def test_merge_pull_pins_reviewed_request_and_rechecks_provider_state(self):
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        revision = "1" * 40
+        merge_revision = "2" * 40
+        request = dict(repo="source", number=7, project="github.com/team/project", base="stable", revision=revision)
+        pull = dict(state="open", draft=False, base="stable", revision=revision, mergeable=True)
+        outcome = {"merged": True, "sha": merge_revision}
+        writes = []
+
+        def github(endpoint="", *args):
+            if endpoint == "/pulls/7":
+                return json.dumps(pull)
+            if not endpoint:
+                return "squash"
+            self.assertEqual(endpoint, "/pulls/7/merge")
+            writes.append(args)
+            return json.dumps(outcome)
+
+        with patch.object(Repository, "github", side_effect=github):
+            before = self.service.view({})
+            for changed in (
+                {"project": "github.com/other/project"}, {"base": "main"}, {"revision": "3" * 40}, {"number": 0},
+            ):
+                with self.subTest(changed=changed), self.assertRaises(Invalid):
+                    self.cmd("merge-pr", **{**request, **changed})
+            for field, rejected in (("draft", True), ("state", "closed"), ("mergeable", False)):
+                original = pull[field]
+                pull[field] = rejected
+                with self.subTest(field=field), self.assertRaises(Invalid):
+                    self.cmd("merge-pr", **request)
+                pull[field] = original
+            self.assertEqual(writes, [])
+            outcome["merged"] = False
+            with self.assertRaises(Invalid):
+                self.cmd("merge-pr", **request)
+            self.assertEqual(self.service.view({})["repository_version"], before["repository_version"])
+            outcome["merged"] = True
+            self.assertEqual(self.cmd("merge-pr", **request), {"number": 7, "revision": merge_revision})
+            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 2)
+            self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
+
+    def test_create_pr_pushes_pinned_branch_and_recovers_after_api_failure(self):
+        task = self.submit("publish change")
+        self.service.start()
+        self.wait_idle()
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        request = dict(repo="source", task=task["id"], revision=self.store.task(task["id"])["revision"],
+                       project="github.com/team/project", base="stable")
+        pulls = [dict(number=7, head=task["branch"], base="stable", title="From fork", source="fork/project")]
+        merged = []
+        posts = []
+
+        def transport(checkout, *args):
+            # Exercise real Git transport in a private bare repo in place of GitHub.
+            args = [str(remote) if arg == "origin" else arg for arg in args]
+            return git(checkout, *args)
+
+        def github(endpoint="", *args):
+            if not endpoint:
+                return "stable"
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(json.dumps(pr) for pr in pulls)
+            if "state=closed" in args:
+                self.assertIn(f"head=team:{task['branch']}", args)
+                return "\n".join(merged)
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("POST", args)
+            self.assertIn(f"head={task['branch']}", args)
+            self.assertIn("base=stable", args)
+            self.assertIn("title=publish change", args)
+            self.assertEqual(git(remote, "rev-parse", task["branch"]), request["revision"])
+            posts.append(args)
+            if len(posts) == 1:
+                raise Invalid("Simulated provider failure")
+            pulls.append({**pulls[0], "number": 8, "source": "team/project"})
+            return "8"
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual(status["project"], request["project"])
+            self.assertEqual(status["pulls"], pulls)
+            self.assertEqual([branch["id"] for branch in status["branches"]], [task["id"]])
+            with self.assertRaises(Invalid):
+                self.cmd("merge-branch", **request)
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **{**request, "base": "main"})
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(git(remote, "rev-parse", task["branch"]), request["revision"])
+            self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(len(posts), 2)
+            pulls.pop()
+            merged.append(request["revision"])
+            self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")

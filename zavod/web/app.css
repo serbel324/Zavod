@@ -20,27 +20,36 @@ h1 { font-size: clamp(2.1rem, 3.5vw, 3rem); line-height: 1.05; letter-spacing: -
 h2 { font-size: 1.42rem; letter-spacing: -.035em; line-height: 1.28 }
 h3 { font-size: 1rem; letter-spacing: -.015em }
 code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywhere }
-.shell { min-height: 100vh; display: grid; grid-template-columns: 196px minmax(0, 1fr) }
-.rail { background: #20342c; color: #f2f7ee; padding: 33px 16px 21px; display: flex; flex-direction: column }
+.shell { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr }
+.shell.with-repository-sidebar { grid-template-columns: clamp(178px, 17vw, 244px) minmax(0, 1fr) }
+.topbar { grid-column: 1 / -1; display: flex; align-items: center; gap: clamp(16px, 2.4vw, 36px);
+  background: #20342c; color: #f2f7ee; padding: 12px clamp(14px, 2.4vw, 36px) }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.7rem; font-weight: 720; letter-spacing: -.055em }
-.rail .brand { padding: 0 12px }
-nav { margin-top: 55px; display: grid; gap: 5px }
-nav button, .signout, .scheduler-link { color: #cbd9ce; border: 1px solid transparent; background: none; text-align: left }
-nav button { padding: 10px 12px; display: flex; align-items: center; gap: 13px; font-size: .98rem }
-nav button span { width: 20px; font: 1.3rem/1 var(--mono); text-align: center }
-nav button[aria-current="page"] { color: #f9fff2; background: #395446 }
-nav button:hover, .signout:hover, .scheduler-link:hover { background: #30493b; border-color: transparent; color: white }
-.rail-bottom { margin-top: auto; padding-top: 44px }
-.scheduler-link { width: 100%; display: flex; align-items: center; gap: 10px; padding: 10px 8px; line-height: 1.35 }
+.topbar .brand { font-size: 1.55rem }
+.workspace-nav, .topbar-actions { display: flex; align-items: center; gap: 6px }
+.topbar-actions { margin-left: auto }
+.workspace-nav button, .signout, .scheduler-link { color: #cbd9ce; border: 1px solid transparent; background: none; text-align: left }
+.workspace-nav button { padding: 8px 10px; display: flex; align-items: center; gap: 7px; font-size: .95rem; white-space: nowrap }
+.workspace-nav button span { width: 18px; font: 1.15rem/1 var(--mono); text-align: center }
+.workspace-nav button[aria-current="page"] { color: #f9fff2; background: #395446 }
+.workspace-nav button:hover, .signout:hover, .scheduler-link:hover { background: #30493b; border-color: transparent; color: white }
+.scheduler-link { display: flex; align-items: center; gap: 8px; padding: 5px 8px; line-height: 1.35 }
 .scheduler-link small { display: block; color: #c3d6c3; font-weight: 400 }
-.scheduler-link b { margin-left: auto; font-size: 1.3rem }
+.scheduler-link b { font-size: 1.3rem }
 .status-dot { flex: none; display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--mint) }
 .halted .status-dot { background: #ffc780 }
+.signout { padding: 5px 8px; font-size: .77rem; font-weight: 500 }
+.repository-sidebar { background: #edf1e8; border-right: 1px solid var(--line); padding: 24px 12px }
+.repository-sidebar h2 { margin: 0 10px 8px; color: var(--muted); font-size: .85rem; letter-spacing: 0 }
+.repository-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px }
+.repository-list button { width: 100%; text-align: left; padding: 8px 10px; background: transparent;
+  border-color: transparent; overflow-wrap: anywhere }
+.repository-list button:hover { background: #e2e9db }
+.repository-list button[aria-pressed="true"] { background: #dce8d5; border-color: #b7c9ae }
+.repository-list button:focus-visible { outline-offset: -2px }
 .repo-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px }
 .repo-tools label { display: flex; align-items: center; margin: 0; gap: 8px; max-width: 100%; min-width: 0 }
 select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink) }
-.signout { padding: 5px 8px; font-size: .77rem; font-weight: 500 }
-.mobile-disconnect { display: none }
 .workspace { padding: 40px clamp(18px, 3.3vw, 60px); width: 100%; max-width: 1670px; margin: 0 auto }
 .page-head, .panel-head, .dialog-head, .item-head, .dialog-foot, .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 .page-head { margin: 2px 0 26px; min-height: 48px }
@@ -87,6 +96,21 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .entry:last-child { border: 0; padding-bottom: 0 }
 .entry .item-head { flex-wrap: wrap; gap: 5px }
 .entry .meta { font-size: .77rem }
+.pr-link { color: var(--pine); font-weight: 600; text-underline-offset: .18em }
+.pr-link:focus-visible { outline: 3px solid #78a981; outline-offset: 3px }
+.repository-summary { margin-bottom: 17px }
+.repository-summary h2 { overflow-wrap: anywhere }
+.repository-summary .panel-head > button { flex: none }
+.repository-facts { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px }
+.repository-facts dt { color: var(--muted); font-size: .8rem; margin-bottom: 4px }
+.repository-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere }
+.repository-facts small { display: block; color: var(--muted); font-weight: 400 }
+.repository-message { background: var(--soft); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; overflow-wrap: anywhere }
+.repository-lists { display: grid; align-items: start; gap: 17px }
+.repository-lists.with-pulls { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.repository-lists .error { margin-top: 0 }
+.repository-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap }
+.repository-row > div { flex: 1 1 145px; min-width: 0 }
 .entry .actions { margin-top: 9px }
 .entry .actions button { padding: 4px 10px }
 .entry:first-child { padding-top: 0 }
@@ -112,26 +136,29 @@ label.check { display: flex; align-items: center; gap: 9px }
 .login-card .brand { margin-bottom: 32px }
 .login-card h1 { font-size: 2.1rem; margin-bottom: 24px }
 .login-card .primary { margin-top: 18px }
-@media (min-width: 1500px) { .shell {grid-template-columns: 220px minmax(0,1fr)} }
 @media (max-width: 920px) {
-  .shell { grid-template-columns: 150px minmax(0,1fr) }
-  .rail { padding-inline: 8px }
   .workspace { padding: 25px 16px }
   .board { grid-template-columns: minmax(160px,.65fr) minmax(260px,1.35fr); gap: 10px }
   .panel-head,.panel-pad,.detail-head { padding: 16px }
 }
+@media (max-width: 820px) {
+  .topbar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 6px; padding: 8px 12px }
+  .topbar .brand { font-size: 1.3rem }
+  .topbar .brand img { width: 26px; height: 26px }
+  .workspace-nav { grid-row: 2; grid-column: 1 / -1; gap: 4px; padding: 3px; margin-inline: -3px; overflow-x: auto }
+  .workspace-nav button { padding: 6px 8px; font-size: .84rem }
+  .workspace-nav button span, .scheduler-link b { display: none }
+  .scheduler-link { font-size: .77rem; gap: 5px; padding: 3px }
+}
 @media (max-width: 700px) {
-  .shell { display: block }
-  .rail { padding: 10px 14px; flex-direction: row; align-items: center; flex-wrap: wrap; gap: 8px }
-  .rail .brand { font-size: 1.3rem; padding: 0 }
-  .brand img { width: 26px; height: 26px }
-  nav { display: flex; margin: 0; gap: 2px }
-  nav button { padding: 6px; font-size: .82rem }
-  nav button span,.signout,.scheduler-link b { display: none }
-  .rail-bottom { margin: 0 0 0 auto; padding: 0 }
-  .mobile-disconnect { display: inline-block; margin-top: 12px }
-  .scheduler-link { font-size: .75rem; gap: 5px; padding: 3px }
+  .shell.with-repository-sidebar { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto 1fr }
+  .repository-sidebar { padding: 9px 12px; border-right: 0; border-bottom: 1px solid var(--line) }
+  .repository-sidebar h2 { margin: 0 0 5px }
+  .repository-list { display: flex; overflow-x: auto }
+  .repository-list li { flex: 0 0 auto; max-width: min(230px, 76vw) }
+  .repository-list button { padding: 6px 9px }
   .board { grid-template-columns: minmax(0,1fr) }
+  .repository-lists.with-pulls { grid-template-columns: minmax(0, 1fr) }
   .queue { max-height: 160px }
   .metric { padding-left: 8px }
   .metric span { font-size: .72rem }
@@ -140,4 +167,7 @@ label.check { display: flex; align-items: center; gap: 9px }
   .workspace { padding: 22px 12px }
   .page-head { margin-bottom: 14px }
   .tabs { padding: 0 5px }
+}
+@media (max-width: 420px) {
+  .repository-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px }
 }

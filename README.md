@@ -20,6 +20,35 @@ You can also open [the local workspace](http://127.0.0.1:8765/) and paste the to
 
 The server listens on loopback. For a remote server, run `ssh -L 8765:127.0.0.1:8765 your-host` and open the local workspace using the remote instance's token.
 
+## Run locally with Docker Compose
+
+From the Zavod source directory, build and start the service, then display the token to paste into [the local workspace](http://127.0.0.1:8765/).
+
+```sh
+docker compose up -d --build --wait
+docker compose exec zavod cat /home/node/.local/state/zavod/token
+```
+
+Compose publishes the service on host loopback and enables one experiment slot. Set `ZAVOD_PORT` before starting Compose to use another host port. To run CLI commands against this instance, use `docker compose exec zavod python3 -m zavod` followed by the command.
+
+Before submitting a task, sign in to Codex inside the container. Zavod commits as `Zavod <zavod@localhost>` by default. To use your own identity, set `user.name` and `user.email` with `docker compose exec zavod git config --global`.
+
+```sh
+docker compose exec zavod codex login --device-auth
+```
+
+Register a checkout that the container can access. For example, import the committed history of a local repository into the persistent volume, then add it to Zavod.
+
+```sh
+docker compose run --rm --no-deps -v "/absolute/path/to/checkout:/source:ro" zavod \
+  git -c safe.directory=/source clone --no-local /source /home/node/project
+docker compose exec zavod python3 -m zavod add-repo /home/node/project
+```
+
+You can also clone from a Git URL directly into `/home/node/project`. Task branches are delivered in the container's checkout. The named volume stores checkouts under `/home/node`, task worktrees, the database, and credentials across rebuilds and restarts. Stop the service with `docker compose down` and start it again with `docker compose up -d --wait`.
+
+The container runs as a non-root user with all capabilities dropped. Codex uses unprivileged user namespaces for its read-only and workspace-write sandboxes. The included seccomp profile extends the [Moby v0.2.3 default](https://github.com/moby/profiles/blob/seccomp/v0.2.3/seccomp/default.json) to let bubblewrap create those namespaces and mount their filesystems. The Docker host must allow unprivileged user namespaces.
+
 ## Work across repositories
 
 Use **Add repository** or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
@@ -29,6 +58,14 @@ Use **Remove repository** or `python3 -m zavod remove-repo /path/to/checkout` to
 Choose the checkout when creating a task. With one registered checkout, Zavod selects it automatically. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
 
 Use the **Repository** filter on **Tasks** and **Turns**, or run `python3 -m zavod list --repo api` and `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
+
+Open **Repositories** and choose a checkout to see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
+
+For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.
+
+For a GitHub checkout, the tab lists open pull requests with their source and target branches. Use **Merge** on a PR to confirm the head revision and merge through GitHub. Repository rules and permissions apply. Repositories that require a merge queue use the GitHub interface for queueing.
+
+**Create PR** pushes the approved commit and opens a PR against the remote’s default branch using the task title and description. Zavod uses `origin` or the sole configured remote. Authenticate GitHub CLI on the server with `gh auth login` and configure Git push access. For HTTPS you can use `gh auth setup-git`. With Compose, run these commands inside the `zavod` container. When supplying an enterprise token through the environment, set `GH_HOST` to its intended GitHub Enterprise host.
 
 ## Use the clients
 
@@ -65,7 +102,7 @@ Use the ID returned by `draft`. Run `python3 -m zavod --help` for all commands. 
 
 The scheduler wakes on submissions, replies, configuration changes and turn completions. It runs higher-priority eligible tasks first and serializes the instance helper. Each Codex invocation receives the task, issues, and human-readable thread. A successful turn records its outcome, commit, message and next assignment in a single SQLite transaction. A committed handoff survives restart. A turn interrupted before committing its outcome may execute again. External side effects inside an interrupted turn can also repeat.
 
-The author edits a dedicated worktree based on the commit pinned at submission. The server commits its changes. Reviewers inspect the pinned revision in read-only mode. Approval delivers the local branch and commit shown in the task overview. This release retains the branch and worktree for inspection and manual PR publication.
+The author edits a dedicated worktree based on the commit pinned at submission. The server commits its changes. Reviewers inspect the pinned revision in read-only mode. Approval delivers the local branch and commit shown in the task overview. The branch and worktree remain available after integration.
 
 With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity. A separate pool of remote workers is outside this version.
 

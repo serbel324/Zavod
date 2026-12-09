@@ -1,0 +1,22 @@
+services:
+  zavod:
+    build: .
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=./docker/seccomp.json
+    ports:
+      - "127.0.0.1:${ZAVOD_PORT:-8765}:8765"
+    volumes:
+      - home:/home/node
+    healthcheck:
+      test: ["CMD", "python3", "-m", "zavod", "config"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  home:

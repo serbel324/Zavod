@@ -1,0 +1,5 @@
+**
+!zavod/
+!zavod/**
+**/__pycache__/
+**/*.pyc

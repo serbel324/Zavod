@@ -1,7 +1,9 @@
+from collections import defaultdict
 import threading
 import uuid
 
-from .protocol import Invalid, nonempty
+from .protocol import Invalid, integer, nonempty
+from .repositories import Repository
 from .runner import Control, Interrupted
 
 
@@ -17,6 +19,8 @@ class Service:
         self.build_slots = build_slots
         self.changed = threading.Condition()
         self.active = {}
+        self.repository_locks = defaultdict(threading.Lock)
+        self.repository_version = 0
         self.closing = False
         self.epoch = uuid.uuid4().hex
         self.serial = 0
@@ -26,6 +30,8 @@ class Service:
         self.scheduler.start()
 
     def command(self, name, data):
+        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr"):
+            return self.repository_command(name, data)
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
@@ -36,6 +42,39 @@ class Service:
                     if name == "halt" or job["task"] == result["id"]:
                         control.cancel()
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
+                self.notify()
+            return result
+
+    def repository_command(self, name, data):
+        with self.changed:
+            path = self.store.select_repository(nonempty(data.get("repo"), "repo"))
+            lock = self.repository_locks[path]
+        # Git and the hosting service can take time. Only serialize work on this checkout.
+        with lock:
+            with self.changed:
+                if self.closing:
+                    raise ShuttingDown("Server is shutting down")
+                self.store.select_repository(path)
+                if name == "repository-status":
+                    tasks = self.store.rows("""SELECT id,title,branch,revision FROM tasks
+                                               WHERE repository=? AND state='delivered' ORDER BY id DESC""", path)
+                elif name != "merge-pr":
+                    task = self.store.task(data.get("task"))
+                    if (task["repository"] != path or task["state"] != "delivered" or
+                            task["revision"] != data.get("revision")):
+                        raise Invalid("Choose a delivered branch at its approved revision in this repository.")
+            repository = Repository(self.workspace.checkout(path))
+            if name == "repository-status":
+                return repository.status(tasks)
+            if name == "merge-pr":
+                number = integer(data.get("number"), "number")
+                if number <= 0:
+                    raise Invalid("Choose a positive pull request number.")
+                result = repository.merge_pull(number, data.get("project"), data.get("base"), data.get("revision"))
+            else:
+                result = repository.integrate(name, task, data.get("project"), data.get("base"))
+            with self.changed:
+                self.repository_version += 1
                 self.notify()
             return result
 
@@ -72,6 +111,7 @@ class Service:
             page = data.get("page", "tasks")
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
+                    "repository_version": self.repository_version,
                     "counts": self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),

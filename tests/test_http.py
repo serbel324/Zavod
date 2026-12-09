@@ -71,11 +71,37 @@ class HttpClientTest(unittest.TestCase):
         self.assertEqual(process.returncode, 0, process.stderr)
         return json.loads(process.stdout)
 
-    def view(self, **data):
+    def api(self, command, **data):
         token = (self.state / "token").read_text().strip()
-        request = Request(self.url + "/api/view", json.dumps(data).encode(), {"Authorization": f"Bearer {token}"})
+        request = Request(self.url + "/api/" + command, json.dumps(data).encode(), {"Authorization": f"Bearer {token}"})
         with urlopen(request, timeout=25) as response:
             return json.load(response)
+
+    def view(self, **data):
+        return self.api("view", **data)
+
+    def test_browser_merges_delivery_while_another_branch_is_checked_out(self):
+        self.cli("add-repo", str(self.repo))
+        task = self.cli("draft", "Merge from the browser")
+        git(self.repo, "checkout", "-qb", "personal")
+        (self.repo / "notes").write_text("unfinished")
+        self.cli("submit", str(task["id"]))
+        snapshot = self.view(page="repositories")
+        while snapshot["detail"]["state"] != "delivered":
+            self.assertFalse(any(t["status"] == "failed" for t in snapshot["detail"]["turns"]))
+            snapshot = self.view(page="repositories", after=snapshot["version"])
+        status = self.api("repository-status", repo=str(self.repo))
+        self.assertEqual(status["connection"], "local")
+        self.assertEqual(status["checkout_branch"], "personal")
+        self.assertTrue(status["dirty"])
+        branch, = status["branches"]
+        result = self.api("merge-branch", repo=str(self.repo), task=branch["id"], revision=branch["revision"],
+                          base=status["base"], project=status["project"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), result["revision"])
+        self.assertEqual(result["revision"], branch["revision"])
+        self.assertEqual(git(self.repo, "branch", "--show-current"), "personal")
+        self.assertEqual((self.repo / "notes").read_text(), "unfinished")
+        self.assertEqual(self.api("repository-status", repo=str(self.repo))["branches"], [])
 
     def test_client_repository_list_survives_restart(self):
         self.assertEqual(self.view()["repositories"], [])
@@ -115,7 +141,7 @@ class HttpClientTest(unittest.TestCase):
         for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
-        for command in ("list", "delete", "restart"):
+        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr"):
             with self.assertRaises(HTTPError) as rejected:
                 urlopen(Request(self.url + "/api/" + command, data=b"{}"))
             self.assertEqual(rejected.exception.code, 401)

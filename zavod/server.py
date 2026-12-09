@@ -120,6 +120,7 @@ class Handler(BaseHTTPRequestHandler):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", default=DEFAULT_STATE, type=Path)
+    parser.add_argument("--host", default="127.0.0.1", help="IPv4 address to listen on")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--codex", default="codex", help="Codex CLI executable")
     parser.add_argument("--build-slots", type=int, default=0,
@@ -140,10 +141,10 @@ def main(argv=None):
             stack.callback(store.db.close)
             service = Service(store, Runner(workspace, args.codex), workspace, args.build_slots)
             token_file = workspace.state / "token"
-            http = stack.enter_context(ApiServer(("127.0.0.1", args.port), service, token_at(token_file)))
+            http = stack.enter_context(ApiServer((args.host, args.port), service, token_at(token_file)))
             service.start()
             stack.callback(service.close)
-            print(f"Serving http://127.0.0.1:{http.server_port} (token file {token_file})", flush=True)
+            print(f"Serving http://{http.server_address[0]}:{http.server_port} (token file {token_file})", flush=True)
             signal.signal(signal.SIGTERM, terminate)
             try:
                 http.serve_forever()
