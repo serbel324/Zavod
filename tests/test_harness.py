@@ -659,6 +659,7 @@ class Harness(unittest.TestCase):
         self.cmd("helper", message="help 2")
         with self.store.db:
             self.store.enqueue(low["id"], "experiment", low["revision"], "run it", "passes")
+            self.assertEqual(self.service.view({"page": "build-hosts"})["queued_experiments"], 1)
             self.assertEqual(self.store.claim(0)["task"], high["id"])
             self.assertEqual(self.store.claim(0)["task"], low["id"])
             self.assertEqual(self.store.claim(0)["id"], first["id"])

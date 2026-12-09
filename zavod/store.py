@@ -2,6 +2,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
@@ -23,6 +24,10 @@ class Store:
             );
             CREATE TABLE IF NOT EXISTS agent_models (
                 role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS build_hosts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
+                ssh_user TEXT, port INTEGER
             );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
@@ -112,6 +117,23 @@ class Store:
 
     def repositories(self):
         return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
+
+    def build_hosts(self):
+        return self.rows("SELECT * FROM build_hosts ORDER BY id")
+
+    def configure_build_host(self, cmd, data):
+        if cmd == "add-build-host":
+            host = self.db.execute("INSERT INTO build_hosts(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
+                                   host_values(data)).lastrowid
+        else:
+            host = integer(data.get("host"), "host")
+            current = self.one("SELECT * FROM build_hosts WHERE id=?", host)
+            if cmd == "remove-build-host":
+                self.db.execute("DELETE FROM build_hosts WHERE id=?", (host,))
+                return {"id": host}
+            self.db.execute("UPDATE build_hosts SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?",
+                            (*host_values({**current, **data}), host))
+        return self.one("SELECT * FROM build_hosts WHERE id=?", host)
 
     def select_repository(self, selector):
         paths = self.repositories()

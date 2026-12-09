@@ -2,6 +2,7 @@ from collections import defaultdict
 import threading
 import uuid
 
+from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import Repository
@@ -27,9 +28,11 @@ class Service:
         self.epoch = uuid.uuid4().hex
         self.serial = 0
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
+        self.build_hosts = BuildHostMonitor(self.changed, self.notify, lambda: self.closing, store.build_hosts())
 
     def start(self):
         self.scheduler.start()
+        self.build_hosts.start()
 
     def command(self, name, data):
         if name == "provider-quotas":
@@ -39,6 +42,17 @@ class Service:
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if name in ("add-build-host", "edit-build-host", "remove-build-host"):
+                with self.store.db:
+                    result = self.store.configure_build_host(name, data)
+                self.build_hosts.configure(self.store.build_hosts())
+                self.notify()
+                return result
+            if name == "check-build-host":
+                host = integer(data.get("host"), "host")
+                self.build_hosts.refresh(host)
+                self.notify()
+                return {"id": host}
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name in ("halt", "delete"):
@@ -113,6 +127,14 @@ class Service:
                 task_id = tasks[-1]["id"] if tasks else None
             detail = self.store.command("show", {"task": task_id}, self.workspace) if task_id is not None else None
             page = data.get("page", "tasks")
+            build_hosts = {}
+            if page == "build-hosts":
+                build_hosts = {
+                    "build_hosts": self.build_hosts.snapshot(),
+                    "active_experiments": sum(job["stage"] == "experiment" for job, _ in self.active.values()),
+                    "queued_experiments": self.store.one(
+                        "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
+                }
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
@@ -122,7 +144,8 @@ class Service:
                     "active": len(self.active), "build_slots": self.build_slots,
                     "thread": self.store.chat(task_id) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
-                    "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else []}
+                    "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else [],
+                    **build_hosts}
 
     def dispatch(self):
         with self.changed:
@@ -179,3 +202,4 @@ class Service:
             self.changed.notify_all()
             self.changed.wait_for(lambda: not self.active)
         self.scheduler.join()
+        self.build_hosts.join()

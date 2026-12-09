@@ -83,6 +83,10 @@ Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helpe
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 
+Open **Build Hosts** to save and monitor SSH connections across repositories. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.
+
+Zavod checks saved hosts about once a minute and displays the last connection result, uptime and load, and disk usage for the SSH login directory. Use **Check now** to check a host after changing its SSH setup. The tab also shows local experiment capacity, active experiments, and queued experiments.
+
 The same workflow is available in the terminal.
 
 ```sh
@@ -106,7 +110,7 @@ The scheduler wakes on submissions, replies, configuration changes and turn comp
 
 The author edits a dedicated worktree based on the commit pinned at submission. The server commits its changes. Reviewers inspect the pinned revision in read-only mode. Approval delivers the local branch and commit shown in the task overview. The branch and worktree remain available after integration.
 
-With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity. A separate pool of remote workers is outside this version.
+With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
 
 ## Verification
 
