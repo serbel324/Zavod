@@ -316,6 +316,39 @@ class Harness(unittest.TestCase):
         self.assertEqual(status["conflicts"], [])
         self.assertEqual(status["branches"], [{**branch, "revision": resolved["revision"]}])
 
+    def test_binary_merge_requires_explicit_resolution_even_when_keeping_the_task_copy(self):
+        filename = " keep\rchoice.bin"
+        binary = self.repo / filename
+        binary.write_bytes(b"\0common")
+        git(self.repo, "add", "--", filename)
+        git(self.repo, "commit", "-qm", "Common binary file")
+        task = {"id": 1, "title": "Binary conflict", "branch": "task"}
+        git(self.repo, "switch", "-qc", task["branch"])
+        binary.write_bytes(b"\0task")
+        git(self.repo, "commit", "-qam", "Edit task binary")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-q", "main")
+        binary.write_bytes(b"\0target")
+        git(self.repo, "commit", "-qam", "Edit target binary")
+        target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-q", task["branch"])
+
+        job = {"stage": "implement", "revision": revision, "merge_target": target}
+        self.ws.prepare_merge(self.repo, target, git)
+        unmerged = git(self.repo, "ls-files", "--unmerged")
+        self.assertTrue(unmerged)
+        self.assertEqual(binary.read_bytes(), b"\0task")
+        with self.assertRaises(Invalid):
+            self.ws.checkpoint(self.repo, task, job, git)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), revision)
+        self.assertEqual(git(self.repo, "rev-parse", "MERGE_HEAD"), target)
+        self.assertEqual(git(self.repo, "ls-files", "--unmerged"), unmerged)
+
+        self.ws.checkpoint(self.repo, task, job, git, resolved_conflicts=[filename])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [revision, target])
+        self.assertEqual(git(self.repo, "ls-files", "--unmerged"), "")
+        self.assertEqual(binary.read_bytes(), b"\0task")
+
     def test_enterprise_token_is_scoped_to_its_configured_host(self):
         git(self.repo, "remote", "add", "origin", "https://git.example.test/team/project.git")
         repository = Repository(self.repo)
@@ -400,7 +433,8 @@ class Harness(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         request = dict(repo="source", task=task["id"], revision=self.store.task(task["id"])["revision"],
                        project="github.com/team/project", base="stable")
-        pulls = [dict(number=7, head=task["branch"], base="stable", title="From fork", source="fork/project")]
+        pulls = [dict(number=7, head=task["branch"], base="stable", title="From fork", source="fork/project",
+                      revision=request["revision"])]
         merged = []
         posts = []
 
@@ -449,6 +483,111 @@ class Harness(unittest.TestCase):
             pulls.pop()
             merged.append(request["revision"])
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+
+    def test_conflicted_pr_returns_to_author_and_updates_the_same_pr_after_review(self):
+        task = self.submit("Publish a conflicting change")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        ref = f"refs/heads/{task['branch']}"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        request = dict(repo="source", task=task["id"], revision=approved, project="github.com/team/project", base="stable")
+        pull = dict(number=8, head=task["branch"], base="stable", title=task["title"], source="Team/Project")
+        posts = []
+        rewind_before_push = False
+
+        def transport(checkout, *args):
+            if rewind_before_push and "push" in args:
+                git(remote, "update-ref", ref, task["base"])
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+
+        def github(endpoint="", *args):
+            if not endpoint:
+                return "stable"
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(pull) if posts else ""
+            if "state=closed" in args:
+                return ""
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("POST", args)
+            self.assertEqual(posts, [])
+            posts.append(args)
+            pull["revision"] = git(remote, "rev-parse", ref)
+            return str(pull["number"])
+
+        def status():
+            return self.cmd("repository-status", repo="source")
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            self.assertEqual(status()["branches"], [])
+            self.assertEqual(status()["conflicts"], [])
+
+            (self.repo / "feature").write_text("independent implementation\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Conflicting change on stable")
+            git(self.repo, "push", str(remote), "main:stable")
+            target = git(remote, "rev-parse", "refs/heads/stable")
+            git(self.repo, "commit", "--allow-empty", "-qm", "Local main advances independently")
+
+            for field, stale in (("revision", task["base"]), ("base", "other")):
+                previous = pull[field]
+                pull[field] = stale
+                self.assertEqual(status()["conflicts"], [])
+                with self.assertRaises(Invalid):
+                    self.cmd("resolve-conflicts", **request)
+                pull[field] = previous
+            conflict, = status()["conflicts"]
+            self.assertEqual(conflict["pull"], {"number": 8, "revision": approved})
+            self.assertEqual(status()["branches"], [])
+            job = self.cmd("resolve-conflicts", **request)
+            self.assertEqual((job["revision"], job["merge_target"]), (approved, target))
+            self.wait_idle()
+            self.assertEqual(self.store.job(job["id"])["status"], "failed")
+            self.cmd("retry", job=job["id"])
+            self.wait_idle()
+            self.assertEqual(self.store.job(job["id"])["status"], "waiting_input")
+            self.assertEqual(status()["branches"], [])
+            self.assertEqual(git(remote, "rev-parse", ref), approved)
+            self.cmd("reply", task=task["id"], message="keep both")
+            self.wait_idle()
+
+            resolved = self.cmd("show", task=task["id"])
+            self.assertEqual(resolved["state"], "delivered")
+            self.assertEqual(resolved["turns"][-1]["outcome"], "approve")
+            self.assertEqual(resolved["base"], target)
+            self.close_store()
+            self.open_store()
+            self.assertEqual(status()["conflicts"], [])
+            branch, = status()["branches"]
+            self.assertEqual(branch, {**conflict, "revision": resolved["revision"]})
+            updated = {**request, "revision": resolved["revision"]}
+            update = {**updated, "number": 8, "pull_revision": approved}
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **updated)
+            with self.assertRaises(Invalid):
+                self.cmd("update-pr", **{**update, "pull_revision": task["base"]})
+            pull["number"] = 9
+            with self.assertRaises(Invalid):
+                self.cmd("update-pr", **update)
+            pull["number"] = 8
+            rewind_before_push = True
+            with self.assertRaises(Invalid):
+                self.cmd("update-pr", **update)
+            self.assertEqual(git(remote, "rev-parse", ref), task["base"])
+            rewind_before_push = False
+            git(self.repo, "push", str(remote), f"{approved}:{ref}")
+
+            self.assertEqual(self.cmd("update-pr", **update), {"number": 8})
+            self.assertEqual(git(remote, "rev-parse", ref), resolved["revision"])
+            self.assertEqual(git(remote, "rev-parse", ref + "^1"), approved)
+            pull["revision"] = resolved["revision"]
+            self.assertEqual(status()["branches"], [])
+            self.assertEqual(status()["conflicts"], [])
+            self.assertEqual(len(posts), 1)
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")

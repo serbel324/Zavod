@@ -49,13 +49,15 @@ def draft_values(data):
     return values
 
 
-def result_schema(stage, *, editable_draft=False):
+def result_schema(stage, *, editable_draft=False, resolve_conflicts=False):
     fields = {
         "action": {"type": "string", "enum": ACTIONS[stage]},
         "message": {"type": "string"},
     }
     if "experiment" in ACTIONS[stage]:
         fields["pass_condition"] = {"type": "string"}
+    if resolve_conflicts:
+        fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}
     if ROLES[stage] == "reviewer":
         for key in ("open_issues", "resolve_issues", "dismiss_issues"):
             fields[key] = {"type": "array", "items": {
@@ -85,8 +87,8 @@ def integer(value, name):
     return value
 
 
-def validate_result(stage, result, *, editable_draft=False):
-    schema = result_schema(stage, editable_draft=editable_draft)
+def validate_result(stage, result, *, editable_draft=False, resolve_conflicts=False):
+    schema = result_schema(stage, editable_draft=editable_draft, resolve_conflicts=resolve_conflicts)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
         raise Invalid("Agent response fields do not match the turn schema")
     if result["action"] not in schema["properties"]["action"]["enum"]:
@@ -105,6 +107,10 @@ def validate_result(stage, result, *, editable_draft=False):
             raise Invalid("pass_condition must be a string")
         if result["action"] == "experiment":
             nonempty(result["pass_condition"], "experiment pass condition")
+    if resolve_conflicts:
+        paths = result["resolved_conflicts"]
+        if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
+            raise Invalid("resolved_conflicts must be an array of nonempty paths")
     if "followup_scenario" in result:
         if not isinstance(result["followup_scenario"], str):
             raise Invalid("followup_scenario must be a string")

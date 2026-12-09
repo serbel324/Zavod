@@ -105,12 +105,32 @@ class Repository:
     def branch_status(self, tasks, base, pulls):
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
-        published = set()
+        published = {}
         if self.project:
             name = self.project.split("/", 1)[1].casefold()
-            published = {pr["head"] for pr in pulls if (pr["source"] or "").casefold() == name}
-        candidates = [task for task in tasks if task["branch"] not in published and
-                      heads.get("refs/heads/" + task["branch"]) == task["revision"]]
+            for pr in pulls:
+                if (pr["source"] or "").casefold() == name:
+                    published.setdefault(pr["head"], []).append(pr)
+        candidates = []
+        for task in tasks:
+            branch, revision = task["branch"], task["revision"]
+            if heads.get(f"refs/heads/{branch}") != revision:
+                continue
+            pull = None
+            if branch in published:
+                pr = next((pr for pr in published[branch] if pr["base"] == base), None)
+                if pr is None:
+                    continue
+                pull = {"number": pr["number"], "revision": pr["revision"]}
+                if pull["revision"] != revision:
+                    # A PR can still be at the head pinned when this task went back to the author.
+                    pinned = json.loads(task.get("conflict_pull") or "null")
+                    if pinned != {**pull, "project": self.project, "base": base}:
+                        continue
+                    if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
+                           absent_status=1) is None:
+                        continue
+            candidates.append((task, pull))
         if not candidates:
             return [], [], None
         base_ref = f"refs/heads/{base}"
@@ -122,17 +142,20 @@ class Repository:
         tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
         ready = []
         conflicts = []
-        for task in candidates:
+        for task, pull in candidates:
             revision = task["revision"]
             common = git(self.path, "merge-base", tip, revision, absent_status=1)
             if not common or common == revision:
                 continue
             if self.project and self.previously_merged(task, base):
                 continue
+            branch = {key: task[key] for key in ("id", "title", "branch", "revision")}
+            if pull:
+                branch["pull"] = pull
             if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
-                conflicts.append(task)
-            else:
-                ready.append(task)
+                conflicts.append(branch)
+            elif not pull or pull["revision"] != revision:
+                ready.append(branch)
         return ready, conflicts, tip
 
     def status(self, tasks):
@@ -157,7 +180,7 @@ class Repository:
         try:
             status["base"] = self.base_branch()
             if "pull_error" in status:
-                status["branch_error"] = "Open pull requests must be available to check unpublished branches."
+                status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
                 status["branches"], status["conflicts"], _ = self.branch_status(tasks, status["base"], status["pulls"])
         except Invalid as error:
@@ -183,15 +206,26 @@ class Repository:
         _, conflicts, tip = self.delivery_status(task, project, base)
         if not conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
-        return tip
+        pull = conflicts[0].get("pull")
+        if pull:
+            pull = {**pull, "project": project, "base": base}
+        return tip, pull
 
-    def integrate(self, command, task, project, base):
-        if (command == "create-pr") != bool(self.project):
+    def integrate(self, command, task, project, base, *, expected_pull=None):
+        if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
         ready, _, _ = self.delivery_status(task, project, base)
         if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
+        if command == "update-pr":
+            pull = ready[0].get("pull")
+            if not pull or pull != expected_pull:
+                raise Invalid("The pull request changed. Refresh before updating it.")
+            self.push_branch(task, previous_revision=pull["revision"])
+            return {"number": pull["number"]}
         if self.project:
+            if ready[0].get("pull"):
+                raise Invalid("This branch already has an open pull request. Refresh before updating it.")
             return self.create_pr(task, base)
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
         if checkout:
@@ -206,17 +240,25 @@ class Repository:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
     def create_pr(self, task, base):
+        self.push_branch(task)
+        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
+                             "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
+        return {"number": int(number)}
+
+    def push_branch(self, task, *, previous_revision=None):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
         if len(push_urls) != 1:
             raise Invalid("Configure one push destination for this remote.")
         _, host, path = remote_location(push_urls[0])
         if (hosted_project(host, path) or "").casefold() != self.project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
-        network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", "--no-follow-tags", "--",
-                    self.remote, f"{task['revision']}:refs/heads/{task['branch']}")
-        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
-                             "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
-        return {"number": int(number)}
+        ref = f"refs/heads/{task['branch']}"
+        options = ["--no-follow-tags"]
+        if previous_revision:
+            # branch_status already verified ancestry. The lease also rejects a concurrent rewind.
+            options.append(f"--force-with-lease={ref}:{previous_revision}")
+        network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
+                    self.remote, f"{task['revision']}:{ref}")
 
     def merge_pull(self, number, project, base, revision):
         if not self.project or self.project != project:

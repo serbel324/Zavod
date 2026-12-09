@@ -312,7 +312,7 @@ function repositoriesPage(path) {
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",
-    button: branch => `<button type="button" class="primary" data-integrate="${branch.id}">${result.project ? "Create PR" : "Merge"}</button>`,
+    button: branch => `<button type="button" class="primary" data-integrate="${branch.id}">${integrationAction(result, branch).label}</button>`,
   });
   const conflicts = result.conflicts?.length ? branchPanel("Branches with conflicts", result.conflicts, {
     button: branch => `<button type="button" data-resolve-conflicts="${branch.id}">Resolve conflicts</button>`,
@@ -329,7 +329,8 @@ function branchPanel(title, branches, {error, empty, button}) {
   else for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
       <strong>${escapeHTML(branch.title)}</strong>
-      <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}</p></div>
+      <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
+        ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
       ${button(branch)}</div></article>`;
   }
   return html + "</div></section>";
@@ -368,6 +369,12 @@ async function repositoryAction(path, command, request, success) {
   }
 }
 
+function integrationAction(result, branch) {
+  if (branch.pull) return {command: "update-pr", label: "Update PR"};
+  if (result.project) return {command: "create-pr", label: "Create PR"};
+  return {command: "merge-branch", label: "Merge"};
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
@@ -376,11 +383,19 @@ function integrateBranch(id) {
   const request = {task: id, revision: branch.revision, project, base};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
-  const command = project ? "create-pr" : "merge-branch";
-  const verb = project ? "Create PR" : "Merge branch";
-  modal(`${verb}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, verb, () =>
-    repositoryAction(path, command, request, outcome =>
-      project ? `Created PR #${outcome.number}.` : `Merged ${branch.branch} into local ${base}.`));
+  const {command, label} = integrationAction(result, branch);
+  let title = project ? label : "Merge branch";
+  if (branch.pull) {
+    request.number = branch.pull.number;
+    request.pull_revision = branch.pull.revision;
+    title = `Update PR #${request.number}`;
+  }
+  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
+    repositoryAction(path, command, request, outcome => {
+      if (branch.pull) return `Updated PR #${outcome.number}.`;
+      if (project) return `Created PR #${outcome.number}.`;
+      return `Merged ${branch.branch} into local ${base}.`;
+    }));
 }
 
 function resolveConflicts(id) {

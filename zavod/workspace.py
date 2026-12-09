@@ -5,14 +5,16 @@ from pathlib import Path
 from .protocol import Invalid
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, errors=None):
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, null_terminated=False):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                 capture_output=True, text=True, pass_fds=pass_fds, errors=errors,
+                 capture_output=True, text=not null_terminated, pass_fds=pass_fds,
                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode == absent_status:
         return None
     if result.returncode:
-        raise Invalid(result.stderr.strip() or f"git {args[0]} failed ({result.returncode})")
+        raise Invalid(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed ({result.returncode})")
+    if null_terminated:
+        return os.fsdecode(result.stdout)
     return result.stdout.strip()
 
 
@@ -78,7 +80,7 @@ class Workspace:
         if run_git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
             raise Invalid("Commit or stash existing edits in the task worktree before resolving conflicts")
         run_git(path, "merge", "--no-commit", "--no-ff", "--no-autostash", "--no-overwrite-ignore",
-                "--no-squash", "--", target, absent_status=1)
+                "--no-squash", "--no-rerere-autoupdate", "--", target, absent_status=1)
         if run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1) != target:
             raise Invalid("Git could not start the requested merge in the task worktree")
 
@@ -93,7 +95,7 @@ class Workspace:
             raise Invalid("Review requires the clean worktree at the assigned revision")
         return head
 
-    def checkpoint(self, path, task, job, run_git):
+    def checkpoint(self, path, task, job, run_git, *, resolved_conflicts=()):
         head = self.check(path, task, job, run_git)
         target = job["merge_target"]
         pending = None
@@ -102,7 +104,7 @@ class Workspace:
             if pending and pending != target:
                 raise Invalid("The merge in progress targets a different commit")
             if pending:
-                self.check_conflict_markers(path, head, run_git)
+                self.check_merge_resolution(path, head, run_git, resolved_conflicts)
             elif run_git(path, "merge-base", "--is-ancestor", target, head, absent_status=1) is None:
                 raise Invalid("Merge the requested target before submitting conflict resolution")
         run_git(path, "add", "--all")
@@ -113,11 +115,20 @@ class Workspace:
             raise Invalid("The task worktree still contains uncommitted changes")
         return head
 
-    def check_conflict_markers(self, path, head, run_git):
-        # Include conflict paths that were already staged, and preserve the index on failure.
-        entries = run_git(path, "ls-files", "--unmerged", "--resolve-undo", "-z", errors="surrogateescape")
-        conflicted = sorted({entry.split("\t", 1)[1] for entry in entries.split("\0") if entry})
-        if conflicted and run_git(path, "--literal-pathspecs", "-c",
+    def check_merge_resolution(self, path, head, run_git, resolved_conflicts):
+        unmerged = conflict_paths(path, "--unmerged", run_git)
+        conflicted = sorted(unmerged | conflict_paths(path, "--resolve-undo", run_git))
+        if conflicted and run_git(path, "--no-optional-locks", "--literal-pathspecs", "-c",
                                   "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab",
                                   "diff", "--no-ext-diff", "--check", head, "--", *conflicted, absent_status=2) is None:
             raise Invalid("Remove leftover conflict markers from the task worktree before submitting")
+        # Git can leave a provisional version in the worktree without adding any markers.
+        missing = unmerged.difference(resolved_conflicts)
+        if missing:
+            paths = ", ".join(repr(name) for name in sorted(missing))
+            raise Invalid(f"Record an explicit resolution in resolved_conflicts for each unmerged path: {paths}")
+
+
+def conflict_paths(path, option, run_git):
+    entries = run_git(path, "ls-files", option, "-z", null_terminated=True)
+    return {entry.split("\t", 1)[1] for entry in entries.split("\0") if entry}

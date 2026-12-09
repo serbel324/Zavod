@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import uuid
 from pathlib import Path
@@ -31,6 +32,7 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
+                conflict_pull TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE TABLE IF NOT EXISTS jobs (
@@ -61,6 +63,8 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
+            if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN conflict_pull TEXT")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -140,10 +144,11 @@ class Store:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
         return task
 
-    def queue_conflict_resolution(self, task, base, target):
+    def queue_conflict_resolution(self, task, base, target, pull):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
-        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
+        self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
+                        (json.dumps(pull) if pull else None, task_id))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
         self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
