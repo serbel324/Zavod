@@ -106,6 +106,8 @@ The author edits a dedicated worktree based on the commit pinned at submission. 
 
 With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity. A separate pool of remote workers is outside this version.
 
+To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. Authors can still run checks in their worktree.
+
 ## Verification
 
 ```sh

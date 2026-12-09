@@ -42,6 +42,8 @@ def parser():
         sub.add_argument("--revision", help="Base branch, tag or commit (blank uses main at submission)")
         sub.add_argument("--design", action=argparse.BooleanOptionalAction, default=None,
                          help="Require a design review before implementation")
+        sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
+                         help="Allow scheduled experiments for this task (enabled by default)")
     submit = command("submit", "Submit a draft for scheduling", True)
     submit.add_argument("--priority", type=int, help="Override the saved draft priority")
     submit.add_argument("--revision", help="Override the saved base revision")

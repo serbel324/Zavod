@@ -28,7 +28,8 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
-                repository TEXT NOT NULL REFERENCES repositories(path)
+                repository TEXT NOT NULL REFERENCES repositories(path),
+                experiments INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -55,6 +56,8 @@ class Store:
                             (uuid.uuid4().hex[:12],))
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
+            if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -134,7 +137,10 @@ class Store:
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *, repository=None):
         if task_id is not None:
-            repository = self.task(task_id)["repository"]
+            task = self.task(task_id)
+            if stage == "experiment" and not task["experiments"]:
+                raise Invalid("Experiments are disabled for this task")
+            repository = task["repository"]
         job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository)
                            VALUES(?,?,?,?,?,?,?,?)""",

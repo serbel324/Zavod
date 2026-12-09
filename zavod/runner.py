@@ -66,8 +66,9 @@ class Control:
 
 def prompt(context):
     stage = context["turn"]["stage"]
+    task = context["task"]
     instructions = DIRECTIONS[stage]
-    if stage == "help" and context["task"] and context["task"]["state"] == "draft":
+    if stage == "help" and task is not None and task["state"] == "draft":
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
             "choose edit_draft and put replacements for the requested fields in draft_changes. "
@@ -83,18 +84,22 @@ def prompt(context):
         )
     if stage not in ("help", "experiment"):
         instructions += (
-            " Use input for a material question requiring the human. Use experiment when evidence "
-            "is needed: put the scenario in message and its pass condition in pass_condition. "
-            "Leave pass_condition empty for actions that request no testing. "
-            "When build_slots is zero, an experiment waits for a configured build host. "
-            "A resumed turn receives the answer in the thread. "
+            " Use input for a material question requiring the human. A resumed turn receives the answer in the thread. "
             "After interruption, inspect any partial work before continuing."
         )
-    if stage == "code_review":
-        instructions += (
-            " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
-            "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
-        )
+        if task["experiments"]:
+            instructions += (
+                " Use experiment when evidence is needed: put the scenario in message and its pass condition "
+                "in pass_condition. Leave pass_condition empty for actions that request no testing. "
+                "When build_slots is zero, an experiment waits for a configured build host."
+            )
+            if stage == "code_review":
+                instructions += (
+                    " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
+                    "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
+                )
+        else:
+            instructions += " Scheduled experiments are disabled for this task."
     return (f"You are the {ROLES[stage]} for Zavod. {instructions}\n"
             "Use the supplied response schema. Write messages for the human-readable task thread.\n"
             + json.dumps(context, ensure_ascii=False))
@@ -150,8 +155,10 @@ class Runner:
         request = temp / "prompt"
         output = temp / "answer.json"
         log = temp / "agent.log"
-        editable = stage == "help" and context["task"] is not None and context["task"]["state"] == "draft"
-        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable)))
+        task = context["task"]
+        editable = stage == "help" and task is not None and task["state"] == "draft"
+        experiments = task is None or bool(task["experiments"])
+        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, experiments=experiments)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
@@ -169,5 +176,5 @@ class Runner:
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
-        validate_result(stage, result, editable_draft=editable)
+        validate_result(stage, result, editable_draft=editable, experiments=experiments)
         return result
