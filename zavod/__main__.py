@@ -96,10 +96,22 @@ def display(command, result):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
-            for role, model in result["models"].items():
+            for role, model in result.get("models", {}).items():
                 print(f"{role.capitalize()} model: {model or 'Codex default'}")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
+
+
+def request_json(url, command, token, body):
+    request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
+                                     {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def require_agent_models(config):
+    if "models" not in config:
+        raise ValueError("Restart the Zavod server to enable agent model settings.")
 
 
 def main(argv=None):
@@ -118,12 +130,13 @@ def main(argv=None):
         if command == "config":
             models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
             if models:
+                # Older servers ignore models but would still apply the limit.
+                if "limit" in body:
+                    require_agent_models(request_json(url, command, token, {}))
                 body["models"] = models
-        request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
-                                         {"Content-Type": "application/json",
-                                          "Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = json.load(response)
+        result = request_json(url, command, token, body)
+        if command == "config" and "models" in body:
+            require_agent_models(result)
     except urllib.error.HTTPError as error:
         try:
             detail = json.load(error)["error"]
