@@ -66,6 +66,8 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_task_branches
+                               ON tasks(repository, branch, revision) WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def rows(self, sql, *args):

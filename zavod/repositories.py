@@ -106,7 +106,7 @@ class Repository:
 
     def branch_status(self, tasks, base, pulls):
         if not tasks:
-            return [], []
+            return [], [], None
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
         published = set()
@@ -122,21 +122,30 @@ class Repository:
         tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
         ready = []
         merged = []
+        history_error = None
         for task in tasks:
             revision = task["revision"]
             approved_head = heads.get(f"refs/heads/{task['branch']}") == revision
             common = None
             if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
                 common = git(self.path, "merge-base", tip, revision, absent_status=1)
-            if common == revision or (self.project and self.previously_merged(task, base)):
+            if common == revision:
                 merged.append(task)
                 continue
-            if not approved_head or task["branch"] in published or not common:
+            if self.project and history_error is None:
+                try:
+                    if self.previously_merged(task, base):
+                        merged.append(task)
+                        continue
+                except Invalid as error:
+                    # Preserve ancestry checks for the remaining tasks during a provider failure.
+                    history_error = error
+            if history_error is not None or not approved_head or task["branch"] in published or not common:
                 continue
             if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
                 continue
             ready.append(task)
-        return ready, merged
+        return ready, merged, history_error
 
     def status(self, tasks):
         status = {
@@ -163,7 +172,11 @@ class Repository:
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                status["branches"], merged = self.branch_status(tasks, status["base"], status["pulls"])
+                ready, merged, history_error = self.branch_status(tasks, status["base"], status["pulls"])
+                if history_error is None:
+                    status["branches"] = ready
+                else:
+                    status["branch_error"] = str(history_error)
         except Invalid as error:
             status["branch_error"] = str(error)
         return status, merged
@@ -181,7 +194,9 @@ class Repository:
         if self.base_branch() != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        ready, _ = self.branch_status([task], base, pulls)
+        ready, _, history_error = self.branch_status([task], base, pulls)
+        if history_error is not None:
+            raise history_error
         if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if self.project:
@@ -231,11 +246,22 @@ class Repository:
         method = settings["method"]
         if method not in ("merge", "squash", "rebase"):
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
-        # GitHub compares the expected head again as part of the merge itself.
+        # GitHub checks the expected head during the merge. The target needs a separate check.
         result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT",
                                        "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         if result.get("merged") is not True:
             raise Invalid(result.get("message") or "GitHub did not merge the pull request.")
+
+        unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
+        try:
+            landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,revision:.head.sha}"))
+        except (Invalid, json.JSONDecodeError) as error:
+            raise Invalid(unverified) from error
+        if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
+            raise Invalid(unverified)
+        if landed["base"] != base:
+            raise Invalid(f"GitHub merged PR #{number} into {landed['base']}. The requested target was {base}.")
+
         branch = None
         if base == settings["base"] and (pull["source"] or "").casefold() == self.project.split("/", 1)[1].casefold():
             branch = pull["head"]
@@ -243,7 +269,8 @@ class Repository:
 
 
 def merge_in_checkout(checkout, task, base):
-    if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != f"refs/heads/{base}":
+    base_ref = f"refs/heads/{base}"
+    if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
     git_dir = Path(git(checkout, "rev-parse", "--absolute-git-dir"))
     if any((git_dir / name).exists() for name in
@@ -253,4 +280,7 @@ def merge_in_checkout(checkout, task, base):
         raise Invalid(f"Commit or stash changes in {checkout} before merging.")
     git(checkout, "merge", "--ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
         "--no-squash", "--commit", "-m", f"Merge {task['branch']}", "--", task["revision"])
-    return {"revision": git(checkout, "rev-parse", "HEAD")}
+    tip = git(checkout, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}", absent_status=1)
+    if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
+        raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
+    return {"revision": tip}
