@@ -42,20 +42,20 @@ def main():
         options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
         with open(model_log, "a") as log:
             print(json.dumps([job["id"], options]), file=log)
-    result = {}
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
+    fields = schema["properties"]
+    result = {key: "" for key in ("pass_condition", "followup_scenario") if key in fields}
     if stage == "help":
         assert Path.cwd() == Path(job["repository"])
         action, message = "reply", f"Suggested criteria for {title or 'the instance'}"
-        if "draft_changes" in schema["properties"]:
+        if "draft_changes" in fields:
             result["draft_changes"] = None
             if job["request"] == "Add an empty-input criterion":
                 action, message = "edit_draft", "Added the empty-input criterion."
-                changes = dict.fromkeys(schema["properties"]["draft_changes"]["required"])
+                changes = dict.fromkeys(fields["draft_changes"]["required"])
                 changes["criteria"] = task["criteria"] + "\nEmpty input returns an empty list."
                 result["draft_changes"] = changes
     elif stage == "design":
-        result["pass_condition"] = ""
         action, message = "submit", "Proposed design covering repository interfaces"
     elif stage == "experiment":
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -63,7 +63,6 @@ def main():
         Path("experiment-artifact").write_text("only in build checkout")
         action, message = "pass", f"Verified {job['pass_condition']} at {revision}"
     elif stage == "implement":
-        result["pass_condition"] = ""
         if title == "pause" and job["attempts"] == 1:
             Path("partial").write_text("saved")
             Path(os.environ["ZAVOD_TEST_PIPE"]).write_text("started\n")
@@ -99,13 +98,11 @@ def main():
             Path("feature").write_text("revised\n" if findings else "implemented\n")
             action, message = "submit", "Implementation ready for review"
     else:
-        result.update(open_issues=[], resolve_issues=[], dismiss_issues=[], pass_condition="")
-        if stage == "code_review":
-            result["followup_scenario"] = ""
+        result.update(open_issues=[], resolve_issues=[], dismiss_issues=[])
         if stage == "code_review" and title == "cycle" and not context["issues"]:
             action, message = "changes", "Please cover the boundary case."
             result["open_issues"] = ["Boundary case"]
-        elif stage == "code_review" and title == "cycle" and not any(
+        elif "experiment" in fields["action"]["enum"] and stage == "code_review" and title == "cycle" and not any(
             msg["speaker"] == "experimenter" for msg in context["thread"]
         ):
             action, message = "experiment", "Exercise the boundary case"
@@ -117,7 +114,7 @@ def main():
                 assert author[-1]["body"].endswith("Implementation ready for review")
             action, message = "approve", "Reviewed the revision and verified the fixes"
             result["resolve_issues"] = [i["id"] for i in context["issues"] if i["state"] == "open"]
-            if title == "cycle" and stage == "code_review":
+            if title == "cycle" and "followup_scenario" in fields:
                 result.update(followup_scenario="Re-run after delivery", pass_condition="passes again")
     result.update(action=action, message=message)
     output = Path(sys.argv[sys.argv.index("-o") + 1])

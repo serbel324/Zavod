@@ -34,7 +34,8 @@ class Store:
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
                 conflict_pull TEXT,
-                repository TEXT NOT NULL REFERENCES repositories(path)
+                repository TEXT NOT NULL REFERENCES repositories(path),
+                experiments INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -64,6 +65,8 @@ class Store:
                 self.db.execute("ALTER TABLE settings ADD COLUMN auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1")
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
+            if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
             if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
@@ -79,6 +82,8 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_task_branches
+                               ON tasks(repository, branch, revision) WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def rows(self, sql, *args):
@@ -140,7 +145,8 @@ class Store:
         return paths[0]
 
     def task(self, task_id):
-        return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository
+        return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
+                                  experiments
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_tasks(self, repository):
@@ -173,6 +179,11 @@ class Store:
             self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
+    def mark_merged(self, repository, branch, revision):
+        return self.db.execute("""UPDATE tasks SET state='merged'
+                                  WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
+                               (repository, branch, revision)).rowcount
+
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
@@ -200,7 +211,10 @@ class Store:
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
                 repository=None, merge_target=None):
         if task_id is not None:
-            repository = self.task(task_id)["repository"]
+            task = self.task(task_id)
+            if stage == "experiment" and not task["experiments"]:
+                raise Invalid("Experiments are disabled for this task")
+            repository = task["repository"]
         job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
                                             merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -256,9 +270,20 @@ class Store:
         if cmd in ("list", "jobs"):
             query = ("SELECT id,title,state,priority,branch,revision,repository FROM tasks" if cmd == "list"
                      else "SELECT * FROM jobs")
+            conditions = []
+            args = []
+            if cmd == "list":
+                include_merged = data.get("include_merged", False)
+                if type(include_merged) is not bool:
+                    raise Invalid("include_merged must be a boolean")
+                if not include_merged:
+                    conditions.append("state!='merged'")
             if data.get("repo") is not None:
-                return self.rows(query + " WHERE repository=? ORDER BY id", self.select_repository(data["repo"]))
-            return self.rows(query + " ORDER BY id")
+                conditions.append("repository=?")
+                args.append(self.select_repository(data["repo"]))
+            if conditions:
+                query += " WHERE " + " AND ".join(conditions)
+            return self.rows(query + " ORDER BY id", *args)
         if cmd == "draft":
             title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
@@ -314,7 +339,7 @@ class Store:
             self.db.execute("UPDATE jobs SET status='queued' WHERE task=? AND status='waiting_input'",
                             (task_id,))
         elif cmd == "issue":
-            if task["state"] == "delivered":
+            if task["state"] in ("delivered", "merged"):
                 raise Invalid("Open a new task for findings after delivery")
             self.new_issue(task_id, "user", data.get("message"))
         elif cmd in ("dismiss", "resolve"):
@@ -322,7 +347,7 @@ class Store:
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
         elif cmd == "experiment":
-            if task["state"] != "delivered":
+            if task["state"] not in ("delivered", "merged"):
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),

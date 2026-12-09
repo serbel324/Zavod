@@ -44,10 +44,14 @@ def parser():
         sub.add_argument("--revision", help="Base branch, tag or commit (blank uses main at submission)")
         sub.add_argument("--design", action=argparse.BooleanOptionalAction, default=None,
                          help="Require a design review before implementation")
+        sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
+                         help="Allow scheduled experiments for this task (enabled by default)")
     submit = command("submit", "Submit a draft for scheduling", True)
     submit.add_argument("--priority", type=int, help="Override the saved draft priority")
     submit.add_argument("--revision", help="Override the saved base revision")
-    command("list", "List tasks").add_argument("--repo", help=repo_help)
+    listing = command("list", "List tasks")
+    listing.add_argument("--repo", help=repo_help)
+    listing.add_argument("--include-merged", action="store_true", help="Include tasks already merged")
     command("show", "Show a task, its issues and turns", True)
     command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
@@ -145,6 +149,11 @@ def main(argv=None):
                 require_config_fields(request_json(url, command, token, {}), config_fields)
         result = request_json(url, command, token, body)
         require_config_fields(result, config_fields)
+        if command in ("draft", "edit") and "experiments" in body:
+            if "experiments" not in result:
+                raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")
+            if result["experiments"] != body["experiments"]:
+                raise ValueError("The server returned a different experiment setting than requested.")
     except urllib.error.HTTPError as error:
         try:
             detail = json.load(error)["error"]

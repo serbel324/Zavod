@@ -61,9 +61,7 @@ REVIEW_DIRECTIONS = (
     "their IDs. Use resolve_issues only for verified fixes and dismiss_issues only for findings opened "
     "by the reviewer that you explicitly agree to dismiss. Explain each disposition in message and "
     "leave unused issue arrays empty. Choose changes when the author must revise. Approve only when "
-    "the requirements are satisfied and no open issues will remain after your dispositions.\n\n"
-    "For evidence needed before approval, request a focused experiment with setup, action, and an "
-    "observable pass condition that addresses the unresolved question."
+    "the requirements are satisfied and no open issues will remain after your dispositions."
 )
 
 
@@ -107,6 +105,7 @@ class Control:
 
 def prompt(context):
     stage = context["turn"]["stage"]
+    task = context["task"]
     instructions = DIRECTIONS[stage]
     if stage == "implement" and context["turn"].get("merge_target"):
         instructions += (
@@ -118,7 +117,7 @@ def prompt(context):
             "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
             "resolved_conflicts array and ask for the decision you need."
         )
-    if stage == "help" and context["task"] and context["task"]["state"] == "draft":
+    if stage == "help" and task is not None and task["state"] == "draft":
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
             "choose edit_draft and put replacements for the requested fields in draft_changes. "
@@ -129,18 +128,27 @@ def prompt(context):
         instructions += "\n\n" + REVIEW_DIRECTIONS
     if stage not in ("help", "experiment"):
         instructions += (
-            " Use input for a material question requiring the human. Use experiment when evidence "
-            "is needed: put the scenario in message and its pass condition in pass_condition. "
-            "Leave pass_condition empty for actions that request no testing. "
-            "When build_slots is zero, an experiment waits for a configured build host. "
-            "A resumed turn receives the answer in the thread. "
+            " Use input for a material question requiring the human. A resumed turn receives the answer in the thread. "
             "After interruption, inspect any partial work before continuing."
         )
-    if stage == "code_review":
-        instructions += (
-            " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
-            "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
-        )
+        if task["experiments"]:
+            if ROLES[stage] == "reviewer":
+                instructions += (
+                    " For evidence needed before approval, request a focused experiment with setup, action, "
+                    "and an observable pass condition that addresses the unresolved question."
+                )
+            instructions += (
+                " Use experiment when evidence is needed: put the scenario in message and its pass condition "
+                "in pass_condition. Leave pass_condition empty for actions that request no testing. "
+                "When build_slots is zero, an experiment waits for a configured build host."
+            )
+            if stage == "code_review":
+                instructions += (
+                    " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
+                    "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
+                )
+        else:
+            instructions += " Scheduled experiments are disabled for this task."
     return (f"You are the {ROLES[stage]} for Zavod. {instructions}\n"
             "Use the supplied response schema. Write messages for the human-readable task thread.\n"
             + json.dumps(context, ensure_ascii=False))
@@ -200,9 +208,12 @@ class Runner:
         request = temp / "prompt"
         output = temp / "answer.json"
         log = temp / "agent.log"
-        editable = stage == "help" and context["task"] is not None and context["task"]["state"] == "draft"
+        task = context["task"]
+        editable = stage == "help" and task is not None and task["state"] == "draft"
+        experiments = task is None or bool(task["experiments"])
         resolving = stage == "implement" and bool(context["turn"]["merge_target"])
-        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, resolve_conflicts=resolving)))
+        schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, experiments=experiments,
+                                                   resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
@@ -223,5 +234,5 @@ class Runner:
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
-        validate_result(stage, result, editable_draft=editable, resolve_conflicts=resolving)
+        validate_result(stage, result, editable_draft=editable, experiments=experiments, resolve_conflicts=resolving)
         return result

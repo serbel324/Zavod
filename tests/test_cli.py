@@ -10,7 +10,7 @@ from zavod.__main__ import main
 LEGACY_CONFIG = {"parallelism": 1, "halted": 0}
 
 
-class CliConfigTest(unittest.TestCase):
+class CliTest(unittest.TestCase):
     def run_cli(self, *args, responses):
         stdout, stderr = StringIO(), StringIO()
         with (patch.dict("os.environ", {"ZAVOD_TOKEN": "test-token"}),
@@ -62,3 +62,30 @@ class CliConfigTest(unittest.TestCase):
                 code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
                 self.assertIn(f"Automatic conflict resolution after merges {'enabled' if enabled else 'disabled'}", stdout)
+
+    def test_task_experiment_flags_require_server_acknowledgment(self):
+        legacy = {"id": 1, "title": "Task"}
+        for args, body in ((["draft", "Task"], {"title": "Task"}), (["edit", "1"], {"task": 1})):
+            with self.subTest(command=args[0]):
+                code, stdout, stderr, bodies = self.run_cli("--json", *args, responses=[legacy])
+                self.assertEqual((code, stderr, bodies), (0, "", [body]))
+                self.assertEqual(json.loads(stdout), legacy)
+
+            for flag, enabled in (("--no-experiments", False), ("--experiments", True)):
+                requested = [{**body, "experiments": enabled}]
+                with self.subTest(command=args[0], flag=flag, server="legacy"):
+                    code, stdout, stderr, bodies = self.run_cli(*args, flag, responses=[legacy])
+                    self.assertEqual((code, stdout, bodies), (1, "", requested))
+                    self.assertIn("Upgrade or restart the Zavod server", stderr)
+
+                with self.subTest(command=args[0], flag=flag, server="different setting"):
+                    result = {**legacy, "experiments": int(not enabled)}
+                    code, stdout, stderr, bodies = self.run_cli("--json", *args, flag, responses=[result])
+                    self.assertEqual((code, stdout, bodies), (1, "", requested))
+                    self.assertIn("different experiment setting", stderr)
+
+                with self.subTest(command=args[0], flag=flag, server="matching setting"):
+                    result = {**legacy, "experiments": int(enabled)}
+                    code, stdout, stderr, bodies = self.run_cli("--json", *args, flag, responses=[result])
+                    self.assertEqual((code, stderr, bodies), (0, "", requested))
+                    self.assertEqual(json.loads(stdout), result)

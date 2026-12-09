@@ -1,4 +1,5 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
+from dataclasses import dataclass, field
 from functools import partial
 import json
 import os
@@ -6,10 +7,14 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from time import monotonic
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
 from .workspace import git
+
+
+GITHUB_TIMEOUT = 60
 
 
 def remote_location(url):
@@ -43,6 +48,21 @@ def network_git(checkout, *args):
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
 
 
+def same_repository(pull):
+    # GitHub keeps repository IDs stable across renames and transfers. A deleted head repository has no ID.
+    return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
+
+
+@dataclass
+class BranchStatus:
+    ready: list[dict] = field(default_factory=list)
+    conflicts: list[dict] = field(default_factory=list)
+    merged: list[dict] = field(default_factory=list)
+    tip: str | None = None
+    history_error: Invalid | None = None
+    next_history_start: int | None = None
+
+
 class Repository:
     def __init__(self, path):
         self.path = path
@@ -62,7 +82,7 @@ class Repository:
             self.connection, self.host, project_path = remote_location(url)
             self.project = hosted_project(self.host, project_path)
 
-    def github(self, endpoint="", *args):
+    def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT):
         host, name = self.project.split("/", 1)
         env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         # A registered Git remote can point to any host. gh's stored logins are host-specific,
@@ -76,7 +96,7 @@ class Repository:
         try:
             result = subprocess.run(
                 ["gh", "api", "--hostname", host, f"repos/{name}{endpoint}", *args],
-                cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=env)
+                cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
         except FileNotFoundError as error:
             raise Invalid("Install GitHub CLI (gh) on the server and run gh auth login.") from error
         except subprocess.TimeoutExpired as error:
@@ -88,38 +108,99 @@ class Repository:
     def open_pulls(self):
         rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
-                           'source:.head.repo.full_name,base:.base.ref} | @json')
-        return [json.loads(row) for row in rows.splitlines()]
+                           'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
+        return [{**pull, "same_repository": same_repository(pull)}
+                for pull in map(json.loads, rows.splitlines())]
 
-    def base_branch(self):
-        return self.github("", "--jq", ".default_branch") if self.project else "main"
+    def integration_target(self):
+        if not self.project:
+            return "main", None
+        # A transferred repository can still be reached through an old remote URL.
+        repository = json.loads(self.github("", "--jq", "{base:.default_branch,owner:.owner.login}"))
+        return repository["base"], repository["owner"]
 
-    def previously_merged(self, task, base):
+    def previously_merged(self, task, base, owner, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        owner = self.project.split("/")[1]
-        revisions = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
-                                "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
-                                ".[] | select(.merged_at != null) | .head.sha")
-        return task["revision"] in revisions.splitlines()
+        rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
+                           "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
+                           ".[] | select(.merged_at != null) | "
+                           "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
+                           timeout=timeout)
+        return any(pr["revision"] == task["revision"] and same_repository(pr)
+                   for pr in map(json.loads, rows.splitlines()))
 
     def has_merge_conflicts(self, tip, revision, common):
         return common != tip and git(
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
         ) is None
 
-    def branch_status(self, tasks, base, pulls):
+    def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None):
+        result = BranchStatus()
+        if not tasks:
+            return result
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
         published = {}
+        for pr in pulls:
+            if pr["same_repository"]:
+                published.setdefault(pr["head"], []).append(pr)
+        base_ref = f"refs/heads/{base}"
         if self.project:
-            name = self.project.split("/", 1)[1].casefold()
-            for pr in pulls:
-                if (pr["source"] or "").casefold() == name:
-                    published.setdefault(pr["head"], []).append(pr)
-        candidates = []
+            tracking_ref = f"refs/remotes/{self.remote}/{base}"
+            network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+                        self.remote, f"+{base_ref}:{tracking_ref}")
+            base_ref = tracking_ref
+        tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
+        result.tip = tip
+        conflicts_only = merged_revision is not None
+        if conflicts_only and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
+            raise Invalid(f"The current {base} tip does not contain the merged commit. Refresh the repository to check conflicts.")
+        start_index = 0
+        if self.project and history_start is not None:
+            # Tasks arrive newest first. Resume at the next older task if the deferred task disappeared.
+            start_index = next((index for index, task in enumerate(tasks) if task["id"] <= history_start), 0)
+            tasks = tasks[start_index:] + tasks[:start_index]
+        # Bound remote history checks while still checking ancestry for every task.
+        history_deadline = None
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
-            if heads.get(f"refs/heads/{branch}") != revision:
+            approved_head = heads.get(f"refs/heads/{branch}") == revision
+            common = None
+            if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
+                common = git(self.path, "merge-base", tip, revision, absent_status=1)
+            if common == revision:
+                result.merged.append(task)
+                continue
+            can_integrate = approved_head and common is not None
+            # Only conflicting branches need GitHub history for post-merge scheduling.
+            if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common)):
+                continue
+            if self.project:
+                now = monotonic()
+                first_request = history_deadline is None
+                if first_request:
+                    history_deadline = now + GITHUB_TIMEOUT
+                remaining = history_deadline - now
+                if remaining <= 0:
+                    if result.next_history_start is None:
+                        result.next_history_start = task["id"]
+                    if result.history_error is None:
+                        result.history_error = Invalid(
+                            "GitHub pull request history timed out. Refresh the repository and retry.")
+                    continue
+                try:
+                    if self.previously_merged(task, base, owner, timeout=remaining):
+                        result.merged.append(task)
+                        continue
+                except Invalid as error:
+                    # This task's merge status is unknown. Keep checking the other tasks.
+                    if result.history_error is None:
+                        result.history_error = error
+                    if not first_request and monotonic() >= history_deadline:
+                        # Give a failed check that used the remaining budget one full-budget attempt.
+                        result.next_history_start = task["id"]
+                    continue
+            if not can_integrate:
                 continue
             pull = None
             if branch in published:
@@ -134,38 +215,22 @@ class Repository:
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
                         continue
-            candidates.append((task, pull))
-        if not candidates:
-            return [], [], None
-        base_ref = f"refs/heads/{base}"
-        if self.project:
-            tracking_ref = f"refs/remotes/{self.remote}/{base}"
-            network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
-                        self.remote, f"+{base_ref}:{tracking_ref}")
-            base_ref = tracking_ref
-        tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
-        ready = []
-        conflicts = []
-        for task, pull in candidates:
-            revision = task["revision"]
-            common = git(self.path, "merge-base", tip, revision, absent_status=1)
-            if not common or common == revision:
+            has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
+            if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
-            published_at_revision = pull is not None and pull["revision"] == revision
-            if published_at_revision and not self.has_merge_conflicts(tip, revision, common):
-                continue
-            if self.project and self.previously_merged(task, base):
-                continue
-            branch = {key: task[key] for key in ("id", "title", "branch", "revision")}
+            entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
             if pull:
-                branch["pull"] = pull
-            if published_at_revision or self.has_merge_conflicts(tip, revision, common):
-                conflicts.append(branch)
+                entry["pull"] = pull
+            if has_conflicts:
+                result.conflicts.append(entry)
             else:
-                ready.append(branch)
-        return ready, conflicts, tip
+                result.ready.append(entry)
+        if start_index:
+            result.ready.sort(key=lambda task: task["id"], reverse=True)
+            result.conflicts.sort(key=lambda task: task["id"], reverse=True)
+        return result
 
-    def status(self, tasks):
+    def status(self, tasks, *, history_start=None):
         status = {
             "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
             "host": self.host, "project": self.project,
@@ -178,21 +243,30 @@ class Repository:
             self.check_destination()
         except Invalid as error:
             status["branch_error"] = str(error)
-            return status
+            return status, [], history_start
         if self.project:
             try:
                 status["pulls"] = self.open_pulls()
             except Invalid as error:
                 status["pull_error"] = str(error)
+        merged = []
+        next_history_start = history_start
         try:
-            status["base"] = self.base_branch()
+            status["base"], owner = self.integration_target()
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
-                status["branches"], status["conflicts"], _ = self.branch_status(tasks, status["base"], status["pulls"])
+                result = self.branch_status(
+                    tasks, status["base"], owner, status["pulls"], history_start=history_start)
+                status["branches"] = result.ready
+                status["conflicts"] = result.conflicts
+                merged = result.merged
+                next_history_start = result.next_history_start
+                if result.history_error is not None:
+                    status["branch_error"] = str(result.history_error)
         except Invalid as error:
             status["branch_error"] = str(error)
-        return status
+        return status, merged, next_history_start
 
     def check_destination(self):
         if self.connection == "multiple":
@@ -204,31 +278,33 @@ class Repository:
         self.check_destination()
         if project != self.project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
-        if self.base_branch() != base:
+        target, owner = self.integration_target()
+        if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        return self.branch_status([task], base, pulls)
+        result = self.branch_status([task], base, owner, pulls)
+        if result.history_error is not None:
+            raise result.history_error
+        return result
 
     def conflict_target(self, task, project, base):
-        _, conflicts, tip = self.delivery_status(task, project, base)
-        if not conflicts:
+        result = self.delivery_status(task, project, base)
+        if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
-        return tip, conflicts[0].get("pull")
+        return result.tip, result.conflicts[0].get("pull")
 
     def conflicts_after_merge(self, tasks, base, merged_revision):
         # Delivered branches integrate into the default target. Other PR bases are independent.
-        if self.base_branch() != base:
-            return [], None
+        target, owner = self.integration_target()
+        if target != base:
+            return BranchStatus()
         pulls = self.open_pulls() if self.project else []
-        _, conflicts, tip = self.branch_status(tasks, base, pulls)
-        if tip and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
-            raise Invalid(f"The current {base} tip does not contain the merged commit. Refresh the repository to check conflicts.")
-        return conflicts, tip
+        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
 
     def integrate(self, command, task, project, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
-        ready, _, _ = self.delivery_status(task, project, base)
+        ready = self.delivery_status(task, project, base).ready
         if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if command == "update-pr":
@@ -279,28 +355,46 @@ class Repository:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
         pull = json.loads(self.github(endpoint, "--jq",
-                                     "{state,draft,base:.base.ref,revision:.head.sha,mergeable}"))
+                                     "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,base_id:.base.repo.id,"
+                                     "revision:.head.sha,mergeable}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
-        method = self.github("", "--jq", 'if .allow_merge_commit then "merge" '
-                             'elif .allow_squash_merge then "squash" '
-                             'elif .allow_rebase_merge then "rebase" else empty end')
+        settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
+                                         'method:(if .allow_merge_commit then "merge" '
+                                         'elif .allow_squash_merge then "squash" '
+                                         'elif .allow_rebase_merge then "rebase" else null end)}'))
+        method = settings["method"]
         if method not in ("merge", "squash", "rebase"):
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
-        # GitHub compares the expected head again as part of the merge itself.
+        # GitHub checks the expected head during the merge. The target needs a separate check.
         result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT",
                                        "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         if result.get("merged") is not True:
             raise Invalid(result.get("message") or "GitHub did not merge the pull request.")
-        return {"number": number, "revision": result["sha"]}
+
+        unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
+        try:
+            landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,revision:.head.sha}"))
+        except (Invalid, json.JSONDecodeError) as error:
+            raise Invalid(unverified) from error
+        if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
+            raise Invalid(unverified)
+        if landed["base"] != base:
+            raise Invalid(f"GitHub merged PR #{number} into {landed['base']}. The requested target was {base}.")
+
+        branch = None
+        if base == settings["base"] and same_repository(pull):
+            branch = pull["head"]
+        return {"number": number, "revision": result["sha"]}, branch
 
 
 def merge_in_checkout(checkout, task, base):
-    if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != f"refs/heads/{base}":
+    base_ref = f"refs/heads/{base}"
+    if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
     git_dir = Path(git(checkout, "rev-parse", "--absolute-git-dir"))
     if any((git_dir / name).exists() for name in
@@ -310,4 +404,7 @@ def merge_in_checkout(checkout, task, base):
         raise Invalid(f"Commit or stash changes in {checkout} before merging.")
     git(checkout, "merge", "--ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
         "--no-squash", "--commit", "-m", f"Merge {task['branch']}", "--", task["revision"])
-    return {"revision": git(checkout, "rev-parse", "HEAD")}
+    tip = git(checkout, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}", absent_status=1)
+    if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
+        raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
+    return {"revision": tip}
