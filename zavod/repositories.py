@@ -102,6 +102,11 @@ class Repository:
                                 ".[] | select(.merged_at != null) | .head.sha")
         return task["revision"] in revisions.splitlines()
 
+    def has_merge_conflicts(self, tip, revision, common):
+        return common != tip and git(
+            self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
+        ) is None
+
     def branch_status(self, tasks, base, pulls):
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
@@ -147,14 +152,17 @@ class Repository:
             common = git(self.path, "merge-base", tip, revision, absent_status=1)
             if not common or common == revision:
                 continue
+            published_at_revision = pull is not None and pull["revision"] == revision
+            if published_at_revision and not self.has_merge_conflicts(tip, revision, common):
+                continue
             if self.project and self.previously_merged(task, base):
                 continue
             branch = {key: task[key] for key in ("id", "title", "branch", "revision")}
             if pull:
                 branch["pull"] = pull
-            if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
+            if published_at_revision or self.has_merge_conflicts(tip, revision, common):
                 conflicts.append(branch)
-            elif not pull or pull["revision"] != revision:
+            else:
                 ready.append(branch)
         return ready, conflicts, tip
 

@@ -82,7 +82,9 @@ def main():
                 action, message = "submit", "Forgot to resolve the conflict"
             elif any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"]):
                 assert Path("feature").read_text() == "partial resolution\n"
-                Path("feature").write_text("implemented\nindependent implementation\n")
+                ours = subprocess.check_output(["git", "show", "HEAD:feature"], text=True)
+                theirs = subprocess.check_output(["git", "show", f"{target}:feature"], text=True)
+                Path("feature").write_text(ours.rstrip("\n") + "\n" + theirs.rstrip("\n") + "\n")
                 result["resolved_conflicts"] = ["feature"]
                 action, message = "submit", "Resolved the conflict and preserved both changes"
             else:

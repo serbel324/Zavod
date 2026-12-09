@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import json
 import os
 import selectors
+import shlex
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -258,7 +259,10 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("resolve-conflicts", **request)
 
-        (self.repo / "feature").write_text("independent implementation")
+        git(self.repo, "config", "merge.conflictStyle", "diff3")
+        (self.repo / ".git" / "info" / "attributes").write_text("feature conflict-marker-size=11\n")
+        incoming = "independent implementation\n\nHeading\n=======\n\n<<<<<<<<<<< HEAD\n"
+        (self.repo / "feature").write_text(incoming)
         example = "<<<<<<< current\nours\n=======\ntheirs\n>>>>>>> incoming\n"
         (self.repo / "example").write_text(example)
         git(self.repo, "add", "feature", "example")
@@ -293,6 +297,10 @@ class Harness(unittest.TestCase):
         self.assertIn("leftover conflict markers", failed["error"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
         self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
+        git(worktree, "add", "feature")
+        with self.assertRaisesRegex(Invalid, "leftover conflict markers"):
+            self.ws.checkpoint(worktree, task, job, git)
+        git(worktree, "checkout", "-m", "--", "feature")
 
         self.cmd("retry", job=job["id"])
         self.wait_idle()
@@ -308,13 +316,87 @@ class Harness(unittest.TestCase):
                          ("code_review", resolved["revision"], "approve"))
         self.assertEqual(git(worktree, "rev-parse", "HEAD^1"), branch["revision"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD^2"), target)
-        self.assertEqual((worktree / "feature").read_text(), "implemented\nindependent implementation\n")
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n" + incoming)
         self.assertEqual((worktree / "example").read_text(), example)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), advanced)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         status = self.cmd("repository-status", repo="source")
         self.assertEqual(status["conflicts"], [])
         self.assertEqual(status["branches"], [{**branch, "revision": resolved["revision"]}])
+
+    def test_interrupted_merge_setup_restarts_after_git_writes_files(self):
+        task = self.submit("restart during conflict setup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.state / "worktrees" / str(task["id"])
+        (self.repo / "feature").write_text("independent implementation\n")
+        (self.repo / ".gitattributes").write_text("z-gate filter=merge-gate\n")
+        (self.repo / ".git" / "info" / "exclude").write_text("a-incoming\nlocal-cache\n")
+        (self.repo / "a-incoming").write_text("new file from target\n")
+        (self.repo / "z-gate").write_text("filtered file from target\n")
+        git(self.repo, "add", "-f", ".gitattributes", "a-incoming", "feature", "z-gate")
+        git(self.repo, "commit", "-qm", "conflict with two new files")
+        target = git(self.repo, "rev-parse", "HEAD")
+
+        # A failed preflight must leave genuine edits alone, even on a conflicted path.
+        feature = worktree / "feature"
+        feature.write_text("local edits\n")
+        (worktree / "local-cache").write_text("ignored notes\n")
+        job = self.cmd("resolve-conflicts", repo="source", task=task["id"], revision=approved,
+                       base="main", project=None)
+        self.wait_idle()
+        self.assertIn("existing edits", self.store.job(job["id"])["error"])
+        self.assertEqual(feature.read_text(), "local edits\n")
+        git(worktree, "restore", "--", "feature")
+        incoming = worktree / "a-incoming"
+        incoming.write_text("ignored local draft\n")
+        self.cmd("retry", job=job["id"])
+        self.wait_idle()
+        self.assertIn("local files in the way", self.store.job(job["id"])["error"])
+        self.assertEqual(incoming.read_text(), "ignored local draft\n")
+        incoming.unlink()
+
+        ready = self.root / "merge-ready"
+        os.mkfifo(ready)
+        gate = self.root / "merge-filter.py"
+        gate.write_text(f"""import signal
+import sys
+with open({str(ready)!r}, "wb") as notify:
+    notify.write(b"R")
+signal.pause()
+""")
+        git(self.repo, "config", "checkout.workers", "1")
+        git(self.repo, "config", "filter.merge-gate.smudge", shlex.join([sys.executable, str(gate)]))
+        with (os.fdopen(os.open(ready, os.O_RDWR), "rb", buffering=0) as reader,
+              selectors.DefaultSelector() as selector):
+            selector.register(reader, selectors.EVENT_READ)
+            self.cmd("retry", job=job["id"])
+            self.assertTrue(selector.select(8), "Git did not reach the checkout filter")
+            self.assertEqual(reader.read(1), b"R")
+            self.assertEqual(incoming.read_text(), "new file from target\n")
+            self.assertIsNone(git(worktree, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1))
+            self.cmd("halt")
+            self.wait(lambda: not self.service.active)
+        self.assertEqual(self.store.job(job["id"])["status"], "queued")
+        self.assertEqual(incoming.read_text(), "new file from target\n")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        git(self.repo, "config", "--unset", "filter.merge-gate.smudge")
+        self.close_store()
+        self.open_store()
+        self.service.start()
+        self.cmd("resume")
+        self.wait_idle()
+        self.assertEqual(self.store.job(job["id"])["status"], "waiting_input", self.store.job(job["id"]))
+        self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
+        self.assertEqual((worktree / "local-cache").read_text(), "ignored notes\n")
+
+        self.cmd("reply", task=task["id"], message="keep both")
+        self.wait_idle()
+        resolved = self.cmd("show", task=task["id"])
+        self.assertEqual(resolved["state"], "delivered", resolved["turns"])
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [approved, target])
+        self.assertEqual(git(worktree, "show", "HEAD:a-incoming"), "new file from target")
 
     def test_binary_merge_requires_explicit_resolution_even_when_keeping_the_task_copy(self):
         filename = " keep\rchoice.bin"
@@ -497,6 +579,7 @@ class Harness(unittest.TestCase):
         request = dict(repo="source", task=task["id"], revision=approved, project="github.com/team/project", base="stable")
         pull = dict(number=8, head=task["branch"], base="stable", title=task["title"], source="Team/Project")
         posts = []
+        closed_queries = []
         rewind_before_push = False
 
         def transport(checkout, *args):
@@ -510,6 +593,7 @@ class Harness(unittest.TestCase):
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if posts else ""
             if "state=closed" in args:
+                closed_queries.append(args)
                 return ""
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
@@ -523,8 +607,10 @@ class Harness(unittest.TestCase):
 
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
             self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            previous_queries = len(closed_queries)
             self.assertEqual(status()["branches"], [])
             self.assertEqual(status()["conflicts"], [])
+            self.assertEqual(len(closed_queries), previous_queries)
 
             (self.repo / "feature").write_text("independent implementation\n")
             git(self.repo, "add", "feature")

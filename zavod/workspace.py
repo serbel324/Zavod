@@ -1,17 +1,23 @@
+from collections import Counter
+import json
 import os
+import re
 import subprocess
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from .protocol import Invalid
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, null_terminated=False):
+MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
+
+
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), null_terminated=False):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
                  capture_output=True, text=not null_terminated, pass_fds=pass_fds,
                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode == absent_status:
         return None
-    if result.returncode:
+    if result.returncode not in ok_status:
         raise Invalid(os.fsdecode(result.stderr).strip() or f"git {args[0]} failed ({result.returncode})")
     if null_terminated:
         return os.fsdecode(result.stdout)
@@ -70,19 +76,60 @@ class Workspace:
         return path
 
     def prepare_merge(self, path, target, run_git):
+        git_dir = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
+        journal = git_dir / "zavod-merge-setup"
+        head = run_git(path, "rev-parse", "HEAD")
         pending = run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1)
-        if pending:
-            if pending != target:
-                raise Invalid("The task worktree already has a different merge in progress")
+        if pending and pending != target:
+            raise Invalid("The task worktree already has a different merge in progress")
+        if any((git_dir / name).exists() for name in
+               ("CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-apply", "rebase-merge")):
+            raise Invalid("Finish the Git operation in the task worktree before resolving conflicts")
+        if journal.exists():
+            saved = json.loads(journal.read_text())
+            if (saved["head"], saved["target"]) != (head, target):
+                raise Invalid("Interrupted merge setup belongs to a different task revision or target")
+            self.restore_before_merge(path, git_dir, head, set(saved["untracked"]), run_git)
+            journal.unlink()
+        elif pending:
             return  # Keep the author's partial resolution across retries and input requests.
-        if run_git(path, "merge-base", "--is-ancestor", target, "HEAD", absent_status=1) is not None:
+        if run_git(path, "merge-base", "--is-ancestor", target, head, absent_status=1) is not None:
             return  # The merge was committed before this turn was interrupted.
-        if run_git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+        if any((git_dir / name).exists() for name in MERGE_SETUP_LOCKS):
+            raise Invalid("Finish the Git operation in the task worktree before resolving conflicts")
+        if run_git(path, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
+                   "--ignore-submodules=none"):
             raise Invalid("Commit or stash existing edits in the task worktree before resolving conflicts")
-        run_git(path, "merge", "--no-commit", "--no-ff", "--no-autostash", "--no-overwrite-ignore",
-                "--no-squash", "--no-rerere-autoupdate", "--", target, absent_status=1)
-        if run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1) != target:
-            raise Invalid("Git could not start the requested merge in the task worktree")
+        # Git can write files before recording MERGE_HEAD. Only setup in this clean private
+        # worktree can be rolled back, and the record is removed before invoking the author.
+        untracked = untracked_paths(path, run_git)
+        if untracked:
+            check_merge_overwrites(path, head, target, untracked, run_git)
+        temporary = journal.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"head": head, "target": target, "untracked": sorted(untracked)}))
+        temporary.replace(journal)
+        try:
+            run_git(path, "-c", "submodule.recurse=false", "merge", "--no-commit", "--no-ff", "--no-autostash",
+                    "--no-overwrite-ignore", "--no-squash", "--no-rerere-autoupdate", "--", target, absent_status=1)
+            if run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1) != target:
+                raise Invalid("Git could not start the requested merge in the task worktree")
+        except Invalid:
+            # A stopped turn cannot run the recovery Git commands and keeps the journal for retry.
+            self.restore_before_merge(path, git_dir, head, untracked, run_git)
+            journal.unlink()
+            raise
+        journal.unlink()
+
+    def restore_before_merge(self, path, git_dir, head, untracked, run_git):
+        # The turn lock outlives the stopped Git process. A forced stop can leave Git's lock files.
+        for name in MERGE_SETUP_LOCKS:
+            (git_dir / name).unlink(missing_ok=True)
+        run_git(path, "merge", "--quit")
+        run_git(path, "read-tree", "--reset", "-u", "--no-recurse-submodules", head)
+        # If Git stopped before writing the index, incoming files can still be untracked.
+        for name in untracked_paths(path, run_git) - untracked:
+            if not name.endswith("/"):  # Git reports embedded repositories as directories.
+                (path / name).unlink(missing_ok=True)
 
     def check(self, path, task, job, run_git):
         if run_git(path, "symbolic-ref", "--short", "HEAD") != task["branch"]:
@@ -104,7 +151,7 @@ class Workspace:
             if pending and pending != target:
                 raise Invalid("The merge in progress targets a different commit")
             if pending:
-                self.check_merge_resolution(path, head, run_git, resolved_conflicts)
+                self.check_merge_resolution(path, head, target, run_git, resolved_conflicts)
             elif run_git(path, "merge-base", "--is-ancestor", target, head, absent_status=1) is None:
                 raise Invalid("Merge the requested target before submitting conflict resolution")
         run_git(path, "add", "--all")
@@ -115,13 +162,19 @@ class Workspace:
             raise Invalid("The task worktree still contains uncommitted changes")
         return head
 
-    def check_merge_resolution(self, path, head, run_git, resolved_conflicts):
+    def check_merge_resolution(self, path, head, target, run_git, resolved_conflicts):
         unmerged = conflict_paths(path, "--unmerged", run_git)
         conflicted = sorted(unmerged | conflict_paths(path, "--resolve-undo", run_git))
-        if conflicted and run_git(path, "--no-optional-locks", "--literal-pathspecs", "-c",
-                                  "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab",
-                                  "diff", "--no-ext-diff", "--check", head, "--", *conflicted, absent_status=2) is None:
-            raise Invalid("Remove leftover conflict markers from the task worktree before submitting")
+        # A bare separator is also valid text. Look for labeled markers added relative to
+        # both parents, so an example already present on either side can be kept.
+        marker = re.compile(
+            rf"^([+-])((?:<+ HEAD|>+ {target}|\|+ (?:[0-9a-f]{{4,64}}|empty tree|merged common ancestors))"
+            r"(?::[^\r\n]*)?)\r?$", re.MULTILINE
+        )
+        for name in conflicted:
+            added = added_markers(path, head, name, marker, run_git)
+            if added and added & added_markers(path, target, name, marker, run_git):
+                raise Invalid(f"Remove leftover conflict markers from {name!r} before submitting")
         # Git can leave a provisional version in the worktree without adding any markers.
         missing = unmerged.difference(resolved_conflicts)
         if missing:
@@ -132,3 +185,40 @@ class Workspace:
 def conflict_paths(path, option, run_git):
     entries = run_git(path, "ls-files", option, "-z", null_terminated=True)
     return {entry.split("\t", 1)[1] for entry in entries.split("\0") if entry}
+
+
+def untracked_paths(path, run_git):
+    # Include ignored paths so recovery can tell pre-existing files from merge output.
+    return set(run_git(path, "ls-files", "--others", "-z", null_terminated=True).split("\0")) - {""}
+
+
+def parent_paths(names):
+    return {parent.as_posix() for name in names for parent in PurePosixPath(name).parents} - {"."}
+
+
+def check_merge_overwrites(path, head, target, untracked, run_git):
+    # Git's ort strategy can overwrite ignored files even with --no-overwrite-ignore.
+    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", "HEAD", target, ok_status=(0, 1))
+    tree = preview.split("\n", 1)[0]
+    paths = run_git(path, "diff", "--name-only", "--diff-filter=A", "--no-renames", "--ignore-submodules=none",
+                    "-z", head, tree, "--", null_terminated=True)
+    added = set(paths.split("\0")) - {""}
+    existing = {name.rstrip("/") for name in untracked}
+    if run_git(path, "config", "--type=bool", "--get", "core.ignoreCase", absent_status=1) == "true":
+        added = {name.casefold() for name in added}
+        existing = {name.casefold() for name in existing}
+    collisions = (existing & (added | parent_paths(added))) | (added & parent_paths(existing))
+    if collisions:
+        names = ", ".join(repr(name) for name in sorted(collisions))
+        raise Invalid(f"Move or stash local files in the way of the requested merge: {names}")
+
+
+def added_markers(path, revision, name, marker, run_git):
+    diff = run_git(path, "--no-optional-locks", "--literal-pathspecs", "diff",
+                   "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--unified=0",
+                   "--output-indicator-new=+", "--output-indicator-old=-", revision, "--", name,
+                   null_terminated=True)
+    counts = Counter()
+    for sign, line in marker.findall(diff):
+        counts[line] += 1 if sign == "+" else -1
+    return +counts
