@@ -21,7 +21,7 @@ h1 { font-size: clamp(2.1rem, 3.5vw, 3rem); line-height: 1.05; letter-spacing: -
 h2 { font-size: 1.42rem; letter-spacing: -.035em; line-height: 1.28 }
 h3 { font-size: 1rem; letter-spacing: -.015em }
 code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywhere }
-.shell { min-height: 100vh; display: grid; grid-template-columns: clamp(178px, 17vw, 244px) minmax(0, 1fr); grid-template-rows: auto 1fr }
+.shell { min-height: 100vh; display: grid; grid-template-columns: clamp(178px, 17vw, 244px) minmax(0, 1fr); grid-template-rows: auto 1fr auto }
 .topbar { grid-column: 1 / -1; display: flex; align-items: center; gap: clamp(16px, 2.4vw, 36px);
   background: #20342c; color: #f2f7ee; padding: 12px clamp(14px, 2.4vw, 36px) }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.7rem; font-weight: 720; letter-spacing: -.055em }
@@ -53,6 +53,14 @@ code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywher
 .repo-tools label { display: flex; align-items: center; margin: 0; gap: 8px; max-width: 100%; min-width: 0 }
 select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink) }
 .workspace { padding: 40px clamp(18px, 3.3vw, 60px); width: 100%; max-width: 1670px; margin: 0 auto }
+.quota-footer { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 24px;
+  border-top: 1px solid var(--line); padding: 12px clamp(12px, 3.3vw, 60px); background: var(--paper);
+  color: var(--muted); font-size: .8rem; overflow-wrap: anywhere }
+.quota-footer h2 { color: var(--ink); font-size: .8rem; letter-spacing: 0 }
+#provider-quotas, .provider-quota, .quota-bucket { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 16px; min-width: 0 }
+.provider-quota strong { color: var(--ink) }
+.quota-window { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-variant-numeric: tabular-nums }
+.quota-window meter { width: 40px; height: 10px }
 .page-head, .panel-head, .dialog-head, .item-head, .dialog-foot, .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px }
 .page-head { margin: 2px 0 26px; min-height: 48px; flex-wrap: wrap }
 .page-head h1 { min-width: 0; overflow-wrap: anywhere }
@@ -134,6 +142,9 @@ label { display: grid; font-size: .88rem; font-weight: 600; gap: 5px; margin-top
 input, textarea { max-width: 100%; width: 100%; padding: 9px 11px; border: 1px solid #bcc8ba; border-radius: 6px; background: white; color: var(--ink) }
 textarea { min-height: 80px; resize: vertical }
 .draft-settings { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px }
+.agent-models { border: 0; padding: 0; margin: 18px 0; min-width: 0 }
+.agent-models legend { padding: 0; font-weight: 600 }
+.agent-models > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px }
 label.check { display: flex; align-items: center; gap: 9px }
 .check input { width: auto; accent-color: var(--pine) }
 .hint { margin-top: 9px }
@@ -156,7 +167,7 @@ label.check { display: flex; align-items: center; gap: 9px }
   .scheduler-link { font-size: .77rem; gap: 5px; padding: 3px }
 }
 @media (max-width: 700px) {
-  .shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto 1fr }
+  .shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto 1fr auto }
   .repository-sidebar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
     gap: 4px 12px; padding: 9px 12px; border-right: 0; border-bottom: 1px solid var(--line) }
   .repository-sidebar h2 { margin: 4px 0 0; grid-row: 2 }

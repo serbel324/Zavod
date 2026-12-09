@@ -8,12 +8,40 @@ import subprocess
 import sys
 
 
+def app_server():
+    assert sys.argv[2:] == ["--listen", "stdio://"]
+    initialize = json.loads(sys.stdin.readline())
+    assert initialize["method"] == "initialize"
+    if os.environ.get("ZAVOD_TEST_QUOTA") == "timeout":
+        # A readable pipe with an incomplete response must still obey the deadline.
+        print('{"id":', end="", flush=True)
+        signal.pause()
+    print(json.dumps({"id": initialize["id"], "result": {}}), flush=True)
+    assert json.loads(sys.stdin.readline()) == {"method": "initialized"}
+    request = json.loads(sys.stdin.readline())
+    assert request["method"] == "account/rateLimits/read"
+    limits = {"limitId": "codex", "primary": {"usedPercent": 24, "windowDurationMins": 300, "resetsAt": 1893463200},
+              "secondary": {"usedPercent": 68, "windowDurationMins": 10080, "resetsAt": 1893808800}}
+    extra = {"limitName": "Extra model", "primary": {"usedPercent": 0, "windowDurationMins": 300}}
+    print(json.dumps({"method": "account/rateLimits/updated", "params": {"rateLimits": limits}}), flush=True)
+    response = {"rateLimits": limits, "rateLimitsByLimitId": {"extra": extra, "codex": limits}}
+    print(json.dumps({"id": request["id"], "result": response}), flush=True)
+    return 0
+
+
 def main():
+    if sys.argv[1] == "app-server":
+        return app_server()
     context = json.loads(sys.stdin.read().splitlines()[-1])
     job = context["turn"]
     task = context["task"] or {}
     title = task.get("title", "")
     stage = job["stage"]
+    model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
+    if model_log:
+        options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
+        with open(model_log, "a") as log:
+            print(json.dumps([job["id"], options]), file=log)
     result = {}
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
     if stage == "help":
@@ -44,7 +72,27 @@ def main():
             print("simulated failure", file=sys.stderr)
             return 7
         answered = any(msg["speaker"] == "user" and msg["body"] == "use blue" for msg in context["thread"])
-        if title == "question" and not answered:
+        if job["merge_target"]:
+            result["resolved_conflicts"] = []
+            target = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).strip()
+            assert target == job["merge_target"]
+            assert subprocess.check_output(["git", "ls-files", "--unmerged"])
+            keep_both = any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"])
+            if title == "conflict" and job["attempts"] == 1:
+                result["resolved_conflicts"] = ["feature"]
+                action, message = "submit", "Forgot to resolve the conflict"
+            elif title == "conflict" and not keep_both:
+                Path("feature").write_text("partial resolution\n")
+                action, message = "input", "Which changes should be kept?"
+            else:
+                if title == "conflict":
+                    assert Path("feature").read_text() == "partial resolution\n"
+                ours = subprocess.check_output(["git", "show", "HEAD:feature"], text=True)
+                theirs = subprocess.check_output(["git", "show", f"{target}:feature"], text=True)
+                Path("feature").write_text(ours.rstrip("\n") + "\n" + theirs.rstrip("\n") + "\n")
+                result["resolved_conflicts"] = ["feature"]
+                action, message = "submit", "Resolved the conflict and preserved both changes"
+        elif title == "question" and not answered:
             action, message = "input", "Which color?"
         else:
             findings = any(issue["state"] == "open" for issue in context["issues"])

@@ -35,8 +35,9 @@ function mockWorkspace(repositories) {
     },
     sessionStorage: {getItem: () => "test-token", setItem() {}},
     location: {hash: ""},
-    AbortController, URLSearchParams,
+    AbortController, URLSearchParams, performance,
     fetch(path, {body, signal}) {
+      if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/repository-status") return Promise.resolve(response({
         connection: "local", remotes: [], branches: [],
       }));
