@@ -49,7 +49,9 @@ def parser():
     submit = command("submit", "Submit a draft for scheduling", True)
     submit.add_argument("--priority", type=int, help="Override the saved draft priority")
     submit.add_argument("--revision", help="Override the saved base revision")
-    command("list", "List tasks").add_argument("--repo", help=repo_help)
+    listing = command("list", "List tasks")
+    listing.add_argument("--repo", help=repo_help)
+    listing.add_argument("--include-merged", action="store_true", help="Include tasks already merged")
     command("show", "Show a task, its issues and turns", True)
     command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
@@ -139,6 +141,11 @@ def main(argv=None):
         result = request_json(url, command, token, body)
         if command == "config" and "models" in body:
             require_agent_models(result)
+        if command in ("draft", "edit") and "experiments" in body:
+            if "experiments" not in result:
+                raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")
+            if result["experiments"] != body["experiments"]:
+                raise ValueError("The server returned a different experiment setting than requested.")
     except urllib.error.HTTPError as error:
         try:
             detail = json.load(error)["error"]
