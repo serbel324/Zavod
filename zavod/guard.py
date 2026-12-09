@@ -1,4 +1,5 @@
-"""Stop a turn's POSIX command group when the server closes its control pipe."""
+"""Stop a POSIX command group when the server closes its control pipe."""
+from contextlib import contextmanager
 import os
 import select
 import selectors
@@ -6,6 +7,16 @@ import signal
 import subprocess
 import sys
 import threading
+
+
+@contextmanager
+def guarded_command(kind, args, *, pass_fds=()):
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        # Only the server holds the write end. Cancellation and server death both
+        # signal EOF, including when either races with starting the guard.
+        command = [sys.executable, __file__, str(reader.fileno()), kind, *args]
+        yield command, (*pass_fds, reader.fileno()), writer
 
 
 def forward_git_output(child, control_fd):
@@ -28,9 +39,13 @@ def forward_git_output(child, control_fd):
 
 def main():
     control_fd = int(sys.argv[1])
-    is_git = sys.argv[2] == "git"
+    kind = sys.argv[2]
+    is_git = kind == "git"
     stream = subprocess.PIPE if is_git else None
-    child = subprocess.Popen(sys.argv[3:], start_new_session=True, stdout=stream, stderr=stream)
+    try:
+        child = subprocess.Popen(sys.argv[3:], start_new_session=True, stdout=stream, stderr=stream)
+    except OSError as error:
+        sys.exit(str(error))
     # Main owns process reaping. The monitor also runs after an ungraceful server exit.
     exited = threading.Event()
 
@@ -39,6 +54,10 @@ def main():
         if exited.is_set():
             return
         try:
+            if kind == "probe":
+                # The probe's deadline also bounds cleanup of SSH proxies.
+                os.killpg(child.pid, signal.SIGKILL)
+                return
             os.killpg(child.pid, signal.SIGTERM)
             if not exited.wait(2):
                 os.killpg(child.pid, signal.SIGKILL)

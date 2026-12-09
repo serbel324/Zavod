@@ -20,15 +20,20 @@ class Service:
         self.workspace = workspace
         self.build_slots = build_slots
         self.provider_quotas = ProviderQuotas(runner.codex)
-        self.changed = threading.Condition()
+        # A Build Hosts view reads scheduler and probe state under the same lock.
+        lock = threading.RLock()
+        self.changed = threading.Condition(lock)
+        self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_version = 0
         self.closing = False
         self.epoch = uuid.uuid4().hex
         self.serial = 0
+        self.build_hosts_serial = 0
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
-        self.build_hosts = BuildHostMonitor(self.changed, self.notify, lambda: self.closing, store.build_hosts())
+        self.build_hosts = BuildHostMonitor(self.build_hosts_changed, self.notify_build_hosts,
+                                            lambda: self.closing, store.build_hosts())
 
     def start(self):
         self.scheduler.start()
@@ -46,12 +51,12 @@ class Service:
                 with self.store.db:
                     result = self.store.configure_build_host(name, data)
                 self.build_hosts.configure(self.store.build_hosts())
-                self.notify()
+                self.notify_build_hosts()
                 return result
             if name == "check-build-host":
                 host = integer(data.get("host"), "host")
                 self.build_hosts.refresh(host)
-                self.notify()
+                self.build_hosts_changed.notify_all()
                 return {"id": host}
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
@@ -99,18 +104,28 @@ class Service:
     def notify(self):
         self.serial += 1
         self.changed.notify_all()
+        self.build_hosts_changed.notify_all()
 
-    def version(self):
-        return f"{self.epoch}-{self.serial}"
+    def notify_build_hosts(self):
+        self.build_hosts_serial += 1
+        self.build_hosts_changed.notify_all()
+
+    def version(self, page):
+        version = f"{self.epoch}-{self.serial}"
+        if page == "build-hosts":
+            return f"{version}-build-hosts-{self.build_hosts_serial}"
+        return version
 
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
-        with self.changed:
-            if data.get("after") == self.version():
-                self.changed.wait_for(lambda: self.closing or data["after"] != self.version(), timeout=20)
+        page = data.get("page", "tasks")
+        changed = self.build_hosts_changed if page == "build-hosts" else self.changed
+        with changed:
+            if data.get("after") == self.version(page):
+                changed.wait_for(lambda: self.closing or data["after"] != self.version(page), timeout=20)
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
-            version = self.version()
+            version = self.version(page)
             if version == data.get("after"):
                 return {"version": version}
             config = self.store.config()
@@ -126,7 +141,6 @@ class Service:
             if not any(task["id"] == task_id for task in tasks):
                 task_id = tasks[-1]["id"] if tasks else None
             detail = self.store.command("show", {"task": task_id}, self.workspace) if task_id is not None else None
-            page = data.get("page", "tasks")
             build_hosts = {}
             if page == "build-hosts":
                 build_hosts = {
@@ -200,6 +214,7 @@ class Service:
             for _, control in self.active.values():
                 control.cancel()
             self.changed.notify_all()
+            self.build_hosts_changed.notify_all()
             self.changed.wait_for(lambda: not self.active)
         self.scheduler.join()
         self.build_hosts.join()

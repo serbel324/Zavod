@@ -2,12 +2,11 @@ import fcntl
 from functools import partial
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
-import sys
 import threading
 
+from .guard import guarded_command
 from .protocol import ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
@@ -88,18 +87,12 @@ class Control:
             raise Interrupted()
 
     def run(self, kind, args, *, pass_fds, **kwargs):
-        read_fd, write_fd = os.pipe()
-        with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
+        with guarded_command(kind, args, pass_fds=pass_fds) as (command, guard_fds, writer):
             with self.lock:
                 self.check()
                 self.cancel_pipe = writer
             try:
-                # Only the server holds the write end. Cancellation and server death both
-                # signal EOF, including when either races with starting the guard.
-                command = [sys.executable, str(Path(__file__).with_name("guard.py")),
-                           str(reader.fileno()), kind, *args]
-                return subprocess.run(command, pass_fds=(*pass_fds, reader.fileno()),
-                                      start_new_session=True, **kwargs)
+                return subprocess.run(command, pass_fds=guard_fds, start_new_session=True, **kwargs)
             finally:
                 with self.lock:
                     self.cancel_pipe = None

@@ -4,11 +4,12 @@ from ipaddress import IPv6Address
 import os
 import re
 import selectors
-import signal
+import shlex
 import subprocess
 import threading
 import time
 
+from .guard import guarded_command
 from .protocol import Invalid, integer, nonempty
 
 
@@ -19,11 +20,14 @@ OUTPUT_LIMIT = 8192
 PROBE_MARKER = "zavod-build-host-v1"
 # The SSH login directory is the default working directory. POSIX df uses a
 # single data row with available KiB and capacity immediately before the mount.
-PROBE_COMMAND = rf"""export LC_ALL=C
-printf '{PROBE_MARKER}\n%s\n' "$(uptime 2>/dev/null)"
-df -Pk . 2>/dev/null | awk 'NR == 2 && match($0, /[[:space:]]-?[0-9]+[[:space:]]+[0-9]+%[[:space:]]/) {{
-    print substr($0, RSTART, RLENGTH)
-}}'"""
+PROBE_SCRIPT = (
+    "export LC_ALL=C; "
+    rf"""printf '{PROBE_MARKER}\n%s\n' "$(uptime 2>/dev/null)"; """
+    "df -Pk . 2>/dev/null | awk 'NR == 2 && match($0, /[[:space:]]-?[0-9]+[[:space:]]+[0-9]+%[[:space:]]/) "
+    "{ print substr($0, RSTART, RLENGTH) }'"
+)
+# SSH runs the outer command through the login shell. csh requires the quoted script on one line.
+PROBE_COMMAND = f"/bin/sh -c {shlex.quote(PROBE_SCRIPT)}"
 
 
 def host_values(data):
@@ -80,17 +84,16 @@ def read_output(process):
 def probe_host(host):
     env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
     try:
-        with subprocess.Popen(ssh_command(host), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, start_new_session=True, env=env) as process:
+        with (
+            guarded_command("probe", ssh_command(host)) as (command, guard_fds, writer),
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             pass_fds=guard_fds, start_new_session=True, env=env) as process,
+        ):
             try:
                 output = read_output(process)
             finally:
                 if process.returncode is None:
-                    # SSH configuration may run a proxy subprocess that also owns the output pipe.
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    writer.close()
     except subprocess.TimeoutExpired:
         return {"status": "ssh_failed", "error": f"SSH check timed out after {CHECK_TIMEOUT} seconds"}
     except (OSError, Invalid) as error:
