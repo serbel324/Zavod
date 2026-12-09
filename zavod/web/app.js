@@ -133,8 +133,8 @@ function repoOptions(selectedPath, emptyLabel) {
   return (emptyLabel ? `<option value="">${emptyLabel}</option>` : "") + options.join("");
 }
 
-function repoField(defaultPath = "") {
-  const choice = defaultPath || (view.repositories.length === 1 ? view.repositories[0] : "");
+function repoField(repository) {
+  const choice = view.repositories.includes(repository) ? repository : view.config.repository;
   return `<label>Repository<select name="repo" required>${repoOptions(choice, "Choose checkout")}</select></label>`;
 }
 
@@ -477,7 +477,7 @@ function messageForm(kind, task) {
   const [title, name, submit] = names[kind];
   const draftHelp = kind === "helper" && task && view.detail?.state === "draft";
   const repository = page === "turns" ? turnsRepository : selectedRepository;
-  const fields = (kind === "helper" && !task ? repoField(view.config.repository) : "") +
+  const fields = (kind === "helper" && !task ? repoField(repository) : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
   modal(title, fields, submit, async form => {
@@ -558,8 +558,11 @@ document.addEventListener("click", async event => {
   if (!button || !view) return;
   const data = button.dataset;
   try {
-    if (data.page) { page = data.page; watch(); }
-    else if (data.repositoryPage) {
+    if (data.page) {
+      if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
+      page = data.page;
+      watch();
+    } else if (data.repositoryPage) {
       if (page !== data.repositoryPage) repositoryPanel = null;
       page = data.repositoryPage;
       watch();
