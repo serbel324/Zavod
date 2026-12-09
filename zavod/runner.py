@@ -108,6 +108,13 @@ class Control:
 def prompt(context):
     stage = context["turn"]["stage"]
     instructions = DIRECTIONS[stage]
+    if stage == "implement" and context["turn"].get("merge_target"):
+        instructions += (
+            " This author turn was requested to resolve merge conflicts. See turn.request for the target. "
+            "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
+            "Inspect the conflicts, reconcile both sides, and run relevant checks. Leave Git staging and "
+            "the merge commit to the harness. Use input if resolving the merge requires a human decision."
+        )
     if stage == "help" and context["task"] and context["task"]["state"] == "draft":
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
@@ -173,7 +180,9 @@ class Runner:
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
-                    revision = self.workspace.checkpoint(path, context["task"], job, run_git)
+                    # Preserve the pending merge and its index while waiting for the human.
+                    if not job["merge_target"] or result["action"] != "input":
+                        revision = self.workspace.checkpoint(path, context["task"], job, run_git)
                 elif stage in ("code_review", "design_review", "design"):
                     self.workspace.check(path, context["task"], job, run_git)
                 return result, revision

@@ -34,7 +34,7 @@ class Service:
     def command(self, name, data):
         if name == "provider-quotas":
             return self.provider_quotas.read()
-        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr"):
+        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr", "resolve-conflicts"):
             return self.repository_command(name, data)
         with self.changed:
             if self.closing:
@@ -63,13 +63,23 @@ class Service:
                     tasks = self.store.rows("""SELECT id,title,branch,revision FROM tasks
                                                WHERE repository=? AND state='delivered' ORDER BY id DESC""", path)
                 elif name != "merge-pr":
-                    task = self.store.task(data.get("task"))
-                    if (task["repository"] != path or task["state"] != "delivered" or
-                            task["revision"] != data.get("revision")):
-                        raise Invalid("Choose a delivered branch at its approved revision in this repository.")
+                    task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
             if name == "repository-status":
                 return repository.status(tasks)
+            if name == "resolve-conflicts":
+                base = data.get("base")
+                target = repository.conflict_target(task, data.get("project"), base)
+                with self.changed:
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down")
+                    self.store.select_repository(path)
+                    task = self.store.delivered_task(task["id"], path, task["revision"])
+                    with self.store.db:
+                        job = self.store.queue_conflict_resolution(task, base, target)
+                    self.repository_version += 1
+                    self.notify()
+                    return job
             if name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:

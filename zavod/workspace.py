@@ -5,9 +5,9 @@ from pathlib import Path
 from .protocol import Invalid
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None):
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, errors=None):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                 capture_output=True, text=True, pass_fds=pass_fds,
+                 capture_output=True, text=True, pass_fds=pass_fds, errors=errors,
                  env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if result.returncode == absent_status:
         return None
@@ -63,7 +63,24 @@ class Workspace:
         if source_git.resolve() != worktree_git.resolve():
             raise Invalid("The task worktree belongs to another repository")
         self.check(path, task, job, run_git)
+        if job["merge_target"]:
+            self.prepare_merge(path, job["merge_target"], run_git)
         return path
+
+    def prepare_merge(self, path, target, run_git):
+        pending = run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1)
+        if pending:
+            if pending != target:
+                raise Invalid("The task worktree already has a different merge in progress")
+            return  # Keep the author's partial resolution across retries and input requests.
+        if run_git(path, "merge-base", "--is-ancestor", target, "HEAD", absent_status=1) is not None:
+            return  # The merge was committed before this turn was interrupted.
+        if run_git(path, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+            raise Invalid("Commit or stash existing edits in the task worktree before resolving conflicts")
+        run_git(path, "merge", "--no-commit", "--no-ff", "--no-autostash", "--no-overwrite-ignore",
+                "--no-squash", "--", target, absent_status=1)
+        if run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1) != target:
+            raise Invalid("Git could not start the requested merge in the task worktree")
 
     def check(self, path, task, job, run_git):
         if run_git(path, "symbolic-ref", "--short", "HEAD") != task["branch"]:
@@ -78,10 +95,29 @@ class Workspace:
 
     def checkpoint(self, path, task, job, run_git):
         head = self.check(path, task, job, run_git)
+        target = job["merge_target"]
+        pending = None
+        if target:
+            pending = run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1)
+            if pending and pending != target:
+                raise Invalid("The merge in progress targets a different commit")
+            if pending:
+                self.check_conflict_markers(path, head, run_git)
+            elif run_git(path, "merge-base", "--is-ancestor", target, head, absent_status=1) is None:
+                raise Invalid("Merge the requested target before submitting conflict resolution")
         run_git(path, "add", "--all")
-        if run_git(path, "diff", "--cached", "--name-only"):
+        if pending or run_git(path, "diff", "--cached", "--name-only"):
             run_git(path, "commit", "-m", f"Task {task['id']}: {task['title']}")
             head = run_git(path, "rev-parse", "HEAD")
         if run_git(path, "status", "--porcelain"):
             raise Invalid("The task worktree still contains uncommitted changes")
         return head
+
+    def check_conflict_markers(self, path, head, run_git):
+        # Include conflict paths that were already staged, and preserve the index on failure.
+        entries = run_git(path, "ls-files", "--unmerged", "--resolve-undo", "-z", errors="surrogateescape")
+        conflicted = sorted({entry.split("\t", 1)[1] for entry in entries.split("\0") if entry})
+        if conflicted and run_git(path, "--literal-pathspecs", "-c",
+                                  "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab",
+                                  "diff", "--no-ext-diff", "--check", head, "--", *conflicted, absent_status=2) is None:
+            raise Invalid("Remove leftover conflict markers from the task worktree before submitting")

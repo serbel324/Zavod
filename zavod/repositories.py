@@ -102,7 +102,7 @@ class Repository:
                                 ".[] | select(.merged_at != null) | .head.sha")
         return task["revision"] in revisions.splitlines()
 
-    def ready_branches(self, tasks, base, pulls):
+    def branch_status(self, tasks, base, pulls):
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
         published = set()
@@ -112,7 +112,7 @@ class Repository:
         candidates = [task for task in tasks if task["branch"] not in published and
                       heads.get("refs/heads/" + task["branch"]) == task["revision"]]
         if not candidates:
-            return []
+            return [], [], None
         base_ref = f"refs/heads/{base}"
         if self.project:
             tracking_ref = f"refs/remotes/{self.remote}/{base}"
@@ -121,17 +121,19 @@ class Repository:
             base_ref = tracking_ref
         tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
         ready = []
+        conflicts = []
         for task in candidates:
             revision = task["revision"]
             common = git(self.path, "merge-base", tip, revision, absent_status=1)
             if not common or common == revision:
                 continue
-            if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
-                continue
             if self.project and self.previously_merged(task, base):
                 continue
-            ready.append(task)
-        return ready
+            if common != tip and git(self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None:
+                conflicts.append(task)
+            else:
+                ready.append(task)
+        return ready, conflicts, tip
 
     def status(self, tasks):
         status = {
@@ -140,7 +142,7 @@ class Repository:
             "checkout_branch": git(self.path, "symbolic-ref", "--quiet", "--short", "HEAD", absent_status=1),
             "dirty": bool(git(self.path, "--no-optional-locks", "status", "--porcelain",
                               "--untracked-files=normal", "--ignore-submodules=none")),
-            "base": None, "pulls": [], "branches": [],
+            "base": None, "pulls": [], "branches": [], "conflicts": [],
         }
         try:
             self.check_destination()
@@ -157,7 +159,7 @@ class Repository:
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check unpublished branches."
             else:
-                status["branches"] = self.ready_branches(tasks, status["base"], status["pulls"])
+                status["branches"], status["conflicts"], _ = self.branch_status(tasks, status["base"], status["pulls"])
         except Invalid as error:
             status["branch_error"] = str(error)
         return status
@@ -168,14 +170,26 @@ class Repository:
         if self.connection == "network" and not self.project:
             raise Invalid("Remote integration requires a GitHub remote with an owner and repository name.")
 
-    def integrate(self, command, task, project, base):
+    def delivery_status(self, task, project, base):
         self.check_destination()
-        if project != self.project or (command == "create-pr") != bool(self.project):
+        if project != self.project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         if self.base_branch() != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        if not self.ready_branches([task], base, pulls):
+        return self.branch_status([task], base, pulls)
+
+    def conflict_target(self, task, project, base):
+        _, conflicts, tip = self.delivery_status(task, project, base)
+        if not conflicts:
+            raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
+        return tip
+
+    def integrate(self, command, task, project, base):
+        if (command == "create-pr") != bool(self.project):
+            raise Invalid("The repository destination changed. Refresh before continuing.")
+        ready, _, _ = self.delivery_status(task, project, base)
+        if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if self.project:
             return self.create_pr(task, base)

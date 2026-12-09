@@ -72,7 +72,20 @@ def main():
             print("simulated failure", file=sys.stderr)
             return 7
         answered = any(msg["speaker"] == "user" and msg["body"] == "use blue" for msg in context["thread"])
-        if title == "question" and not answered:
+        if job["merge_target"]:
+            target = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).strip()
+            assert target == job["merge_target"]
+            assert subprocess.check_output(["git", "ls-files", "--unmerged"])
+            if job["attempts"] == 1:
+                action, message = "submit", "Forgot to resolve the conflict"
+            elif any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"]):
+                assert Path("feature").read_text() == "partial resolution\n"
+                Path("feature").write_text("implemented\nindependent implementation\n")
+                action, message = "submit", "Resolved the conflict and preserved both changes"
+            else:
+                Path("feature").write_text("partial resolution\n")
+                action, message = "input", "Which changes should be kept?"
+        elif title == "question" and not answered:
             action, message = "input", "Which color?"
         else:
             findings = any(issue["state"] == "open" for issue in context["issues"])

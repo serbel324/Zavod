@@ -247,20 +247,74 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
 
-    def test_conflicting_delivery_keeps_main_and_index_intact(self):
+    def test_conflicting_delivery_returns_to_the_author_and_is_reviewed_again(self):
         task = self.submit("conflict")
         self.service.start()
         self.wait_idle()
-        (self.repo / "feature").write_text("independent implementation")
-        git(self.repo, "add", "feature")
-        git(self.repo, "commit", "-qm", "conflict on main")
-        before = git(self.repo, "rev-parse", "HEAD")
-        self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        status = self.cmd("repository-status", repo="source")
+        branch, = status["branches"]
+        self.assertEqual(status["conflicts"], [])
+        request = dict(repo="source", task=task["id"], revision=branch["revision"], base="main", project=None)
         with self.assertRaises(Invalid):
-            self.cmd("merge-branch", repo="source", task=task["id"], base="main",
-                     revision=self.store.task(task["id"])["revision"])
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), before)
+            self.cmd("resolve-conflicts", **request)
+
+        (self.repo / "feature").write_text("independent implementation")
+        example = "<<<<<<< current\nours\n=======\ntheirs\n>>>>>>> incoming\n"
+        (self.repo / "example").write_text(example)
+        git(self.repo, "add", "feature", "example")
+        git(self.repo, "commit", "-qm", "conflict on main")
+        target = git(self.repo, "rev-parse", "HEAD")
+        status = self.cmd("repository-status", repo="source")
+        self.assertEqual(status["branches"], [])
+        self.assertEqual(status["conflicts"], [branch])
+        with self.assertRaises(Invalid):
+            self.cmd("merge-branch", **request)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        with self.assertRaises(Invalid):
+            self.cmd("resolve-conflicts", **{**request, "revision": task["base"]})
+
+        self.cmd("halt")
+        job = self.cmd("resolve-conflicts", **request)
+        self.assertEqual((job["stage"], job["status"], job["revision"], job["merge_target"]),
+                         ("implement", "queued", branch["revision"], target))
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "active")
+        self.assertEqual(self.cmd("repository-status", repo="source")["conflicts"], [])
+        with self.assertRaises(Invalid):
+            self.cmd("resolve-conflicts", **request)
+
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main after the request")
+        advanced = git(self.repo, "rev-parse", "HEAD")
+        worktree = self.ws.state / "worktrees" / str(task["id"])
+        self.cmd("resume")
+        self.wait_idle()
+        failed = self.store.job(job["id"])
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("leftover conflict markers", failed["error"])
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
+        self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
+
+        self.cmd("retry", job=job["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.job(job["id"])["status"], "waiting_input")
+        self.assertEqual((worktree / "feature").read_text(), "partial resolution\n")
+        self.cmd("reply", task=task["id"], message="keep both")
+        self.wait_idle()
+        resolved = self.cmd("show", task=task["id"])
+        self.assertEqual(resolved["state"], "delivered")
+        self.assertEqual(resolved["base"], target)
+        review = resolved["turns"][-1]
+        self.assertEqual((review["stage"], review["revision"], review["outcome"]),
+                         ("code_review", resolved["revision"], "approve"))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^1"), branch["revision"])
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^2"), target)
+        self.assertEqual((worktree / "feature").read_text(), "implemented\nindependent implementation\n")
+        self.assertEqual((worktree / "example").read_text(), example)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), advanced)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        status = self.cmd("repository-status", repo="source")
+        self.assertEqual(status["conflicts"], [])
+        self.assertEqual(status["branches"], [{**branch, "revision": resolved["revision"]}])
 
     def test_enterprise_token_is_scoped_to_its_configured_host(self):
         git(self.repo, "remote", "add", "origin", "https://git.example.test/team/project.git")

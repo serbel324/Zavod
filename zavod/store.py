@@ -38,6 +38,7 @@ class Store:
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
+                merge_target TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -58,6 +59,8 @@ class Store:
                             (uuid.uuid4().hex[:12],))
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
+            if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -131,6 +134,20 @@ class Store:
     def task(self, task_id):
         return self.one("SELECT * FROM tasks WHERE id=?", integer(task_id, "task"))
 
+    def delivered_task(self, task_id, repository, revision):
+        task = self.task(task_id)
+        if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
+            raise Invalid("Choose a delivered branch at its approved revision in this repository.")
+        return task
+
+    def queue_conflict_resolution(self, task, base, target):
+        task_id = task["id"]
+        request = f"Resolve the merge conflicts with {base} at commit {target}."
+        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
+        job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
+        self.message(task_id, "user", request, task["revision"], job_id)
+        return self.job(job_id)
+
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
@@ -155,13 +172,14 @@ class Store:
         self.db.execute("UPDATE id_sequences SET last_id=last_id+1 WHERE name=?", (name,))
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
-    def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *, repository=None):
+    def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
+                repository=None, merge_target=None):
         if task_id is not None:
             repository = self.task(task_id)["repository"]
         job_id = self.next_id("jobs")
-        self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository)
-                           VALUES(?,?,?,?,?,?,?,?)""",
-                        (job_id, task_id, stage, revision, request, condition, resume, repository))
+        self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
+                                            merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
+                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
@@ -353,6 +371,9 @@ class Store:
                 self.enqueue(task, job["resume_stage"], revision)
             return
         self.db.execute("UPDATE tasks SET revision=? WHERE id=?", (revision, task))
+        if job["merge_target"] and action != "input":
+            # Review the resolved task against the target it now includes.
+            self.db.execute("UPDATE tasks SET base=? WHERE id=?", (job["merge_target"], task))
         for body in result.get("open_issues", []):
             self.new_issue(task, role, body, turn)
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
