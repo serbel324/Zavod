@@ -11,6 +11,8 @@ from .protocol import BRANCH_FEATURE_BYTES, BRANCH_SEGMENT_BYTES, Invalid
 
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
 BRANCH_REF_PREFIX = "refs/heads/"
+GENERATED_FEATURE_CHARS = 40
+FEATURE_FILLER_WORDS = frozenset(("a", "an", "and", "for", "from", "in", "of", "on", "the", "to", "with"))
 
 
 def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
@@ -28,10 +30,19 @@ def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_stat
     return result.stdout.strip()
 
 
-def branch_segment(value, fallback):
-    # Cap the UTF-8 length with room for a numeric suffix on loose Git refs.
-    slug = re.sub(r"[\W_]+", "-", normalize("NFKC", value).casefold()).strip("-")
-    return slug[:60].rstrip("-") or fallback
+def branch_slug(value):
+    return re.sub(r"[\W_]+", "-", normalize("NFKC", value).casefold()).strip("-")
+
+
+def task_feature(title):
+    slug = branch_slug(title)
+    feature = "-".join(word for word in slug.split("-") if word not in FEATURE_FILLER_WORDS) or slug or "task"
+    if len(feature) <= GENERATED_FEATURE_CHARS:
+        return feature
+    boundary = feature.rfind("-", 0, GENERATED_FEATURE_CHARS + 1)
+    if boundary == -1:
+        boundary = GENERATED_FEATURE_CHARS
+    return feature[:boundary]
 
 
 def branch_key(segment):
@@ -66,7 +77,8 @@ def branch_paths_conflict(requested, existing):
 
 def generated_task_branch(repository, title, used, *, ambiguous=()):
     paths = [branch.split("/") for branch in used]
-    area = available_segment(branch_segment(Path(repository).name, "repo"), paths)
+    preferred_area = branch_slug(Path(repository).name)[:60].rstrip("-") or "repo"
+    area = available_segment(preferred_area, paths)
     within_area = [rest for part, *rest in paths if part == area and rest]
     component = available_segment("tasks", within_area)
     within_component = [rest for part, *rest in within_area if part == component and rest]
@@ -76,7 +88,7 @@ def generated_task_branch(repository, title, used, *, ambiguous=()):
         directory, _, feature = name.rpartition("/")
         if directory == parent_key:
             within_component.append([feature])
-    feature = available_segment(branch_segment(title, "task"), within_component, leaf=True)
+    feature = available_segment(task_feature(title), within_component, leaf=True)
     return f"{parent}/{feature}"
 
 

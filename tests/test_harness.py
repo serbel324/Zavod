@@ -196,7 +196,7 @@ class Harness(unittest.TestCase):
         git(self.repo, "branch", "source-2/TASKS-2/other")
         git(self.repo, "branch", "source-2/tasks-3/improve-trim-admission/child")
 
-        first = self.submit("Improve TRIM admission!")
+        first = self.submit("Improve the TRIM admission!")
         second = self.submit("Improve TRIM admission!")
         fallback = self.submit("🚧")
 
@@ -205,6 +205,19 @@ class Harness(unittest.TestCase):
         self.assertEqual(fallback["branch"], "source-2/tasks-3/task")
         for task in (first, second, fallback):
             self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{task['branch']}"), task["base"])
+
+    def test_generated_branch_shortens_the_feature(self):
+        for title, feature in (
+            ("Shorten the feature part in branch name", "shorten-feature-part-branch-name"),
+            ("Improve synchronization for database snapshots on replicas", "improve-synchronization-database"),
+            ("日" * 50, "日" * 40),
+            ("The", "the"),
+        ):
+            with self.subTest(title=title):
+                task = self.submit(title)
+                branch = f"source/tasks/{feature}"
+                self.assertEqual(task["branch"], branch)
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), task["base"])
 
     def test_invalid_or_taken_branch_keeps_task_as_draft(self):
         branch = "storage/disk/improve-trim-admission"
