@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import selectors
@@ -14,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import GitHubError, Repository, check_merge_checkout, prepare_ref_update
+from zavod.repositories import GitHubError, GitHubTimeout, Repository, check_merge_checkout, prepare_ref_update
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -464,12 +464,39 @@ class Harness(unittest.TestCase):
         self.assertFalse(index_lock.exists())
 
     def test_auto_merge_recovers_process_death_before_ref_commit(self):
-        self.recover_local_publication_after_process_death(commit_ref=False)
+        self.recover_local_publication_after_process_death(phase="before")
 
     def test_auto_merge_recovers_process_death_after_ref_commit(self):
-        self.recover_local_publication_after_process_death(commit_ref=True)
+        self.recover_local_publication_after_process_death(phase="after")
 
-    def recover_local_publication_after_process_death(self, *, commit_ref):
+    def test_auto_merge_recovers_process_death_during_committed_ref_hook(self):
+        self.recover_local_publication_after_process_death(phase="committed-hook")
+
+    def test_auto_merge_honors_target_checkout_signature_verification(self):
+        baseline = self.repo / "baseline"
+        baseline.write_text("already tracked\n")
+        git(self.repo, "add", "baseline")
+        git(self.repo, "commit", "-qm", "Populate the index")
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        git(self.repo, "config", "--worktree", "merge.verifySignatures", "true")
+        draft = self.cmd("draft", title="Reject an unsigned fast-forward", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        index = self.repo / ".git" / "index"
+        original_index = index.read_bytes()
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+        with self.assertRaises(Invalid):
+            git(self.repo, "merge", "--ff-only", detail["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), task["base"])
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertEqual(baseline.read_text(), "already tracked\n")
+        self.assertFalse((self.repo / "feature").exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def recover_local_publication_after_process_death(self, *, phase):
         (self.repo / "baseline").write_text("already tracked\n")
         git(self.repo, "add", "baseline")
         git(self.repo, "commit", "-qm", "Populate the original index")
@@ -479,8 +506,8 @@ class Harness(unittest.TestCase):
         worker = """
 from contextlib import contextmanager
 import os
-import signal
 import sys
+import threading
 from unittest.mock import patch
 from zavod.repositories import prepare_ref_update
 from zavod.runner import Runner
@@ -493,8 +520,11 @@ def interrupt(*args):
     with prepare_ref_update(*args):
         yield
         if sys.argv[3] == 'before':
-            os.kill(os.getpid(), signal.SIGKILL)
-    os.kill(os.getpid(), signal.SIGKILL)
+            os.write(1, b'R')
+            threading.Event().wait()
+    if sys.argv[3] == 'after':
+        os.write(1, b'R')
+        threading.Event().wait()
 
 workspace = Workspace(sys.argv[1])
 service = Service(Store(workspace.state / 'state.db'), Runner(workspace, sys.argv[2]), workspace, 1)
@@ -502,16 +532,6 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
     service.start()
     service.scheduler.join()
 """
-        result = subprocess.run([sys.executable, "-c", worker, str(self.ws.state), FAKE,
-                                 "after" if commit_ref else "before"], timeout=20)
-        self.open_store()
-        self.assertEqual(result.returncode, -signal.SIGKILL)
-        approved = git(self.repo, "rev-parse", task["branch"])
-        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved if commit_ref else task["base"])
-        self.assertEqual(git(self.repo, "ls-files"), "baseline")
-        self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
-        self.assertTrue((self.repo / ".git" / "index.lock").exists())
-
         check_delivery = Repository.check_delivery
         recovered = []
 
@@ -520,9 +540,35 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
                               (self.repo / ".git" / "index.lock").exists()))
             return check_delivery(repository, *args, **kwargs)
 
-        with patch.object(Repository, "check_delivery", autospec=True, side_effect=observe_recovery):
-            self.service.start()
-            self.wait_idle()
+        hook = self.blocked_commit_hooks(hook_name="reference-transaction") if phase == "committed-hook" else nullcontext()
+        commit_ref = phase != "before"
+        with hook as wait_for_hook:
+            with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE, phase],
+                                  stdout=subprocess.PIPE) as process:
+                try:
+                    if wait_for_hook is not None:
+                        wait_for_hook()
+                    else:
+                        with selectors.DefaultSelector() as selector:
+                            selector.register(process.stdout, selectors.EVENT_READ)
+                            self.assertTrue(selector.select(10), "Ref update did not reach the crash point")
+                            self.assertEqual(os.read(process.stdout.fileno(), 1), b"R")
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=20), -signal.SIGKILL)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+            self.open_store()
+            approved = git(self.repo, "rev-parse", task["branch"])
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved if commit_ref else task["base"])
+            self.assertEqual(git(self.repo, "ls-files"), "baseline")
+            self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+            self.assertTrue((self.repo / ".git" / "index.lock").exists())
+
+            with (patch.object(Repository, "check_delivery", autospec=True, side_effect=observe_recovery),
+                  patch("zavod.repositories.LOCAL_GIT_TIMEOUT", 8)):
+                self.service.start()
+                self.wait_idle()
         self.assertEqual(recovered, [("", "baseline\nfeature" if commit_ref else "baseline", False)])
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("merged", 2))
@@ -735,7 +781,7 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
             nonlocal now
             endpoint = command[4]
             if endpoint == "repos/team/project":
-                output = json.dumps(dict(base="stable", owner="team"))
+                output = 'HTTP/2.0 200 OK\n\n{"base":"stable","owner":"team"}'
             elif endpoint == "repos/team/project/pulls?state=open&per_page=100":
                 output = ""
             else:
@@ -982,7 +1028,7 @@ signal.pause()
         git(self.repo, "remote", "add", "origin", "https://git.example.test/team/project.git")
         repository = Repository(self.repo)
         tokens = dict.fromkeys(("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"), "fixture")
-        response = subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(base="main", owner="team")))
+        response = subprocess.CompletedProcess([], 0, stdout='HTTP/2.0 200 OK\n\n{"base":"main","owner":"team"}')
         for host in ("another.example.test", "git.example.test"):
             with self.subTest(host=host), patch.dict(os.environ, {**tokens, "GH_HOST": host}), \
                     patch("zavod.repositories.subprocess.run", return_value=response) as request:
@@ -1262,7 +1308,10 @@ signal.pause()
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
 
-    def check_github_retry_and_recovery(self, *, lose_put_response):
+    def test_auto_merge_retries_a_transient_read_of_the_pinned_github_pr(self):
+        self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
+
+    def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False):
         draft = self.cmd("draft", title="Publish and merge", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
@@ -1277,6 +1326,7 @@ signal.pause()
         release_request = threading.Event()
         checks_passed = threading.Event()
         merged_revision = None
+        read_failures = []
 
         def transport(checkout, *args):
             return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
@@ -1287,7 +1337,9 @@ signal.pause()
                 # GitHub can enable merge commits for the repository even when the target requires linear history.
                 return json.dumps(dict(base="stable", owner="team", squash=True, merge=True))
             if endpoint.startswith("/pulls?"):
-                return json.dumps(pull) if posts and not merged_revision else ""
+                if merged_revision:
+                    raise GitHubTimeout("Open PR listings are temporarily unavailable")
+                return json.dumps(pull) if posts else ""
             if endpoint == "/pulls" and "state=closed" in args:
                 self.assertIsNone(merged_revision, "Recovery must confirm the pinned PR directly")
                 return ""
@@ -1300,7 +1352,10 @@ signal.pause()
             if endpoint == "/pulls/8":
                 if merged_revision and "--include" not in args:
                     raise Invalid("Connection was lost before confirmation")
-                return json.dumps(dict(pull, merged=bool(merged_revision)))
+                if merged_revision and fail_pinned_read and not read_failures:
+                    read_failures.append(endpoint)
+                    raise GitHubError("Service unavailable", status=503)
+                return json.dumps(dict(pull, merged=bool(merged_revision), merge_revision=merged_revision))
             self.assertEqual(endpoint, "/pulls/8/merge")
             self.assertIn("merge_method=squash", args)
             merges.append(args)
@@ -1338,8 +1393,9 @@ signal.pause()
             self.assertEqual(merge["outcome"], "merged")
             self.assertGreaterEqual(merge["attempts"], 3)
             self.assertEqual(len(posts), 1)
+            self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
             self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
-                                      "-f", "merge_method=squash")] * (merge["attempts"] - 1))
+                                      "-f", "merge_method=squash")] * (merge["attempts"] - 1 - len(read_failures)))
             self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
 
     def test_delete_before_remote_write_admission_prevents_github_merge(self):
@@ -1392,10 +1448,12 @@ signal.pause()
             self.assertEqual([call.args[0] for call in github.call_args_list], ["", "/pulls/8"])
 
         destination = {"project": repository.project, "base": "stable", "number": 8}
-        with patch.object(repository, "github", return_value=json.dumps({"base": "release", "owner": "team"})) as github:
-            with self.assertRaises(Invalid):
-                repository.auto_merge_status({}, destination)
-            self.assertEqual(github.call_count, 1)
+        pinned = dict(pull, number=8, merged=False, base="stable")
+        changed_target = {"base": "release", "owner": "team"}
+        with patch.object(repository, "github", side_effect=[json.dumps(pinned), json.dumps(changed_target)]) as github:
+            with self.assertRaisesRegex(Invalid, "default target branch changed"):
+                repository.auto_merge_status({"branch": pull["head"], "revision": pull["revision"]}, destination)
+            self.assertEqual([call.args[0] for call in github.call_args_list], ["/pulls/8", ""])
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
@@ -1883,6 +1941,10 @@ signal.pause()
         hook.write_text(f"""#!{sys.executable}
 import os
 import signal
+import sys
+if {hook_name == "reference-transaction"!r}:
+    if sys.argv[1] != "committed" or not any(line.rstrip().endswith(" refs/heads/main") for line in sys.stdin):
+        sys.exit(0)
 if {detached_helper!r}:
     if os.fork():
         os._exit(0)

@@ -10,12 +10,12 @@ from pathlib import Path
 import re
 import selectors
 import shutil
-import signal
 import subprocess
 import tempfile
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
+from .guard import guarded_command
 from .protocol import Invalid
 from .runner import Control
 from .workspace import check_merge_overwrites, check_tree_overwrites, git, untracked_paths
@@ -36,8 +36,25 @@ class GitHubTimeout(Invalid):
     pass
 
 
+class GitRemoteTimeout(Invalid):
+    pass
+
+
 class MergePending(Invalid):
     pass
+
+
+@contextmanager
+def retry_github_reads():
+    try:
+        yield
+    except GitHubError as error:
+        if (error.status is not None and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
+                and error.status not in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)):
+            raise
+        raise MergePending(f"Unable to read GitHub merge status. {error}") from error
+    except (GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError) as error:
+        raise MergePending(f"Unable to read GitHub merge status. {error}") from error
 
 
 def remote_location(url):
@@ -68,7 +85,7 @@ def network_git(checkout, *args):
     try:
         return git(checkout, *args, run=partial(subprocess.run, timeout=60))
     except subprocess.TimeoutExpired as error:
-        raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
+        raise GitRemoteTimeout("The Git remote timed out. Refresh the repository and retry.") from error
 
 
 def same_repository(pull):
@@ -148,29 +165,24 @@ class Repository:
         if not self.project:
             return "main", None
         # A transferred repository can still be reached through an old remote URL.
-        repository = json.loads(self.github("", "--jq", "{base:.default_branch,owner:.owner.login}"))
+        repository = json.loads(self.github("", "--include", "--jq", "{base:.default_branch,owner:.owner.login}"))
         return repository["base"], repository["owner"]
 
-    def previously_merged(self, task, base, owner, *, timeout, number=None):
-        # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        if number is not None:
-            try:
-                pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
-                                             "{merged,base:.base.ref,head:.head.ref,revision:.head.sha,"
-                                             "source_id:.head.repo.id,base_id:.base.repo.id}", timeout=timeout))
-            except GitHubError as error:
-                if error.status is not None and error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
-                    raise
-                raise MergePending(f"Unable to confirm the status of PR #{number}. {error}") from error
-            except (GitHubTimeout, json.JSONDecodeError) as error:
-                raise MergePending(f"Unable to confirm the status of PR #{number}. {error}") from error
+    def pinned_pull(self, task, base, number):
+        pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
+                                     "{number,state,merged,merge_revision:.merge_commit_sha,base:.base.ref,"
+                                     "head:.head.ref,revision:.head.sha,source_id:.head.repo.id,base_id:.base.repo.id}"))
+        if (pull["number"] != number or pull["base"] != base or pull["head"] != task["branch"]
+                or pull["revision"] != task["revision"] or not same_repository(pull)):
             if pull["merged"]:
-                if pull["base"] != base or pull["head"] != task["branch"] or pull["revision"] != task["revision"]:
-                    raise Invalid(f"GitHub merged PR #{number} with a different head or target than the approved delivery.")
-                if not same_repository(pull):
-                    raise Invalid(f"GitHub merged PR #{number}. Unable to confirm it was from the task repository.")
-                return True
-            return False
+                raise Invalid(f"GitHub merged PR #{number} with a different head or target than the approved delivery.")
+            raise Invalid(f"PR #{number} changed since automatic merge started.")
+        if not pull["merged"] and pull["state"] != "open":
+            raise Invalid(f"PR #{number} was closed without merging.")
+        return {**pull, "same_repository": True}
+
+    def previously_merged(self, task, base, owner, *, timeout):
+        # Squash and rebase merges do not preserve the delivered SHA in the base history.
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
@@ -192,7 +204,7 @@ class Repository:
             return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
 
     def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None,
-                      include_published=False, pinned_pull=None, run_git=git):
+                      include_published=False, check_history=True, run_git=git):
         result = BranchStatus()
         if not tasks:
             return result
@@ -226,14 +238,14 @@ class Repository:
             common = None
             if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
                 common = git(self.path, "merge-base", tip, revision, absent_status=1)
-            if common == revision and pinned_pull is None:
+            if common == revision:
                 result.merged.append(task)
                 continue
             can_integrate = approved_head and common is not None
             # Only conflicting branches need GitHub history for post-merge scheduling.
             if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common, run_git)):
                 continue
-            if self.project:
+            if self.project and check_history:
                 now = monotonic()
                 first_request = history_deadline is None
                 if first_request:
@@ -247,7 +259,7 @@ class Repository:
                             "GitHub pull request history timed out. Refresh the repository and retry.")
                     continue
                 try:
-                    if self.previously_merged(task, base, owner, timeout=remaining, number=pinned_pull):
+                    if self.previously_merged(task, base, owner, timeout=remaining):
                         result.merged.append(task)
                         continue
                 except Invalid as error:
@@ -258,9 +270,6 @@ class Repository:
                         # Give a failed check that used the remaining budget one full-budget attempt.
                         result.next_history_start = task["id"]
                     continue
-            if common == revision:
-                result.merged.append(task)
-                continue
             if not can_integrate:
                 continue
             pull = None
@@ -348,16 +357,28 @@ class Repository:
         self.check_destination()
         if destination and destination["project"] != self.project:
             raise Invalid("The repository destination changed since automatic merge started.")
-        base, owner = self.integration_target()
-        if destination and destination["base"] != base:
-            raise Invalid("The default target branch changed since automatic merge started.")
-        return base, self.check_delivery(task, base, owner, include_published=True,
-                                         pinned_pull=destination["number"] if destination else None, run_git=run_git)
+        with retry_github_reads():
+            pinned = None
+            if destination and destination["number"] is not None:
+                # The PUT may already have landed. Confirm it without a listing or a Git fetch.
+                base = destination["base"]
+                pinned = self.pinned_pull(task, base, destination["number"])
+                if pinned["merged"]:
+                    if not pinned["merge_revision"]:
+                        raise MergePending(f"GitHub has not reported the merge commit for PR #{pinned['number']}.")
+                    return base, BranchStatus(merged=[task], tip=pinned["merge_revision"])
+            base, owner = self.integration_target()
+            if destination and destination["base"] != base:
+                raise Invalid("The default target branch changed since automatic merge started.")
+            return base, self.check_delivery(task, base, owner, include_published=True, pinned_open=pinned,
+                                            run_git=run_git)
 
-    def check_delivery(self, task, base, owner, *, include_published=False, pinned_pull=None, run_git=git):
-        pulls = self.open_pulls() if self.project else []
+    def check_delivery(self, task, base, owner, *, include_published=False, pinned_open=None, run_git=git):
+        pulls = [pinned_open] if pinned_open else []
+        if self.project and pinned_open is None:
+            pulls = self.open_pulls()
         result = self.branch_status([task], base, owner, pulls, include_published=include_published,
-                                    pinned_pull=pinned_pull, run_git=run_git)
+                                    check_history=pinned_open is None, run_git=run_git)
         if result.history_error is not None:
             raise result.history_error
         return result
@@ -433,13 +454,19 @@ class Repository:
                 check_merge_overwrites(checkout, head, revision, untracked, git)
             git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
-            divergent = git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
+            if run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1) == "true":
+                # Git merge defaults to marginal trust only when gpg.minTrustLevel is unset.
+                trust = run_git(checkout, "config", "--get", "gpg.minTrustLevel", absent_status=1)
+                config = ("-c", "gpg.minTrustLevel=marginal") if trust is None else ()
+                run_git(checkout, *config, "verify-commit", revision)
+            divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
             # Git can change the index and files before its pre-merge hook. Cancellation
             # during that phase must leave only a disposable checkout to clean up.
             preparation = self.temporary_worktree(head, detached=True, run_git=run_git) if divergent else nullcontext()
             with preparation as scratch:
                 if scratch is not None:
-                    run_git(scratch, "merge", *options, *MERGE_OPTIONS, "--", revision)
+                    # The target can have worktree-specific signing configuration.
+                    run_git(scratch, "merge", *options, *MERGE_OPTIONS, "--no-verify-signatures", "--", revision)
                     candidate, *parents = git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
                     if parents != [head, revision]:
                         raise Invalid("The prepared merge does not have the expected parents.")
@@ -488,13 +515,15 @@ class Repository:
         # A linear method also works when classic branch protection requires linear history
         # and the GitHub token cannot read the protection settings.
         methods = ("squash", "rebase", "merge") if automatic else ("merge", "squash", "rebase")
-        settings = json.loads(self.github("", "--jq", "{base:.default_branch, merge:.allow_merge_commit, "
-                                         "squash:.allow_squash_merge, rebase:.allow_rebase_merge}"))
-        if automatic and settings["base"] != base:
-            raise Invalid("The default branch changed since automatic merge started.")
-        pull = json.loads(self.github(endpoint, "--jq",
-                                     "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,base_id:.base.repo.id,"
-                                     "revision:.head.sha,mergeable}"))
+        options = ("--include",) if automatic else ()
+        with retry_github_reads() if automatic else nullcontext():
+            settings = json.loads(self.github("", *options, "--jq", "{base:.default_branch, merge:.allow_merge_commit, "
+                                             "squash:.allow_squash_merge, rebase:.allow_rebase_merge}"))
+            if automatic and settings["base"] != base:
+                raise Invalid("The default branch changed since automatic merge started.")
+            pull = json.loads(self.github(endpoint, *options, "--jq",
+                                         "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
+                                         "base_id:.base.repo.id,revision:.head.sha,mergeable}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
@@ -510,7 +539,6 @@ class Repository:
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
-        options = ("--include",) if automatic else ()
         try:
             with publish():
                 result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
@@ -565,13 +593,20 @@ def check_merge_checkout(checkout, base, *, run_git=git):
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
     # Keep Git's ref locks through the checkout update. Updating the current
     # branch also locks HEAD for its reflog, so recheck its identity after prepare.
-    with tempfile.TemporaryFile() as errors, subprocess.Popen(
-        ["git", "-C", str(checkout), "update-ref", "-m", message, "--stdin"],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
-        pass_fds=(lock_fd,),
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-    ) as process:
+    args = ["git", "-C", str(checkout), "update-ref", "-m", message, "--stdin"]
+    # Keep the publication lock in the guard until Git exits, even if the
+    # server dies while a reference-transaction hook delays acknowledgement.
+    with (
+        guarded_command("git", args, pass_fds=(lock_fd,)) as (command, guard_fds, cancel),
+        tempfile.TemporaryFile() as errors,
+        subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                         start_new_session=True, pass_fds=guard_fds,
+                         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}) as process,
+    ):
         try:
+            process.stdin.write(b"start\n")
+            process.stdin.flush()
+            wait_for_ref_update(process, errors, ref, "start", check)
             updates = f"option no-deref\nupdate {ref} {revision} {head}\noption no-deref\nupdate ORIG_HEAD {head}\n"
             process.stdin.write((updates + "prepare\n").encode())
             process.stdin.flush()
@@ -581,22 +616,13 @@ def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
             process.stdin.close()
             wait_for_ref_update(process, errors, ref, "commit", check)
         finally:
-            if process.poll() is None:
-                # EOF normally aborts the transaction and releases the ref locks.
-                process.stdin.close()
-                try:
-                    process.wait(timeout=1)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGTERM)
-                        process.wait(timeout=2)
-                    except (ProcessLookupError, subprocess.TimeoutExpired):
-                        pass
-                    finally:
-                        try:
-                            os.killpg(process.pid, signal.SIGKILL)
-                        except ProcessLookupError:
-                            pass
+            # EOF normally aborts the transaction. Stop the group if a hook
+            # is preventing Git from reading EOF or exiting.
+            process.stdin.close()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                cancel.close()
 
 
 def wait_for_ref_update(process, errors, ref, phase, check):
