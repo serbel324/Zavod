@@ -24,7 +24,9 @@ FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
 
 
 def endpoint_config_key(environment):
-    return f"GIT_CONFIG_KEY_{int(environment['GIT_CONFIG_COUNT']) - 1}"
+    key, = (name for name, value in environment.items()
+            if name.startswith("GIT_CONFIG_KEY_") and value.startswith("url.") and value.endswith(".insteadOf"))
+    return key
 
 
 def transport_endpoint(environment):
@@ -1535,26 +1537,73 @@ signal.pause()
             self.assertEqual(git(substituted, "rev-parse", "stable"), revision)
             self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
-    def test_verified_fetch_does_not_change_submodule_tracking_refs(self):
+    def test_refresh_fetches_missing_merge_history_from_the_submodule_origin(self):
         module = self.make_repo("module")
         git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "dependency")
         git(self.repo, "commit", "-qm", "Add dependency")
         checkout = self.repo / "dependency"
-        tracked = git(checkout, "rev-parse", "refs/remotes/origin/main")
-        git(module, "commit", "--allow-empty", "-qm", "Advance dependency")
+        module_base = git(checkout, "rev-parse", "HEAD")
+
+        task = self.submit("Advance the dependency in a reviewed change")
+        git(module, "commit", "--allow-empty", "-qm", "Reviewed dependency")
+        reviewed = git(module, "rev-parse", "HEAD")
+        git(checkout, "fetch", "origin")
+        git(self.repo, "checkout", "-qb", task["branch"])
+        git(self.repo, "update-index", "--cacheinfo", f"160000,{reviewed},dependency")
+        git(self.repo, "commit", "-qm", "Use reviewed dependency")
+        git(self.repo, "checkout", "-q", "main")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
 
         upstream = self.root / "upstream.git"
         git(self.repo, "init", "--bare", "-q", "-b", "main", str(upstream))
         git(self.repo, "push", str(upstream), "main")
-        git(self.repo, "remote", "add", "origin", str(upstream))
+        producer = self.root / "producer"
+        git(self.repo, "clone", "-q", str(upstream), str(producer))
+        git(module, "commit", "--allow-empty", "-qm", "Newer dependency")
+        incoming = git(module, "rev-parse", "HEAD")
+        git(producer, "update-index", "--cacheinfo", f"160000,{incoming},dependency")
+        git(producer, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Use newer dependency")
+        git(producer, "push", "origin", "main")
+
+        project = "github.com/team/project"
+        url = f"https://{project}.git"
+        git(self.repo, "remote", "add", "origin", url)
+        git(self.repo, "remote", "add", "origin.mirror", str(producer))
         git(self.repo, "config", "fetch.recurseSubmodules", "true")
         git(self.repo, "config", "protocol.file.allow", "always")
-        repository = Repository(self.repo)
-        with repository.fetch_tip("origin", str(upstream), "main") as tip:
-            self.assertEqual(tip, git(upstream, "rev-parse", "main"))
-        self.assertEqual(git(checkout, "remote", "get-url", "origin"), str(module))
-        self.assertEqual(git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin"),
-                         f"refs/remotes/origin/HEAD {tracked}\nrefs/remotes/origin/main {tracked}")
+        self.assertIsNone(git(checkout, "rev-parse", "--verify", "--quiet", incoming + "^{commit}", absent_status=1))
+
+        def transport(checkout, *args, environment=None):
+            self.assertEqual(transport_endpoint(environment), url)
+            return local_transport(checkout, args, upstream, environment)
+
+        def github(endpoint="", *args, timeout=None, project=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="main", name="project", owner="team"))
+            if "--method" in args and "POST" in args:
+                self.assertEqual(endpoint, "/pulls")
+                return "1"
+            self.assertTrue(endpoint.startswith("/pulls"))
+            return ""
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]], status)
+            self.assertEqual(status["conflicts"], [])
+            self.assertEqual(git(checkout, "remote", "get-url", "origin"), str(module))
+            self.assertEqual(git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes"),
+                             f"refs/remotes/origin/HEAD {incoming}\nrefs/remotes/origin/main {incoming}")
+
+            # A detached submodule with one remote also relies on Git's implicit remote selection.
+            git(checkout, "remote", "rename", "origin", "library")
+            git(checkout, "checkout", "--detach", "-q")
+            result = self.cmd("create-pr", repo="source", project=project, base="main", task=task["id"], revision=revision)
+            self.assertEqual(result, {"number": 1})
+        self.assertEqual(git(upstream, "rev-parse", task["branch"]), revision)
+        self.assertEqual(git(checkout, "rev-parse", "HEAD"), module_base)
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
     def test_upstream_conflict_review_keeps_both_prs_eligible_for_update(self):
         task = self.submit("Publish the same change to the fork and original")
@@ -2030,10 +2079,12 @@ signal.pause()
             self.assertEqual(update.split()[1:], [new_revision, ref, old_revision])
 
         def append_instead_of_reset(checkout, *args, **options):
-            if args[:2] == ("-c", "remote.origin.url=") and "--push" in args:
+            if "get-url" in args and "--push" in args:
                 # Git versions that append URL settings keep the empty push URL as well.
-                alias = args[7].removeprefix("remote.origin.pushurl=")
-                return f"\n{alias}\n"
+                key = "remote.origin.pushurl="
+                values = [arg.removeprefix(key) for arg in args if arg.startswith(key)]
+                if values:
+                    return "\n".join(values) + "\n"
             return git(checkout, *args, **options)
 
         def github(endpoint="", *args, timeout=None, project=None):

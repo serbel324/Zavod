@@ -236,17 +236,17 @@ class Service:
 
     def release_deleted_merge_targets(self, jobs):
         repository = jobs[0]["repository"]
+        refs = {self.merge_target_ref(job): job for job in jobs}
         try:
             checkout = self.workspace.checkout(repository)
-            # One scan skips already released refs and finds any left by an interrupted worker cleanup.
-            remaining = set(git(checkout, "for-each-ref", "--format=%(refname)",
-                                f"refs/zavod/merge-targets/{self.instance}").splitlines())
+            # Skip already released refs while including any left by an interrupted worker cleanup.
+            remaining = git(checkout, "for-each-ref", "--format=%(refname)", *refs).splitlines()
         except (Invalid, OSError) as error:
             logging.getLogger(__name__).warning("Could not list merge targets in %s: %s", repository, error)
             return
-        for job in jobs:
-            if self.merge_target_ref(job) in remaining:
-                self.release_merge_target(job)
+        for ref in remaining:
+            if ref in refs:
+                self.release_merge_target(refs[ref])
 
     def release_merge_target(self, job):
         try:

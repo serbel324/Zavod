@@ -63,45 +63,44 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec):
         f"GIT_CONFIG_KEY_{config_count}": f"url.{url}.insteadOf",
         f"GIT_CONFIG_VALUE_{config_count}": alias,
     }
-    override = [
-        "-c", f"remote.{remote}.url=", "-c", f"remote.{remote}.url={alias}",
-        "-c", f"remote.{remote}.pushurl=", "-c", f"remote.{remote}.pushurl={alias}",
-    ]
     pushing = command == "push"
-    direction = ["--push"] if pushing else []
     if pushing:
-        override.extend(("-c", f"remote.{remote}.mirror=false"))
-    effective = git(checkout, *override, "remote", "get-url", *direction, "--all", "--", remote, preserve_output=True)
-    if effective == alias + "\n":
-        network_git(checkout, *override, command, *args, "--", remote, refspec, environment=environment)
-        return
+        override = [
+            "-c", f"remote.{remote}.url=", "-c", f"remote.{remote}.url={alias}",
+            "-c", f"remote.{remote}.pushurl=", "-c", f"remote.{remote}.pushurl={alias}",
+            "-c", f"remote.{remote}.mirror=false",
+        ]
+        effective = git(checkout, *override, "remote", "get-url", "--push", "--all", "--", remote, preserve_output=True)
+        if effective == alias + "\n":
+            network_git(checkout, *override, command, *args, "--", remote, refspec, environment=environment)
+            return
 
-    # Older Git versions append command-line URLs to named remotes. Give Git a
-    # separate remote with just the verified URL and the configured transport settings.
-    options = [
-        "-c", f"remote.{alias}.url={alias}",
-        "-c", f"remote.{alias}.pushurl={alias}",
-    ]
+    # Older Git appends command-line URLs to named remotes. Give Git a separate
+    # remote with just the verified URL and the configured transport settings.
+    remote_settings = [("url", alias)]
     prefix = f"remote.{remote}."
-    settings = git(checkout, "config", "--null", "--get-regexp", "^" + re.escape(prefix),
+    settings = git(checkout, "config", "--null", "--get-regexp", "^" + re.escape(prefix) + r"[^.]+$",
                    absent_status=1, preserve_output=True)
     if settings:
-        for index, entry in enumerate(settings.rstrip("\0").split("\0")):
+        for entry in settings.rstrip("\0").split("\0"):
             key, separator, value = entry.partition("\n")
             setting = key.removeprefix(prefix)
             if setting in ("url", "pushurl"):
                 continue
-            alias_key = f"remote.{alias}.{setting}"
-            if separator:
-                variable = f"ZAVOD_GIT_REMOTE_SETTING_{index}"
-                environment[variable] = value
-                options.append(f"--config-env={alias_key}={variable}")
-            else:
-                options.extend(("-c", alias_key))
+            remote_settings.append((setting, value if separator else None))
 
+    options = []
     with ExitStack() as stack:
         if pushing:
-            options.extend(("-c", f"remote.{alias}.mirror=false"))
+            remote_settings.extend((("pushurl", alias), ("mirror", "false")))
+            for index, (setting, value) in enumerate(remote_settings):
+                alias_key = f"remote.{alias}.{setting}"
+                if value is None:
+                    options.extend(("-c", alias_key))
+                else:
+                    variable = f"ZAVOD_GIT_REMOTE_SETTING_{index}"
+                    environment[variable] = value
+                    options.append(f"--config-env={alias_key}={variable}")
             hook = checkout / git(checkout, "rev-parse", "--git-path", "hooks/pre-push")
             if hook.is_file() and os.access(hook, os.X_OK):
                 # Git supplies the actual URL and update list. Replace only the
@@ -123,6 +122,26 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec):
                 if "GIT_CONFIG_PARAMETERS" in os.environ:
                     environment["ZAVOD_GIT_CONFIG_PARAMETERS"] = os.environ["GIT_CONFIG_PARAMETERS"]
                 options.append("--config-env=core.hooksPath=ZAVOD_GIT_HOOKS")
+        else:
+            # Fetch children inherit command-scope config. Limit the temporary remote
+            # to this Git directory so even a submodule's implicit remote stays the same.
+            gitdir = git(checkout, "rev-parse", "--absolute-git-dir", preserve_output=True).removesuffix("\n")
+            pattern = re.sub(r"([\\*?\[\]])", r"\\\1", gitdir)
+            directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="zavod-fetch-")))
+            config = directory / "remote"
+            lines = [f'[remote "{alias}"]']
+            for setting, value in remote_settings:
+                if value is None:
+                    lines.append(f"\t{setting}")
+                else:
+                    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                    lines.append(f'\t{setting} = "{escaped}"')
+            config.write_bytes(os.fsencode("\n".join(lines) + "\n"))
+            environment.update({
+                "GIT_CONFIG_COUNT": str(config_count + 2),
+                f"GIT_CONFIG_KEY_{config_count + 1}": f"includeIf.gitdir:{pattern}.path",
+                f"GIT_CONFIG_VALUE_{config_count + 1}": str(config),
+            })
         network_git(checkout, *options, command, *args, "--", alias, refspec, environment=environment)
 
 
@@ -471,13 +490,14 @@ class Repository:
             yield tip
 
     @contextmanager
-    def fetch_tip(self, remote, url, branch):
+    def fetch_tip(self, remote, url, branch, *, superproject_only=False):
         # Keep the verified tip independent of concurrent updates to remote-tracking refs.
         ref = f"refs/zavod/fetch/{uuid4().hex}"
         try:
-            # A recursive fetch would inherit the URL override in each submodule.
-            git_at_verified_url(self.path, remote, url, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
-                                "--no-recurse-submodules", "--refmap=", refspec=f"+refs/heads/{branch}:{ref}")
+            options = ["--no-tags", "--no-prune", "--no-write-fetch-head", "--refmap="]
+            if superproject_only:
+                options.append("--no-recurse-submodules")
+            git_at_verified_url(self.path, remote, url, "fetch", *options, refspec=f"+refs/heads/{branch}:{ref}")
             yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
         finally:
             git(self.path, "update-ref", "-d", ref)
@@ -741,8 +761,8 @@ class Repository:
         base = self.source_details["base"]
         # Discovery verified the repositories behind these URLs. A remote name can be repointed at any time.
         with (
-            self.fetch_tip(self.fork.upstream.name, self.fork.upstream.url, upstream_base) as source_tip,
-            self.fetch_tip(self.remote, self.remote_url, base) as fork_tip,
+            self.fetch_tip(self.fork.upstream.name, self.fork.upstream.url, upstream_base, superproject_only=True) as source_tip,
+            self.fetch_tip(self.remote, self.remote_url, base, superproject_only=True) as fork_tip,
         ):
             common = git(self.path, "merge-base", fork_tip, source_tip, absent_status=1)
             if common == source_tip:
