@@ -3,6 +3,7 @@ import json
 import os
 import selectors
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -351,6 +352,60 @@ class Harness(unittest.TestCase):
     def test_auto_merge_defers_configured_post_merge_hooks(self):
         self.check_divergent_auto_merge_hooks(configured=True)
 
+    def test_auto_merge_runs_target_only_validation_from_linked_worktree(self):
+        draft = self.cmd("draft", title="Validate in the target worktree", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        target = self.make_linked_merge_target()
+        tip = git(target, "rev-parse", "HEAD")
+        validation = self.root / "validation"
+        notification = self.root / "notification"
+        reject = self.root / "reject"
+        reject.touch()
+        validate = f'test -f feature && echo checked >> {shlex.quote(str(validation))} && test ! -f {shlex.quote(str(reject))}'
+        notify = self.root / "notify"
+        notify.write_text('#!/bin/sh\n'
+                          'printf "%s\\n" "$(git rev-parse --show-toplevel)" "$(git rev-parse main)" "$1" '
+                          f'>> {shlex.quote(str(notification))}\n')
+        notify.chmod(0o700)
+        for name, event, command in (("validate", "pre-merge-commit", validate),
+                                     ("notify", "post-merge", shlex.quote(str(notify)))):
+            git(target, "config", "--worktree", f"hook.{name}.event", event)
+            git(target, "config", "--worktree", f"hook.{name}.command", command)
+        probe = subprocess.run(["git", "-C", str(target), "hook", "list", "post-merge"], capture_output=True)
+        if probe.returncode:
+            self.skipTest("Git does not support configured hooks")
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
+        self.assertEqual(git(target, "rev-parse", "HEAD"), tip)
+        self.assertFalse((target / "feature").exists())
+        self.assertEqual(git(target, "status", "--porcelain"), "")
+        self.assertEqual(validation.read_text().splitlines(), ["checked"])
+        self.assertFalse(notification.exists())
+
+        reject.unlink()
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        self.assertEqual(git(target, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [tip, detail["revision"]])
+        self.assertEqual(validation.read_text().splitlines(), ["checked", "checked"])
+        self.assertEqual(notification.read_text().splitlines(), [str(target), git(target, "rev-parse", "HEAD"), "0"])
+        self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "registered")
+        self.assertFalse((self.repo / "feature").exists())
+
+    def make_linked_merge_target(self):
+        git(self.repo, "switch", "-c", "registered")
+        target = self.root / "target"
+        git(self.repo, "worktree", "add", str(target), "main")
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        (target / "baseline").write_text("already tracked\n")
+        git(target, "add", "baseline")
+        git(target, "commit", "-qm", "Diverge from the approved branch")
+        return target
+
     def check_divergent_auto_merge_hooks(self, *, configured):
         draft = self.cmd("draft", title="Track a previously ignored file", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
@@ -511,6 +566,42 @@ class Harness(unittest.TestCase):
     def test_auto_merge_honors_target_branch_signature_verification(self):
         self.check_auto_merge_signature_policy(
             "branch.main.mergeOptions", '--no-verify-signatures "--verify-signatures" -m "--no-verify-signatures"')
+
+    def test_auto_merge_signs_divergent_candidate_using_target_branch_options(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("SSH signing requires ssh-keygen")
+        draft = self.cmd("draft", title="Sign the merge commit", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        target = self.make_linked_merge_target()
+        tip = git(target, "rev-parse", "HEAD")
+        index = Path(git(target, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        original_index = index.read_bytes()
+        key = self.root / "signing-key"
+        git(target, "config", "--worktree", "gpg.format", "ssh")
+        git(target, "config", "--worktree", "user.signingKey", str(key))
+        git(target, "config", "--worktree", "branch.main.mergeOptions", '"--gpg-sign"')
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
+        self.assertIn(str(key), turn["error"])
+        self.assertEqual(git(target, "rev-parse", "HEAD"), tip)
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertFalse((target / "feature").exists())
+        self.assertEqual((target / "baseline").read_text(), "already tracked\n")
+
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        allowed = self.root / "allowed-signers"
+        allowed.write_text(f"test@example.invalid {key.with_suffix('.pub').read_text()}")
+        git(target, "config", "--worktree", "gpg.ssh.allowedSignersFile", str(allowed))
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        self.assertEqual(git(target, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [tip, detail["revision"]])
+        git(target, "verify-commit", "HEAD")
+        self.assertEqual(git(target, "status", "--porcelain"), "")
 
     def check_auto_merge_signature_policy(self, key, value):
         baseline = self.repo / "baseline"
@@ -1368,6 +1459,76 @@ signal.pause()
 
     def test_auto_merge_retries_a_transient_read_of_the_pinned_github_pr(self):
         self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
+
+    def test_auto_merge_resumes_rate_limited_pr_creation_and_recovers_the_created_pr(self):
+        draft = self.cmd("draft", title="Publish and merge after a rate limit", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
+                    state="open", mergeable=True, source_id=1, base_id=1)
+        requests = []
+        now = int(time())
+        retry_after = 120
+
+        def transport(checkout, *args):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?"):
+                requests.append("list")
+                return json.dumps(pull) if "revision" in pull else ""
+            if endpoint == "/pulls" and "state=closed" in args:
+                return ""
+            if endpoint == "/pulls" and "POST" in args:
+                self.assertIn("--include", args)
+                self.assertIn("base=stable", args)
+                self.assertIn(f"head={task['branch']}", args)
+                requests.append("post")
+                if requests.count("post") == 1:
+                    raise GitHubError("Rate limit", status=429, headers={"retry-after": str(retry_after)})
+                self.assertNotIn("revision", pull)
+                pull["revision"] = git(remote, "rev-parse", task["branch"])
+                raise GitHubTimeout("Connection closed after creating the pull request")
+            if endpoint == "/pulls/8":
+                return json.dumps(pull)
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            self.assertIn(f"sha={pull['revision']}", args)
+            requests.append("put")
+            git(self.repo, "push", str(remote), f"{pull['revision']}:stable")
+            pull.update(merged=True, state="closed")
+            return json.dumps(dict(merged=True, sha=pull["revision"]))
+
+        def deferred():
+            return self.store.rows("SELECT retry_at FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=transport),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait(deferred)
+            self.assertEqual(deferred(), [{"retry_at": now + retry_after}])
+            self.assertEqual(requests, ["list", "post"])
+            with self.service.changed:
+                now = deferred()[0]["retry_at"]
+                self.service.notify()
+            self.wait(lambda: "revision" in pull and deferred() and deferred()[0]["retry_at"] > now)
+            self.assertEqual(requests, ["list", "post", "list", "post"])
+            with self.service.changed:
+                now = deferred()[0]["retry_at"]
+                self.service.notify()
+            self.wait_idle()
+
+        landed = self.cmd("show", task=task["id"])
+        self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"))
+        self.assertEqual(requests, ["list", "post", "list", "post", "list", "put"])
+        self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
 
     def test_auto_merge_reconciles_and_schedules_conflicts_after_overview_marks_it_merged(self):
         conflicting = self.submit("Other delivery")

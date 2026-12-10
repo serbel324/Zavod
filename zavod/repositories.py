@@ -33,6 +33,10 @@ class GitHubError(Invalid):
         self.status = status
         self.headers = headers or {}
 
+    def is_ambiguous(self):
+        return (self.status is None or self.status == HTTPStatus.REQUEST_TIMEOUT
+                or self.status >= HTTPStatus.INTERNAL_SERVER_ERROR)
+
     def rate_limit_retry_at(self):
         retry_after = self.headers.get("retry-after")
         exhausted = self.headers.get("x-ratelimit-remaining") == "0"
@@ -69,8 +73,7 @@ def retry_github_reads():
         yield
     except GitHubError as error:
         retry_at = error.rate_limit_retry_at()
-        if (error.status is not None and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
-                and error.status != HTTPStatus.REQUEST_TIMEOUT and retry_at is None):
+        if retry_at is None and not error.is_ambiguous():
             raise
         raise MergePending(f"Unable to read GitHub merge status. {error}", retry_at=retry_at) from error
     except (GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError) as error:
@@ -216,19 +219,19 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def has_merge_conflicts(self, tip, revision, common, run_git, *, isolate_driver):
+    def has_merge_conflicts(self, tip, revision, common, run_git, *, source, isolate_driver):
         if common == tip:
             return False
-        probe = nullcontext(self.path)
+        probe = nullcontext(source)
         if isolate_driver:
             # A stopped external driver can leave Git's temporary merge files.
             # Run the probe on the same committed tree used for merge preparation.
-            probe = self.temporary_worktree(tip, detached=True, run_git=run_git)
+            probe = self.temporary_worktree(tip, source=source, detached=True, run_git=run_git)
         with probe as checkout:
             return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
 
     def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None,
-                      include_published=False, check_history=True, run_git=git):
+                      include_published=False, check_history=True, run_git=git, automatic=False):
         result = BranchStatus()
         if not tasks:
             return result
@@ -256,9 +259,11 @@ class Repository:
             tasks = tasks[start_index:] + tasks[:start_index]
         # Bound remote history checks while still checking ancestry for every task.
         history_deadline = None
-        isolate_driver = run_git is not git and bool(run_git(
-            self.path, "config", "--name-only", "--get-regexp", r"^merge\..*\.driver$", absent_status=1))
-        has_conflicts = partial(self.has_merge_conflicts, run_git=run_git, isolate_driver=isolate_driver)
+        target = self.target_checkout(base) if automatic and not self.project else None
+        source = target or self.path
+        isolate_driver = automatic and bool(run_git(
+            source, "config", "--name-only", "--get-regexp", r"^merge\..*\.driver$", absent_status=1))
+        has_conflicts = partial(self.has_merge_conflicts, run_git=run_git, source=source, isolate_driver=isolate_driver)
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
             approved_head = heads.get(f"refs/heads/{branch}") == revision
@@ -397,15 +402,15 @@ class Repository:
             base, owner = self.integration_target()
             if destination and destination["base"] != base:
                 raise Invalid("The default target branch changed since automatic merge started.")
-            return base, self.check_delivery(task, base, owner, include_published=True, pinned_open=pinned,
-                                            run_git=run_git)
+            return base, self.check_delivery(
+                task, base, owner, include_published=True, pinned_open=pinned, run_git=run_git, automatic=True)
 
-    def check_delivery(self, task, base, owner, *, include_published=False, pinned_open=None, run_git=git):
+    def check_delivery(self, task, base, owner, *, include_published=False, pinned_open=None, run_git=git, automatic=False):
         pulls = [pinned_open] if pinned_open else []
         if self.project and pinned_open is None:
             pulls = self.open_pulls()
         result = self.branch_status([task], base, owner, pulls, include_published=include_published,
-                                    check_history=pinned_open is None, run_git=run_git)
+                                    check_history=pinned_open is None, run_git=run_git, automatic=automatic)
         if result.history_error is not None:
             raise result.history_error
         return result
@@ -416,13 +421,14 @@ class Repository:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
 
-    def conflicts_after_merge(self, tasks, base, merged_revision, *, run_git=git):
+    def conflicts_after_merge(self, tasks, base, merged_revision, *, run_git=git, automatic=False):
         # Delivered branches integrate into the default target. Other PR bases are independent.
         target, owner = self.integration_target()
         if target != base:
             return BranchStatus()
         pulls = self.open_pulls() if self.project else []
-        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision, run_git=run_git)
+        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision,
+                                  run_git=run_git, automatic=automatic)
 
     def recover_local_publication(self, *, run_git, check=None):
         directory = publication_directory(self.path, run_git)
@@ -450,54 +456,63 @@ class Repository:
         return self.merge_branch(task, base)
 
     @contextmanager
-    def temporary_worktree(self, ref, *, detached=False, run_git=git):
+    def temporary_worktree(self, ref, *, source=None, detached=False, run_git=git):
+        source = source or self.path
         with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
             checkout = Path(directory) / "checkout"
             options = ("--detach",) if detached else ()
             try:
                 # Automatic integration can stop while checkout hooks run during worktree creation.
-                run_git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
+                run_git(source, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
                 yield checkout
             finally:
                 if checkout.exists():
-                    git(self.path, "worktree", "remove", "--force", "--", str(checkout))
+                    git(source, "worktree", "remove", "--force", "--", str(checkout))
 
-    def merge_branch(self, task, base, *, run_git=None, publish=nullcontext):
+    def target_checkout(self, base):
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
-        if checkout:
-            return self.merge_in_checkout(Path(checkout), task, base, run_git=run_git, publish=publish)
-        # Acquire main in its own worktree so another checked-out branch and its edits stay intact.
-        with self.temporary_worktree(base, run_git=run_git or git) as checkout:
-            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish)
+        return Path(checkout) if checkout else None
 
-    def merge_in_checkout(self, checkout, task, base, *, run_git, publish):
+    def merge_branch(self, task, base, *, run_git=None, publish=nullcontext, automatic=False):
+        run_git = run_git or git
+        checkout = self.target_checkout(base)
+        if checkout:
+            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic)
+        # Acquire main in its own worktree so another checked-out branch and its edits stay intact.
+        with self.temporary_worktree(base, run_git=run_git) as checkout:
+            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic)
+
+    def merge_in_checkout(self, checkout, task, base, *, run_git, publish, automatic):
         revision = task["revision"]
-        head, untracked = check_merge_checkout(checkout, base, run_git=run_git or git)
+        head, untracked = check_merge_checkout(checkout, base, run_git=run_git)
         message = f"Merge {task['branch']}"
         options = ("--ff", "-m", message)
         hook_error = None
-        if run_git is None:
+        if not automatic:
             if untracked:
-                check_merge_overwrites(checkout, head, revision, untracked, git)
-            git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
+                check_merge_overwrites(checkout, head, revision, untracked, run_git)
+            run_git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
-            if verify_merge_signatures(checkout, base, run_git):
-                # Git merge defaults to marginal trust only when gpg.minTrustLevel is unset.
-                trust = run_git(checkout, "config", "--get", "gpg.minTrustLevel", absent_status=1)
-                config = ("-c", "gpg.minTrustLevel=marginal") if trust is None else ()
-                run_git(checkout, *config, "verify-commit", revision)
+            branch_options = run_git(checkout, "config", "--null", "--get", f"branch.{base}.mergeOptions",
+                                     absent_status=1, preserve_output=True)
+            branch_options = (branch_options or "").removesuffix("\0")
+            verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1)
             divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
-            # Git can change the index and files before its pre-merge hook. Cancellation
-            # during that phase must leave only a disposable checkout to clean up.
-            preparation = self.temporary_worktree(head, detached=True, run_git=run_git) if divergent else nullcontext()
+            # Keep the candidate reachable until publication. Git starts the scratch
+            # checkout with the target's worktree config, including validation hooks.
+            preparation = nullcontext()
+            if divergent or branch_options or verify == "true":
+                preparation = self.temporary_worktree(head, source=checkout, detached=True, run_git=run_git)
             with preparation as scratch:
                 if scratch is not None:
-                    # The target can have worktree-specific signing configuration.
+                    # In detached HEAD, Git reads branch.HEAD.mergeOptions. Let Git
+                    # parse the target's defaults separately from Zavod's merge flags.
                     with preparation_hooks(checkout, scratch, run_git) as hook_options:
-                        run_git(scratch, *hook_options, "merge", *options, *MERGE_OPTIONS,
-                                "--no-verify-signatures", "--", revision)
-                    candidate, *parents = git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
-                    if parents != [head, revision]:
+                        run_git(scratch, "-c", f"branch.HEAD.mergeOptions={branch_options}",
+                                "-c", f"merge.verifySignatures={verify or 'false'}", *hook_options,
+                                "merge", *options, *MERGE_OPTIONS, "--", revision)
+                    candidate, *parents = run_git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
+                    if (divergent or candidate != revision) and parents != [head, revision]:
                         raise Invalid("The prepared merge does not have the expected parents.")
                     revision = candidate
                 with publish() as check:
@@ -513,12 +528,26 @@ class Repository:
             raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
         return {"revision": tip, "hook_error": hook_error} if hook_error else {"revision": tip}
 
-    def create_pr(self, task, base, *, publish=nullcontext):
+    def create_pr(self, task, base, *, publish=nullcontext, automatic=False):
         self.push_branch(task, publish=publish)
-        with publish():
-            number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
-                                 "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
-        return {"number": int(number)}
+        options = ("--include",) if automatic else ()
+        try:
+            with publish():
+                number = self.github("/pulls", "--method", "POST", *options, "-f", f"base={base}",
+                                     "-f", f"head={task['branch']}", "-f", f"title={task['title']}",
+                                     "-f", f"body={task['description']}", "--jq", ".number")
+            return {"number": int(number)}
+        except GitHubError as error:
+            retry_at = error.rate_limit_retry_at()
+            if automatic and (retry_at is not None or error.is_ambiguous()):
+                # The next attempt discovers an existing matching PR during delivery
+                # validation before trying to create one again.
+                raise MergePending(f"GitHub did not confirm pull request creation. {error}", retry_at=retry_at) from error
+            raise
+        except (GitHubTimeout, ValueError) as error:
+            if automatic:
+                raise MergePending(f"Could not confirm pull request publication. {error}") from error
+            raise
 
     def push_branch(self, task, *, previous_revision=None, publish=nullcontext):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
@@ -577,7 +606,7 @@ class Repository:
                 raise MergePending(f"GitHub rate-limited the merge of PR #{number}. {error}", retry_at=retry_at) from error
             if automatic and error.status == HTTPStatus.METHOD_NOT_ALLOWED:
                 raise MergePending(f"GitHub is blocking the merge of PR #{number}. {error}") from error
-            if automatic and (error.status is None or error.status >= HTTPStatus.INTERNAL_SERVER_ERROR):
+            if automatic and error.is_ambiguous():
                 raise MergePending(f"GitHub did not confirm the merge of PR #{number}. {error}") from error
             raise
         except (GitHubTimeout, json.JSONDecodeError) as error:
@@ -603,30 +632,6 @@ class Repository:
         if base == settings["base"] and same_repository(pull):
             branch = pull["head"]
         return {"number": number, "revision": result["sha"]}, branch
-
-
-def verify_merge_signatures(checkout, base, run_git):
-    verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1) == "true"
-    options = run_git(checkout, "config", "--get", f"branch.{base}.mergeOptions", absent_status=1)
-    if not options:
-        return verify
-    # Git uses the same quoting rules for aliases and branch merge options.
-    quoted = run_git(checkout, "-c", f"alias.zavod-merge-options=rev-parse --sq-quote {options}",
-                     "zavod-merge-options")
-    value_options = ("--strategy", "--strategy-option", "--file", "--message", "--into-name", "--cleanup")
-    arguments = iter(shlex.split(quoted))
-    for argument in arguments:
-        if argument == "--":
-            break
-        if argument.startswith("--veri") and "--verify-signatures".startswith(argument):
-            verify = True
-        elif argument.startswith("--no-verify-") and "--no-verify-signatures".startswith(argument):
-            verify = False
-        elif re.fullmatch(r"-[enqv]*[sXmF]", argument) or (
-                argument.startswith("--") and any(option.startswith(argument) for option in value_options)):
-            # A required argument may contain the literal signature option (for example -m).
-            next(arguments, None)
-    return verify
 
 
 @contextmanager
