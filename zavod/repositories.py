@@ -10,7 +10,7 @@ import tempfile
 from time import monotonic
 from urllib.parse import urlsplit
 
-from .protocol import Invalid
+from .protocol import BRANCH_FEATURE_BYTES, Invalid
 from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, git
 
 
@@ -133,6 +133,9 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, filter(None, rows.split("\n"))))
 
+    def pull_closed(self, number, *, timeout):
+        return self.github(f"/pulls/{number}", "--jq", ".state", timeout=timeout) == "closed"
+
     def has_merge_conflicts(self, tip, revision, common):
         return common != tip and git(
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
@@ -146,6 +149,7 @@ class Repository:
                    preserve_output=True)
         heads = dict(line.split(" ", 1) for line in refs.split("\n") if line)
         published = {}
+        open_pull_numbers = {pr["number"] for pr in pulls}
         for pr in pulls:
             if pr["same_repository"]:
                 published.setdefault(pr["head"], []).append(pr)
@@ -181,6 +185,7 @@ class Repository:
             # Only conflicting branches need GitHub history for post-merge scheduling.
             if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common)):
                 continue
+            pinned = task.get("conflict_pull") if self.project else None
             if self.project:
                 now = monotonic()
                 first_request = history_deadline is None
@@ -198,6 +203,15 @@ class Repository:
                     if self.previously_merged(task, base, owner, timeout=remaining):
                         result.merged.append(task)
                         continue
+                    if (pinned and can_integrate and pinned["project"] == self.project
+                            and pinned["number"] not in open_pull_numbers):
+                        # The open list alone cannot distinguish a closed PR from a stale listing.
+                        remaining = history_deadline - monotonic()
+                        if remaining <= 0:
+                            raise Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+                        if not self.pull_closed(pinned["number"], timeout=remaining):
+                            continue
+                        pinned = None
                 except Invalid as error:
                     # This task's merge status is unknown. Keep checking the other tasks.
                     if result.check_error is None:
@@ -211,21 +225,25 @@ class Repository:
             pull = None
             source = publication_branch(task) if self.project else branch
             source_pulls = published.get(source, [])
-            if source_pulls:
-                candidate = next(({"number": pr["number"], "revision": pr["revision"]}
-                                  for pr in source_pulls if pr["base"] == base), None)
-                pinned = task.get("conflict_pull")
-                if candidate and candidate["revision"] == revision:
-                    pull = candidate
-                elif pinned:
-                    # The task returned to the author with this PR head pinned for update.
-                    if not candidate or pinned != {**candidate, "project": self.project, "base": base}:
+            if pinned:
+                # A still-open pinned PR can be updated from the reviewed head, or
+                # can already point at the delivered commit after a successful update.
+                candidate = next((pr for pr in source_pulls if pr["number"] == pinned["number"]
+                                  and pr["base"] == base), None)
+                if not candidate or (pinned["project"], pinned["base"]) != (self.project, base):
+                    continue
+                if candidate["revision"] != revision:
+                    if candidate["revision"] != pinned["revision"] or git(
+                        self.path, "merge-base", "--is-ancestor", pinned["revision"], revision, absent_status=1
+                    ) is None:
                         continue
-                    if git(self.path, "merge-base", "--is-ancestor", candidate["revision"], revision,
-                           absent_status=1) is None:
-                        continue
-                    pull = candidate
-                elif any(pr["revision"] == revision for pr in source_pulls):
+                pull = {"number": candidate["number"], "revision": candidate["revision"]}
+            else:
+                matching = [pr for pr in source_pulls if pr["revision"] == revision]
+                candidate = next((pr for pr in matching if pr["base"] == base), None)
+                if candidate:
+                    pull = {"number": candidate["number"], "revision": revision}
+                elif matching:
                     continue
             has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
             if has_conflicts and source_pulls and pull is None:
@@ -367,8 +385,10 @@ class Repository:
         branch = publication_branch(task)
         remote = self.remote_heads()
         parts = branch.split("/")
-        if any(branch_paths_conflict(parts, name.split("/")) for name, revision in remote.items()
-               if name != branch or revision != task["revision"]):
+        feature_too_long = len(parts[-1].encode()) > BRANCH_FEATURE_BYTES
+        overlaps = any(branch_paths_conflict(parts, name.split("/")) for name, revision in remote.items()
+                       if name != branch or revision != task["revision"])
+        if overlaps or (feature_too_long and remote.get(branch) != task["revision"]):
             branch = reserve_publication_branch(task, remote)
             task = {**task, "publication_branch": branch}
         self.push_branch(task)

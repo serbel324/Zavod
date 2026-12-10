@@ -273,9 +273,9 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.cmd("jobs"), [])
         self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch)
 
-    def test_non_commit_tag_collision_is_reported_while_task_is_editable(self):
+    def test_case_equivalent_non_commit_tag_collision_is_reported_while_task_is_editable(self):
         branch = "source/tasks/trim"
-        git(self.repo, "tag", branch, "HEAD^{tree}")
+        git(self.repo, "tag", "Source/Tasks/Trim", "HEAD^{tree}")
         task = self.cmd("draft", title="TRIM", branch=branch)
         with self.assertRaisesRegex(Invalid, "ambiguous"):
             self.cmd("submit", task=task["id"])
@@ -1214,14 +1214,16 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_create_pr_recovers_from_competing_pull_and_keeps_reviewed_revision(self):
-        draft = self.cmd("draft", title="Publish change", branch="storage/disk/trim")
+        branch = "storage/disk/" + "x" * 250
+        with self.assertRaisesRegex(Invalid, "feature must fit in 250 UTF-8 bytes"):
+            self.cmd("draft", title="Publish change", branch=branch + "x")
+        draft = self.cmd("draft", title="Publish change", branch=branch)
         task = self.cmd("submit", task=draft["id"])
         self.service.start()
         self.wait_idle()
         self.close_store()
         self.open_store()
-        branch = task["branch"]
-        alias = branch + "-3"
+        alias = branch[:-2] + "-3"
         ref = f"refs/heads/{branch}"
         alias_ref = f"refs/heads/{alias}"
         remote = self.root / "remote.git"
@@ -1232,7 +1234,7 @@ signal.pause()
         git(teammate, "add", "independent")
         git(teammate, "commit", "-qm", "Teammate's change")
         competing_revision = git(teammate, "rev-parse", "HEAD")
-        git(teammate, "push", str(remote), "main:stable", "main:other", f"HEAD:{ref}", f"main:{ref}-2/child")
+        git(teammate, "push", str(remote), "main:stable", "main:other", f"HEAD:{ref}", f"main:{ref[:-2]}-2/child")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         revision = self.store.task(task["id"])["revision"]
         request = dict(repo="source", task=task["id"], revision=revision, project="github.com/team/project", base="stable")
@@ -1292,9 +1294,9 @@ signal.pause()
 
     def test_alternate_branch_respects_namespace_and_utf8_component_limit(self):
         prefix = "storage/disk/"
-        feature = "é" * 127 + "x"
+        feature = "日" * 83 + "x"
         branch = prefix + feature
-        self.assertEqual(alternate_task_branch(self.repo, "Trim", branch, {branch}), prefix + "é" * 126 + "-2")
+        self.assertEqual(alternate_task_branch(self.repo, "Trim", branch, {branch}), prefix + "日" * 82 + "-2")
         self.assertEqual(alternate_task_branch(self.repo, "Trim", branch, {branch, "storage/disk"}),
                          "source/tasks/trim")
 
@@ -1442,6 +1444,8 @@ signal.pause()
                 return json.dumps(dict(base="stable", owner="team"))
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if posts and closed is None else ""
+            if endpoint == "/pulls/8":
+                return "closed" if closed else "open"
             if "state=closed" in args:
                 self.assertIn(f"head=team:{task['branch']}", args)
                 return json.dumps(closed) if closed else ""
@@ -1531,6 +1535,98 @@ signal.pause()
             self.assertEqual(refreshed["branches"], [])
             self.assertEqual(refreshed["conflicts"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_create_pr_recovers_when_closed_pinned_pr_branch_is_reused(self):
+        self.recover_reused_pinned_branch(conflict_again=False)
+
+    def test_resolve_conflicts_when_closed_pinned_pr_branch_is_reused(self):
+        self.recover_reused_pinned_branch(conflict_again=True)
+
+    def recover_reused_pinned_branch(self, *, conflict_again):
+        draft = self.cmd("draft", title="Publish change", branch="storage/disk/trim")
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        branch = task["branch"]
+        alias = branch + "-2"
+        ref = f"refs/heads/{branch}"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable", f"{approved}:{ref}")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        request = dict(repo="source", task=task["id"], revision=approved,
+                       project="github.com/team/project", base="stable")
+        original = dict(number=7, head=branch, base="stable", revision=approved, source_id=1, base_id=1)
+        open_pulls = [original]
+        pinned_state = "open"
+
+        def advance_stable(content):
+            (self.repo / "feature").write_text(content)
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Independent change on stable")
+            git(self.repo, "push", str(remote), "main:stable")
+            return git(self.repo, "rev-parse", "main")
+
+        def transport(checkout, *args, **kwargs):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team"))
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(map(json.dumps, open_pulls))
+            if endpoint == "/pulls/7":
+                self.assertEqual(args, ("--jq", ".state"))
+                self.assertGreater(timeout, 0)
+                return pinned_state
+            self.assertEqual(endpoint, "/pulls")
+            if "state=closed" in args:
+                return ""
+            self.assertIn("POST", args)
+            self.assertIn(f"head={alias}", args)
+            new_pull = {**original, "head": alias, "number": 9,
+                        "revision": git(remote, "rev-parse", f"refs/heads/{alias}")}
+            open_pulls.append(new_pull)
+            return "9"
+
+        def status():
+            return self.cmd("repository-status", repo="source")
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            competing = advance_stable("first change\n")
+            self.cmd("resolve-conflicts", **request)
+            self.wait_idle()
+            task = self.cmd("show", task=task["id"])
+            request["revision"] = task["revision"]
+            delivery, = status()["branches"]
+            self.assertEqual(delivery["pull"], {"number": 7, "revision": approved})
+
+            git(self.repo, "push", "--force", str(remote), f"{competing}:{ref}")
+            open_pulls[:] = [{**original, "number": 8, "revision": competing}]
+            self.assertEqual(status()["branches"], [])
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+
+            pinned_state = "closed"
+            delivery.pop("pull")
+            self.assertEqual(status()["branches"], [delivery])
+            if conflict_again:
+                target = advance_stable("second change\n")
+                self.assertEqual(status()["conflicts"], [delivery])
+                job = self.cmd("resolve-conflicts", **request)
+                self.assertEqual(job["merge_target"], target)
+                self.wait_idle()
+                task = self.cmd("show", task=task["id"])
+                request["revision"] = task["revision"]
+                self.assertEqual(task["turns"][-1]["outcome"], "approve")
+                self.assertIsNone(self.store.delivered_task(task["id"], str(self.repo), task["revision"])["conflict_pull"])
+
+            self.assertEqual(self.cmd("create-pr", **request), {"number": 9, "branch": alias})
+            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{alias}"), task["revision"])
+            self.assertEqual(git(remote, "rev-parse", ref), competing)
+            self.assertIsNone(self.store.delivered_task(task["id"], str(self.repo), task["revision"])["conflict_pull"])
+            self.assertEqual(status()["branches"], [])
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")

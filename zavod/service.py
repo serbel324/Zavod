@@ -88,7 +88,11 @@ class Service:
             path, task_id = task["repository"], task["id"]
             if path in self.submissions:
                 raise Invalid("Another submission is in progress in this checkout. Retry shortly.")
-            options = draft_values({key: data.get(key, task[key]) for key in ("priority", "revision")})
+            options = draft_values({
+                "priority": data.get("priority", task["priority"]),
+                "revision": data.get("revision", task["revision"]),
+                "branch": task["branch"],
+            })
             saved = self.store.branch_reservation(task_id)
             control = Control()
             self.submissions[path] = (task_id, control)
@@ -113,7 +117,7 @@ class Service:
                 control.check()
                 self.check_submission(data, task)
                 reserved = self.store.reserved_branches(path)
-            requested = task["branch"]
+            requested = options["branch"]
             request = [requested, None if requested else task["title"], options["revision"]]
             recovered = None
             if saved and saved["request"] == request and self.workspace.owns_task_branch(

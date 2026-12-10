@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from unicodedata import normalize
 
-from .protocol import BRANCH_SEGMENT_BYTES, Invalid
+from .protocol import BRANCH_FEATURE_BYTES, BRANCH_SEGMENT_BYTES, Invalid
 
 
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
@@ -42,11 +42,12 @@ def available_segment(preferred, paths, *, leaf=False):
     used = {branch_key(part) for part, *rest in paths if leaf or not rest or part != branch_key(part)}
     candidate = preferred
     preferred_bytes = preferred.encode()
+    limit = BRANCH_FEATURE_BYTES if leaf else BRANCH_SEGMENT_BYTES
     suffix = 2
-    while branch_key(candidate) in used:
+    while len(candidate.encode()) > limit or branch_key(candidate) in used:
         ending = f"-{suffix}"
-        # A requested feature can already fill the component. Drop any partial UTF-8 character at the cut.
-        prefix = preferred_bytes[:BRANCH_SEGMENT_BYTES - len(ending)].decode(errors="ignore")
+        # Drop a partial UTF-8 character at the cut.
+        prefix = preferred_bytes[:limit - len(ending)].decode(errors="ignore")
         candidate = prefix + ending
         suffix += 1
     return candidate
@@ -67,11 +68,14 @@ def generated_task_branch(repository, title, used, *, ambiguous=()):
     within_area = [rest for part, *rest in paths if part == area and rest]
     component = available_segment("tasks", within_area)
     within_component = [rest for part, *rest in within_area if part == component and rest]
-    prefix = f"{area}/{component}/"
-    within_component.extend([name.removeprefix(prefix)] for name in ambiguous
-                            if name.startswith(prefix) and "/" not in name.removeprefix(prefix))
+    parent = f"{area}/{component}"
+    parent_key = branch_key(parent)
+    for name in ambiguous:
+        directory, _, feature = name.rpartition("/")
+        if directory == parent_key:
+            within_component.append([feature])
     feature = available_segment(branch_segment(title, "task"), within_component, leaf=True)
-    return prefix + feature
+    return f"{parent}/{feature}"
 
 
 def alternate_task_branch(repository, title, branch, used):
@@ -123,9 +127,12 @@ class Workspace:
     def task_branch(self, repository, title, requested, reserved, recovered, run_git):
         refs = set(run_git(repository, "for-each-ref", "--format=%(refname)", preserve_output=True).split("\n")) - {""}
         branches = {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs if ref.startswith(BRANCH_REF_PREFIX)}
-        # Older Git looks up the short name as a revision before attaching a worktree.
-        ambiguous = refs | {ref.removeprefix("refs/") for ref in refs}
-        ambiguous.update(ref.removeprefix("refs/tags/") for ref in refs if ref.startswith("refs/tags/"))
+        # Older Git looks up the short name before attaching a worktree. Loose
+        # refs can match case-equivalent spellings on case-insensitive filesystems.
+        ambiguous = {branch_key(ref) for ref in refs}
+        ambiguous.update(branch_key(ref.removeprefix("refs/")) for ref in refs)
+        ambiguous.update(branch_key(ref.removeprefix("refs/tags/"))
+                         for ref in refs if ref.startswith("refs/tags/"))
         occupied = (branches - {recovered}) | reserved
 
         def taken(name):
@@ -134,12 +141,12 @@ class Workspace:
 
         if requested:
             run_git(repository, "check-ref-format", "--branch", requested)
-            if requested in ambiguous:
+            if branch_key(requested) in ambiguous:
                 raise Invalid(f"Branch name {requested!r} is ambiguous with an existing Git ref. Choose another name.")
             if taken(requested):
                 raise Invalid(f"Branch name {requested!r} overlaps an existing Git branch or task. Choose another name.")
             return requested
-        if recovered and recovered not in ambiguous and not taken(recovered):
+        if recovered and branch_key(recovered) not in ambiguous and not taken(recovered):
             return recovered
         return generated_task_branch(repository, title, branches | reserved, ambiguous=ambiguous)
 

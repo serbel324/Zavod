@@ -244,8 +244,8 @@ class Store:
         return self.task(task_id)
 
     def set_publication_branch(self, task, branch):
-        self.db.execute("UPDATE tasks SET publication_branch=? WHERE id=?", (branch, task["id"]))
-        self.message(task["id"], "scheduler", f"Using {branch} for publication because the remote branch name is taken.",
+        self.db.execute("UPDATE tasks SET publication_branch=?,conflict_pull=NULL WHERE id=?", (branch, task["id"]))
+        self.message(task["id"], "scheduler", f"Using {branch} for publication because the previous name is unavailable.",
                      task["revision"])
 
     def update_draft(self, task, values):

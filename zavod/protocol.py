@@ -24,6 +24,8 @@ DRAFT_FIELDS = {"title": "string", "description": "string", "criteria": "string"
                 "design": "boolean", "priority": "integer", "revision": "string", "experiments": "boolean",
                 "branch": "string"}
 BRANCH_SEGMENT_BYTES = 255
+# Git's files backend appends ".lock" to the leaf when it writes a ref.
+BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 
 
 def draft_values(data):
@@ -47,8 +49,10 @@ def draft_values(data):
                 parts = value.split("/")
                 if len(parts) != 3 or not all(parts) or "\0" in value:
                     raise Invalid("Enter a branch name in the form area/component/feature")
-                if any(len(part.encode()) > BRANCH_SEGMENT_BYTES for part in parts):
-                    raise Invalid(f"Branch name components must fit in {BRANCH_SEGMENT_BYTES} UTF-8 bytes")
+                if any(len(part.encode()) > BRANCH_SEGMENT_BYTES for part in parts[:2]):
+                    raise Invalid(f"Branch area and component must fit in {BRANCH_SEGMENT_BYTES} UTF-8 bytes each")
+                if len(parts[-1].encode()) > BRANCH_FEATURE_BYTES:
+                    raise Invalid(f"Branch feature must fit in {BRANCH_FEATURE_BYTES} UTF-8 bytes")
         elif key == "title":
             nonempty(value, key)
         elif not isinstance(value, str):
