@@ -620,15 +620,30 @@ function field(name, title, value = "", type = "text", required = false) {
     : `<input name="${name}" type="${type}" value="${content}"${must}>`) + "</label>";
 }
 
-function modal(title, fields, submitText, callback) {
+function modal(title, fields, submitText, callback, {showSubmitTask = false} = {}) {
   $("#dialog-title").textContent = title;
   $("#fields").innerHTML = fields;
-  $("#save").textContent = submitText;
-  $("#save").disabled = false;
+  const save = $("#save");
+  save.textContent = submitText;
+  save.disabled = false;
+  save.classList.toggle("primary", !showSubmitTask);
+  $("#submit-task").hidden = !showSubmitTask;
   $("#form-error").textContent = "";
   submitEditor = callback;
   $("#dialog").showModal();
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
+}
+
+async function submitTask(task) {
+  submitError = null;
+  try {
+    const result = await api("submit", {task});
+    submitWarning = result.warning ? {task, message: result.warning} : null;
+    return true;
+  } catch (error) {
+    submitError = {task, message: error.message};
+    return false;
+  }
 }
 
 function taskForm(edit) {
@@ -645,7 +660,7 @@ function taskForm(edit) {
     '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
-  modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
+  modal(edit ? "Edit draft" : "New task", fields, "Save draft", async (form, submitter) => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
       experiments: form.has("experiments"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
@@ -662,9 +677,10 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
-    submitError = null;
+    if (!edit && submitter === $("#submit-task")) await submitTask(result.id);
+    else submitError = null;
     selectTasks(edit ? repository : result.repository, result.id);
-  });
+  }, {showSubmitTask: !edit});
 }
 
 function buildHostForm(host) {
@@ -834,15 +850,8 @@ document.addEventListener("click", async event => {
     else if (data.action === "submit") {
       const task = view.detail.id;
       button.disabled = true;
-      submitError = null;
-      try {
-        const result = await api("submit", {task});
-        submitWarning = result.warning ? {task, message: result.warning} : null;
-        watch();
-      } catch (error) {
-        submitError = {task, message: error.message};
-        paint();
-      }
+      if (await submitTask(task)) watch();
+      else paint();
     } else if (data.action) handleAction(data.action);
     else if (data.answer) messageForm("reply", Number(data.answer));
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
@@ -878,18 +887,27 @@ $("#merged-filter").addEventListener("change", () => {
   watch();
 });
 
+$("#dialog").addEventListener("cancel", event => {
+  if (!$("#submit-task").hidden && $("#save").disabled) event.preventDefault();
+});
+
 $("#editor").addEventListener("submit", async event => {
   event.preventDefault();
-  if ($("#save").disabled) return;
-  $("#save").disabled = true;
+  const dialog = $("#dialog");
+  const save = $("#save");
+  const submit = $("#submit-task");
+  if (save.disabled) return;
+  const buttons = [save, submit];
+  if (!submit.hidden) buttons.push(...dialog.querySelectorAll("[data-action=close]"));
+  for (const button of buttons) button.disabled = true;
   try {
-    await submitEditor(new FormData(event.currentTarget));
-    $("#dialog").close();
+    await submitEditor(new FormData(event.currentTarget), event.submitter);
+    dialog.close();
     watch();
   } catch (error) {
     $("#form-error").textContent = error.message;
   } finally {
-    $("#save").disabled = false;
+    for (const button of buttons) button.disabled = false;
   }
 });
 
