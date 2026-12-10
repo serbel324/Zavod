@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 from time import monotonic, sleep, time
 from urllib.parse import quote, urlsplit
+from uuid import uuid4
 
 from .guard import guarded_command
 from .protocol import BRANCH_FEATURE_BYTES, Invalid
@@ -757,7 +758,8 @@ class Repository:
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
         if len(push_urls) != 1:
             raise Invalid("Configure one push destination for this remote.")
-        _, host, path = remote_location(push_urls[0])
+        push_url = push_urls[0]
+        _, host, path = remote_location(push_url)
         if (hosted_project(host, path) or "").casefold() != self.project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
         ref = BRANCH_REF_PREFIX + publication_branch(task)
@@ -770,9 +772,18 @@ class Repository:
                 remote_head = network_git(self.path, "ls-remote", "--refs", "--", self.remote, ref)
                 if remote_head == f"{task['revision']}\t{ref}":
                     raise MergePending("Waiting for GitHub to report the updated pull request head.")
+            if automatic:
+                # Git has already applied the checkout's URL rewrites. A one-use
+                # prefix lets Git recover this exact URL without rewriting it again
+                # or reading the named remote's push URL at dispatch.
+                prefix = f"zavod-push-{uuid4().hex}:"
+                config = ("-c", f"url..insteadOf={prefix}", "-c", f"url..pushInsteadOf={prefix}")
+                address = prefix + push_url
+            else:
+                config = ("-c", f"remote.{self.remote}.mirror=false")
+                address = self.remote
             with publish():
-                network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
-                            self.remote, f"{task['revision']}:{ref}")
+                network_git(self.path, *config, "push", *options, "--", address, f"{task['revision']}:{ref}")
         except GitRemoteTimeout as error:
             if automatic:
                 raise MergePending(f"Git did not confirm the pushed revision. {error}") from error
@@ -1082,8 +1093,22 @@ def remove_temporary_target(path, directory, lock_fd):
     # A stopped worktree add can leave a registered path with a missing
     # checkout. Remove that registration by exact path, even if locked.
     cleanup_git = guarded_local_git(pass_fds=(lock_fd,))
-    worktrees = cleanup_git(path, "worktree", "list", "--porcelain", "-z", preserve_output=True)
-    if f"worktree {checkout}" in worktrees.split("\0"):
+    worktrees = cleanup_git(path, "worktree", "list", "--porcelain", "-z", absent_status=129, preserve_output=True)
+    if worktrees is None:
+        # Git before 2.36 rejects -z and prints raw paths in its line-based
+        # listing. Compare the registered path directly, including any newlines.
+        gitfile = os.fsencode(checkout / ".git")
+        registered = False
+        for gitdir in (directory.parent / "worktrees").glob("*/gitdir"):
+            try:
+                registered = gitdir.read_bytes().removesuffix(b"\n") == gitfile
+            except FileNotFoundError:
+                continue
+            if registered:
+                break
+    else:
+        registered = f"worktree {checkout}" in worktrees.split("\0")
+    if registered:
         cleanup_git(path, "worktree", "remove", "--force", "--force", "--", str(checkout))
     if checkout.parent.exists():
         shutil.rmtree(checkout.parent)

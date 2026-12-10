@@ -31,6 +31,9 @@ FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
 
 def git_with_bare_remote(remote, checkout, *args, **kwargs):
     # Exercise real Git transport in a private bare repo in place of GitHub.
+    if "push" in args:
+        address = args.index("--") + 1
+        args = (*args[:address], str(remote), *args[address + 1:])
     return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
 
 
@@ -568,6 +571,37 @@ class Harness(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in status()["branches"]], [compatible["id"]])
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
+
+    def test_manual_fast_forward_releases_the_target_with_legacy_git(self):
+        task = self.submit("Fast-forward an unchecked target")
+        git(self.repo, "switch", "-qc", "development")
+        unrelated = self.root / "other worktree" / "checkout"
+        git(self.repo, "worktree", "add", "--detach", str(unrelated), task["base"])
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+
+        git_executable = shutil.which("git")
+        bin_dir = self.root / "legacy-git"
+        bin_dir.mkdir()
+        shim = bin_dir / "git"
+        shim.write_text(
+            '#!/bin/sh\n'
+            'if [ "$3 $4 $5 $6" = "worktree list --porcelain -z" ]; then exit 129; fi\n'
+            f'exec {shlex.quote(git_executable)} "$@"\n'
+        )
+        shim.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            overview = self.cmd("repository-status", repo="source")
+            self.assertEqual([branch["id"] for branch in overview["branches"]], [task["id"]])
+            self.assertEqual(self.cmd("merge-branch", repo="source", task=task["id"], revision=revision,
+                                      base="main", project=None), {"revision": revision})
+            overview = self.cmd("repository-status", repo="source")
+            self.assertEqual(overview["branches"], [])
+            git(self.repo, "switch", "main")
+
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), revision)
+        self.assertEqual(git(unrelated, "rev-parse", "HEAD"), task["base"])
 
     def test_manual_merge_checks_ignored_collisions_against_the_configured_strategy(self):
         task = self.submit("The ours strategy keeps the target tree")
@@ -2088,10 +2122,11 @@ signal.pause()
         self.check_github_retry_and_recovery(lose_put_response=False)
 
     def test_auto_merge_uses_the_method_allowed_by_the_target_rules(self):
-        self.check_github_retry_and_recovery(lose_put_response=False, method="merge")
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", wait_for_checks=False)
 
     def test_auto_merge_uses_a_merge_commit_when_intermediate_commits_prevent_rebase(self):
-        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True)
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True,
+                                             wait_for_checks=False)
 
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
@@ -2189,6 +2224,53 @@ signal.pause()
         self.assertEqual(requests, ["list", "list", "post", "list", "post", "list", "put"])
         self.assertEqual(transport_calls, ["read", "push", "read", "read"])
         self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
+
+    def test_auto_merge_push_uses_the_verified_url_when_origin_changes(self):
+        task = self.submit("Publish the approved revision to the verified endpoint")
+        self.service.start()
+        self.wait_idle()
+        task = self.store.task(task["id"])
+        remotes = {f"team/{name}.git": self.root / f"{name}.git" for name in ("project", "replacement")}
+        for remote in remotes.values():
+            git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+            git(self.repo, "push", str(remote), "main:stable")
+        origin = "git@github.com:team/project.git"
+        replacement = "git@github.com:team/replacement.git"
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        git(self.repo, "remote", "set-url", "--push", "origin", "push-alias:project.git")
+        git(self.repo, "config", "url.git@github.com:team/.insteadOf", "push-alias:")
+        for rewrite in ("insteadOf", "pushInsteadOf"):
+            git(self.repo, "config", f"url.{replacement}.{rewrite}", origin)
+        self.assertEqual(git(self.repo, "remote", "get-url", "--push", "origin"), origin)
+
+        ssh = self.root / "ssh-fixture.py"
+        routes = {route: str(remote) for route, remote in remotes.items()}
+        ssh.write_text(
+            "import os, shlex, sys\n"
+            "command, path = shlex.split(sys.argv[-1])\n"
+            "assert command == 'git-receive-pack' and sys.argv[-2] == 'git@github.com'\n"
+            f"os.execlp('git', 'git', 'receive-pack', {routes!r}[path])\n"
+        )
+        repository = Repository(self.repo)
+        destination = {"project": repository.project, "repository_id": 1, "base": "stable", "number": None}
+
+        def verify_destination(endpoint, *args):
+            self.assertEqual(endpoint, "")
+            git(self.repo, "remote", "set-url", "--push", "origin", replacement)
+            return json.dumps(dict(base="stable", owner="team", id=1))
+
+        with (patch.dict(os.environ, {"GIT_SSH_COMMAND": shlex.join([sys.executable, str(ssh)]),
+                                      "GIT_SSH_VARIANT": "simple"}),
+              patch.object(repository, "github", side_effect=verify_destination) as github):
+            publish = partial(self.service.publish_remote, repository, task["id"], Control(), destination)
+            repository.push_branch(task, publish=publish, automatic=True)
+            self.assertEqual(github.call_count, 1)
+
+        self.assertEqual(git(self.repo, "remote", "get-url", "--push", "origin"), replacement)
+        other = remotes["team/replacement.git"]
+        self.assertEqual(git(other, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+        self.assertIsNone(git(other, "cat-file", "-e", task["revision"], absent_status=1))
+        self.assertEqual(git(remotes["team/project.git"], "rev-parse", task["branch"]), task["revision"])
 
     def test_auto_merge_does_not_publish_to_a_replacement_repository_after_restart(self):
         draft = self.cmd("draft", title="Publish to the original repository", auto_merge=True)
@@ -2319,7 +2401,7 @@ signal.pause()
         self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
 
     def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash",
-                                       check_rebase=False, competing_branch=False):
+                                       check_rebase=False, competing_branch=False, wait_for_checks=True):
         if check_rebase:
             (self.repo / "overlap").write_text("original\n")
             git(self.repo, "add", "overlap")
@@ -2348,6 +2430,8 @@ signal.pause()
         request_in_flight = threading.Event()
         release_request = threading.Event()
         checks_passed = threading.Event()
+        if not wait_for_checks:
+            checks_passed.set()
         merged_revision = None
         read_failures = []
         invoke = self.runner.invoke
@@ -2398,7 +2482,7 @@ signal.pause()
                 posts.append(args)
                 return str(pull["number"])
             if endpoint == "/pulls/8":
-                if merged_revision and "--include" not in args:
+                if wait_for_checks and merged_revision and "--include" not in args:
                     raise Invalid("Connection was lost before confirmation")
                 if merged_revision and fail_pinned_read and not read_failures:
                     read_failures.append(endpoint)
@@ -2429,25 +2513,25 @@ signal.pause()
               patch.object(Repository, "github", side_effect=github),
               patch.object(Repository, "github_api", side_effect=graphql) as eligibility):
             self.service.start()
-            try:
-                self.assertTrue(request_in_flight.wait(8))
-                with self.assertRaisesRegex(Invalid, "GitHub write is in progress"):
-                    self.cmd("delete", task=task["id"])
+            if wait_for_checks:
+                try:
+                    self.assertTrue(request_in_flight.wait(8))
+                    with self.assertRaisesRegex(Invalid, "GitHub write is in progress"):
+                        self.cmd("delete", task=task["id"])
+                    self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+                    after_creation = self.service.view({})["repository_versions"]
+                    self.assertEqual(set(after_creation), {str(self.repo)})
+                finally:
+                    release_request.set()
+                self.wait(lambda: self.store.rows("SELECT id FROM jobs WHERE stage='auto_merge' AND retry_at>0"))
                 self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
-                after_creation = self.service.view({})["repository_versions"]
-                self.assertEqual(set(after_creation), {str(self.repo)})
-            finally:
-                release_request.set()
-            self.wait(lambda: self.store.rows("SELECT id FROM jobs WHERE stage='auto_merge' AND retry_at>0"))
-            self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
-            self.assertEqual(self.service.view({})["repository_versions"], after_creation)
-            checks_passed.set()
+                self.assertEqual(self.service.view({})["repository_versions"], after_creation)
+                checks_passed.set()
             self.wait_idle()
             landed = self.cmd("show", task=task["id"])
             self.assertEqual(landed["state"], "merged")
             merge = landed["turns"][-1]
             self.assertEqual(merge["outcome"], "merged")
-            self.assertGreaterEqual(merge["attempts"], 3)
             self.assertEqual(len(posts), 1)
             if competing_branch:
                 self.assertEqual(landed["branch"], task["branch"])
@@ -2456,10 +2540,16 @@ signal.pause()
             self.assertEqual(eligibility.call_count, len(merges) if check_rebase else 0)
             after_merge = self.service.view({})["repository_versions"]
             self.assertEqual(set(after_merge), {str(self.repo)})
-            self.assertGreater(after_merge[str(self.repo)], after_creation[str(self.repo)])
+            if wait_for_checks:
+                self.assertGreaterEqual(merge["attempts"], 3)
+                self.assertGreater(after_merge[str(self.repo)], after_creation[str(self.repo)])
+                expected_writes = merge["attempts"] - 1 - len(read_failures)
+            else:
+                self.assertEqual(merge["attempts"], 1)
+                expected_writes = 1
             self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
             self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
-                                      "-f", f"merge_method={method}")] * (merge["attempts"] - 1 - len(read_failures)))
+                                      "-f", f"merge_method={method}")] * expected_writes)
             if method == "merge":
                 self.assertEqual(git(remote, "rev-parse", "stable^2"), landed["revision"])
             else:
