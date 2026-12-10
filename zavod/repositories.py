@@ -27,6 +27,8 @@ from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_over
 GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
 TEMPORARY_REF_TIMEOUT = 8
+VERIFIED_FETCH_REF_PREFIX = "refs/zavod/fetch/verified/"
+VERIFIED_REMOTE_PREFIX = "zavod-verified-"
 TEMPORARY_TARGET_RECORD = "temporary-target"
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash")
 SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -192,6 +194,47 @@ def release_temporary_refs(checkout, *args, **options):
         logging.getLogger(__name__).warning("Could not release temporary Git refs in %s: %s", checkout, error)
 
 
+def temporary_ref_lock_path(checkout, run_git):
+    return publication_directory(checkout, run_git) / "temporary-refs.lock"
+
+
+@contextmanager
+def protect_temporary_refs(checkout):
+    path = temporary_ref_lock_path(checkout, guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT))
+    path.parent.mkdir(exist_ok=True)
+    with path.open("a") as lock:
+        # Share the lock across linked worktrees and pass it to the Git
+        # subprocess so recovery skips writers still exiting after server death.
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield (lock.fileno(),)
+
+
+def recover_temporary_refs(checkout):
+    run_git = guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT)
+    path = temporary_ref_lock_path(checkout, run_git)
+    if not path.exists():
+        return
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        # Only recover refs created under this lock by Zavod.
+        tracking_prefix = f"refs/remotes/{VERIFIED_REMOTE_PREFIX}"
+        rows = run_git(checkout, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
+                       VERIFIED_FETCH_REF_PREFIX, tracking_prefix + "*/*", preserve_output=True)
+        deletes = []
+        for line in rows.splitlines():
+            ref, tip, symref = line.split("\t")
+            fetch_id = ref.removeprefix(VERIFIED_FETCH_REF_PREFIX)
+            remote_id, _, tracked_tip = ref.removeprefix(tracking_prefix).partition("/")
+            if not symref and (re.fullmatch(r"[a-f0-9]{32}", fetch_id)
+                               or (re.fullmatch(r"[a-f0-9]{32}", remote_id) and tracked_tip == tip)):
+                deletes.append(f"delete {ref} {tip}\n")
+        if deletes:
+            release_temporary_refs(checkout, "--stdin", input_text="".join(deletes), pass_fds=(lock.fileno(),))
+
+
 @contextmanager
 def submodule_check_refs(checkout, remote, alias, published_tips):
     # Git excludes --remotes=<push remote> when finding new gitlinks. Give the
@@ -199,16 +242,18 @@ def submodule_check_refs(checkout, remote, alias, published_tips):
     tracking_tips = git(checkout, "for-each-ref", "--format=%(objectname)", f"refs/remotes/{remote}/")
     tips = sorted(set(tracking_tips.splitlines()) | set(published_tips))
     refs = {f"refs/remotes/{alias}/{tip}": tip for tip in tips}
-    try:
-        guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT)(
-            checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
-        yield
-    finally:
-        release_temporary_refs(checkout, "--stdin", input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
+    with protect_temporary_refs(checkout) as pass_fds:
+        try:
+            guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT, pass_fds=pass_fds)(
+                checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
+            yield pass_fds
+        finally:
+            release_temporary_refs(checkout, "--stdin", pass_fds=pass_fds,
+                                   input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
 
 
 def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, published_tips=(), **kwargs):
-    alias = f"zavod-endpoint-{uuid4().hex}"
+    alias = VERIFIED_REMOTE_PREFIX + uuid4().hex
     # get-url has already applied rewrites, so expand the alias only once.
     config_count = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
     environment = {
@@ -297,7 +342,7 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, pub
                 f"GIT_CONFIG_VALUE_{config_count + 1}": str(config),
             })
         if published_tips:
-            stack.enter_context(submodule_check_refs(checkout, remote, alias, published_tips))
+            kwargs["pass_fds"] = stack.enter_context(submodule_check_refs(checkout, remote, alias, published_tips))
         refs = (refspec,) if refspec is not None else ()
         return network_git(checkout, *options, command, *args, "--", alias, *refs, environment=environment, **kwargs)
 
@@ -764,15 +809,17 @@ class Repository:
     @contextmanager
     def fetch_tip(self, remote, url, branch, *, superproject_only=False):
         # Keep the verified tip independent of concurrent updates to remote-tracking refs.
-        ref = f"refs/zavod/fetch/{uuid4().hex}"
-        try:
-            options = ["--no-tags", "--no-prune", "--no-write-fetch-head", "--refmap="]
-            if superproject_only:
-                options.append("--no-recurse-submodules")
-            git_at_verified_url(self.path, remote, url, "fetch", *options, refspec=f"+refs/heads/{branch}:{ref}")
-            yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
-        finally:
-            release_temporary_refs(self.path, "-d", ref)
+        ref = VERIFIED_FETCH_REF_PREFIX + uuid4().hex
+        with protect_temporary_refs(self.path) as pass_fds:
+            try:
+                options = ["--no-tags", "--no-prune", "--no-write-fetch-head", "--refmap="]
+                if superproject_only:
+                    options.append("--no-recurse-submodules")
+                git_at_verified_url(self.path, remote, url, "fetch", *options,
+                                    refspec=f"+refs/heads/{branch}:{ref}", pass_fds=pass_fds)
+                yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
+            finally:
+                release_temporary_refs(self.path, "-d", ref, pass_fds=pass_fds)
 
     def has_merge_driver(self, checkout, run_git):
         return bool(run_git(checkout, "config", "--name-only", "--get-regexp",
@@ -1089,8 +1136,6 @@ class Repository:
         if self.project and destination and destination.get("repository_id") is None:
             raise Invalid("This automatic merge was queued without a GitHub repository ID. "
                           "Verify the destination in Repository Overview before continuing manually.")
-        if self.origin_confirmation is not None:
-            raise Invalid("Confirm the verified origin in Repository Overview before merging manually.")
         base = self.integration_target()
         repository_id = self.destination_details()["id"] if self.project else None
         if self.project:
@@ -1103,8 +1148,13 @@ class Repository:
                 raise Invalid("The publishing repository changed since automatic merge started.")
         return base, repository_id
 
+    def check_auto_merge_confirmation(self):
+        if self.origin_confirmation is not None:
+            raise Invalid("Confirm the verified origin in Repository Overview before merging manually.")
+
     def check_auto_merge_write(self, destination):
         with retry_github_reads():
+            self.check_auto_merge_confirmation()
             base, _ = self.auto_merge_target(destination)
             if self.original_target:
                 source = self.repository_details(project=self.source_project)
@@ -1125,6 +1175,7 @@ class Repository:
                         raise MergePending(f"GitHub has not reported the merge commit for PR #{pinned['number']}.")
                     return destination["base"], BranchStatus(merged=[task], tip=pinned["merge_revision"],
                                                              repository_id=repository_id)
+            self.check_auto_merge_confirmation()
             if destination and destination["base"] != base:
                 raise Invalid("The default target branch changed since automatic merge started.")
             return base, self.check_delivery(
@@ -1156,6 +1207,7 @@ class Repository:
             if destination is None:
                 target = self.integration_target()
             else:
+                self.check_auto_merge_confirmation()
                 target, _ = self.auto_merge_target(destination)
             if target != base:
                 return BranchStatus()

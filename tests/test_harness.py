@@ -18,9 +18,10 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import (GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending, Repository, check_merge_checkout,
-                                hosted_project, isolated_merge_checkout, network_git, prepare_ref_update,
-                                remote_location, retry_github_reads, submodule_check_refs)
+from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFIX, GitHubError, GitHubTimeout,
+                                GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
+                                isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
+                                retry_github_reads, submodule_check_refs)
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -3778,21 +3779,46 @@ signal.pause()
             "while read -r old new ref; do\n"
             '  case "$new" in *[!0]*) continue;; esac\n'
             '  case "$ref" in\n'
-            "    refs/zavod/fetch/*|refs/remotes/zavod-test/*) exec sleep 15;;\n"
+            "    refs/zavod/fetch/*|refs/remotes/zavod-verified-*/*) exec sleep 15;;\n"
             "  esac\n"
             "done\n")
         hook.chmod(0o700)
 
+        alias = VERIFIED_REMOTE_PREFIX + "1" * 32
         pending = MergePending("Retry publication", retry_at=42)
         with patch("zavod.repositories.TEMPORARY_REF_TIMEOUT", 1), self.assertLogs("zavod.repositories") as logs:
             with Repository(self.repo).fetch_tip("origin", str(remote), "main") as fetched:
                 self.assertEqual(fetched, tip)
             with self.assertRaises(MergePending) as error, submodule_check_refs(
-                    self.repo, "origin", "zavod-test", (tip,)):
+                    self.repo, "origin", alias, (tip,)):
                 raise pending
         self.assertIs(error.exception, pending)
         self.assertEqual(len(logs.output), 2)
         self.assertTrue(all("Git timed out" in message for message in logs.output), logs.output)
+        hook.unlink()
+
+        def temporary_refs():
+            return set(git(self.repo, "for-each-ref", "--format=%(refname)", VERIFIED_FETCH_REF_PREFIX,
+                           f"refs/remotes/{VERIFIED_REMOTE_PREFIX}*/*").splitlines())
+
+        abandoned = temporary_refs()
+        self.assertIn(f"refs/remotes/{alias}/{tip}", abandoned)
+        self.assertEqual(len(abandoned), 2)
+        unrelated = f"refs/remotes/{alias}/main"
+        git(self.repo, "update-ref", unrelated, tip)
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "--detach", str(linked), tip)
+        with Repository(linked).fetch_tip("origin", str(remote), "main") as fetched:
+            self.assertEqual(fetched, tip)
+            active = temporary_refs()
+            self.assertEqual(len(active - abandoned - {unrelated}), 1)
+            self.service.start()
+            self.assertEqual(temporary_refs(), active)
+
+        self.close_store()
+        self.open_store()
+        self.service.start()
+        self.assertEqual(temporary_refs(), {unrelated})
 
     def test_auto_merge_original_recovers_after_a_lost_merge_response(self):
         self.check_auto_merge_original(change_destination=False)
@@ -3802,6 +3828,99 @@ signal.pause()
 
     def test_auto_merge_original_defers_rate_limited_discovery_after_a_lost_merge_response(self):
         self.check_auto_merge_original(change_destination=False, rate_limit_discovery=True)
+
+    def test_auto_merge_reconciles_a_landed_merge_when_a_secondary_remote_fails(self):
+        self.check_auto_merge_secondary_remote_failure(merge_lands=True)
+
+    def test_auto_merge_still_requires_confirmation_for_an_open_pr_when_a_secondary_remote_fails(self):
+        self.check_auto_merge_secondary_remote_failure(merge_lands=False)
+
+    def check_auto_merge_secondary_remote_failure(self, *, merge_lands):
+        draft = self.cmd("draft", title="Merge into the verified origin", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        project = "github.com/team/project"
+        secondary = "github.com/team/secondary"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", f"https://{project}.git")
+        git(self.repo, "remote", "add", "secondary", f"https://{secondary}.git")
+        details = dict(id=1, name="project", owner="team", base="stable", squash=True)
+        pull = dict(number=8, state="open", base="stable", head=task["branch"], source_id=1, base_id=1,
+                    draft=False, mergeable=True, merged=False)
+        writes = []
+        retry_reads = []
+        secondary_unavailable = False
+
+        def github(repository, endpoint="", *args, project=None, timeout=None):
+            requested = project or repository.project
+            if requested == secondary:
+                self.assertEqual(endpoint, "")
+                if secondary_unavailable:
+                    retry_reads.append("secondary")
+                    raise GitHubError("The secondary remote is unavailable", status=404)
+                return json.dumps(dict(id=2, name="secondary", owner="team", base="stable"))
+            self.assertEqual(requested, "github.com/team/project")
+            if not endpoint:
+                return json.dumps(details)
+            if endpoint == "/pulls" and "POST" in args:
+                writes.append("create")
+                pull["revision"] = git(remote, "rev-parse", task["branch"])
+                return "8"
+            if endpoint == "/pulls/8":
+                if secondary_unavailable:
+                    retry_reads.append("pinned PR")
+                return json.dumps(pull)
+            if endpoint == "/pulls/8/merge":
+                writes.append("merge")
+                self.assertIn("merge_method=squash", args)
+                if merge_lands:
+                    git(self.repo, "merge", "--squash", pull["revision"])
+                    git(self.repo, "commit", "-qm", "Squash from GitHub")
+                    git(self.repo, "push", str(remote), "main:stable")
+                    pull.update(merged=True, state="closed", merge_revision=git(remote, "rev-parse", "stable"))
+                raise GitHubTimeout("Connection closed before the merge response")
+            self.assertIn(endpoint, ("/pulls", "/pulls?state=open&per_page=100",
+                                     "/rules/branches/stable?per_page=100"))
+            self.assertFalse(secondary_unavailable, "The retry should read the pinned PR directly")
+            return ""
+
+        def deferred():
+            return self.store.rows("SELECT * FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+
+        now = time()
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)) as transport,
+              patch.object(Repository, "github", autospec=True, side_effect=github)):
+            self.service.start()
+            self.wait(deferred)
+            first, = deferred()
+            self.assertEqual(json.loads(first["auto_merge_destination"]),
+                             dict(project=project, repository_id=1, base="stable", number=8, head=task["branch"],
+                                  source_id=1))
+            self.assertEqual(writes, ["create", "merge"])
+            transport.reset_mock()
+            with self.service.changed:
+                secondary_unavailable = True
+                now = first["retry_at"]
+                self.service.notify()
+            self.wait_idle()
+            transport.assert_not_called()
+
+        self.assertEqual(writes, ["create", "merge"])
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual(turn["attempts"], 2)
+        if merge_lands:
+            self.assertEqual((detail["state"], turn["status"], turn["outcome"]), ("merged", "done", "merged"))
+            self.assertEqual(git(remote, "rev-parse", "stable"), pull["merge_revision"])
+            self.assertIsNone(git(remote, "merge-base", "--is-ancestor", detail["revision"], "stable", absent_status=1))
+        else:
+            self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
+            self.assertIn("Confirm the verified origin", turn["error"])
+            self.assertEqual(git(remote, "rev-parse", "stable"), task["base"])
+        self.assertEqual(retry_reads, ["secondary", "pinned PR"])
 
     def check_auto_merge_original(self, *, change_destination, rate_limit_discovery=False):
         draft = self.cmd("draft", title="Merge into the original", auto_merge=True)

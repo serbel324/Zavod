@@ -12,7 +12,7 @@ from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
-                           retry_github_reads)
+                           recover_temporary_refs, retry_github_reads)
 from .runner import Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
@@ -76,6 +76,10 @@ class Service:
                 checkout = self.workspace.checkout(path, run_git=recovery_git)
             except Invalid:
                 continue
+            try:
+                recover_temporary_refs(checkout)
+            except (Invalid, OSError) as error:
+                logging.getLogger(__name__).warning("Could not recover temporary Git refs in %s: %s", path, error)
             try:
                 # Release owned branch checkouts even when the queue is halted
                 # or a crash interrupted a scan after its merge was recorded.
