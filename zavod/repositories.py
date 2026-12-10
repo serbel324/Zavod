@@ -1,5 +1,5 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 import json
 import os
@@ -52,11 +52,72 @@ def network_git(checkout, *args, environment=None):
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
 
 
-def git_at_verified_url(checkout, url, *args, refspec):
-    # get-url has already applied the checkout's URL rewrites. Expand this request's alias just once.
+def git_at_verified_url(checkout, remote, url, command, *args, refspec):
     alias = f"zavod-endpoint/{uuid4().hex}"
-    network_git(checkout, f"--config-env=url.{url}.insteadOf=ZAVOD_GIT_ENDPOINT", *args, "--", alias, refspec,
-                environment={"ZAVOD_GIT_ENDPOINT": alias})
+    # get-url has already applied rewrites, so expand the alias only once.
+    config_count = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
+    environment = {
+        "GIT_CONFIG_COUNT": str(config_count + 1),
+        f"GIT_CONFIG_KEY_{config_count}": f"url.{url}.insteadOf",
+        f"GIT_CONFIG_VALUE_{config_count}": alias,
+    }
+    override = [
+        "-c", f"remote.{remote}.url=", "-c", f"remote.{remote}.url={alias}",
+        "-c", f"remote.{remote}.pushurl=", "-c", f"remote.{remote}.pushurl={alias}",
+    ]
+    direction = ["--push"] if command == "push" else []
+    effective = git(checkout, *override, "remote", "get-url", *direction, "--all", "--", remote, preserve_output=True)
+    if effective == alias + "\n":
+        network_git(checkout, *override, command, *args, "--", remote, refspec, environment=environment)
+        return
+
+    # Older Git versions append command-line URLs to named remotes. Give Git a
+    # separate remote with just the verified URL and the configured transport settings.
+    options = [
+        "-c", f"remote.{alias}.url={alias}",
+        "-c", f"remote.{alias}.pushurl={alias}",
+    ]
+    prefix = f"remote.{remote}."
+    settings = git(checkout, "config", "--null", "--get-regexp", "^" + re.escape(prefix),
+                   absent_status=1, preserve_output=True)
+    if settings:
+        for index, entry in enumerate(settings.rstrip("\0").split("\0")):
+            key, separator, value = entry.partition("\n")
+            setting = key.removeprefix(prefix)
+            if setting in ("url", "pushurl"):
+                continue
+            alias_key = f"remote.{alias}.{setting}"
+            if separator:
+                variable = f"ZAVOD_GIT_REMOTE_SETTING_{index}"
+                environment[variable] = value
+                options.append(f"--config-env={alias_key}={variable}")
+            else:
+                options.extend(("-c", alias_key))
+
+    with ExitStack() as stack:
+        if command == "push":
+            hook = checkout / git(checkout, "rev-parse", "--git-path", "hooks/pre-push")
+            if hook.is_file() and os.access(hook, os.X_OK):
+                # Git supplies the actual URL and update list. Replace only the
+                # temporary remote name before running the configured hook.
+                directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="zavod-hooks-")))
+                wrapper = directory / "pre-push"
+                wrapper.write_text(
+                    '#!/bin/sh\n'
+                    'if [ "${ZAVOD_GIT_CONFIG_PARAMETERS+x}" ]; then\n'
+                    '    export GIT_CONFIG_PARAMETERS="$ZAVOD_GIT_CONFIG_PARAMETERS"\n'
+                    'else\n'
+                    '    unset GIT_CONFIG_PARAMETERS\n'
+                    'fi\n'
+                    'export GIT_CONFIG_COUNT="$ZAVOD_GIT_CONFIG_COUNT"\n'
+                    'exec "$ZAVOD_GIT_PRE_PUSH" "$ZAVOD_GIT_REMOTE" "$2"\n')
+                wrapper.chmod(0o700)
+                environment.update(ZAVOD_GIT_HOOKS=str(directory), ZAVOD_GIT_PRE_PUSH=str(hook), ZAVOD_GIT_REMOTE=remote)
+                environment["ZAVOD_GIT_CONFIG_COUNT"] = str(config_count)
+                if "GIT_CONFIG_PARAMETERS" in os.environ:
+                    environment["ZAVOD_GIT_CONFIG_PARAMETERS"] = os.environ["GIT_CONFIG_PARAMETERS"]
+                options.append("--config-env=core.hooksPath=ZAVOD_GIT_HOOKS")
+        network_git(checkout, *options, command, *args, "--", alias, refspec, environment=environment)
 
 
 def same_repository(pull):
@@ -117,7 +178,6 @@ class Repository:
             self.connection, self.host, project_path = remote_location(self.remote_url)
             self.project = hosted_project(self.host, project_path)
         self.source_project = self.project
-        self.target_remote = self.remote
         self.fork = None
         self.source_details = None
         self.fork_identity = None
@@ -246,14 +306,12 @@ class Repository:
         self.source_project = entry.project
         self.source_details = entry.details
         self.project = self.source_project
-        self.target_remote = self.remote
         self.connection = "network"
         self.fork_identity = selected
         return pairs.get(selected)
 
     def select_upstream(self):
         self.project = self.fork.upstream_project
-        self.target_remote = self.fork.upstream.name
 
     def configure_destination(self, upstream_id, fork_identity):
         self.fork = self.discover_fork(upstream_id, fork_identity)
@@ -394,19 +452,20 @@ class Repository:
         return any(pr["revision"] == task["revision"] and self.is_delivery_pull(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def fetch_branch(self, remote, branch):
-        ref = f"refs/remotes/{remote}/{branch}"
-        network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
-                    remote, f"+refs/heads/{branch}:{ref}")
-        return git(self.path, "rev-parse", "--verify", ref + "^{commit}")
+    def fetch_branch(self, branch):
+        remote, url = self.remote, self.remote_url
+        if self.project != self.source_project:
+            remote, url = self.fork.upstream.name, self.fork.upstream.url
+        with self.fetch_tip(remote, url, branch) as tip:
+            return tip
 
     @contextmanager
-    def fetch_sync_tip(self, url, branch):
+    def fetch_tip(self, remote, url, branch):
         # Keep the verified tip independent of concurrent updates to remote-tracking refs.
-        ref = f"refs/zavod/sync/{uuid4().hex}"
+        ref = f"refs/zavod/fetch/{uuid4().hex}"
         try:
-            git_at_verified_url(self.path, url, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=",
-                                refspec=f"+refs/heads/{branch}:{ref}")
+            git_at_verified_url(self.path, remote, url, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
+                                "--refmap=", refspec=f"+refs/heads/{branch}:{ref}")
             yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
         finally:
             git(self.path, "update-ref", "-d", ref)
@@ -427,7 +486,7 @@ class Repository:
             if self.is_delivery_pull(pr):
                 published.setdefault(pr["head"], []).append(pr)
         if self.project:
-            tip = self.fetch_branch(self.target_remote, base)
+            tip = self.fetch_branch(base)
         else:
             tip = git(self.path, "rev-parse", "--verify", f"refs/heads/{base}^{{commit}}")
         result.tip = tip
@@ -652,7 +711,7 @@ class Repository:
         if previous_revision:
             # Callers verify ancestry. The lease also rejects any concurrent change to the ref.
             options.append(f"--force-with-lease={ref}:{previous_revision}")
-        git_at_verified_url(self.path, push_urls[0], "push", *options, refspec=f"{revision}:{ref}")
+        git_at_verified_url(self.path, self.remote, push_urls[0], "push", *options, refspec=f"{revision}:{ref}")
 
     def sync_fork(self, project, upstream_project, upstream_id, fork_identity):
         self.configure_destination(upstream_id, fork_identity)
@@ -665,8 +724,8 @@ class Repository:
         base = self.source_details["base"]
         # Discovery verified the repositories behind these URLs. A remote name can be repointed at any time.
         with (
-            self.fetch_sync_tip(self.fork.upstream.url, upstream_base) as source_tip,
-            self.fetch_sync_tip(self.remote_url, base) as fork_tip,
+            self.fetch_tip(self.fork.upstream.name, self.fork.upstream.url, upstream_base) as source_tip,
+            self.fetch_tip(self.remote, self.remote_url, base) as fork_tip,
         ):
             common = git(self.path, "merge-base", fork_tip, source_tip, absent_status=1)
             if common == source_tip:

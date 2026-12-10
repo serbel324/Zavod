@@ -23,17 +23,16 @@ from zavod.workspace import Workspace, git
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
 
 
-def transport_endpoint(args):
-    if args[0].startswith("--config-env="):
-        return args[0].removeprefix("--config-env=url.").removesuffix(".insteadOf=ZAVOD_GIT_ENDPOINT")
-    return args[-2]
+def endpoint_config_key(environment):
+    return f"GIT_CONFIG_KEY_{int(environment['GIT_CONFIG_COUNT']) - 1}"
+
+
+def transport_endpoint(environment):
+    return environment[endpoint_config_key(environment)].removeprefix("url.").removesuffix(".insteadOf")
 
 
 def local_transport(checkout, args, remote, environment):
-    if args[0].startswith("--config-env="):
-        return network_git(checkout, f"--config-env=url.{remote}.insteadOf=ZAVOD_GIT_ENDPOINT", *args[1:],
-                           environment=environment)
-    return git(checkout, *args[:-2], str(remote), args[-1])
+    return network_git(checkout, *args, environment={**environment, endpoint_config_key(environment): f"url.{remote}.insteadOf"})
 
 
 class ReviewPrompt(unittest.TestCase):
@@ -424,7 +423,7 @@ class Harness(unittest.TestCase):
         self.service.start()
         self.wait_idle()
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        git(self.repo, "update-ref", "refs/remotes/origin/stable", self.store.task(ancestral["id"])["revision"])
+        tip = self.store.task(ancestral["id"])["revision"]
         squash_revision = self.store.task(squashed["id"])["revision"]
         failures = []
 
@@ -441,7 +440,7 @@ class Harness(unittest.TestCase):
             failures.append(next(arg for arg in args if arg.startswith("head=")))
             raise Invalid("Simulated history lookup failure")
 
-        with patch("zavod.repositories.network_git"), patch.object(Repository, "github", side_effect=github):
+        with patch.object(Repository, "fetch_branch", return_value=tip), patch.object(Repository, "github", side_effect=github):
             status = self.cmd("repository-status", repo="source")
         self.assertCountEqual(failures, [f"head=team:{task['branch']}" for task in (published, unresolved)])
         self.assertIn("branch_error", status)
@@ -462,7 +461,7 @@ class Harness(unittest.TestCase):
         self.service.start()
         self.wait_idle()
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        git(self.repo, "update-ref", "refs/remotes/origin/stable", self.store.task(ancestral["id"])["revision"])
+        tip = self.store.task(ancestral["id"])["revision"]
         squash_revisions = {f"head=team:{task['branch']}": self.store.task(task["id"])["revision"]
                             for task in (squashed, older_squashed)}
         history_calls = []
@@ -493,7 +492,7 @@ class Harness(unittest.TestCase):
                     raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, stdout=output)
 
-        with patch("zavod.repositories.network_git"), patch("zavod.repositories.monotonic", side_effect=lambda: now), \
+        with patch.object(Repository, "fetch_branch", return_value=tip), patch("zavod.repositories.monotonic", side_effect=lambda: now), \
                 patch("zavod.repositories.subprocess.run", side_effect=run_gh):
             initial = self.cmd("repository-status", repo="source")
             self.assertEqual(self.cmd("show", task=ancestral["id"])["state"], "merged")
@@ -877,7 +876,7 @@ signal.pause()
         history_checks = []
 
         def transport(checkout, *args, environment=None):
-            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/project.git"))
+            self.assertEqual(transport_endpoint(environment), "git@github.com:team/project.git")
             return local_transport(checkout, args, remote, environment)
 
         def github(endpoint="", *args, timeout=None):
@@ -942,7 +941,7 @@ signal.pause()
 
         def transport(checkout, *args, environment=None):
             # Exercise real Git transport in a private bare repo in place of GitHub.
-            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/old-project.git"))
+            self.assertEqual(transport_endpoint(environment), "git@github.com:team/old-project.git")
             return local_transport(checkout, args, remote, environment)
 
         def github(endpoint="", *args, timeout=None):
@@ -1044,7 +1043,7 @@ signal.pause()
             return json.dumps(pull)
 
         def transport(checkout, *args, environment=None):
-            self.assertIn(transport_endpoint(args), ("origin", f"https://{project}.git"))
+            self.assertEqual(transport_endpoint(environment), f"https://{project}.git")
             return local_transport(checkout, args, remote, environment)
 
         request = dict(repo="source", project=project, base="stable", task=task["id"], revision=approved)
@@ -1123,7 +1122,7 @@ signal.pause()
             return "8"
 
         def transport(checkout, *args, environment=None):
-            self.assertIn(transport_endpoint(args), ("origin", f"https://{project_url}.git"))
+            self.assertEqual(transport_endpoint(environment), f"https://{project_url}.git")
             return local_transport(checkout, args, remote, environment)
 
         request = dict(repo="source", project=project_url, base="stable", task=task["id"], revision=approved)
@@ -1180,9 +1179,7 @@ signal.pause()
         }
 
         def transport(checkout, *args, environment=None):
-            endpoint = transport_endpoint(args)
-            if endpoint in git(checkout, "remote").splitlines():
-                endpoint = git(checkout, "remote", "get-url", "--", endpoint)
+            endpoint = transport_endpoint(environment)
             connection, host, path = remote_location(endpoint)
             if connection == "network":
                 project = hosted_project(host, path).casefold()
@@ -1273,7 +1270,7 @@ signal.pause()
             self.assertEqual((status["project"], status["base"], status["source_project"]), (original, "stable", fork))
             self.assertCountEqual(metadata_reads, [fork, original, deleted])
             self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
-            self.assertEqual(transport.call_args.args[-2:], ("origin", "+refs/heads/stable:refs/remotes/origin/stable"))
+            self.assertEqual(transport_endpoint(transport.call_args.kwargs["environment"]), "https://github.com/Team/Project.git")
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **request, project=fork, base="fork-main")
             with self.assertRaises(Invalid):
@@ -1490,6 +1487,39 @@ signal.pause()
                      number=2, revision=updated["revision"])
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
+    def test_refresh_uses_the_verified_original_when_its_remote_is_repointed(self):
+        task = self.submit("Revision present only in a substitute repository")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        remotes, details, transport = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        substituted = self.root / "substituted.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(substituted))
+        git(self.repo, "push", str(substituted), f"{revision}:refs/heads/stable")
+        run = transport.side_effect
+
+        def repoint_original_during_fetch(checkout, *args, environment=None):
+            git(self.repo, "remote", "set-url", "canonical", str(substituted))
+            result = run(checkout, *args, environment=environment)
+            git(self.repo, "update-ref", "refs/remotes/canonical/stable", revision)
+            return result
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            return "" if endpoint else json.dumps(details[(project or repository.project).casefold()])
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            with patch("zavod.repositories.network_git", side_effect=repoint_original_during_fetch) as fetch:
+                status = self.cmd("repository-status", repo="source")
+            fetch.assert_called_once()
+            self.assertEqual(status["project"], original)
+            self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.assertEqual(git(remotes["canonical"], "rev-parse", "stable"), task["base"])
+            self.assertEqual(git(substituted, "rev-parse", "stable"), revision)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
+
     def test_upstream_conflict_review_keeps_both_prs_eligible_for_update(self):
         task = self.submit("Publish the same change to the fork and original")
         self.service.start()
@@ -1575,7 +1605,7 @@ signal.pause()
             status = self.cmd("repository-status", repo="source")
             self.assertEqual((status["project"], status["upstream_project"]), (fork, original))
             self.cmd("sync-fork", repo="source", source_project=fork, upstream_project=original)
-            self.assertEqual([transport_endpoint(call.args[1:]) for call in transport.call_args_list],
+            self.assertEqual([transport_endpoint(call.kwargs["environment"]) for call in transport.call_args_list],
                              ["https://github.com/Team/Project.git", "git@github.com:team/fork.git"])
 
             git(self.repo, "remote", "add", "second-fork", "git@github.com:someone/fork.git")
@@ -1739,7 +1769,7 @@ signal.pause()
             git(self.repo, "config", "--unset", push_rewrite)
             self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), tip)
             self.assertEqual(git(substituted, "rev-parse", "fork-main"), base)
-            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/sync"), "")
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
             self.assertEqual(git(remotes["fork"], "rev-parse", "personal"), base)
             self.assertEqual(git(self.repo, "rev-parse", "main"), base)
             self.assertEqual(git(self.repo, "branch", "--show-current"), "personal")
@@ -1763,7 +1793,7 @@ signal.pause()
             with patch("zavod.repositories.network_git", side_effect=advance_fork_before_push), self.assertRaises(Invalid):
                 self.cmd("sync-fork", **request)
             self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), fork_tip)
-            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/sync"), "")
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
@@ -1774,8 +1804,8 @@ signal.pause()
         git(self.repo, "remote", "add", "origin", origin)
         git(self.repo, "merge", "--squash", revision)
         git(self.repo, "commit", "-qm", "Squash from GitHub after transfer")
-        git(self.repo, "update-ref", "refs/remotes/origin/stable", "HEAD")
-        self.assertIsNone(git(self.repo, "merge-base", "--is-ancestor", revision, "HEAD", absent_status=1))
+        tip = git(self.repo, "rev-parse", "HEAD")
+        self.assertIsNone(git(self.repo, "merge-base", "--is-ancestor", revision, tip, absent_status=1))
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1787,7 +1817,7 @@ signal.pause()
             self.assertIn(f"head=new-team:{task['branch']}", args)
             return json.dumps(dict(source_id=1, base_id=1, revision=revision))
 
-        with patch("zavod.repositories.network_git"), patch.object(Repository, "github", side_effect=github):
+        with patch.object(Repository, "fetch_branch", return_value=tip), patch.object(Repository, "github", side_effect=github):
             status = self.cmd("repository-status", repo="source")
         self.assertEqual(status["project"], "github.com/old-team/project")
         self.assertEqual(git(self.repo, "remote", "get-url", "origin"), origin)
@@ -1803,7 +1833,16 @@ signal.pause()
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
-        git(self.repo, "remote", "add", "origin", "git@github.com:team/old-project.git")
+        origin_url = "https://github.com/team/old-project.git"
+        git(self.repo, "remote", "add", "origin", origin_url)
+        proxy = "https://proxy.example.com:8443"
+        git(self.repo, "config", "remote.origin.proxy", proxy)
+        hooks = self.repo / "custom hooks"
+        hooks.mkdir()
+        hook = hooks / "pre-push"
+        hook.write_text('#!/bin/sh\n{ printf "%s\\n" "$@"; git config --get core.hooksPath; cat; } > push-log\n')
+        hook.chmod(0o755)
+        git(self.repo, "config", "core.hooksPath", hooks.name)
         request = dict(repo="source", task=task["id"], revision=approved,
                        project="github.com/team/old-project", base="stable")
         pull = dict(number=8, head=task["branch"], base="stable", title=task["title"], source="team/project",
@@ -1813,10 +1852,26 @@ signal.pause()
         rewind_before_push = False
 
         def transport(checkout, *args, environment=None):
-            if rewind_before_push and "push" in args:
-                git(remote, "update-ref", ref, task["base"])
-            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/old-project.git"))
+            if "push" in args:
+                options = args[:args.index("push")]
+                self.assertEqual(network_git(checkout, *options, "config", "--get", f"remote.{args[-2]}.proxy",
+                                             environment=environment), proxy)
+                if rewind_before_push:
+                    git(remote, "update-ref", ref, task["base"])
+            self.assertEqual(transport_endpoint(environment), origin_url)
             return local_transport(checkout, args, remote, environment)
+
+        def check_hook(new_revision, old_revision):
+            name, url, hooks_path, update = (self.repo / "push-log").read_text().splitlines()
+            self.assertEqual((name, url, hooks_path), ("origin", str(remote), hooks.name))
+            self.assertEqual(update.split()[1:], [new_revision, ref, old_revision])
+
+        def append_instead_of_reset(checkout, *args, **options):
+            if args[:2] == ("-c", "remote.origin.url=") and "--push" in args:
+                # Git versions that append URL settings keep the empty push URL as well.
+                alias = args[7].removeprefix("remote.origin.pushurl=")
+                return f"\n{alias}\n"
+            return git(checkout, *args, **options)
 
         def github(endpoint="", *args, timeout=None, project=None):
             if project and project != request["project"]:
@@ -1840,7 +1895,9 @@ signal.pause()
             return self.cmd("repository-status", repo="source")
 
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
-            self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            with patch("zavod.repositories.git", side_effect=append_instead_of_reset):
+                self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            check_hook(approved, "0" * len(approved))
             published = status()
             self.assertEqual(published["branches"], [])
             self.assertEqual(published["conflicts"], [])
@@ -1898,6 +1955,7 @@ signal.pause()
             git(self.repo, "push", str(remote), f"{approved}:{ref}")
 
             self.assertEqual(self.cmd("update-pr", **update), {"number": 8})
+            check_hook(resolved["revision"], approved)
             self.assertEqual(git(remote, "rev-parse", ref), resolved["revision"])
             self.assertEqual(git(remote, "rev-parse", ref + "^1"), approved)
             pull["revision"] = resolved["revision"]
