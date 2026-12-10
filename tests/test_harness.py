@@ -909,6 +909,29 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
         self.assertEqual(self.cmd("list", repo="source"), [])
 
+    def test_conflict_queue_revalidates_task_after_the_ref_hook(self):
+        task = self.submit("Conflict while another client deletes the task")
+        self.service.start()
+        self.wait_idle()
+        (self.repo / "feature").write_text("replacement on main\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflict on main")
+        approved = self.store.task(task["id"])["revision"]
+        request = dict(repo="source", task=task["id"], revision=approved, base="main", project=None)
+
+        with ThreadPoolExecutor() as pool:
+            with self.blocked_commit_hooks(reference_phase="prepared") as wait_for_hook:
+                queue = pool.submit(self.cmd, "resolve-conflicts", **request)
+                wait_for_hook()
+                view = pool.submit(self.service.view, {}).result(timeout=3)
+                self.assertEqual(view["tasks"][0]["state"], "delivered")
+                deleted = pool.submit(self.cmd, "delete", task=task["id"]).result(timeout=3)
+                self.assertEqual(deleted["id"], task["id"])
+            with self.assertRaises(Invalid):
+                queue.result(timeout=5)
+        self.assertEqual(self.cmd("jobs"), [])
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
+
     def test_interrupted_merge_setup_restarts_after_git_writes_files(self):
         task = self.submit("restart during conflict setup")
         self.service.start()
@@ -2385,8 +2408,9 @@ signal.pause()
             self.assertEqual(self.cmd("sync-fork", **request), {"base": "fork-main", "updated": True})
             self.assertEqual(git(remotes["origin"], "rev-parse", "fork-main"), tip)
 
-    def test_create_pr_with_legacy_git_checks_only_unpublished_submodule_history(self):
+    def test_create_pr_checks_submodules_against_the_fetched_base_with_stale_tracking(self):
         module = self.make_repo("module")
+        stale = git(self.repo, "rev-parse", "main")
         git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "dependency")
         checkout = self.repo / "dependency"
         current = git(checkout, "rev-parse", "HEAD")
@@ -2399,6 +2423,13 @@ signal.pause()
         git(self.repo, "commit", "-qm", "Replace obsolete dependency")
         base = git(self.repo, "rev-parse", "main")
         task = self.submit("Publish a change that leaves the dependency untouched")
+        git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "--allow-empty", "-qm", "Unpublished dependency")
+        git(self.repo, "add", "dependency")
+        git(self.repo, "commit", "-qm", "Use the unpublished dependency")
+        unpublished = self.submit("Publish a change with a new dependency")
+        git(self.repo, "reset", "--mixed", base)
+        git(checkout, "checkout", "-q", current)
         self.service.start()
         self.wait_idle()
         revision = self.store.task(task["id"])["revision"]
@@ -2414,6 +2445,7 @@ signal.pause()
         git(self.repo, "config", "push.recurseSubmodules", "check")
         ref = f"refs/heads/{task['branch']}"
         git(self.repo, "push", "--dry-run", "origin", f"{revision}:{ref}")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", stale)
         project = "github.com/team/project"
         url = f"https://{project}.git"
         git(self.repo, "remote", "set-url", "origin", url)
@@ -2424,7 +2456,6 @@ signal.pause()
         def transport(checkout, *args, environment=None, **options):
             self.assertEqual(transport_endpoint(environment), url)
             if "push" in args:
-                self.assertNotEqual(args[-2], "origin")
                 git(checkout, "remote", "set-url", "--push", "origin", str(substitute))
             return local_transport(checkout, args, remote, environment, **options)
 
@@ -2433,18 +2464,27 @@ signal.pause()
                 return json.dumps(dict(id=1, base="main", name="project", owner="team"))
             return "1" if "POST" in args else ""
 
-        with patch("zavod.repositories.git", side_effect=git_with_legacy_push_url), \
-                patch("zavod.repositories.network_git", side_effect=transport), \
+        with patch("zavod.repositories.network_git", side_effect=transport), \
                 patch.object(Repository, "github", side_effect=github):
             self.assertEqual(self.cmd("create-pr", repo="source", task=task["id"], project=project,
                                       base="main", revision=revision), {"number": 1})
+            self.assertEqual(git(self.repo, "rev-parse", "refs/remotes/origin/main"), stale)
+            git(self.repo, "remote", "set-url", "--push", "origin", url)
+            git(self.repo, "update-ref", "-d", "refs/remotes/origin/main")
+            unpublished_revision = self.store.task(unpublished["id"])["revision"]
+            with self.assertRaisesRegex(Invalid, "submodule"):
+                self.cmd("create-pr", repo="source", task=unpublished["id"], project=project,
+                         base="main", revision=unpublished_revision)
+            self.assertIsNone(git(remote, "rev-parse", "--verify", "--quiet",
+                                  f"refs/heads/{unpublished['branch']}", absent_status=1))
 
         self.assertEqual(git(remote, "rev-parse", ref), revision)
         self.assertEqual(git(remote, "rev-parse", "main"), base)
         self.assertEqual(git(substitute, "for-each-ref", "--format=%(refname)"), "")
         self.assertEqual(git(module, "for-each-ref", "--format=%(refname) %(objectname)"), module_refs)
         self.assertEqual(set(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines()),
-                         tracking_refs | {f"refs/remotes/origin/{task['branch']}"})
+                         tracking_refs - {"refs/remotes/origin/main", "refs/remotes/origin/HEAD"}
+                         | {f"refs/remotes/origin/{task['branch']}"})
 
     def test_create_pr_recovers_from_competing_pull_and_keeps_reviewed_revision(self):
         branch = "storage/disk/" + "x" * 250

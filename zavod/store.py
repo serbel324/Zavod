@@ -7,9 +7,13 @@ from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
-def load_pull_pins(task):
+PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publication_branch"}
+
+
+def load_delivery(task):
     task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
     task["pull_pins"] = json.loads(task["pull_pins"] or "[]")
+    task["publication_branches"] = {target: task.pop(column) for target, column in PUBLICATION_COLUMNS.items()}
     return task
 
 
@@ -205,7 +209,7 @@ class Store:
     def delivered_tasks(self, repository):
         tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,publication_branch,upstream_publication_branch FROM tasks
                              WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
-        return [load_pull_pins(task) for task in tasks]
+        return [load_delivery(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision):
         task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,
@@ -213,7 +217,7 @@ class Store:
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
-        return load_pull_pins(task)
+        return load_delivery(task)
 
     def remember_pull(self, task, pull_pin):
         if pull_pin is None:
@@ -223,13 +227,13 @@ class Store:
         self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=? AND revision=? AND state='delivered'",
                         (json.dumps([*pins, pull_pin]), task["id"], task["revision"]))
 
-    def queue_conflict_resolution(self, task, base, target, pull_pin, *, automatic=False):
+    def queue_conflict_resolution(self, task, base, target, pull_pin, *, job_id, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
         # Older deliveries may still rely on conflict_pull for another destination.
         self.remember_pull(task, pull_pin)
         self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
-        job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
+        self.enqueue(task_id, "implement", task["revision"], request, merge_target=target, job_id=job_id)
         if automatic:
             self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",
                          task["revision"], job_id)
@@ -237,8 +241,10 @@ class Store:
             self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
-    def mark_merged(self, repository, branch, revision, *, publication_column=None):
-        branch_field = "branch" if publication_column is None else f"coalesce({publication_column}, branch)"
+    def mark_merged(self, repository, branch, revision, *, publication_target=None):
+        branch_field = "branch"
+        if publication_target is not None:
+            branch_field = f"coalesce({PUBLICATION_COLUMNS[publication_target]}, branch)"
         return self.db.execute(f"""UPDATE tasks SET state='merged'
                                    WHERE repository=? AND {branch_field}=? AND revision=? AND state='delivered'""",
                                (repository, branch, revision)).rowcount
@@ -272,7 +278,8 @@ class Store:
         self.enqueue(task_id, "design" if task["design"] else "implement", revision)
         return self.task(task_id)
 
-    def set_publication_branch(self, task, branch, *, column, head):
+    def set_publication_branch(self, task, branch, *, target, head):
+        column = PUBLICATION_COLUMNS[target]
         self.db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (branch, task["id"]))
         self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])
@@ -302,13 +309,14 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None):
+                repository=None, merge_target=None, job_id=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
                 raise Invalid("Experiments are disabled for this task")
             repository = task["repository"]
-        job_id = self.next_id("jobs")
+        if job_id is None:
+            job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
                                             merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))

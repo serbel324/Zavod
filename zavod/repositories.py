@@ -62,14 +62,11 @@ def network_git(checkout, *args, environment=None, **options):
 
 
 @contextmanager
-def submodule_check_refs(checkout, remote, alias):
+def submodule_check_refs(checkout, remote, alias, published_tips):
     # Git excludes --remotes=<push remote> when finding new gitlinks. Give the
-    # temporary remote the same exclusion tips as the configured remote.
+    # temporary remote the configured tracking tips and the verified current tips.
     tracking_tips = git(checkout, "for-each-ref", "--format=%(objectname)", f"refs/remotes/{remote}/")
-    tips = sorted(set(tracking_tips.splitlines()))
-    if not tips:
-        yield
-        return
+    tips = sorted(set(tracking_tips.splitlines()) | set(published_tips))
     refs = {f"refs/remotes/{alias}/{tip}": tip for tip in tips}
     git(checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
     try:
@@ -78,7 +75,7 @@ def submodule_check_refs(checkout, remote, alias):
         git(checkout, "update-ref", "--stdin", input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
 
 
-def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **kwargs):
+def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, published_tips=(), **kwargs):
     alias = f"zavod-endpoint-{uuid4().hex}"
     # get-url has already applied rewrites, so expand the alias only once.
     config_count = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
@@ -88,7 +85,8 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **k
         f"GIT_CONFIG_VALUE_{config_count}": alias,
     }
     pushing = command == "push"
-    if pushing:
+    # Isolate the submodule check's extra tracking tips from ordinary named-remote pushes.
+    if pushing and not published_tips:
         override = [
             "-c", f"remote.{remote}.url=", "-c", f"remote.{remote}.url={alias}",
             "-c", f"remote.{remote}.pushurl=", "-c", f"remote.{remote}.pushurl={alias}",
@@ -99,8 +97,8 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **k
             network_git(checkout, *override, command, *args, "--", remote, refspec, environment=environment)
             return
 
-    # Older Git appends command-line URLs to named remotes. Give Git a separate
-    # remote with just the verified URL and the configured transport settings.
+    # A separate remote also supports older Git, which appends command-line URLs
+    # to named remotes. Keep the configured transport settings and verified URL.
     remote_settings = [("url", alias)]
     prefix = f"remote.{remote}."
     settings = git(checkout, "config", "--null", "--get-regexp", "^" + re.escape(prefix) + r"[^.]+$",
@@ -166,8 +164,8 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **k
                 f"GIT_CONFIG_KEY_{config_count + 1}": f"includeIf.gitdir:{pattern}.path",
                 f"GIT_CONFIG_VALUE_{config_count + 1}": str(config),
             })
-        if pushing and "--recurse-submodules=check" in args:
-            stack.enter_context(submodule_check_refs(checkout, remote, alias))
+        if published_tips:
+            stack.enter_context(submodule_check_refs(checkout, remote, alias, published_tips))
         refs = (refspec,) if refspec is not None else ()
         return network_git(checkout, *options, command, *args, "--", alias, *refs, environment=environment, **kwargs)
 
@@ -423,13 +421,13 @@ class Repository:
         return f"zavod-upstream/{self.fork.upstream.details['id']}/"
 
     @property
-    def publication_column(self):
+    def publication_target(self):
         if self.project != self.source_project:
-            return "upstream_publication_branch"
-        return "publication_branch"
+            return "original"
+        return "fork"
 
     def delivery_head(self, task):
-        branch = task.get(self.publication_column) or task["branch"]
+        branch = task["publication_branches"][self.publication_target] or task["branch"]
         if self.project != self.source_project:
             return self.upstream_head_prefix() + branch
         return branch
@@ -789,19 +787,21 @@ class Repository:
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
         with ExitStack() as fetch_refs:
-            ready = self.delivery_status(task, base, fetch_refs).ready
-        if not ready:
-            raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
-        if command == "update-pr":
-            pull = ready[0].get("pull")
-            if not pull or pull != expected_pull:
-                raise Invalid("The pull request changed. Refresh before updating it.")
-            self.push_revision(self.delivery_head(task), task["revision"], previous_revision=pull["revision"])
-            return {"number": pull["number"]}
-        if self.project:
-            if ready[0].get("pull"):
-                raise Invalid("This branch already has an open pull request. Refresh before updating it.")
-            return self.create_pr(task, base, reserve_publication_branch)
+            status = self.delivery_status(task, base, fetch_refs)
+            if not status.ready:
+                raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
+            pull = status.ready[0].get("pull")
+            fork_tip = status.tip if self.project == self.source_project else None
+            if command == "update-pr":
+                if not pull or pull != expected_pull:
+                    raise Invalid("The pull request changed. Refresh before updating it.")
+                self.push_revision(self.delivery_head(task), task["revision"], previous_revision=pull["revision"],
+                                   fork_tip=fork_tip)
+                return {"number": pull["number"]}
+            if self.project:
+                if pull:
+                    raise Invalid("This branch already has an open pull request. Refresh before updating it.")
+                return self.create_pr(task, base, reserve_publication_branch, fork_tip)
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
         if checkout:
             return merge_in_checkout(Path(checkout), task, base)
@@ -826,7 +826,7 @@ class Repository:
         return {ref.removeprefix(BRANCH_REF_PREFIX): revision
                 for revision, ref in (line.split("\t", 1) for line in refs.split("\n") if line)}
 
-    def create_pr(self, task, base, reserve_publication_branch):
+    def create_pr(self, task, base, reserve_publication_branch, fork_tip):
         original = self.project != self.source_project
         prefix = self.upstream_head_prefix() if original else ""
         head = self.delivery_head(task)
@@ -843,11 +843,11 @@ class Repository:
                               for name in remote if not name.startswith(prefix)):
                 raise Invalid("An existing branch blocks the Original pull request branch namespace on the fork.")
             occupied = {name.removeprefix(prefix) for name in remote if name.startswith(prefix)}
-            branch = reserve_publication_branch(task, occupied, self.publication_column, prefix)
+            branch = reserve_publication_branch(task, occupied, self.publication_target, prefix)
             head = prefix + branch
             previous_revision = ""
         # A new ref must still be absent, or already at the approved revision on retry.
-        self.push_revision(head, revision, previous_revision=previous_revision, push_url=push_url)
+        self.push_revision(head, revision, previous_revision=previous_revision, fork_tip=fork_tip, push_url=push_url)
         pull_head = head
         head_repo = []
         if original:
@@ -869,7 +869,7 @@ class Repository:
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
         return push_urls[0]
 
-    def push_revision(self, branch, revision, *, previous_revision, push_url=None):
+    def push_revision(self, branch, revision, *, previous_revision, fork_tip, push_url=None):
         ref = BRANCH_REF_PREFIX + branch
         recurse = git(self.path, "config", "--get", "push.recurseSubmodules", absent_status=1)
         if recurse is None:
@@ -880,7 +880,20 @@ class Repository:
             recurse = "check"
         # Callers verify ancestry. The lease also rejects any concurrent change to the ref.
         options = ["--no-follow-tags", f"--recurse-submodules={recurse}", f"--force-with-lease={ref}:{previous_revision}"]
-        git_at_verified_url(self.path, self.remote, push_url or self.push_url(), "push", *options, refspec=f"{revision}:{ref}")
+        push_url = push_url or self.push_url()
+        with ExitStack() as fetch_refs:
+            published_tips = ()
+            if recurse == "check":
+                if fork_tip is None:
+                    # Original PRs fetch the original for readiness, but only the fork's
+                    # history counts as already published to the push destination.
+                    fork_tip = fetch_refs.enter_context(self.fetch_tip(
+                        self.remote, self.remote_url, self.source_details["base"], superproject_only=True))
+                published_tips = (fork_tip,)
+                if previous_revision:
+                    published_tips += (previous_revision,)
+            git_at_verified_url(self.path, self.remote, push_url, "push", *options, refspec=f"{revision}:{ref}",
+                                published_tips=published_tips)
 
     def sync_fork(self, project, upstream_project, upstream_id, fork_identity):
         self.configure_destination(upstream_id, fork_identity)
@@ -901,7 +914,7 @@ class Repository:
                 return {"base": base, "updated": False}
             if common != fork_tip:
                 raise Invalid(f"The fork's {base} branch has diverged from {upstream_base}. Sync requires a fast-forward.")
-            self.push_revision(base, source_tip, previous_revision=fork_tip)
+            self.push_revision(base, source_tip, previous_revision=fork_tip, fork_tip=fork_tip)
         return {"base": base, "updated": True}
 
     def merge_pull(self, number, base, revision):

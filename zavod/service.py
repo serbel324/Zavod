@@ -17,10 +17,19 @@ from .workspace import alternate_task_branch, git, local_branches
 
 SUBMISSION_TIMEOUT = 25
 SUBMISSION_REMOTE_TIMEOUT = 8
+MERGE_REF_TIMEOUT = 8
 
 
 class ShuttingDown(Invalid):
     pass
+
+
+def merge_ref_git(checkout, *args, **options):
+    run = partial(Control().run, "git", timeout=MERGE_REF_TIMEOUT)
+    try:
+        return git(checkout, *args, run=run, **options)
+    except subprocess.TimeoutExpired as error:
+        raise Invalid("Git timed out while updating the retained merge target. Retry the operation.") from error
 
 
 class Service:
@@ -186,7 +195,7 @@ class Service:
         if self.store.draft_for_submission(data) != task:
             raise Invalid("The draft changed during submission. Submit the updated draft.")
 
-    def reserve_publication_branch(self, task, occupied, column, prefix):
+    def reserve_publication_branch(self, task, occupied, target, prefix):
         path = task["repository"]
         local = local_branches(path)
         with self.changed:
@@ -198,7 +207,7 @@ class Service:
             self.store.delivered_task(task["id"], path, task["revision"])
             if path in self.submissions or self.store.reserved_branches(path) != reserved:
                 raise Invalid("Task branch reservations changed. Retry creating the pull request.")
-            self.store.set_publication_branch(task, branch, column=column, head=prefix + branch)
+            self.store.set_publication_branch(task, branch, target=target, head=prefix + branch)
             self.repository_version += 1
             self.notify()
         return branch
@@ -252,17 +261,8 @@ class Service:
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base, fetch_refs)
                 pin = repository.pull_pin(base, pull)
-                with ExitStack() as rollback, self.changed:
-                    if self.closing:
-                        raise ShuttingDown("Server is shutting down")
-                    self.store.select_repository(path)
-                    task = self.store.delivered_task(task["id"], path, task["revision"])
-                    with self.store.db:
-                        job = self.queue_conflict_resolution(task, base, target, pin, rollback)
-                    rollback.pop_all()
-                    self.repository_version += 1
-                    self.notify()
-                    return job
+                job, = self.queue_conflict_resolutions(path, base, target, [(task, pin)])
+                return job
             elif name == "merge-pr":
                 number = integer(data.get("number"), "number")
                 if number <= 0:
@@ -285,8 +285,8 @@ class Service:
                     if name == "repository-status":
                         for published_task, pin in branch_status.published_heads:
                             self.store.remember_pull(published_task, pin)
-                    column = repository.publication_column if name == "merge-pr" else None
-                    updated = sum(self.store.mark_merged(path, branch, revision, publication_column=column)
+                    publication_target = repository.publication_target if name == "merge-pr" else None
+                    updated = sum(self.store.mark_merged(path, branch, revision, publication_target=publication_target)
                                   for branch, revision in merged)
                     if name in ("create-pr", "update-pr"):
                         pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
@@ -326,45 +326,66 @@ class Service:
         if not status.conflicts:
             return result
 
-        queued = []
+        by_id = {task["id"]: task for task in tasks}
+        candidates = [(by_id[conflict["id"]], repository.pull_pin(base, conflict.get("pull")))
+                      for conflict in status.conflicts]
         try:
-            with ExitStack() as rollback, self.changed:
-                if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
-                    return result
-                # Tasks can be deleted or change state while Git and GitHub are being queried.
-                delivered = {task["id"]: task for task in self.store.delivered_tasks(path)}
-                with self.store.db:
-                    for conflict in status.conflicts:
-                        task = delivered.get(conflict["id"])
-                        if task is None or task["revision"] != conflict["revision"]:
-                            continue
-                        pin = repository.pull_pin(base, conflict.get("pull"))
-                        self.queue_conflict_resolution(task, base, status.tip, pin, rollback, automatic=True)
-                        queued.append(task["id"])
-                rollback.pop_all()
+            queued = self.queue_conflict_resolutions(path, base, status.tip, candidates, automatic=True)
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         if queued:
-            result["conflict_resolution_tasks"] = queued
+            result["conflict_resolution_tasks"] = [job["task"] for job in queued]
         return result
 
-    def queue_conflict_resolution(self, task, base, target, pin, rollback, *, automatic=False):
-        job = self.store.queue_conflict_resolution(task, base, target, pin, automatic=automatic)
-        # Pin the commit before the fetch ref is released or the queued turn becomes visible.
-        git(job["repository"], "update-ref", "--no-deref", self.merge_target_ref(job), target)
-        rollback.callback(self.release_merge_target, job)
-        return job
+    def queue_conflict_resolutions(self, path, base, target, candidates, *, automatic=False):
+        # Reserve durable IDs before running Git. A turn becomes visible only after its ref exists.
+        with self.changed:
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            if automatic and not self.store.config()["auto_resolve_conflicts"]:
+                return []
+            with self.store.db:
+                pending = [dict(id=self.store.next_id("jobs"), repository=path) for _ in candidates]
+        with ExitStack() as cleanup:
+            cleanup.callback(self.release_deleted_merge_targets, pending)
+            updates = "".join(f"create {self.merge_target_ref(job)} {target}\n" for job in pending)
+            merge_ref_git(path, "update-ref", "--no-deref", "--stdin", input_text=updates)
+            queued = []
+            with self.changed:
+                if self.closing:
+                    raise ShuttingDown("Server is shutting down")
+                if automatic and (not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories()):
+                    return []
+                self.store.select_repository(path)
+                with self.store.db:
+                    for (candidate, pin), reservation in zip(candidates, pending):
+                        try:
+                            task = self.store.delivered_task(candidate["id"], path, candidate["revision"])
+                        except Invalid:
+                            if automatic:
+                                continue
+                            raise
+                        queued.append(self.store.queue_conflict_resolution(
+                            task, base, target, pin, job_id=reservation["id"], automatic=automatic))
+                queued_ids = {job["id"] for job in queued}
+                pending[:] = [job for job in pending if job["id"] not in queued_ids]
+                if queued and not automatic:
+                    self.repository_version += 1
+                    self.notify()
+            return queued
 
     def merge_target_ref(self, job):
         return f"refs/zavod/merge-targets/{self.instance}/{job['id']}"
 
     def release_deleted_merge_targets(self, jobs):
+        if not jobs:
+            return
         repository = jobs[0]["repository"]
         refs = {self.merge_target_ref(job): job for job in jobs}
         try:
-            checkout = self.workspace.checkout(repository)
+            checkout = self.workspace.checkout(repository, run_git=merge_ref_git)
             # Skip already released refs while including any left by an interrupted worker cleanup.
-            remaining = git(checkout, "for-each-ref", "--format=%(refname)", *refs).splitlines()
+            remaining = merge_ref_git(checkout, "for-each-ref", "--format=%(refname)", *refs).splitlines()
         except (Invalid, OSError) as error:
             logging.getLogger(__name__).warning("Could not list merge targets in %s: %s", repository, error)
             return
@@ -374,8 +395,8 @@ class Service:
 
     def release_merge_target(self, job):
         try:
-            checkout = self.workspace.checkout(job["repository"])
-            git(checkout, "update-ref", "--no-deref", "-d", self.merge_target_ref(job))
+            checkout = self.workspace.checkout(job["repository"], run_git=merge_ref_git)
+            merge_ref_git(checkout, "update-ref", "--no-deref", "-d", self.merge_target_ref(job))
         except (Invalid, OSError) as error:
             logging.getLogger(__name__).warning("Could not release merge target for turn %s: %s", job["id"], error)
 
