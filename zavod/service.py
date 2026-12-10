@@ -39,6 +39,7 @@ class Service:
         self.workspace = workspace
         self.build_slots = build_slots
         self.instance = store.config()["instance"]
+        self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
         # A Build Hosts view reads scheduler and probe state under the same lock.
         lock = threading.RLock()
@@ -58,6 +59,7 @@ class Service:
                                             lambda: self.closing, store.build_hosts())
 
     def start(self):
+        self.reconcile_merge_targets()
         self.scheduler.start()
         self.build_hosts.start()
 
@@ -375,7 +377,29 @@ class Service:
             return queued
 
     def merge_target_ref(self, job):
-        return f"refs/zavod/merge-targets/{self.instance}/{job['id']}"
+        return f"{self.merge_target_prefix}{job['id']}"
+
+    def reconcile_merge_targets(self):
+        # Run before accepting work. IDs are global to this state directory, and
+        # multiple registered worktrees can share the same Git refs.
+        retained = {self.merge_target_ref(job) for job in self.store.rows(
+            "SELECT id FROM jobs WHERE merge_target IS NOT NULL AND status!='done'")}
+        for row in self.store.rows("SELECT path FROM repositories"):
+            repository = row["path"]
+            try:
+                checkout = self.workspace.checkout(repository, run_git=merge_ref_git)
+                refs = merge_ref_git(checkout, "for-each-ref", "--format=%(refname)%09%(objectname)%09%(symref)",
+                                     self.merge_target_prefix, preserve_output=True)
+                updates = []
+                for line in filter(None, refs.split("\n")):
+                    ref, tip, symref = line.split("\t")
+                    suffix = ref.removeprefix(self.merge_target_prefix)
+                    if not symref and suffix.isascii() and suffix.isdecimal() and ref not in retained:
+                        updates.append(f"delete {ref} {tip}\n")
+                if updates:
+                    merge_ref_git(checkout, "update-ref", "--no-deref", "--stdin", input_text="".join(updates))
+            except (Invalid, OSError) as error:
+                logging.getLogger(__name__).warning("Could not reconcile merge targets in %s: %s", repository, error)
 
     def release_deleted_merge_targets(self, jobs):
         if not jobs:
