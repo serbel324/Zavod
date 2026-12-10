@@ -47,9 +47,13 @@ def parser():
                          help="Require a design review before implementation")
         sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
                          help="Allow scheduled experiments for this task (enabled by default)")
+        sub.add_argument("--auto-merge", action=argparse.BooleanOptionalAction, default=None,
+                         help="Merge the reviewed task automatically after code approval")
     submit = command("submit", "Submit a draft for scheduling", True)
     submit.add_argument("--priority", type=int, help="Override the saved draft priority")
     submit.add_argument("--revision", help="Override the saved base revision")
+    submit.add_argument("--auto-merge", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override the draft's automatic merge setting")
     listing = command("list", "List tasks")
     listing.add_argument("--repo", help=repo_help)
     listing.add_argument("--include-merged", action="store_true", help="Include tasks already merged")
@@ -148,8 +152,15 @@ def main(argv=None):
             if config_fields and len(body) > 1:
                 # Older servers ignore unknown settings and would apply only part of the update.
                 require_config_fields(request_json(url, command, token, {}), config_fields)
+        if command == "submit" and "auto_merge" in body:
+            # Check support before an older server can submit the task without the requested setting.
+            if "auto_merge" not in request_json(url, "show", token, {"task": body["task"]}):
+                raise ValueError("Upgrade or restart the Zavod server to enable automatic merge.")
         result = request_json(url, command, token, body)
         require_config_fields(result, config_fields)
+        if command in ("draft", "edit", "submit") and "auto_merge" in body:
+            if result.get("auto_merge") != body["auto_merge"]:
+                raise ValueError("The server did not apply the requested automatic merge setting.")
         if command in ("draft", "edit") and "experiments" in body:
             if "experiments" not in result:
                 raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")

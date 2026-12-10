@@ -1,20 +1,22 @@
 from collections import defaultdict
-from contextlib import ExitStack
-import logging
-
+from contextlib import ExitStack, contextmanager
 from functools import partial
+import json
+import logging
 import subprocess
 import threading
+from time import time
 import uuid
 
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import Repository
+from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication)
 from .runner import Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
 
+GITHUB_MERGE_RETRY_INTERVAL = 30
 SUBMISSION_TIMEOUT = 25
 SUBMISSION_REMOTE_TIMEOUT = 8
 MERGE_REF_TIMEOUT = 8
@@ -46,10 +48,14 @@ class Service:
         self.changed = threading.Condition(lock)
         self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
+        self.deleting = set()
+        self.publishing_local = set()
+        self.publishing_remote = set()
         self.submissions = {}
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
         self.repository_version = 0
+        self.repository_versions = {}
         self.closing = False
         self.epoch = uuid.uuid4().hex
         self.serial = 0
@@ -60,6 +66,21 @@ class Service:
 
     def start(self):
         self.reconcile_merge_targets()
+
+        recovery_git = guarded_local_git()
+        # A claimed merge can create a temporary checkout after unregistering.
+        # Release it on restart even if its turn is ineligible to run.
+        for path in self.store.repositories(include_unregistered=True):
+            try:
+                checkout = self.workspace.checkout(path, run_git=recovery_git)
+            except Invalid:
+                continue
+            try:
+                # Release owned branch checkouts even when the queue is halted
+                # or a crash interrupted a scan after its merge was recorded.
+                recover_local_publication(checkout, run_git=recovery_git, temporary_only=True)
+            except (Invalid, OSError, ValueError) as error:
+                logging.getLogger(__name__).warning("Could not recover the temporary merge checkout for %s: %s", path, error)
         self.scheduler.start()
         self.build_hosts.start()
 
@@ -85,24 +106,43 @@ class Service:
                 self.build_hosts.refresh(host)
                 self.build_hosts_changed.notify_all()
                 return {"id": host}
-            deleted_jobs = []
             if name == "delete":
-                jobs = self.store.rows("""SELECT id,repository FROM jobs
-                                          WHERE task=? AND merge_target IS NOT NULL""",
-                                       integer(data.get("task"), "task"))
-                deleted_jobs = [job for job in jobs if job["id"] not in self.active]
-            with self.store.db:
-                result = self.store.command(name, data, self.workspace)
-            if name in ("halt", "delete"):
-                operations = [(job["task"], control) for job, control in self.active.values()]
-                for task_id, control in [*operations, *self.submissions.values()]:
-                    if name == "halt" or task_id == result["id"]:
+                result, deleted_jobs = self.delete_task(self.store.command_task(data)["id"])
+            else:
+                deleted_jobs = []
+                with self.store.db:
+                    result = self.store.command(name, data, self.workspace)
+                if name == "halt":
+                    for _, control in [*self.active.values(), *self.submissions.values()]:
                         control.cancel()
-            if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
-                self.notify()
+                if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
+                    self.notify()
         if deleted_jobs:
             self.release_deleted_merge_targets(deleted_jobs)
         return result
+
+    def delete_task(self, task_id):
+        if task_id in self.deleting:
+            raise Invalid("This task is already being deleted.")
+        if task_id in self.publishing_remote:
+            raise Invalid("A GitHub write is in progress and may take effect. "
+                          "Check the pull request after the request finishes before deleting the task.")
+        # Keep deletion visible while the wait releases the scheduler lock. A
+        # canceled worker must never hand the task back to a fresh control.
+        self.deleting.add(task_id)
+        try:
+            operations = [(job["task"], control) for job, control in self.active.values()]
+            for active_task, control in [*operations, *self.submissions.values()]:
+                if active_task == task_id:
+                    control.cancel()
+            self.changed.wait_for(lambda: task_id not in self.publishing_local)
+            with self.store.db:
+                jobs = self.store.rows("SELECT id,repository FROM jobs WHERE task=? AND merge_target IS NOT NULL", task_id)
+                inactive = [job for job in jobs if job["id"] not in self.active]
+                return self.store.delete_task(task_id), inactive
+        finally:
+            self.deleting.remove(task_id)
+            self.notify()
 
     def submit(self, data):
         with self.changed:
@@ -116,6 +156,7 @@ class Service:
                 "priority": data.get("priority", task["priority"]),
                 "revision": data.get("revision", task["revision"]),
                 "branch": task["branch"],
+                "auto_merge": data.get("auto_merge", bool(task["auto_merge"])),
             })
             saved = self.store.branch_reservation(task_id)
             upstream_id, fork_identity = self.store.pr_target(path)
@@ -174,7 +215,8 @@ class Service:
             with self.changed, self.store.db:
                 control.check()
                 self.check_submission(data, task)
-                result = self.store.queue_submission(task, options["priority"], branch, revision)
+                result = self.store.queue_submission(task, options["priority"], branch, revision,
+                                                     auto_merge=options["auto_merge"])
                 if warning:
                     self.store.message(task_id, "scheduler", warning, revision)
                     result["warning"] = warning
@@ -197,20 +239,24 @@ class Service:
         if self.store.draft_for_submission(data) != task:
             raise Invalid("The draft changed during submission. Submit the updated draft.")
 
-    def reserve_publication_branch(self, task, occupied, target, prefix):
+    def reserve_publication_branch(self, task, occupied, target, prefix, *, control=None, run_git=git):
         path = task["repository"]
-        local = local_branches(path)
+        local = local_branches(path, run_git)
         with self.changed:
             reserved = self.store.reserved_branches(path)
         branch = alternate_task_branch(path, task["title"], task["branch"], local | reserved | occupied)
         with self.changed, self.store.db:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if control is not None:
+                if task["id"] in self.deleting:
+                    raise Interrupted()
+                control.check()
             self.store.delivered_task(task["id"], path, task["revision"])
             if path in self.submissions or self.store.reserved_branches(path) != reserved:
                 raise Invalid("Task branch reservations changed. Retry creating the pull request.")
             self.store.set_publication_branch(task, branch, target=target, head=prefix + branch)
-            self.repository_version += 1
+            self.invalidate_repository(path)
             self.notify()
         return branch
 
@@ -231,6 +277,7 @@ class Service:
                 elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
+            recover_local_publication(repository.path, run_git=guarded_local_git())
             project = data.get("project")
             source_project = data.get("source_project")
             if name == "set-pr-target":
@@ -241,13 +288,14 @@ class Service:
                     self.store.select_repository(path)
                     self.store.set_pr_target(path, upstream_id, fork_identity)
                     self.repository_history_starts.pop(path, None)
-                    self.repository_version += 1
+                    self.invalidate_repository(path)
                     self.notify()
                 return {"project": project}
             if name == "sync-fork":
                 result = repository.sync_fork(source_project, data.get("upstream_project"), upstream_id, fork_identity)
+                linked = self.linked_checkouts(path)
                 with self.changed:
-                    self.repository_version += 1
+                    self.invalidate_repository(path, linked=linked)
                     self.notify()
                 return result
             if name != "repository-status":
@@ -255,6 +303,7 @@ class Service:
                 repository.check_project(project, source_project, origin_confirmation=data.get("origin_confirmation"))
             base = data.get("base")
             merged = []
+            publication_target = None
             if name == "repository-status":
                 result, branch_status = repository.status(
                     tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity,
@@ -270,8 +319,11 @@ class Service:
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
                 revision = data.get("revision")
-                result, branch = repository.merge_pull(number, base, revision)
-                if branch is not None:
+                details = repository.destination_details()
+                result, publication = repository.merge_pull(
+                    number, base, revision, repository_id=details["id"] if details else None)
+                if publication is not None:
+                    branch, publication_target = publication
                     merged.append((branch, revision))
             else:
                 expected_pull = None
@@ -287,7 +339,6 @@ class Service:
                     if name == "repository-status":
                         for published_task, pin in branch_status.published_heads:
                             self.store.remember_pull(published_task, pin)
-                    publication_target = repository.publication_target if name == "merge-pr" else None
                     updated = sum(self.store.mark_merged(path, branch, revision, publication_target=publication_target)
                                   for branch, revision in merged)
                     if name in ("create-pr", "update-pr"):
@@ -306,12 +357,14 @@ class Service:
                 if name in ("merge-branch", "merge-pr"):
                     result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"], fetch_refs))
             finally:
+                linked = self.linked_checkouts(path)
                 with self.changed:
-                    self.repository_version += 1
+                    self.invalidate_repository(path, linked=linked)
                     self.notify()
             return result
 
-    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs):
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs, *, run_git=git, automatic=False,
+                                      check=None, destination=None):
         with self.changed:
             if not self.store.config()["auto_resolve_conflicts"]:
                 return {}
@@ -319,7 +372,11 @@ class Service:
         if not tasks:
             return {}
         try:
-            status = repository.conflicts_after_merge(tasks, base, merged_revision, fetch_refs)
+            status = repository.conflicts_after_merge(
+                tasks, base, merged_revision, fetch_refs, run_git=run_git, automatic=automatic,
+                check=check, destination=destination)
+        except MergePending:
+            raise
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
@@ -332,16 +389,18 @@ class Service:
         candidates = [(by_id[conflict["id"]], repository.pull_pin(base, conflict.get("pull")))
                       for conflict in status.conflicts]
         try:
-            queued = self.queue_conflict_resolutions(path, base, status.tip, candidates, automatic=True)
+            queued = self.queue_conflict_resolutions(path, base, status.tip, candidates, automatic=True, check=check)
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         if queued:
             result["conflict_resolution_tasks"] = [job["task"] for job in queued]
         return result
 
-    def queue_conflict_resolutions(self, path, base, target, candidates, *, automatic=False):
+    def queue_conflict_resolutions(self, path, base, target, candidates, *, automatic=False, check=None):
         # Reserve durable IDs before running Git. A turn becomes visible only after its ref exists.
         with self.changed:
+            if check is not None:
+                check()
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
             if automatic and not self.store.config()["auto_resolve_conflicts"]:
@@ -354,6 +413,8 @@ class Service:
             merge_ref_git(path, "update-ref", "--no-deref", "--stdin", input_text=updates)
             queued = []
             with self.changed:
+                if check is not None:
+                    check()
                 if self.closing:
                     raise ShuttingDown("Server is shutting down")
                 if automatic and (not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories()):
@@ -361,6 +422,10 @@ class Service:
                 self.store.select_repository(path)
                 with self.store.db:
                     for (candidate, pin), reservation in zip(candidates, pending):
+                        if candidate["id"] in self.deleting:
+                            if automatic:
+                                continue
+                            raise Invalid("The task is being deleted.")
                         try:
                             task = self.store.delivered_task(candidate["id"], path, candidate["revision"])
                         except Invalid:
@@ -371,8 +436,8 @@ class Service:
                             task, base, target, pin, job_id=reservation["id"], automatic=automatic))
                 queued_ids = {job["id"] for job in queued}
                 pending[:] = [job for job in pending if job["id"] not in queued_ids]
-                if queued and not automatic:
-                    self.repository_version += 1
+                if queued:
+                    self.invalidate_repository(path)
                     self.notify()
             return queued
 
@@ -428,6 +493,37 @@ class Service:
         self.changed.notify_all()
         self.build_hosts_changed.notify_all()
 
+    def linked_checkouts(self, path):
+        try:
+            worktrees = git(path, "worktree", "list", "--porcelain", "-z", absent_status=129, preserve_output=True)
+            if worktrees is not None:
+                return {record.partition("\0")[0].removeprefix("worktree ")
+                        for record in worktrees.split("\0\0") if record.startswith("worktree ")}
+            # Older Git prints raw worktree paths, which can contain newlines.
+            # Use the Git directory identity of registered checkouts instead.
+            common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", preserve_output=True)
+        except (Invalid, OSError):
+            return set()
+        with self.changed:
+            repositories = self.store.repositories()
+        linked = set()
+        for checkout in repositories:
+            if checkout != path:
+                try:
+                    if git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                           preserve_output=True) == common:
+                        linked.add(checkout)
+                except (Invalid, OSError):
+                    continue
+        return linked
+
+    def invalidate_repository(self, path, *, linked=()):
+        self.repository_version += 1
+        self.repository_versions[path] = self.repository_version
+        if linked:
+            for checkout in set(self.store.repositories()).intersection(linked):
+                self.repository_versions[checkout] = self.repository_version
+
     def notify_build_hosts(self):
         self.build_hosts_serial += 1
         self.build_hosts_changed.notify_all()
@@ -479,6 +575,7 @@ class Service:
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
+                    "repository_versions": dict(self.repository_versions),
                     "counts": self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),
@@ -492,24 +589,31 @@ class Service:
         with self.changed:
             while not self.closing:
                 config = self.store.config()
+                timeout = None
                 if not config["halted"] and len(self.active) < config["parallelism"]:
                     # A deleted turn still owns its slots until its worker exits.
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
-                        job = self.store.claim(self.build_slots, active_stages)
+                        job = self.store.claim(self.build_slots, active_stages, deleting=self.deleting)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
-                        model = config["models"][ROLES[job["stage"]]]
+                        model = config["models"][ROLES[job["stage"]]] if job["stage"] != "auto_merge" else None
                         threading.Thread(target=self.work, args=(job, control, model),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
-                self.changed.wait()
+                    retry_at = self.store.next_retry_at(deleting=self.deleting)
+                    if retry_at is not None:
+                        timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
+                self.changed.wait(timeout)
 
     def work(self, job, control, model):
         turn = job["id"]
         try:
+            if job["stage"] == "auto_merge":
+                self.auto_merge(job, control)
+                return
             with self.changed:
                 control.check()
                 context = self.store.context(job)
@@ -520,16 +624,25 @@ class Service:
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])
         except Exception as error:
             with self.changed, self.store.db:
+                if job["task"] in self.deleting:
+                    return
                 if isinstance(error, Interrupted) or control.stopped:
-                    updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=?", (turn,))
+                    updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'",
+                                                    (turn,))
                     if updated.rowcount:
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
+                elif isinstance(error, MergePending):
+                    retry_at = time() + GITHUB_MERGE_RETRY_INTERVAL
+                    if error.retry_at is not None:
+                        retry_at = max(retry_at, error.retry_at)
+                    self.store.defer_auto_merge(job, retry_at, str(error))
                 else:
-                    self.store.db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",
-                                          (str(error), turn))
-                    self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
-                                       job["revision"], turn)
+                    updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
+                                                       WHERE id=? AND status='running'""", (str(error), turn))
+                    if updated.rowcount:
+                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
+                                           job["revision"], turn)
         finally:
             with self.changed:
                 release_target = job["merge_target"] and not self.store.rows(
@@ -543,6 +656,165 @@ class Service:
                 with self.changed:
                     del self.active[turn]
                     self.notify()
+
+    @contextmanager
+    def publish_local(self, path, task_id, control):
+        with self.changed:
+            if task_id in self.deleting:
+                raise Interrupted()
+            control.check()
+            self.publishing_local.add(task_id)
+        try:
+            yield control.check
+        finally:
+            linked = self.linked_checkouts(path)
+            with self.changed:
+                self.publishing_local.remove(task_id)
+                self.invalidate_repository(path, linked=linked)
+                self.changed.notify_all()
+
+    @contextmanager
+    def publish_remote(self, repository, task_id, control, destination):
+        control.check()
+        repository.check_auto_merge_write(destination)
+        with self.changed:
+            if task_id in self.deleting:
+                raise Interrupted()
+            control.check()
+            self.publishing_remote.add(task_id)
+        may_have_changed = True
+        try:
+            yield
+        except GitHubError as error:
+            may_have_changed = error.is_ambiguous()
+            raise
+        finally:
+            path = str(repository.path)
+            linked = self.linked_checkouts(path) if may_have_changed else ()
+            with self.changed:
+                self.publishing_remote.remove(task_id)
+                if may_have_changed:
+                    self.invalidate_repository(path, linked=linked)
+
+    def auto_merge(self, job, control):
+        path, task_id, revision = job["repository"], job["task"], job["revision"]
+        destination = json.loads(job["auto_merge_destination"] or "null")
+        scan_revision = job["auto_merge_scan_revision"]
+        with self.changed:
+            lock = self.repository_locks[path]
+        # Serialize with manual integration and post-merge conflict scheduling.
+        with lock, ExitStack() as fetch_refs:
+            with self.changed:
+                upstream_id, fork_identity = self.store.pr_target(path)
+            if scan_revision is None:
+                with self.changed, self.store.db:
+                    control.check()
+                    task = self.store.task(task_id)
+                    # Overview can record a landed PR ahead of its merge turn.
+                    reconciling = (task["state"] == "merged" and destination is not None
+                                   and destination["number"] is not None)
+                    if task["revision"] != revision or (task["state"] != "delivered" and not reconciling):
+                        self.store.finish_auto_merge(job, "skipped", "The revision is no longer awaiting merge.")
+                        return
+                    task = self.store.delivered_task(task_id, path, revision, allow_merged=reconciling)
+
+            run_git = guarded_local_git(control)
+            repository = Repository(self.workspace.checkout(path, run_git), run_git=run_git)
+            recover_local_publication(repository.path, run_git=run_git, check=control.check)
+            repository.configure_destination(upstream_id, fork_identity)
+            if scan_revision is not None:
+                self.finish_auto_merge_scan(job, repository, destination, scan_revision, fetch_refs, run_git, control)
+                return
+
+            base, status = repository.auto_merge_status(task, destination, fetch_refs, run_git=run_git, check=control.check)
+            if reconciling and not status.merged:
+                raise MergePending(f"Waiting for GitHub to confirm the merge of PR #{destination['number']}.")
+            with self.changed, self.store.db:
+                control.check()
+                if destination is None:
+                    destination = {"project": repository.project, "repository_id": status.repository_id,
+                                   "base": base, "number": None}
+                    if repository.original_target:
+                        destination["publishing_id"] = repository.source_details["id"]
+                    self.store.pin_auto_merge_destination(job, destination)
+
+            if status.conflicts:
+                pin = repository.pull_pin(base, status.conflicts[0].get("pull"))
+                queued = self.queue_conflict_resolutions(path, base, status.tip, [(task, pin)], automatic=True,
+                                                         check=control.check)
+                if queued:
+                    with self.changed, self.store.db:
+                        self.store.finish_auto_merge(job, "conflicts", "Automatic merge needs conflict resolution and review.")
+                    return
+
+            if status.merged:
+                # A previous attempt can land the revision before recording its result.
+                merged_revision = status.tip
+                message = f"Confirmed that the approved revision is already merged into {base}."
+            elif status.conflicts:
+                raise Invalid("The approved revision has merge conflicts. Resolve them before merging.")
+            elif not status.ready:
+                raise Invalid("The approved branch or its pull request changed. Check the repository before merging.")
+            elif repository.project:
+                publish = partial(self.publish_remote, repository, task_id, control, destination)
+                ready = status.ready[0]
+                pull = ready.entry.get("pull")
+                pinned_number = destination["number"]
+                if pinned_number is not None and (not pull or pull["number"] != pinned_number):
+                    raise Invalid("The pull request changed since automatic merge started.")
+                source = ready.push_destination
+                source_id = source.details["id"] if source else repository.source_details["id"]
+                if pull:
+                    number = pull["number"]
+                    head = ready.entry["branch"]
+                    if pull["revision"] != revision:
+                        repository.update_pull(task, ready, status.tip, publish=publish, automatic=True)
+                else:
+                    reserve = partial(self.reserve_publication_branch, control=control, run_git=run_git)
+                    fork_tip = status.tip if not repository.original_target else None
+                    created = repository.create_pr(task, base, reserve, fork_tip, publish=publish, automatic=True)
+                    number = created["number"]
+                    head = created.get("branch", repository.delivery_head(task))
+                with self.changed, self.store.db:
+                    control.check()
+                    self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": revision}))
+                    if pinned_number is None:
+                        destination = {**destination, "number": number, "head": head, "source_id": source_id}
+                        self.store.pin_auto_merge_destination(job, destination)
+                result, _ = repository.merge_pull(number, base, revision, expected_branch=head, source_id=source_id,
+                                                  publish=publish, automatic=True,
+                                                  repository_id=destination["repository_id"])
+                merged_revision = result["revision"]
+                message = f"Automatically merged pull request #{number} into {base}."
+            else:
+                publish = partial(self.publish_local, path, task_id, control)
+                result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
+                                                 control=control)
+                merged_revision = result["revision"]
+                message = f"Automatically merged the approved revision into local {base}."
+                if "hook_error" in result:
+                    message += f" The post-merge hook reported an error. {result['hook_error']}"
+
+            with self.changed, self.store.db:
+                if task_id in self.deleting:
+                    return
+                # Checkpoint the landed revision with the state transition. A resumed
+                # turn starts at the scan and never submits the merge again.
+                self.store.record_auto_merge(job, merged_revision, message)
+                self.notify()
+            self.finish_auto_merge_scan(job, repository, destination, merged_revision, fetch_refs, run_git, control)
+
+    def finish_auto_merge_scan(self, job, repository, destination, merged_revision, fetch_refs, run_git, control):
+        control.check()
+        result = self.schedule_post_merge_conflicts(
+            repository, job["repository"], destination["base"], merged_revision, fetch_refs, run_git=run_git, automatic=True,
+            check=control.check, destination=destination)
+        with self.changed, self.store.db:
+            control.check()
+            if "conflict_check_error" in result:
+                self.store.message(job["task"], "scheduler", f"Post-merge conflict check: {result['conflict_check_error']}",
+                                   job["revision"], job["id"])
+            self.store.finish_auto_merge(job, "merged")
 
     def close(self):
         with self.changed:

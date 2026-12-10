@@ -14,12 +14,13 @@ BRANCH_REF_PREFIX = "refs/heads/"
 
 
 def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
-        input_text=None):
+        input_text=None, env=None):
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
     stdin_options = {"stdin": subprocess.DEVNULL}
     if input_text is not None:
         stdin_options = {"input": os.fsencode(input_text) if preserve_output else input_text}
     result = run(["git", "-C", str(cwd), *args], capture_output=True, text=not preserve_output, pass_fds=pass_fds,
-                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, **stdin_options)
+                 env={name: value for name, value in environment.items() if value is not None}, **stdin_options)
     if result.returncode == absent_status:
         return None
     if result.returncode not in ok_status:
@@ -326,8 +327,12 @@ def parent_paths(names):
 
 def check_merge_overwrites(path, head, target, untracked, run_git):
     # Git's ort strategy can overwrite ignored files even with --no-overwrite-ignore.
-    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", "HEAD", target, ok_status=(0, 1))
+    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", head, target, ok_status=(0, 1))
     tree = preview.split("\n", 1)[0]
+    check_tree_overwrites(path, head, tree, untracked, run_git)
+
+
+def check_tree_overwrites(path, head, tree, untracked, run_git):
     paths = run_git(path, "diff", "--name-only", "--diff-filter=A", "--no-renames", "--ignore-submodules=none",
                     "-z", head, tree, "--", preserve_output=True)
     added = set(paths.split("\0")) - {""}
