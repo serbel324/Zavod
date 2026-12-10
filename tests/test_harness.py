@@ -108,15 +108,31 @@ class ReviewPrompt(unittest.TestCase):
 class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
         for stage, response in (
-            ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass"}),
+            ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass",
+                           "input_options": []}),
             ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
                              "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
-                             "dismiss_issues": []}),
+                             "dismiss_issues": [], "input_options": []}),
         ):
             with self.subTest(stage=stage):
                 validate_result(stage, response)
                 with self.assertRaises(Invalid):
                     validate_result(stage, response, experiments=False)
+
+
+class InputProtocol(unittest.TestCase):
+    def test_suggested_answers_are_required_only_for_input_requests(self):
+        response = {"action": "input", "message": "Which interface should we support?"}
+        with self.assertRaises(Invalid):
+            validate_result("implement", response, experiments=False)
+        for options in ("Keep it", [], ["Keep it"], ["Keep it", " "], ["Keep it", False],
+                        ["Keep it", " keep IT "], ["One", "Two", "Three", "Four"]):
+            with self.subTest(options=options), self.assertRaises(Invalid):
+                validate_result("implement", dict(response, input_options=options), experiments=False)
+        options = ["Keep the old interface", "Use the new interface"]
+        validate_result("implement", dict(response, input_options=options), experiments=False)
+        with self.assertRaises(Invalid):
+            validate_result("implement", dict(response, action="submit", input_options=options), experiments=False)
 
 
 class Harness(unittest.TestCase):
@@ -165,6 +181,52 @@ class Harness(unittest.TestCase):
     def wait_idle(self):
         self.wait(lambda: not self.service.active and not self.store.rows(
             "SELECT id FROM jobs WHERE status IN ('queued','running')"))
+
+    def test_draft_title_is_generated_and_used_for_submission(self):
+        description = "\n  Handle   empty input\nReturn an empty result."
+        task = self.cmd("draft", description=description)
+        task_id = task["id"]
+        self.assertEqual(task["title"], "Handle empty input")
+        self.assertEqual(self.cmd("show", task=task_id)["description"], description)
+
+        task = self.cmd("edit", task=task_id, description="Handle missing input")
+        self.assertEqual(task["title"], "Handle empty input")
+        task = self.cmd("edit", task=task_id, title="")
+        self.assertEqual(task["title"], "Handle missing input")
+        task = self.cmd("edit", task=task_id, title=" ", description="Handle malformed input")
+        self.assertEqual(task["title"], "Handle malformed input")
+        self.assertEqual(self.cmd("submit", task=task_id)["branch"], "source/tasks/handle-malformed-input")
+
+        manual = self.cmd("draft", title="Manual title", description=description)
+        self.assertEqual(manual["title"], "Manual title")
+
+    def test_generated_draft_title_shortens_long_lines(self):
+        summary = "Improve" + " snapshot" * 8
+        for description, expected in (
+            (summary + " synchronization", summary),
+            ("日" * 100, "日" * 80),
+            ("Fix https://example.invalid/" + "x" * 80, "Fix https://example.invalid/" + "x" * 52),
+            ("\n\tFix\0  login\r\nExplain the failure", "Fix login"),
+            ("\0\b\x1b\x9b\nFix\b login\x1b\r\nExplain the failure", "Fix login"),
+        ):
+            with self.subTest(description=description):
+                task = self.cmd("draft", title=" \t", description=description)
+                self.assertEqual(task["title"], expected)
+                self.assertEqual(task["description"], description)
+
+    def test_invalid_title_or_description_does_not_save_a_draft_change(self):
+        for fields in ({}, {"title": "  ", "description": "\n\t"}, {"description": "\0\x1b\b"},
+                       {"title": 42, "description": "A description"}, {"description": False}):
+            with self.subTest(fields=fields), self.assertRaises(Invalid):
+                self.cmd("draft", **fields)
+        self.assertEqual(self.cmd("list"), [])
+
+        task = self.cmd("draft", title="A title", description="A description")
+        with self.assertRaises(Invalid):
+            self.cmd("edit", task=task["id"], title="", description="", priority=5)
+        saved = self.cmd("show", task=task["id"])
+        self.assertEqual((saved["title"], saved["description"], saved["priority"]),
+                         (task["title"], task["description"], task["priority"]))
 
     def test_submit_uses_saved_priority_and_main_at_submission(self):
         task = self.cmd("draft", title="late binding", revision="   ", priority="")
@@ -219,7 +281,7 @@ class Harness(unittest.TestCase):
         git(self.repo, "branch", "source-2/TASKS-2/other")
         git(self.repo, "branch", "source-2/tasks-3/improve-trim-admission/child")
 
-        first = self.submit("Improve TRIM admission!")
+        first = self.submit("Improve the TRIM admission!")
         second = self.submit("Improve TRIM admission!")
         fallback = self.submit("🚧")
 
@@ -228,6 +290,19 @@ class Harness(unittest.TestCase):
         self.assertEqual(fallback["branch"], "source-2/tasks-3/task")
         for task in (first, second, fallback):
             self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{task['branch']}"), task["base"])
+
+    def test_generated_branch_shortens_the_feature(self):
+        for title, feature in (
+            ("Shorten the feature part in branch name", "shorten-feature-part-branch-name"),
+            ("Improve synchronization for database snapshots on replicas", "improve-synchronization-database"),
+            ("日" * 50, "日" * 40),
+            ("The", "the"),
+        ):
+            with self.subTest(title=title):
+                task = self.submit(title)
+                branch = f"source/tasks/{feature}"
+                self.assertEqual(task["branch"], branch)
+                self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), task["base"])
 
     def test_invalid_or_taken_branch_keeps_task_as_draft(self):
         branch = "storage/disk/improve-trim-admission"
@@ -5319,6 +5394,9 @@ signal.pause()
             CREATE TABLE jobs(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT, revision TEXT,
                               request TEXT, pass_condition TEXT, resume_stage TEXT, status TEXT, error TEXT,
                               attempts INTEGER, outcome TEXT, result_revision TEXT);
+            CREATE TABLE messages(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, job INTEGER REFERENCES jobs,
+                                  speaker TEXT NOT NULL, body TEXT NOT NULL, revision TEXT,
+                                  created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         """)
         revision = git(self.repo, "rev-parse", "HEAD")
         with db:
@@ -5328,6 +5406,10 @@ signal.pause()
             db.execute("INSERT INTO jobs VALUES(12,9,'code_review',?,'','',NULL,'running',NULL,1,NULL,NULL)",
                        (revision,))
             db.execute("INSERT INTO jobs VALUES(13,NULL,'help',NULL,'advice','',NULL,'queued',NULL,0,NULL,NULL)")
+            db.execute("INSERT INTO jobs VALUES(14,9,'implement',?,'','',NULL,'waiting_input',NULL,1,'input',?)",
+                       (revision, revision))
+            db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(9,14,'author',?,?)",
+                       ("[input] Which interface should we keep?", revision))
         db.close()
         store = Store(legacy)
         try:
@@ -5353,6 +5435,12 @@ signal.pause()
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
             self.assertIsNone(store.claim(1))
+            waiting = store.command("show", {"task": 9}, self.ws)["turns"][-1]
+            self.assertEqual(waiting["input_request"], {"question": "Which interface should we keep?", "options": []})
+            with store.db:
+                store.command("reply", {"task": 9, "job": 14, "attempt": 1, "message": "Keep both"}, self.ws)
+            self.assertEqual(store.job(14)["status"], "queued")
+            self.assertEqual(store.chat(9)[-1]["body"], "Keep both")
         finally:
             store.db.close()
 
@@ -5572,15 +5660,52 @@ signal.pause()
         failed = self.submit("broken")["id"]
         self.service.start()
         self.wait_idle()
-        self.assertEqual(self.cmd("show", task=question)["turns"][0]["status"], "waiting_input")
+        turn, = self.cmd("show", task=question)["turns"]
+        self.assertEqual(turn["status"], "waiting_input")
+        self.assertEqual(turn["input_request"]["options"], ["use blue", "use green"])
+        self.assertIn("Blue follows the theme", turn["input_request"]["question"])
+        snapshot = self.service.view({"page": "turns"})
+        self.assertEqual(snapshot["jobs"][0], turn)
+        self.assertEqual([task["id"] for task in snapshot["tasks"] if task["waiting_input"]], [question])
         failure = self.cmd("show", task=failed)["turns"][0]
         self.assertEqual(failure["status"], "failed")
         self.assertIn("simulated failure", failure["error"])
         self.cmd("retry", job=failure["id"])
-        self.cmd("reply", task=question, message="use blue")
+        self.cmd("reply", task=question, job=turn["id"], attempt=turn["attempts"], message="use blue")
         self.wait_idle()
         for task in (question, failed):
             self.assertEqual(self.cmd("show", task=task)["state"], "delivered")
+        self.assertIsNone(self.cmd("show", task=question)["turns"][0]["input_request"])
+        reply, = [message for message in self.cmd("chat", task=question) if message["speaker"] == "user"]
+        self.assertEqual((reply["job"], reply["body"]), (turn["id"], "use blue"))
+
+    def test_input_answer_targets_a_specific_waiting_attempt(self):
+        task = self.submit("Questions")
+        other = self.cmd("draft", title="Unrelated")
+        result = {"action": "input", "message": "Decide the format", "input_options": ["Text", "JSON"]}
+        with self.store.db:
+            first = self.store.claim(1)
+            self.store.finish(first, result, first["revision"])
+        request = {"job": first["id"], "attempt": first["attempts"], "message": "CSV with a header"}
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=other["id"], **request)
+        self.assertEqual(self.store.job(first["id"])["status"], "waiting_input")
+        self.cmd("reply", task=task["id"], **request)
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task["id"], **request)
+        with self.store.db:
+            second = self.store.claim(1)
+            self.assertEqual(second["id"], first["id"])
+            self.store.finish(second, dict(result, message="Decide the delimiter", input_options=["Comma", "Tab"]),
+                              second["revision"])
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task["id"], **request)
+        waiting, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual(waiting["status"], "waiting_input")
+        self.assertEqual(waiting["input_request"], {"question": "Decide the delimiter", "options": ["Comma", "Tab"]})
+        self.assertEqual([message["body"] for message in self.cmd("chat", task=task["id"])
+                          if message["speaker"] == "user"], ["CSV with a header"])
+        self.assertFalse(self.cmd("chat", task=other["id"]))
 
     def test_priority_single_helper_and_zero_build_capacity(self):
         low = self.submit("low")

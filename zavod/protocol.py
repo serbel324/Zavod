@@ -54,8 +54,6 @@ def draft_values(data):
                     raise Invalid(f"Branch area and component must fit in {BRANCH_SEGMENT_BYTES} UTF-8 bytes each")
                 if len(parts[-1].encode()) > BRANCH_FEATURE_BYTES:
                     raise Invalid(f"Branch feature must fit in {BRANCH_FEATURE_BYTES} UTF-8 bytes")
-        elif key == "title":
-            nonempty(value, key)
         elif not isinstance(value, str):
             raise Invalid(f"{key} must be text")
         values[key] = value
@@ -68,6 +66,8 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
         "action": {"type": "string", "enum": actions},
         "message": {"type": "string"},
     }
+    if "input" in actions:
+        fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
     if resolve_conflicts:
@@ -109,6 +109,17 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
     if result["action"] not in schema["properties"]["action"]["enum"]:
         raise Invalid("Invalid action for this role")
     nonempty(result["message"], "message")
+    if "input_options" in result:
+        options = result["input_options"]
+        if not isinstance(options, list):
+            raise Invalid("input_options must be an array")
+        if result["action"] == "input":
+            if not 2 <= len(options) <= 3:
+                raise Invalid("An input request needs two or three suggested answers")
+            if len({nonempty(option, "suggested answer").casefold() for option in options}) != len(options):
+                raise Invalid("Suggested answers must be distinct")
+        elif options:
+            raise Invalid("Suggested answers belong to an input request")
     if result["action"] == "edit_draft":
         changes = result["draft_changes"]
         if not isinstance(changes, dict) or set(changes) != set(DRAFT_FIELDS):

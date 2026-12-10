@@ -139,6 +139,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .repository-row > div { flex: 1 1 145px; min-width: 0 }
 .entry .actions { margin-top: 9px }
 .entry .actions button { padding: 4px 10px }
+.input-answers button { max-width: 100%; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere }
 .entry:first-child, .list-tools + .entry { padding-top: 0 }
 .entry p { white-space: pre-wrap; margin-top: 5px }
 .entry details { margin-top: 7px }
@@ -149,7 +150,7 @@ dialog, .login-card { background: var(--paper); color: var(--ink); border: 1px s
 dialog { max-height: 90vh; box-shadow: 0 16px 60px #102a1b29 }
 dialog::backdrop { background: #172a206e }
 .dialog-head { margin-bottom: 18px }
-.dialog-foot { justify-content: flex-end; margin-top: 22px }
+.dialog-foot { justify-content: flex-end; flex-wrap: wrap; margin-top: 22px }
 .icon { border: none; font-size: 1.45rem; line-height: 1; background: transparent }
 label { display: grid; font-size: .88rem; font-weight: 600; gap: 5px; margin-top: 14px }
 input, textarea { max-width: 100%; width: 100%; padding: 9px 11px; border: 1px solid #bcc8ba; border-radius: 6px; background: white; color: var(--ink) }
