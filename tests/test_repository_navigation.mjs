@@ -13,6 +13,7 @@ function mockWorkspace(repositories, tasks = [], {
   const elements = new Map();
   const views = [];
   const drafts = [];
+  const replies = [];
   const overviews = [];
   const repositoryStatuses = [];
   let click;
@@ -71,6 +72,16 @@ function mockWorkspace(repositories, tasks = [], {
         task.state = "active";
         return Promise.resolve(response({...task, warning: submitWarning}));
       }
+      if (path === "/api/reply") {
+        const request = JSON.parse(body);
+        replies.push(request);
+        const task = tasks.find(candidate => candidate.id === request.task);
+        const turn = task.turns.find(candidate => candidate.id === request.job);
+        turn.status = "queued";
+        turn.input_request = null;
+        task.waiting_input = false;
+        return Promise.resolve(response(task));
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -105,7 +116,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, views, drafts, overviews, repositoryStatuses, clickButton, renderView};
+  return {element, views, drafts, replies, overviews, repositoryStatuses, clickButton, renderView};
 }
 
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
@@ -189,6 +200,48 @@ test("the task details show a deferred remote branch check after submission", as
   await renderView();
   assert.ok(element("#content").innerHTML.includes(`<p class="hint" role="status">${warning}</p>`));
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
+});
+
+test("answer from the task overview or Turns with a suggestion or custom text", async () => {
+  const repository = "/checkouts/source";
+  const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
+    options: ["Keep <old>", "Adopt the new interface"]};
+  const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: []};
+  const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
+    input_request: question};
+  task.turns.push(turn);
+  const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
+  const content = element("#content");
+  await renderView();
+  assert.match(content.innerHTML, /data-task="4".*?badge waiting_input/s);
+  assert.match(content.innerHTML, /Needs attention.*?Keep the &lt;old&gt; interface\?.*?existing callers/s);
+  assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
+  assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
+  assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  const pendingView = views.at(-1);
+  await clickButton({answer: "7", choice: "1"});
+  assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
+  assert.equal(views.at(-1), pendingView);
+  assert.equal(content.inert, false);
+  await renderView(pendingView);
+  assert.doesNotMatch(content.innerHTML, /data-answer/);
+  assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
+
+  turn.status = "waiting_input";
+  turn.attempts = 3;
+  turn.input_request = question;
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.match(content.innerHTML, /Keep the &lt;old&gt; interface/);
+  await clickButton({answer: "7"});
+  assert.equal(element("#dialog-title").textContent, "Answer the agent");
+  assert.match(element("#fields").innerHTML, /Keep the &lt;old&gt; interface.*?<textarea name="message" required>/s);
+  assert.equal(replies.length, 1);
+  await element("#editor").listeners.get("submit")({preventDefault() {},
+    currentTarget: new Map([["message", "Keep both interfaces for one release"]])});
+  assert.deepEqual(replies.at(-1), {task: 4, job: 7, attempt: 3, message: "Keep both interfaces for one release"});
+  assert.equal(element("#dialog").open, false);
+  assert.equal(views.at(-1).request.page, "turns");
 });
 
 test("repository actions wait for the latest checkout to render", async () => {

@@ -206,7 +206,9 @@ function overview(task) {
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
+  const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
+    ${pending.length ? `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
@@ -214,8 +216,6 @@ function overview(task) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
     if (hasApprovedRevision(task) && task.experiments) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
-  const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
-  if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>`;
   return html + "</div>";
 }
 
@@ -271,7 +271,13 @@ function turnList(turns) {
       html += '<p class="hint">Waiting for a build slot. Start the server with --build-slots to enable experiments.</p>';
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
-    if (turn.status === "waiting_input") html += `<div class="actions"><button data-answer="${turn.task}">Reply to agent</button></div>`;
+    if (turn.status === "waiting_input") {
+      const {question, options} = turn.input_request ?? {options: []};
+      if (question) html += `<p>${escapeHTML(question)}</p>`;
+      html += `<div class="actions input-answers" role="group" aria-label="Answer the agent">
+        ${options.map((option, index) => `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("")}
+        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
+    }
     return html + "</article>";
   }).join("");
 }
@@ -314,7 +320,7 @@ function taskBoard() {
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
   const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
     aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
+    ${badge(task.waiting_input ? "waiting_input" : task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
   return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
     <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
     <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
@@ -709,6 +715,27 @@ function messageForm(kind, task) {
   });
 }
 
+async function answerTurn(button) {
+  const {answer, choice} = button.dataset;
+  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turn = turns?.find(item => item.id === Number(answer) && item.status === "waiting_input");
+  if (!turn) return;
+  const send = message => api("reply", {task: turn.task, job: turn.id, attempt: turn.attempts, message});
+  if (choice === undefined) {
+    const question = turn.input_request?.question;
+    modal("Answer the agent", (question ? `<p class="prose">${escapeHTML(question)}</p>` : "") +
+      field("message", "Custom answer", "", "textarea", true), "Send answer", form => send(form.get("message")));
+    return;
+  }
+  button.disabled = true;
+  try {
+    await send(turn.input_request.options[Number(choice)]);
+  } catch (error) {
+    button.disabled = false;
+    throw error;
+  }
+}
+
 function schedulerForm() {
   const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
@@ -851,7 +878,7 @@ document.addEventListener("click", async event => {
         paint();
       }
     } else if (data.action) handleAction(data.action);
-    else if (data.answer) messageForm("reply", Number(data.answer));
+    else if (data.answer) await answerTurn(button);
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
     else if (data.schedule) {
       await api(data.schedule, {});

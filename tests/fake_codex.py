@@ -45,6 +45,8 @@ def main():
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
     fields = schema["properties"]
     result = {key: "" for key in ("pass_condition", "followup_scenario") if key in fields}
+    if "input_options" in fields:
+        result["input_options"] = []
     if stage == "help":
         assert Path.cwd() == Path(job["repository"])
         action, message = "reply", f"Suggested criteria for {title or 'the instance'}"
@@ -82,7 +84,8 @@ def main():
                 action, message = "submit", "Forgot to resolve the conflict"
             elif title == "conflict" and not keep_both:
                 Path("feature").write_text("partial resolution\n")
-                action, message = "input", "Which changes should be kept?"
+                action, message = "input", "Which changes should be kept? Both edits change the same line."
+                result["input_options"] = ["keep both", "keep the incoming change"]
             else:
                 if title == "conflict":
                     assert Path("feature").read_text() == "partial resolution\n"
@@ -92,7 +95,8 @@ def main():
                 result["resolved_conflicts"] = ["feature"]
                 action, message = "submit", "Resolved the conflict and preserved both changes"
         elif title == "question" and not answered:
-            action, message = "input", "Which color?"
+            action, message = "input", "Which color should the button use? Blue follows the theme. Green matches the logo."
+            result["input_options"] = ["use blue", "use green"]
         else:
             findings = any(issue["state"] == "open" for issue in context["issues"])
             Path("feature").write_text("revised\n" if findings else "implemented\n")

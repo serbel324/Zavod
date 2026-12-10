@@ -50,7 +50,7 @@ class Store:
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
-                retry_at REAL NOT NULL DEFAULT 0,
+                retry_at REAL NOT NULL DEFAULT 0, input_request TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -86,6 +86,16 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_scan_revision TEXT")
             if "retry_at" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            if "input_request" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN input_request TEXT")
+                # Older turns kept the question only in their [input] thread message.
+                for turn in self.rows("""SELECT j.id, (SELECT substr(body, 9) FROM messages
+                                         WHERE job=j.id AND speaker IN ('author','reviewer')
+                                           AND body LIKE '[input] %' ORDER BY id DESC LIMIT 1) AS question
+                                         FROM jobs j WHERE j.status='waiting_input'"""):
+                    if turn["question"]:
+                        request = json.dumps({"question": turn["question"], "options": []})
+                        self.db.execute("UPDATE jobs SET input_request=? WHERE id=?", (request, turn["id"]))
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
             for name in ("conflict_pull", "branch_reservation", "publication_branch"):
                 if name not in task_columns:
@@ -275,6 +285,15 @@ class Store:
     def job(self, job_id):
         return self.one("SELECT * FROM jobs WHERE id=?", job_id)
 
+    def turns(self, *, task=None, repository=None):
+        turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?)
+                             AND (? IS NULL OR repository=?) ORDER BY id""",
+                          task, task, repository, repository)
+        for turn in turns:
+            if turn["input_request"] is not None:
+                turn["input_request"] = json.loads(turn["input_request"])
+        return turns
+
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
 
@@ -362,17 +381,19 @@ class Store:
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))
             return self.config()
-        if cmd in ("list", "jobs"):
-            query = ("SELECT id,title,state,priority,branch,revision,repository FROM tasks" if cmd == "list"
-                     else "SELECT * FROM jobs")
+        if cmd == "jobs":
+            repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
+            return self.turns(repository=repository)
+        if cmd == "list":
+            query = """SELECT id,title,state,priority,branch,revision,repository,
+                        id IN (SELECT task FROM jobs WHERE status='waiting_input') AS waiting_input FROM tasks"""
             conditions = []
             args = []
-            if cmd == "list":
-                include_merged = data.get("include_merged", False)
-                if type(include_merged) is not bool:
-                    raise Invalid("include_merged must be a boolean")
-                if not include_merged:
-                    conditions.append("state!='merged'")
+            include_merged = data.get("include_merged", False)
+            if type(include_merged) is not bool:
+                raise Invalid("include_merged must be a boolean")
+            if not include_merged:
+                conditions.append("state!='merged'")
             if data.get("repo") is not None:
                 conditions.append("repository=?")
                 args.append(self.select_repository(data["repo"]))
@@ -402,8 +423,7 @@ class Store:
         if cmd == "delete":
             return self.delete_task(task_id)
         if cmd == "show":
-            return {**task, "issues": self.issues(task_id),
-                    "turns": self.rows("SELECT * FROM jobs WHERE task=? ORDER BY id", task_id)}
+            return {**task, "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
         if cmd == "edit":
@@ -415,9 +435,20 @@ class Store:
             return self.queue_helper(task_id, data)
         elif cmd == "reply":
             body = nonempty(data.get("message"), "message")
-            self.message(task_id, "user", body, task["revision"])
-            self.db.execute("UPDATE jobs SET status='queued' WHERE task=? AND status='waiting_input'",
-                            (task_id,))
+            turn_id = None
+            revision = task["revision"]
+            if "job" in data or "attempt" in data:
+                turn_id = integer(data.get("job"), "job")
+                attempt = integer(data.get("attempt"), "attempt")
+                turn = self.job(turn_id)
+                # A resumed turn may ask again under the same ID. Only accept answers to this attempt.
+                if turn["task"] != task_id or turn["status"] != "waiting_input" or turn["attempts"] != attempt:
+                    raise Invalid("This turn is no longer waiting for an answer to that question.")
+                revision = turn["revision"]
+            self.message(task_id, "user", body, revision, turn_id)
+            self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
+                               WHERE task=? AND status='waiting_input' AND (? IS NULL OR id=?)""",
+                            (task_id, turn_id, turn_id))
         elif cmd == "issue":
             if task["state"] in ("delivered", "merged"):
                 raise Invalid("Open a new task for findings after delivery")
@@ -533,7 +564,12 @@ class Store:
                 message = f"The draft changed during this turn. Proposed edits were not applied.\n{proposal}"
             else:
                 self.update_draft(current, changes)
-        self.message(task, role, f"[{action}] {message}", revision, turn)
+        thread_message = message
+        if action == "input":
+            options = [option.strip() for option in result["input_options"]]
+            request = json.dumps({"question": message, "options": options})
+            thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
+        self.message(task, role, f"[{action}] {thread_message}", revision, turn)
         self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
                         (action, revision, turn))
         if stage == "help":
@@ -552,8 +588,8 @@ class Store:
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, message, turn)
         if action == "input":
-            self.db.execute("UPDATE jobs SET status='waiting_input',revision=? WHERE id=?",
-                            (revision, turn))
+            self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
+                            (revision, request, turn))
         elif action == "experiment":
             self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage)
         elif action == "submit":
