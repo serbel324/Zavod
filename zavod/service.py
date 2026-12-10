@@ -9,7 +9,7 @@ from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import Repository, publication_branch
 from .runner import Control, Interrupted
-from .workspace import generated_task_branch, git, local_branches
+from .workspace import alternate_task_branch, git, local_branches
 
 
 SUBMISSION_TIMEOUT = 25
@@ -169,7 +169,7 @@ class Service:
         local = local_branches(path)
         with self.changed:
             reserved = self.store.reserved_branches(path)
-        branch = generated_task_branch(path, task["title"], local | reserved | remote.keys())
+        branch = alternate_task_branch(path, task["title"], task["branch"], local | reserved | remote.keys())
         with self.changed, self.store.db:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
@@ -264,8 +264,8 @@ class Service:
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
-        if status.history_error is not None:
-            result["conflict_check_error"] = str(status.history_error)
+        if status.check_error is not None:
+            result["conflict_check_error"] = str(status.check_error)
         if not status.conflicts:
             return result
 

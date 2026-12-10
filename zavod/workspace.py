@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 from unicodedata import normalize
 
-from .protocol import Invalid
+from .protocol import BRANCH_SEGMENT_BYTES, Invalid
 
 
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
@@ -41,9 +41,13 @@ def available_segment(preferred, paths, *, leaf=False):
     # filesystems, the spelling of an existing directory also affects new refs.
     used = {branch_key(part) for part, *rest in paths if leaf or not rest or part != branch_key(part)}
     candidate = preferred
+    preferred_bytes = preferred.encode()
     suffix = 2
     while branch_key(candidate) in used:
-        candidate = f"{preferred}-{suffix}"
+        ending = f"-{suffix}"
+        # A requested feature can already fill the component. Drop any partial UTF-8 character at the cut.
+        prefix = preferred_bytes[:BRANCH_SEGMENT_BYTES - len(ending)].decode(errors="ignore")
+        candidate = prefix + ending
         suffix += 1
     return candidate
 
@@ -68,6 +72,19 @@ def generated_task_branch(repository, title, used, *, ambiguous=()):
                             if name.startswith(prefix) and "/" not in name.removeprefix(prefix))
     feature = available_segment(branch_segment(title, "task"), within_component, leaf=True)
     return prefix + feature
+
+
+def alternate_task_branch(repository, title, branch, used):
+    parts = branch.split("/")
+    if len(parts) == 3:
+        area, component, feature = parts
+        prefix = f"{area}/{component}/"
+        parent_conflicts = any(branch_paths_conflict([area, component], name.split("/"))
+                               for name in used if not name.startswith(prefix))
+        if not parent_conflicts:
+            leaves = [name.removeprefix(prefix).split("/") for name in used if name.startswith(prefix)]
+            return prefix + available_segment(feature, leaves, leaf=True)
+    return generated_task_branch(repository, title, used)
 
 
 def local_branches(repository, run_git=git):

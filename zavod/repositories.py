@@ -63,7 +63,7 @@ class BranchStatus:
     conflicts: list[dict] = field(default_factory=list)
     merged: list[dict] = field(default_factory=list)
     tip: str | None = None
-    history_error: Invalid | None = None
+    check_error: Invalid | None = None
     next_history_start: int | None = None
 
 
@@ -167,6 +167,7 @@ class Repository:
             tasks = tasks[start_index:] + tasks[:start_index]
         # Bound remote history checks while still checking ancestry for every task.
         history_deadline = None
+        remote_heads = None
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
             approved_head = heads.get(BRANCH_REF_PREFIX + branch) == revision
@@ -189,8 +190,8 @@ class Repository:
                 if remaining <= 0:
                     if result.next_history_start is None:
                         result.next_history_start = task["id"]
-                    if result.history_error is None:
-                        result.history_error = Invalid(
+                    if result.check_error is None:
+                        result.check_error = Invalid(
                             "GitHub pull request history timed out. Refresh the repository and retry.")
                     continue
                 try:
@@ -199,8 +200,8 @@ class Repository:
                         continue
                 except Invalid as error:
                     # This task's merge status is unknown. Keep checking the other tasks.
-                    if result.history_error is None:
-                        result.history_error = error
+                    if result.check_error is None:
+                        result.check_error = error
                     if not first_request and monotonic() >= history_deadline:
                         # Give a failed check that used the remaining budget one full-budget attempt.
                         result.next_history_start = task["id"]
@@ -227,9 +228,19 @@ class Repository:
                 elif any(pr["revision"] == revision for pr in source_pulls):
                     continue
             has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
-            # With only a competing PR, a ready branch can publish under another name.
             if has_conflicts and source_pulls and pull is None:
-                continue
+                # Confirm that the open PR actually points to a competing ref before
+                # resolving without a PR. The PR listing can lag behind the Git ref.
+                if remote_heads is None:
+                    try:
+                        remote_heads = self.remote_heads()
+                    except Invalid as error:
+                        remote_heads = {}
+                        if result.check_error is None:
+                            result.check_error = error
+                remote_revision = remote_heads.get(source)
+                if not remote_revision or all(pr["revision"] != remote_revision for pr in source_pulls):
+                    continue
             if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
@@ -277,8 +288,8 @@ class Repository:
                 status["conflicts"] = result.conflicts
                 merged = result.merged
                 next_history_start = result.next_history_start
-                if result.history_error is not None:
-                    status["branch_error"] = str(result.history_error)
+                if result.check_error is not None:
+                    status["branch_error"] = str(result.check_error)
         except Invalid as error:
             status["branch_error"] = str(error)
         return status, merged, next_history_start
@@ -298,8 +309,8 @@ class Repository:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
         result = self.branch_status([task], base, owner, pulls)
-        if result.history_error is not None:
-            raise result.history_error
+        if result.check_error is not None:
+            raise result.check_error
         return result
 
     def conflict_target(self, task, project, base):

@@ -23,6 +23,7 @@ ACTIONS = {
 DRAFT_FIELDS = {"title": "string", "description": "string", "criteria": "string",
                 "design": "boolean", "priority": "integer", "revision": "string", "experiments": "boolean",
                 "branch": "string"}
+BRANCH_SEGMENT_BYTES = 255
 
 
 def draft_values(data):
@@ -46,8 +47,8 @@ def draft_values(data):
                 parts = value.split("/")
                 if len(parts) != 3 or not all(parts) or "\0" in value:
                     raise Invalid("Enter a branch name in the form area/component/feature")
-                if any(len(part.encode()) > 255 for part in parts):
-                    raise Invalid("Branch name components must fit in 255 UTF-8 bytes")
+                if any(len(part.encode()) > BRANCH_SEGMENT_BYTES for part in parts):
+                    raise Invalid(f"Branch name components must fit in {BRANCH_SEGMENT_BYTES} UTF-8 bytes")
         elif key == "title":
             nonempty(value, key)
         elif not isinstance(value, str):

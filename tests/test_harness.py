@@ -19,7 +19,7 @@ from zavod.repositories import Repository
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
-from zavod.workspace import Workspace, git
+from zavod.workspace import Workspace, alternate_task_branch, git
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
@@ -1214,7 +1214,8 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_create_pr_recovers_from_competing_pull_and_keeps_reviewed_revision(self):
-        task = self.submit("Publish change")
+        draft = self.cmd("draft", title="Publish change", branch="storage/disk/trim")
+        task = self.cmd("submit", task=draft["id"])
         self.service.start()
         self.wait_idle()
         self.close_store()
@@ -1285,6 +1286,104 @@ signal.pause()
             merged = True
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_resolve_conflicts_with_competing_pull(self):
+        self.recover_conflicts_with_competing_pull(automatic=False)
+
+    def test_alternate_branch_respects_namespace_and_utf8_component_limit(self):
+        prefix = "storage/disk/"
+        feature = "é" * 127 + "x"
+        branch = prefix + feature
+        self.assertEqual(alternate_task_branch(self.repo, "Trim", branch, {branch}), prefix + "é" * 126 + "-2")
+        self.assertEqual(alternate_task_branch(self.repo, "Trim", branch, {branch, "storage/disk"}),
+                         "source/tasks/trim")
+
+    def test_merge_pull_schedules_conflicts_with_competing_pull(self):
+        self.recover_conflicts_with_competing_pull(automatic=True)
+
+    def recover_conflicts_with_competing_pull(self, *, automatic):
+        incoming = self.submit("cycle")
+        draft = self.cmd("draft", title="Improve trim admission", branch="storage/disk/trim")
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        approved = self.store.task(task["id"])["revision"]
+        target = self.store.task(incoming["id"])["revision"]
+        branch = task["branch"]
+        ref = f"refs/heads/{branch}"
+        alias = f"{branch}-2"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "commit", "--allow-empty", "-qm", "Teammate's change")
+        competing = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", str(remote), f"{task['base']}:refs/heads/stable", f"{competing}:{ref}")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        request = dict(repo="source", task=task["id"], revision=approved,
+                       project="github.com/team/project", base="stable")
+        competing_pull = dict(number=7, head=branch, base="stable", title="Teammate's change", source="team/project",
+                              revision=competing, source_id=1, base_id=1)
+        incoming_pull = dict(state="open", draft=False, base="stable", head=incoming["branch"],
+                             source_id=1, base_id=1, revision=target, mergeable=True, merged=False)
+
+        def land_incoming():
+            git(self.repo, "push", str(remote), f"{target}:refs/heads/stable")
+            incoming_pull["merged"] = True
+
+        def transport(checkout, *args, **kwargs):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", method="merge"))
+            if endpoint == "/pulls/8":
+                return json.dumps(incoming_pull)
+            if endpoint == "/pulls/8/merge":
+                land_incoming()
+                return json.dumps(dict(merged=True, sha=target))
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(competing_pull)
+            self.assertEqual(endpoint, "/pulls")
+            if "state=closed" in args:
+                return ""
+            self.assertIn("--method", args)
+            self.assertIn("POST", args)
+            self.assertIn(f"head={alias}", args)
+            return "9"
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            if automatic:
+                result = self.cmd("merge-pr", repo="source", number=8, project=request["project"], base="stable",
+                                  revision=target)
+                self.assertEqual(result["conflict_resolution_tasks"], [task["id"]])
+                job = self.cmd("show", task=task["id"])["turns"][-1]
+            else:
+                land_incoming()
+                with patch.object(Repository, "remote_heads", side_effect=Invalid("Git remote unavailable")):
+                    status = self.cmd("repository-status", repo="source")
+                    self.assertIn("branch_error", status)
+                    self.assertEqual(status["conflicts"], [])
+                status = self.cmd("repository-status", repo="source")
+                self.assertEqual(status["branches"], [])
+                self.assertEqual(status["conflicts"], [dict(id=task["id"], title=task["title"], branch=branch,
+                                                           revision=approved)])
+                job = self.cmd("resolve-conflicts", **request)
+            self.assertEqual((job["revision"], job["merge_target"], job["status"]), (approved, target, "queued"))
+
+            self.cmd("resume")
+            self.wait_idle()
+            resolved = self.cmd("show", task=task["id"])
+            self.assertEqual((resolved["state"], resolved["base"]), ("delivered", target))
+            self.assertEqual(resolved["turns"][-1]["outcome"], "approve")
+            self.assertIsNone(self.store.delivered_task(task["id"], str(self.repo), resolved["revision"])["conflict_pull"])
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual(status["conflicts"], [])
+            self.assertEqual(status["branches"], [dict(id=task["id"], title=task["title"], branch=branch,
+                                                      revision=resolved["revision"])])
+            self.assertEqual(self.cmd("create-pr", **{**request, "revision": resolved["revision"]}),
+                             {"number": 9, "branch": alias})
+            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{alias}"), resolved["revision"])
+            self.assertEqual(git(remote, "rev-parse", ref), competing)
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
