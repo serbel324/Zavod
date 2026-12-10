@@ -154,6 +154,28 @@ test("Build Hosts changes local build permission and Turns shows how to resume e
   assert.match(content.innerHTML, /Start the server with --build-slots/);
 });
 
+test("saving untouched local build settings preserves a concurrent change", async () => {
+  const repositories = ["/checkouts/source"];
+  const {element, configWrites, clickButton, renderView} = mockWorkspace(repositories);
+  const renderPolicy = allowed => renderView(undefined, repositories, {
+    config: {allow_local_builds: allowed}, build_slots: 1,
+  });
+  await renderView();
+  await clickButton({page: "build-hosts"});
+  await renderPolicy(true);
+  await clickButton({action: "local-build-settings"});
+  assert.match(element("#fields").innerHTML, /name="allow_local_builds" checked/);
+
+  await renderPolicy(false);
+  assert.match(element("#content").innerHTML, /Local builds and tests disabled/);
+  assert.match(element("#fields").innerHTML, /name="allow_local_builds" checked/);
+
+  const submit = element("#editor").listeners.get("submit");
+  await submit({preventDefault() {}, currentTarget: new Map([["allow_local_builds", "on"]])});
+  assert.deepEqual(configWrites, []);
+  assert.equal(element("#dialog").open, false);
+});
+
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
   const repository = "/checkouts/source";
   const other = "/checkouts/other";

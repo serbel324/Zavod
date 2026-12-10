@@ -796,12 +796,17 @@ function handleAction(id) {
   }
   if (id === "add-build-host") return buildHostForm();
   if (id === "local-build-settings") {
+    const initiallyAllowed = view.config.allow_local_builds;
     return modal("Local build settings", `<label class="check">
-      <input type="checkbox" name="allow_local_builds" ${view.config.allow_local_builds ? "checked" : ""}>
+      <input type="checkbox" name="allow_local_builds" ${initiallyAllowed ? "checked" : ""}>
       Allow local builds and tests</label>
       <p class="hint">When disabled, queued experiments wait and new agent turns are instructed to skip local builds
       and tests. Running turns can finish.</p>`, "Save settings",
-      form => api("config", {allow_local_builds: form.has("allow_local_builds")}));
+      form => {
+        const allowed = form.has("allow_local_builds");
+        if (allowed === initiallyAllowed) return;
+        return api("config", {allow_local_builds: allowed});
+      });
   }
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
