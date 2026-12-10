@@ -1,5 +1,6 @@
 from collections import defaultdict
 from functools import partial
+import subprocess
 import threading
 import uuid
 
@@ -12,6 +13,7 @@ from .workspace import generated_task_branch, git, local_branches
 
 
 SUBMISSION_TIMEOUT = 25
+SUBMISSION_REMOTE_TIMEOUT = 8
 
 
 class ShuttingDown(Invalid):
@@ -96,7 +98,16 @@ class Service:
         try:
             timer.start()
             checkout = self.workspace.checkout(path, run_git)
-            remote = Repository(checkout, run_git=run_git).remote_heads(run_git=run_git)
+            repository = Repository(checkout, run_git=run_git)
+            probe_git = partial(git, run=partial(control.run, "git", timeout=SUBMISSION_REMOTE_TIMEOUT))
+            warning = None
+            try:
+                remote = repository.remote_heads(run_git=probe_git)
+            except (Invalid, subprocess.TimeoutExpired):
+                control.check()
+                remote = {}
+                warning = ("Remote branch availability could not be checked. "
+                           "Zavod will check it again when you create a pull request.")
             # Revalidate the editable draft after checking the remote.
             with self.changed:
                 control.check()
@@ -131,6 +142,9 @@ class Service:
                 control.check()
                 self.check_submission(data, task)
                 result = self.store.queue_submission(task, options["priority"], branch, revision)
+                if warning:
+                    self.store.message(task_id, "scheduler", warning, revision)
+                    result["warning"] = warning
                 self.notify()
                 return result
         except (Invalid, Interrupted) as error:

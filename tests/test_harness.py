@@ -4,6 +4,7 @@ import json
 import os
 import selectors
 import shlex
+import shutil
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -305,7 +306,81 @@ class Harness(unittest.TestCase):
             self.assertEqual(self.cmd("jobs"), [])
             self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}"), "")
             self.cmd("edit", task=task["id"], branch="")
-            self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch + "-2")
+            submitted = self.cmd("submit", task=task["id"])
+            self.assertEqual(submitted["branch"], branch + "-2")
+            self.assertNotIn("warning", submitted)
+
+    def test_submit_defers_remote_check_for_explicit_and_generated_names(self):
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        unavailable = self.root / "unavailable.git"
+        run = Control.run
+
+        def transport(control, kind, args, **kwargs):
+            if "ls-remote" in args:
+                args = [*args[:-1], str(unavailable)]
+            return run(control, kind, args, **kwargs)
+
+        with patch.object(Control, "run", autospec=True, side_effect=transport):
+            for requested, branch in (("storage/disk/trim", "storage/disk/trim"), (None, "source/tasks/trim")):
+                with self.subTest(requested=requested):
+                    task = self.cmd("draft", title="TRIM", branch=requested)
+                    submitted = self.cmd("submit", task=task["id"])
+                    self.assertEqual((submitted["state"], submitted["branch"]), ("active", branch))
+                    self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), submitted["base"])
+                    turn, = self.cmd("show", task=task["id"])["turns"]
+                    self.assertEqual(turn["status"], "queued")
+                    self.assertIn("check it again", submitted["warning"])
+                    self.assertEqual(self.cmd("chat", task=task["id"])[-1]["body"], submitted["warning"])
+
+    def test_submit_can_time_out_or_halt_a_stalled_remote_probe(self):
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        started = threading.Event()
+        run = Control.run
+
+        def transport(control, kind, args, **kwargs):
+            if "ls-remote" in args:
+                args = [sys.executable, "-c", "import signal; signal.pause()"]
+                started.set()
+            return run(control, kind, args, **kwargs)
+
+        with patch.object(Control, "run", autospec=True, side_effect=transport), ThreadPoolExecutor() as pool:
+            stalled = self.cmd("draft", title="Stalled remote")
+            with patch("zavod.service.SUBMISSION_REMOTE_TIMEOUT", 0.25), patch("zavod.service.SUBMISSION_TIMEOUT", 4):
+                submitted = pool.submit(self.cmd, "submit", task=stalled["id"]).result(timeout=8)
+            self.assertTrue(started.is_set())
+            self.assertEqual(submitted["state"], "active")
+            self.assertIn("warning", submitted)
+
+            started.clear()
+            cancelled = self.cmd("draft", title="Cancelled remote")
+            submission = pool.submit(self.cmd, "submit", task=cancelled["id"])
+            self.assertTrue(started.wait(5))
+            self.cmd("halt")
+            with self.assertRaisesRegex(Invalid, "interrupted"):
+                submission.result(timeout=8)
+            self.assertEqual(self.cmd("show", task=cancelled["id"])["turns"], [])
+            self.assertEqual(self.store.task(cancelled["id"]), cancelled)
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen is needed to sign a Git commit")
+    def test_submit_reserves_branch_from_signed_base_with_signature_display_enabled(self):
+        key = self.root / "signing-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        allowed = self.root / "allowed-signers"
+        allowed.write_text("test@example.invalid " + key.with_suffix(".pub").read_text())
+        git(self.repo, "config", "gpg.format", "ssh")
+        git(self.repo, "config", "gpg.ssh.allowedSignersFile", str(allowed))
+        git(self.repo, "config", "user.signingKey", str(key))
+        git(self.repo, "commit", "-S", "--allow-empty", "-qm", "Signed base")
+        git(self.repo, "config", "log.showSignature", "true")
+        base = git(self.repo, "rev-parse", "main")
+        branch = "storage/disk/trim"
+        draft = self.cmd("draft", title="TRIM", branch=branch)
+
+        submitted = self.cmd("submit", task=draft["id"])
+        self.assertEqual((submitted["state"], submitted["branch"], submitted["base"]), ("active", branch, base))
+        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), base)
+        turn, = self.cmd("show", task=draft["id"])["turns"]
+        self.assertEqual(turn["revision"], base)
 
     def test_requested_branch_names_the_worktree_and_delivery(self):
         branch = "storage/disk/fix\u2028trim"
@@ -1138,7 +1213,7 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
-    def test_create_pr_recovers_from_remote_collision_and_keeps_reviewed_revision(self):
+    def test_create_pr_recovers_from_competing_pull_and_keeps_reviewed_revision(self):
         task = self.submit("Publish change")
         self.service.start()
         self.wait_idle()
@@ -1150,10 +1225,18 @@ signal.pause()
         alias_ref = f"refs/heads/{alias}"
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "--", str(remote))
-        git(self.repo, "push", str(remote), "main:stable", f"main:{ref}", f"main:{ref}-2/child")
+        teammate = self.root / "teammate"
+        git(self.repo, "worktree", "add", "--detach", str(teammate), "main")
+        (teammate / "independent").write_text("Change from the teammate\n")
+        git(teammate, "add", "independent")
+        git(teammate, "commit", "-qm", "Teammate's change")
+        competing_revision = git(teammate, "rev-parse", "HEAD")
+        git(teammate, "push", str(remote), "main:stable", "main:other", f"HEAD:{ref}", f"main:{ref}-2/child")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         revision = self.store.task(task["id"])["revision"]
         request = dict(repo="source", task=task["id"], revision=revision, project="github.com/team/project", base="stable")
+        competing_pull = dict(number=7, head=branch, base="stable", title="Teammate's change", source="team/project",
+                              revision=competing_revision, source_id=1, base_id=1)
         attempts = []
         merged = False
 
@@ -1164,7 +1247,7 @@ signal.pause()
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team"))
             if endpoint.startswith("/pulls?"):
-                return ""
+                return json.dumps(competing_pull)
             if "state=closed" in args:
                 if merged:
                     self.assertIn(f"head=team:{alias}", args)
@@ -1180,6 +1263,14 @@ signal.pause()
             return "8"
 
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            for base in ("other", "stable"):
+                competing_pull["base"] = base
+                status = self.cmd("repository-status", repo="source")
+                self.assertEqual(status["pulls"], [{**competing_pull, "same_repository": True}])
+                self.assertEqual(status["branches"], [
+                    dict(id=task["id"], title=task["title"], branch=branch, revision=revision)])
+            with self.assertRaises(Invalid):
+                self.cmd("update-pr", **request, number=7, pull_revision=competing_revision)
             with self.assertRaisesRegex(Invalid, "Simulated provider failure"):
                 self.cmd("create-pr", **request)
             self.close_store()
@@ -1188,7 +1279,7 @@ signal.pause()
             self.assertEqual((delivery["branch"], delivery["revision"]), (alias, revision))
             self.assertEqual(self.cmd("create-pr", **request), {"number": 8, "branch": alias})
             self.assertEqual(attempts, [alias, alias])
-            self.assertEqual(git(remote, "rev-parse", ref), task["base"])
+            self.assertEqual(git(remote, "rev-parse", ref), competing_revision)
             self.assertEqual(git(self.repo, "rev-parse", ref), revision)
             self.assertEqual(git(self.ws.state / "worktrees" / str(task["id"]), "symbolic-ref", "HEAD"), ref)
             merged = True

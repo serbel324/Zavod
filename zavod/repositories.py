@@ -209,19 +209,27 @@ class Repository:
                 continue
             pull = None
             source = publication_branch(task) if self.project else branch
-            if source in published:
-                pr = next((pr for pr in published[source] if pr["base"] == base), None)
-                if pr is None:
-                    continue
-                pull = {"number": pr["number"], "revision": pr["revision"]}
-                if pull["revision"] != revision:
-                    # A PR can still be at the head pinned when this task went back to the author.
-                    if task.get("conflict_pull") != {**pull, "project": self.project, "base": base}:
+            source_pulls = published.get(source, [])
+            if source_pulls:
+                candidate = next(({"number": pr["number"], "revision": pr["revision"]}
+                                  for pr in source_pulls if pr["base"] == base), None)
+                pinned = task.get("conflict_pull")
+                if candidate and candidate["revision"] == revision:
+                    pull = candidate
+                elif pinned:
+                    # The task returned to the author with this PR head pinned for update.
+                    if not candidate or pinned != {**candidate, "project": self.project, "base": base}:
                         continue
-                    if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
+                    if git(self.path, "merge-base", "--is-ancestor", candidate["revision"], revision,
                            absent_status=1) is None:
                         continue
+                    pull = candidate
+                elif any(pr["revision"] == revision for pr in source_pulls):
+                    continue
             has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
+            # With only a competing PR, a ready branch can publish under another name.
+            if has_conflicts and source_pulls and pull is None:
+                continue
             if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}

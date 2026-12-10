@@ -24,6 +24,7 @@ let view = null;
 let watching = null;
 let submitEditor = null;
 let submitError = null;
+let submitWarning = null;
 let selectedRepository = "";
 let repositoryPanel = null;
 let buildHostsMarkup = null;
@@ -70,6 +71,7 @@ function disconnect(message = "") {
   view = null;
   selected = null;
   submitError = null;
+  submitWarning = null;
   selectedRepository = "";
   repositoryPanel = null;
   buildHostsMarkup = null;
@@ -283,6 +285,7 @@ function detail(task) {
     <div class="actions">${draft ? action("edit", "Edit draft") : ""}
       ${draft && registered ? action("submit", "Submit task", true) : ""}${action("delete", "Delete task")}</div>
     ${draft && submitError?.task === task.id ? `<p class="error" role="alert">${escapeHTML(submitError.message)}</p>` : ""}
+    ${!draft && submitWarning?.task === task.id ? `<p class="hint" role="status">${escapeHTML(submitWarning.message)}</p>` : ""}
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
 
@@ -811,7 +814,8 @@ document.addEventListener("click", async event => {
       button.disabled = true;
       submitError = null;
       try {
-        await api("submit", {task});
+        const result = await api("submit", {task});
+        submitWarning = result.warning ? {task, message: result.warning} : null;
         watch();
       } catch (error) {
         submitError = {task, message: error.message};

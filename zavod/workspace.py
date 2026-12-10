@@ -132,7 +132,8 @@ class Workspace:
                        preserve_output=True)
         if f"{ref}\0{revision}\0" not in refs.split("\n"):
             return False
-        entry = run_git(repository, "reflog", "show", "-1", "--format=%H%x00%gs", ref, "--", preserve_output=True)
+        entry = run_git(repository, "reflog", "show", "-1", "--no-show-signature", "--format=%H%x00%gs",
+                        ref, "--", preserve_output=True)
         return entry == f"{revision}\0{marker}\n"
 
     def create_task_branch(self, repository, branch, revision, marker, run_git):
