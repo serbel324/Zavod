@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 import json
 import os
 import selectors
@@ -23,6 +24,11 @@ from zavod.workspace import Workspace, alternate_task_branch, git
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
+
+
+def git_with_bare_remote(remote, checkout, *args, **kwargs):
+    # Exercise real Git transport in a private bare repo in place of GitHub.
+    return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
 
 
 class ReviewPrompt(unittest.TestCase):
@@ -236,6 +242,9 @@ class Harness(unittest.TestCase):
             self.cmd("submit", task=task["id"])
 
     def test_submit_preserves_an_unborn_branch_in_another_worktree(self):
+        self.check_unborn_worktree_branch_is_reserved()
+
+    def check_unborn_worktree_branch_is_reserved(self):
         branch = "source/tasks/improve-trim-admission"
         ref = f"refs/heads/{branch}"
         checkout = self.root / "other-worktree"
@@ -249,9 +258,27 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.cmd("jobs"), [])
         generated = self.submit("Improve TRIM admission")
         self.assertEqual(generated["branch"], branch + "-2")
+        turn, = self.cmd("jobs")
+        self.assertEqual((turn["task"], turn["status"]), (generated["id"], "queued"))
         self.assertEqual(git(checkout, "symbolic-ref", "HEAD"), ref)
         self.assertIsNone(git(checkout, "rev-parse", "--verify", "--quiet", "HEAD", absent_status=1))
         self.assertIsNone(git(self.repo, "rev-parse", "--verify", "--quiet", ref, absent_status=1))
+
+    def test_submit_with_git_that_lacks_nul_worktree_listing(self):
+        run = Control.run
+
+        def legacy_git(control, kind, args, **kwargs):
+            if args[3:] == ["worktree", "list", "--porcelain", "-z"]:
+                return subprocess.CompletedProcess(args, 129, stdout=b"", stderr=b"error: unknown switch `z'")
+            return run(control, kind, args, **kwargs)
+
+        with patch.object(Control, "run", autospec=True, side_effect=legacy_git):
+            self.check_unborn_worktree_branch_is_reserved()
+            free = self.cmd("draft", title="Free branch", branch="storage/disk/admission")
+            submitted = self.cmd("submit", task=free["id"])
+            self.assertEqual(submitted["branch"], free["branch"])
+            turn, = self.cmd("show", task=free["id"])["turns"]
+            self.assertEqual((turn["status"], turn["revision"]), ("queued", submitted["base"]))
 
     def test_submit_cancels_stalled_reservation_and_recovers_it_after_restart(self):
         branch = "storage/disk/improve-trim-admission"
@@ -1098,8 +1125,7 @@ signal.pause()
         landed = False
         history_checks = []
 
-        def transport(checkout, *args):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+        transport = partial(git_with_bare_remote, remote)
 
         def github(endpoint="", *args, timeout=None):
             nonlocal landed
@@ -1164,11 +1190,9 @@ signal.pause()
         competing = []
 
         def transport(checkout, *args, **kwargs):
-            # Exercise real Git transport in a private bare repo in place of GitHub.
             if "push" in args and competing:
                 git(remote, "update-ref", ref, competing.pop())
-            args = [str(remote) if arg == "origin" else arg for arg in args]
-            return git(checkout, *args, **kwargs)
+            return git_with_bare_remote(remote, checkout, *args, **kwargs)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1261,8 +1285,7 @@ signal.pause()
         attempts = []
         merged = False
 
-        def transport(checkout, *args, **kwargs):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+        transport = partial(git_with_bare_remote, remote)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1350,8 +1373,7 @@ signal.pause()
             git(self.repo, "push", str(remote), f"{target}:refs/heads/stable")
             incoming_pull["merged"] = True
 
-        def transport(checkout, *args, **kwargs):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+        transport = partial(git_with_bare_remote, remote)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1452,15 +1474,16 @@ signal.pause()
         closed = None
         rewind_before_push = False
         repository_id = 1
+        default_branch = "stable"
 
         def transport(checkout, *args, **kwargs):
             if rewind_before_push and "push" in args:
                 git(remote, "update-ref", ref, task["base"])
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+            return git_with_bare_remote(remote, checkout, *args, **kwargs)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", id=repository_id))
+                return json.dumps(dict(base=default_branch, owner="team", id=repository_id))
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if posts and closed is None else ""
             if endpoint == "/pulls/8":
@@ -1555,11 +1578,42 @@ signal.pause()
             self.assertEqual(len(posts), 1)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
 
-            git(self.repo, "merge", "--squash", resolved["revision"])
-            git(self.repo, "commit", "-qm", "Squash resolved change into stable")
-            git(self.repo, "push", str(remote), "main:stable")
-            self.assertIsNone(git(remote, "merge-base", "--is-ancestor", resolved["revision"], "stable", absent_status=1))
-            closed = {**pull, "revision": resolved["revision"]}
+            git(remote, "branch", "-m", "stable", "release")
+            default_branch = pull["base"] = "release"
+            (self.repo / "feature").write_text("conflicting follow-up on release\n")
+            git(self.repo, "commit", "-qam", "Conflicting change on renamed base")
+            git(self.repo, "push", str(remote), "main:release")
+            target = git(remote, "rev-parse", "refs/heads/release")
+            renamed = {**updated, "base": "release"}
+            self.assertEqual(pin["base"], "stable")
+            with patch.dict(pull, revision=approved):
+                # The earlier pin cannot authorize an update or another resolution on a new base.
+                self.assertEqual(status()["conflicts"], [])
+                with self.assertRaises(Invalid):
+                    self.cmd("resolve-conflicts", **renamed)
+                with self.assertRaises(Invalid):
+                    self.cmd("update-pr", **renamed, number=8, pull_revision=approved)
+            conflict, = status()["conflicts"]
+            self.assertEqual(conflict["pull"], {"number": 8, "revision": resolved["revision"]})
+            self.service.start()
+            job = self.cmd("resolve-conflicts", **renamed)
+            self.assertEqual((job["revision"], job["merge_target"]), (resolved["revision"], target))
+            self.wait_idle()
+            reviewed_again = self.cmd("show", task=task["id"])
+            self.assertEqual((reviewed_again["state"], reviewed_again["base"]), ("delivered", target))
+            self.assertEqual(reviewed_again["turns"][-1]["outcome"], "approve")
+            branch, = status()["branches"]
+            self.assertEqual(branch["pull"], conflict["pull"])
+            revision = reviewed_again["revision"]
+            self.assertEqual(self.cmd("update-pr", **{**renamed, "revision": revision},
+                                      number=8, pull_revision=resolved["revision"]), {"number": 8})
+            self.assertEqual(git(remote, "rev-parse", ref), revision)
+
+            git(self.repo, "merge", "--squash", revision)
+            git(self.repo, "commit", "-qm", "Squash resolved change into release")
+            git(self.repo, "push", str(remote), "main:release")
+            self.assertIsNone(git(remote, "merge-base", "--is-ancestor", revision, "release", absent_status=1))
+            closed = {**pull, "revision": revision}
             refreshed = status()
             self.assertEqual(refreshed["branches"], [])
             self.assertEqual(refreshed["conflicts"], [])
@@ -1601,8 +1655,7 @@ signal.pause()
             git(self.repo, "push", str(remote), "main:stable")
             return git(self.repo, "rev-parse", "main")
 
-        def transport(checkout, *args, **kwargs):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+        transport = partial(git_with_bare_remote, remote)
 
         def github(endpoint="", *args, timeout=None, project=None):
             if project is not None:

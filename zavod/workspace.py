@@ -128,10 +128,16 @@ class Workspace:
         refs = set(run_git(repository, "for-each-ref", "--format=%(refname)", preserve_output=True).split("\n")) - {""}
         branches = {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs if ref.startswith(BRANCH_REF_PREFIX)}
         # An unborn worktree HEAD claims a branch even though the ref does not exist yet.
-        worktrees = run_git(repository, "worktree", "list", "--porcelain", "-z", preserve_output=True)
+        worktrees = run_git(repository, "worktree", "list", "--porcelain", "-z",
+                            absent_status=129, preserve_output=True)
+        separator = "\0"
+        if worktrees is None:
+            # Git before 2.36 rejects -z with the usage exit status.
+            worktrees = run_git(repository, "worktree", "list", "--porcelain", preserve_output=True)
+            separator = "\n"
         worktree_prefix = "branch " + BRANCH_REF_PREFIX
         checked_out = {field.removeprefix(worktree_prefix)
-                       for field in worktrees.split("\0") if field.startswith(worktree_prefix)}
+                       for field in worktrees.split(separator) if field.startswith(worktree_prefix)}
         # Older Git looks up the short name before attaching a worktree. Loose
         # refs can match case-equivalent spellings on case-insensitive filesystems.
         ambiguous = {branch_key(ref) for ref in refs}

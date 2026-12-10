@@ -17,6 +17,13 @@ from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, git
 GITHUB_TIMEOUT = 60
 
 
+def history_time_remaining(deadline, now):
+    remaining = deadline - now
+    if remaining <= 0:
+        raise Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+    return remaining
+
+
 def remote_location(url):
     """Describe the transport without returning usernames, passwords, or query strings."""
     if re.match(r"^[a-zA-Z0-9+.-]+::", url):
@@ -208,30 +215,26 @@ class Repository:
                 first_request = history_deadline is None
                 if first_request:
                     history_deadline = now + GITHUB_TIMEOUT
-                remaining = history_deadline - now
-                if remaining <= 0:
+                try:
+                    remaining = history_time_remaining(history_deadline, now)
+                except Invalid as error:
                     if result.next_history_start is None:
                         result.next_history_start = task["id"]
                     if result.check_error is None:
-                        result.check_error = Invalid(
-                            "GitHub pull request history timed out. Refresh the repository and retry.")
+                        result.check_error = error
                     continue
                 try:
                     if self.previously_merged(task, base, owner, timeout=remaining):
                         result.merged.append(task)
                         continue
                     if pinned and can_integrate:
-                        remaining = history_deadline - monotonic()
-                        if remaining <= 0:
-                            raise Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+                        remaining = history_time_remaining(history_deadline, monotonic())
                         if not self.matches_pinned_repository(pinned, repository_id, legacy_repository_ids,
                                                               timeout=remaining):
                             continue
                         if pinned["number"] not in open_pull_numbers:
                             # The open list alone cannot distinguish closure from a stale listing.
-                            remaining = history_deadline - monotonic()
-                            if remaining <= 0:
-                                raise Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+                            remaining = history_time_remaining(history_deadline, monotonic())
                             if not self.pull_closed(pinned["number"], repository_id, timeout=remaining):
                                 continue
                             pinned = None
@@ -253,10 +256,14 @@ class Repository:
                 # can already point at the delivered commit after a successful update.
                 candidate = next((pr for pr in source_pulls if pr["number"] == pinned["number"]
                                   and pr["base"] == base and pr["base_id"] == repository_id), None)
-                if not candidate or pinned["base"] != base:
+                if not candidate:
                     continue
+                # With the approved head already published, a fresh resolution
+                # can use the live base even if GitHub retargeted the PR.
                 if candidate["revision"] != revision:
-                    if candidate["revision"] != pinned["revision"] or git(
+                    if pinned["base"] != base or candidate["revision"] != pinned["revision"]:
+                        continue
+                    if git(
                         self.path, "merge-base", "--is-ancestor", pinned["revision"], revision, absent_status=1
                     ) is None:
                         continue
