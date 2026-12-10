@@ -6,7 +6,7 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
-function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, repositoryApi} = {}) {
+function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, repositoryApi, submitWarning} = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
@@ -63,6 +63,12 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
       if (path === "/api/draft") {
         return new Promise(resolve => drafts.push({request: JSON.parse(body), resolve: data => resolve(response(data))}));
       }
+      if (path === "/api/submit") {
+        const {task: id} = JSON.parse(body);
+        const task = tasks.find(candidate => candidate.id === id);
+        task.state = "active";
+        return Promise.resolve(response({...task, warning: submitWarning}));
+      }
       if (path === "/api/add-repo") {
         const {path: repository} = JSON.parse(body);
         repositories.push(repository);
@@ -94,6 +100,18 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
   }
   return {element, views, drafts, repositoryStatuses, clickButton, renderView};
 }
+
+test("the task details show a deferred remote branch check after submission", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 1, title: "TRIM", repository, state: "draft", turns: []};
+  const warning = "Remote branch availability could not be checked.";
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {submitWarning: warning});
+  await renderView();
+  await clickButton({action: "submit"});
+  await renderView();
+  assert.ok(element("#content").innerHTML.includes(`<p class="hint" role="status">${warning}</p>`));
+  assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
+});
 
 test("repository actions wait for the latest checkout to render", async () => {
   const first = "/checkouts/first";
@@ -463,14 +481,17 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   await clickButton({action: "new"});
   assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  assert.match(element("#fields").innerHTML, /name="branch"/);
   // Choose another checkout and leave Allow experiments unchecked.
-  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: ""}));
+  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: "",
+    branch: " storage/disk/improve-trim-admission "}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
   const {request, resolve} = drafts[0];
   assert.equal(request.repo, first);
   assert.equal(request.experiments, false);
+  assert.equal(request.branch, "storage/disk/improve-trim-admission");
   const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
-    experiments: Number(request.experiments), turns: []};
+    branch: request.branch, experiments: Number(request.experiments), turns: []};
   tasks.push(newDraft);
   resolve(newDraft);
   // Let the save response start processing, then deliver the outgoing poll's response.
@@ -485,4 +506,5 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.equal(element("#page-title").textContent, "first");
   assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
   assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
+  assert.match(element("#content").innerHTML, /<dt>Branch<\/dt><dd class="mono">storage\/disk\/improve-trim-admission<\/dd>/);
 });

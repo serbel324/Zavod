@@ -24,6 +24,7 @@ let view = null;
 let watching = null;
 let submitEditor = null;
 let submitError = null;
+let submitWarning = null;
 let selectedRepository = "";
 let repositoryPanel = null;
 let buildHostsMarkup = null;
@@ -70,6 +71,7 @@ function disconnect(message = "") {
   view = null;
   selected = null;
   submitError = null;
+  submitWarning = null;
   selectedRepository = "";
   repositoryPanel = null;
   buildHostsMarkup = null;
@@ -283,6 +285,7 @@ function detail(task) {
     <div class="actions">${draft ? action("edit", "Edit draft") : ""}
       ${draft && registered ? action("submit", "Submit task", true) : ""}${action("delete", "Delete task")}</div>
     ${draft && submitError?.task === task.id ? `<p class="error" role="alert">${escapeHTML(submitError.message)}</p>` : ""}
+    ${!draft && submitWarning?.task === task.id ? `<p class="hint" role="status">${escapeHTML(submitWarning.message)}</p>` : ""}
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
 
@@ -477,7 +480,9 @@ function integrateBranch(id) {
   modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}${confirmation}`, project ? label : title, () =>
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
-      if (project) return `Created PR #${outcome.number}.`;
+      if (project) {
+        return outcome.branch ? `Created PR #${outcome.number} from ${outcome.branch}.` : `Created PR #${outcome.number}.`;
+      }
       return `Merged ${branch.branch} into local ${base}.`;
     }));
 }
@@ -671,15 +676,19 @@ function taskForm(edit) {
     `<div class="draft-settings">${field("priority", "Priority (optional)", task.priority, "number")}
       ${field("revision", "Starting revision (optional)", task.revision)}</div>` +
     '<p class="hint">Defaults to priority 0 and the latest local main commit at submission.</p>' +
+    field("branch", "Branch name (optional)", task.branch) +
+    '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
       experiments: form.has("experiments"),
-      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null};
+      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
+      branch: form.get("branch").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
-      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments)};
+      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
+        branch: task.branch ?? null};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
@@ -865,7 +874,8 @@ document.addEventListener("click", async event => {
       button.disabled = true;
       submitError = null;
       try {
-        await api("submit", {task});
+        const result = await api("submit", {task});
+        submitWarning = result.warning ? {task, message: result.warning} : null;
         watch();
       } catch (error) {
         submitError = {task, message: error.message};
