@@ -140,8 +140,9 @@ class Store:
                            ON CONFLICT(path) DO UPDATE SET registered=1""", (repository,))
         return {"repository": repository}
 
-    def repositories(self):
-        return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
+    def repositories(self, *, include_unregistered=False):
+        return [row["path"] for row in self.rows(
+            "SELECT path FROM repositories WHERE registered=1 OR ? ORDER BY path", include_unregistered)]
 
     def build_hosts(self):
         return self.rows("SELECT * FROM build_hosts ORDER BY id")

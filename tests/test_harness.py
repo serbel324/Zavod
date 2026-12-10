@@ -352,6 +352,7 @@ class Harness(unittest.TestCase):
         (self.repo / "feature").write_text("new main content\n")
         git(self.repo, "add", "feature")
         git(self.repo, "commit", "-qm", "Advance main")
+        git(self.repo, "config", "branch.main.mergeOptions", "-s ort")
         target = git(self.repo, "rev-parse", "HEAD")
         self.service.start()
         self.wait_idle()
@@ -596,6 +597,9 @@ class Harness(unittest.TestCase):
     def test_auto_merge_releases_an_unchecked_target_after_process_death_in_committed_hook(self):
         self.recover_local_publication_after_process_death(phase="committed-hook", checkout_target=False)
 
+    def test_auto_merge_releases_an_unregistered_target_after_process_death(self):
+        self.recover_local_publication_after_process_death(phase="before", checkout_target=False, unregister=True)
+
     def test_auto_merge_honors_target_checkout_signature_verification(self):
         self.check_auto_merge_signature_policy("merge.verifySignatures", "true")
 
@@ -660,6 +664,37 @@ class Harness(unittest.TestCase):
 
     def test_auto_merge_probes_with_the_driver_for_an_unchecked_out_target(self):
         self.check_target_branch_merge_driver(checkout_target=False)
+
+    def test_auto_merge_probes_with_the_target_branch_strategy_options(self):
+        feature = self.repo / "feature"
+        feature.write_text("original\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Common feature")
+        git(self.repo, "switch", "-qc", "topic")
+        (self.repo / "incoming-only").write_text("keep incoming changes\n")
+        git(self.repo, "add", "incoming-only")
+        git(self.repo, "commit", "-qm", "Independent incoming change")
+        draft = self.cmd("draft", title="Merge with the target strategy options", revision="topic", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "switch", "main")
+        feature.write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
+        target = git(self.repo, "rev-parse", "HEAD")
+        config = self.root / "main.gitconfig"
+        git(self.repo, "config", "--file", str(config), "branch.main.mergeOptions", '"-Xours"')
+        git(self.repo, "config", "includeIf.onbranch:main.path", str(config))
+        git(self.repo, "switch", "-qc", "release")
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "merged", detail["turns"])
+        self.assertEqual([(turn["stage"], turn["outcome"]) for turn in detail["turns"]],
+                         [("implement", "submit"), ("code_review", "approve"), ("auto_merge", "merged")])
+        self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [target, detail["revision"]])
+        self.assertEqual(git(self.repo, "show", "main:feature"), "main's change")
+        self.assertEqual(git(self.repo, "show", "main:incoming-only"), "keep incoming changes")
+        self.assertIsNone(Repository(self.repo).target_checkout("main"))
 
     def test_auto_merge_reuses_the_unchecked_target_and_reads_its_attributes(self):
         (self.repo / ".gitattributes").write_text("feature merge=union\n")
@@ -783,7 +818,7 @@ class Harness(unittest.TestCase):
         self.assertFalse((self.repo / "feature").exists())
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
-    def recover_local_publication_after_process_death(self, *, phase, checkout_target=True):
+    def recover_local_publication_after_process_death(self, *, phase, checkout_target=True, unregister=False):
         (self.repo / "baseline").write_text("already tracked\n")
         git(self.repo, "add", "baseline")
         git(self.repo, "commit", "-qm", "Populate the original index")
@@ -810,6 +845,8 @@ def interrupt(*args):
     with prepare_ref_update(*args):
         yield
         if sys.argv[3] == 'before':
+            if sys.argv[4] == 'unregister':
+                service.command('remove-repo', {'repo': 'source'})
             os.write(1, b'R')
             threading.Event().wait()
     if sys.argv[3] == 'after':
@@ -836,7 +873,8 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         hook = self.blocked_commit_hooks(hook_name="reference-transaction") if phase == "committed-hook" else nullcontext()
         commit_ref = phase != "before"
         with hook as wait_for_hook:
-            with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE, phase],
+            with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE, phase,
+                                   "unregister" if unregister else ""],
                                   stdout=subprocess.PIPE) as process:
                 try:
                     if wait_for_hook is not None:
@@ -863,14 +901,25 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
 
             with (patch.object(Repository, "check_delivery", autospec=True, side_effect=observe_recovery),
                   patch("zavod.repositories.LOCAL_GIT_TIMEOUT", 8)):
-                if not checkout_target:
+                if not checkout_target and not unregister:
                     self.cmd("halt")
                 self.service.start()
                 if not checkout_target:
                     self.assertIsNone(Repository(self.repo).target_checkout("main"))
                     self.assertFalse(checkout.exists())
                     self.assertEqual(self.store.task(task["id"])["state"], "delivered")
-                    self.cmd("resume")
+                    if unregister:
+                        with self.service.changed, self.store.db:
+                            self.assertEqual(self.cmd("repos"), [])
+                            turn = self.cmd("show", task=task["id"])["turns"][-1]
+                            self.assertEqual((turn["stage"], turn["status"], turn["attempts"]),
+                                             ("auto_merge", "queued", 1))
+                            self.assertIsNone(self.store.claim(self.service.build_slots))
+                        git(self.repo, "switch", "main")
+                        git(self.repo, "switch", "release")
+                        self.cmd("add-repo", path=str(self.repo))
+                    else:
+                        self.cmd("resume")
                 self.wait_idle()
         if checkout_target:
             self.assertEqual(recovered, [("", "baseline\nfeature" if commit_ref else "baseline", False)])

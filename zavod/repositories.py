@@ -25,7 +25,7 @@ from .workspace import check_tree_overwrites, git, untracked_paths
 GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
 TEMPORARY_TARGET_RECORD = "temporary-target"
-MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash", "--commit")
+MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash")
 SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                       "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
 CONFIG_VALUE_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\b": "\\b"})
@@ -235,29 +235,46 @@ class Repository:
         return bool(run_git(checkout, "config", "--name-only", "--get-regexp",
                             r"^merge\..*\.driver$", absent_status=1))
 
+    def has_merge_options(self, checkout, base, run_git):
+        return bool(run_git(checkout, "config", "--get", f"branch.{base}.mergeOptions", absent_status=1)
+                    or run_git(checkout, "config", "--get", "pull.twohead", absent_status=1))
+
     @contextmanager
     def conflict_probe(self, base, tip, run_git, *, automatic, check):
         with ExitStack() as stack:
             checkout = None
-            isolate_driver = False
+            isolate = False
+            use_merge_command = False
 
             def has_conflicts(revision, common):
-                nonlocal checkout, isolate_driver
+                nonlocal checkout, isolate, use_merge_command
                 if common == tip:
                     return False
                 if checkout is None:
-                    if automatic and not self.project:
+                    if not self.project:
                         checkout = stack.enter_context(self.local_target(base, run_git=run_git, check=check,
                                                                          notify_checkout=False))
+                        use_merge_command = self.has_merge_options(checkout, base, run_git)
                     else:
                         checkout = self.path
-                    isolate_driver = automatic and self.has_merge_driver(checkout, run_git)
-                if isolate_driver:
-                    # Drivers can leave files behind. Run each one in an isolated
-                    # checkout with the same branch policy as merge preparation.
-                    with isolated_merge_checkout(checkout, base, tip, run_git) as (_, scratch_git):
+                    isolate = use_merge_command or (
+                        (automatic or not self.project) and self.has_merge_driver(checkout, run_git))
+                if not isolate:
+                    return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
+
+                # Drivers and strategies can leave files behind. Keep each run isolated.
+                with isolated_merge_checkout(checkout, base, tip, run_git) as (_, scratch_git):
+                    if not use_merge_command:
                         return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
-                return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
+                    # Let Git parse the target's options and choose its strategy.
+                    # Stop before signing or running merge commit hooks.
+                    result = scratch_git("merge", "--ff", *MERGE_OPTIONS, "--no-commit",
+                                         "--no-verify-signatures", "--", revision, absent_status=1)
+                    if result is not None:
+                        return False
+                    if scratch_git("ls-files", "--unmerged"):
+                        return True
+                    raise Invalid("Git could not check for conflicts with the configured merge strategy.")
 
             yield has_conflicts
 
@@ -530,14 +547,13 @@ class Repository:
         options = ("--ff", "-m", message)
         hook_error = None
         if not automatic and not untracked:
-            run_git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
+            run_git(checkout, "merge", *options, *MERGE_OPTIONS, "--commit", "--", revision)
         else:
-            branch_options = run_git(checkout, "config", "--get", f"branch.{base}.mergeOptions", absent_status=1)
             verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1)
             divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
             # With ignored files present, check the tree actually produced by
             # Git under the target's merge strategy before touching the checkout.
-            if divergent or branch_options or verify == "true":
+            if divergent or verify == "true" or self.has_merge_options(checkout, base, run_git):
                 revision = prepare_local_merge(checkout, base, head, revision, options, run_git)
             with publish() as check:
                 publish_checkout(checkout, base, head, revision, message, check, run_git)
@@ -723,7 +739,7 @@ def isolated_merge_checkout(checkout, base, head, run_git):
 
 def prepare_local_merge(checkout, base, head, revision, options, run_git):
     with isolated_merge_checkout(checkout, base, head, run_git) as (scratch, scratch_git):
-        scratch_git("merge", *options, *MERGE_OPTIONS, "--", revision)
+        scratch_git("merge", *options, *MERGE_OPTIONS, "--commit", "--", revision)
         candidate, *parents = scratch_git("rev-list", "--parents", "-1", "HEAD").split()
         if candidate != revision:
             if parents != [head, revision]:

@@ -50,7 +50,9 @@ class Service:
 
     def start(self):
         recovery_git = partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
-        for path in self.store.repositories():
+        # A claimed merge can create a temporary checkout after unregistering.
+        # Release it on restart even if its turn is ineligible to run.
+        for path in self.store.repositories(include_unregistered=True):
             try:
                 checkout = self.workspace.checkout(path, run_git=recovery_git)
             except Invalid:
