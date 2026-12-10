@@ -210,14 +210,15 @@ class Store:
             return
         destination = (pull_pin["host"], pull_pin["repository_id"])
         pins = [pin for pin in task["pull_pins"] if (pin["host"], pin["repository_id"]) != destination]
-        self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=?", (json.dumps([*pins, pull_pin]), task["id"]))
+        self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=? AND revision=? AND state='delivered'",
+                        (json.dumps([*pins, pull_pin]), task["id"], task["revision"]))
 
     def queue_conflict_resolution(self, task, base, target, pull_pin, *, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
-        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
         # Older deliveries may still rely on conflict_pull for another destination.
         self.remember_pull(task, pull_pin)
+        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
         if automatic:
             self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",

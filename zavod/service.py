@@ -1,5 +1,5 @@
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 import logging
 import threading
 import uuid
@@ -66,20 +66,21 @@ class Service:
                 return {"id": host}
             deleted_jobs = []
             if name == "delete":
-                deleted_jobs = self.store.rows("SELECT id,repository FROM jobs WHERE task=? AND merge_target IS NOT NULL",
-                                               integer(data.get("task"), "task"))
+                jobs = self.store.rows("""SELECT id,repository FROM jobs
+                                          WHERE task=? AND merge_target IS NOT NULL""",
+                                       integer(data.get("task"), "task"))
+                deleted_jobs = [job for job in jobs if job["id"] not in self.active]
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name in ("halt", "delete"):
                 for job, control in self.active.values():
                     if name == "halt" or job["task"] == result["id"]:
                         control.cancel()
-            for job in deleted_jobs:
-                if job["id"] not in self.active:
-                    self.release_merge_target(job)
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
-            return result
+        if deleted_jobs:
+            self.release_deleted_merge_targets(deleted_jobs)
+        return result
 
     def repository_command(self, name, data):
         with self.changed:
@@ -123,21 +124,21 @@ class Service:
             base = data.get("base")
             merged = []
             if name == "repository-status":
-                result, landed, next_history_start = repository.status(
+                result, branch_status = repository.status(
                     tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity,
                     origin_confirmation=data.get("origin_confirmation"))
-                merged = [(task["branch"], task["revision"]) for task in landed]
+                merged = [(task["branch"], task["revision"]) for task in branch_status.merged]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base, fetch_refs)
                 pin = repository.pull_pin(base, pull)
-                with self.changed:
+                with ExitStack() as rollback, self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
-                    with self.conflict_transaction() as rollback:
+                    with self.store.db:
                         job = self.queue_conflict_resolution(task, base, target, pin, rollback)
-                        fetch_refs.close()
+                    rollback.pop_all()
                     self.repository_version += 1
                     self.notify()
                     return job
@@ -159,15 +160,18 @@ class Service:
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
                 with self.store.db:
+                    if name == "repository-status":
+                        for published_task, pin in branch_status.published_heads:
+                            self.store.remember_pull(published_task, pin)
                     updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
                     if name in ("create-pr", "update-pr"):
                         pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
                         self.store.remember_pull(task, pin)
                 if name == "repository-status":
-                    if next_history_start is None:
+                    if branch_status.next_history_start is None:
                         self.repository_history_starts.pop(path, None)
                     else:
-                        self.repository_history_starts[path] = next_history_start
+                        self.repository_history_starts[path] = branch_status.next_history_start
                     if updated:
                         self.notify()
                     return result
@@ -200,31 +204,25 @@ class Service:
 
         queued = []
         try:
-            with self.changed, self.conflict_transaction() as rollback:
+            with ExitStack() as rollback, self.changed:
                 if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
                     return result
                 # Tasks can be deleted or change state while Git and GitHub are being queried.
                 delivered = {task["id"]: task for task in self.store.delivered_tasks(path)}
-                for conflict in status.conflicts:
-                    task = delivered.get(conflict["id"])
-                    if task is None or task["revision"] != conflict["revision"]:
-                        continue
-                    pin = repository.pull_pin(base, conflict.get("pull"))
-                    self.queue_conflict_resolution(task, base, status.tip, pin, rollback, automatic=True)
-                    queued.append(task["id"])
-                fetch_refs.close()
+                with self.store.db:
+                    for conflict in status.conflicts:
+                        task = delivered.get(conflict["id"])
+                        if task is None or task["revision"] != conflict["revision"]:
+                            continue
+                        pin = repository.pull_pin(base, conflict.get("pull"))
+                        self.queue_conflict_resolution(task, base, status.tip, pin, rollback, automatic=True)
+                        queued.append(task["id"])
+                rollback.pop_all()
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         if queued:
             result["conflict_resolution_tasks"] = queued
         return result
-
-    @contextmanager
-    def conflict_transaction(self):
-        with ExitStack() as rollback:
-            with self.store.db:
-                yield rollback
-            rollback.pop_all()
 
     def queue_conflict_resolution(self, task, base, target, pin, rollback, *, automatic=False):
         job = self.store.queue_conflict_resolution(task, base, target, pin, automatic=automatic)
@@ -235,6 +233,20 @@ class Service:
 
     def merge_target_ref(self, job):
         return f"refs/zavod/merge-targets/{self.instance}/{job['id']}"
+
+    def release_deleted_merge_targets(self, jobs):
+        repository = jobs[0]["repository"]
+        try:
+            checkout = self.workspace.checkout(repository)
+            # One scan skips already released refs and finds any left by an interrupted worker cleanup.
+            remaining = set(git(checkout, "for-each-ref", "--format=%(refname)",
+                                f"refs/zavod/merge-targets/{self.instance}").splitlines())
+        except (Invalid, OSError) as error:
+            logging.getLogger(__name__).warning("Could not list merge targets in %s: %s", repository, error)
+            return
+        for job in jobs:
+            if self.merge_target_ref(job) in remaining:
+                self.release_merge_target(job)
 
     def release_merge_target(self, job):
         try:
@@ -352,11 +364,17 @@ class Service:
                                        job["revision"], turn)
         finally:
             with self.changed:
-                if job["merge_target"] and not self.store.rows(
-                        "SELECT 1 FROM jobs WHERE id=? AND status!='done'", turn):
-                    self.release_merge_target(job)
-                del self.active[turn]
-                self.notify()
+                release_target = job["merge_target"] and not self.store.rows(
+                    "SELECT 1 FROM jobs WHERE id=? AND status!='done'", turn)
+                if not release_target:
+                    # Delete takes over cleanup once the worker releases its slot.
+                    del self.active[turn]
+                    self.notify()
+            if release_target:
+                self.release_merge_target(job)
+                with self.changed:
+                    del self.active[turn]
+                    self.notify()
 
     def close(self):
         with self.changed:

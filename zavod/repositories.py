@@ -27,6 +27,8 @@ def remote_location(url):
         if parsed.scheme == "file":
             return "filesystem", None, ""
         host, path = parsed.hostname, parsed.path
+        if parsed.scheme == "ssh" and host == "ssh.github.com" and parsed.port == 443:
+            host = "github.com"
     else:
         scp = re.fullmatch(r"(?:[^/@:]+@)?(\[[^\]]+\]|[^/:]+):(.+)", url)
         if not scp:
@@ -134,6 +136,7 @@ class BranchStatus:
     ready: list[dict] = field(default_factory=list)
     conflicts: list[dict] = field(default_factory=list)
     merged: list[dict] = field(default_factory=list)
+    published_heads: list[tuple[dict, dict]] = field(default_factory=list)
     tip: str | None = None
     history_error: Invalid | None = None
     next_history_start: int | None = None
@@ -519,6 +522,14 @@ class Repository:
             # Only conflicting branches need GitHub history for post-merge scheduling.
             if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common)):
                 continue
+            candidates = published.get(self.delivery_head(branch), ())
+            pr = next((candidate for candidate in candidates if candidate["base"] == base), None)
+            pull = {"number": pr["number"], "revision": pr["revision"]} if pr else None
+            if pull and pull["revision"] == revision:
+                # Git can publish a head before Zavod commits the corresponding pin.
+                pin = self.pull_pin(base, pull)
+                if pin["repository_id"] == pr["base_id"] and pin not in task["pull_pins"]:
+                    result.published_heads.append((task, pin))
             if self.project:
                 now = monotonic()
                 first_request = history_deadline is None
@@ -544,21 +555,14 @@ class Repository:
                         # Give a failed check that used the remaining budget one full-budget attempt.
                         result.next_history_start = task["id"]
                     continue
-            if not can_integrate:
+            if not can_integrate or (candidates and not pull):
                 continue
-            pull = None
-            head = self.delivery_head(branch)
-            if head in published:
-                pr = next((pr for pr in published[head] if pr["base"] == base), None)
-                if pr is None:
+            if pull and pull["revision"] != revision:
+                if not self.matches_pull_pin(task, pull, base, pr["base_id"]):
                     continue
-                pull = {"number": pr["number"], "revision": pr["revision"]}
-                if pull["revision"] != revision:
-                    if not self.matches_pull_pin(task, pull, base, pr["base_id"]):
-                        continue
-                    if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
-                           absent_status=1) is None:
-                        continue
+                if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
+                       absent_status=1) is None:
+                    continue
             has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
             if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
@@ -575,6 +579,7 @@ class Repository:
         return result
 
     def status(self, tasks, *, history_start=None, upstream_id=None, fork_identity=None, origin_confirmation=None):
+        result = BranchStatus(next_history_start=history_start)
         destination_error = None
         try:
             self.configure_destination(upstream_id, fork_identity)
@@ -597,7 +602,7 @@ class Repository:
             status["destination_error"] = destination_error
             if self.can_reset_to_fork(upstream_id):
                 status["can_reset_to_fork"] = True
-            return status, [], history_start
+            return status, result
         if self.fork:
             status["upstream_project"] = self.fork.upstream_project
         if self.origin_confirmation is not None:
@@ -606,14 +611,12 @@ class Repository:
             self.check_destination()
         except Invalid as error:
             status["branch_error"] = str(error)
-            return status, [], history_start
+            return status, result
         if self.project:
             try:
                 status["pulls"] = self.open_pulls()
             except Invalid as error:
                 status["pull_error"] = str(error)
-        merged = []
-        next_history_start = history_start
         try:
             status["base"] = self.integration_target(use_discovery=True)
             if "pull_error" in status:
@@ -627,14 +630,13 @@ class Repository:
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
                     # Keep this history window available for a confirmed refresh.
                     status["merge_confirmation_required"] = True
-                else:
-                    merged = result.merged
-                    next_history_start = result.next_history_start
+                    result.merged.clear()
+                    result.next_history_start = history_start
                 if result.history_error is not None:
                     status["branch_error"] = str(result.history_error)
         except Invalid as error:
             status["branch_error"] = str(error)
-        return status, merged, next_history_start
+        return status, result
 
     def check_destination(self):
         if self.connection == "multiple":
@@ -715,7 +717,14 @@ class Repository:
         if (hosted_project(host, path) or "").casefold() != self.source_project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
         ref = f"refs/heads/{branch}"
-        options = ["--no-follow-tags"]
+        recurse = git(self.path, "config", "--get", "push.recurseSubmodules", absent_status=1)
+        if recurse is None:
+            recursive_default = git(self.path, "config", "--bool", "--get", "submodule.recurse", absent_status=1)
+            recurse = "on-demand" if recursive_default == "true" else "no"
+        if recurse in ("on-demand", "only"):
+            # Keep the availability check, but scope publishing to the verified superproject endpoint.
+            recurse = "check"
+        options = ["--no-follow-tags", f"--recurse-submodules={recurse}"]
         if previous_revision:
             # Callers verify ancestry. The lease also rejects any concurrent change to the ref.
             options.append(f"--force-with-lease={ref}:{previous_revision}")
