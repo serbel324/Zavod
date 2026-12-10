@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import tempfile
 from time import monotonic, sleep, time
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .guard import guarded_command
 from .protocol import Invalid
@@ -243,24 +243,28 @@ class Repository:
     def conflict_probe(self, base, tip, run_git, *, automatic, check):
         with ExitStack() as stack:
             checkout = None
+            attribute_options = ()
             isolate = False
             use_merge_command = False
 
             def has_conflicts(revision, common):
-                nonlocal checkout, isolate, use_merge_command
+                nonlocal checkout, attribute_options, isolate, use_merge_command
                 if common == tip:
                     return False
                 if checkout is None:
                     if not self.project:
-                        checkout = stack.enter_context(self.local_target(base, run_git=run_git, check=check,
-                                                                         notify_checkout=False))
+                        checkout, tree_attributes = stack.enter_context(
+                            self.local_target(base, run_git=run_git, check=check, probe=True))
+                        if tree_attributes:
+                            attribute_options = (f"--attr-source={tip}",)
                         use_merge_command = self.has_merge_options(checkout, base, run_git)
                     else:
                         checkout = self.path
                     isolate = use_merge_command or (
                         (automatic or not self.project) and self.has_merge_driver(checkout, run_git))
                 if not isolate:
-                    return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
+                    return run_git(checkout, *attribute_options, "merge-tree", "--write-tree", tip, revision,
+                                   absent_status=1) is None
 
                 # Drivers and strategies can leave files behind. Keep each run isolated.
                 with isolated_merge_checkout(checkout, base, tip, run_git) as (_, scratch_git):
@@ -501,13 +505,13 @@ class Repository:
         return self.merge_branch(task, base)
 
     @contextmanager
-    def local_target(self, base, *, run_git, check=None, notify_checkout=True):
+    def local_target(self, base, *, run_git, check=None, probe=False):
         directory = publication_directory(self.path, run_git)
         with publication_lock(directory, check, name="target.lock") as lock_fd:
             recover_target(self.path, directory, check, lock_fd)
             checkout = self.target_checkout(base)
             if checkout:
-                yield checkout
+                yield checkout, False
                 return
 
             checkout = Path(tempfile.mkdtemp(prefix="zavod-merge-")).resolve() / "checkout"
@@ -517,15 +521,26 @@ class Repository:
             temporary = record.with_suffix(".tmp")
             temporary.write_text(json.dumps(str(checkout)))
             temporary.replace(record)
-            options = () if notify_checkout else ("--no-checkout",)
+            options = ("--no-checkout",) if probe else ()
             try:
                 run_git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), base,
                         pass_fds=(lock_fd,))
-                if not notify_checkout:
-                    # merge-tree reads attributes from the worktree. Populate it
-                    # without treating an internal conflict scan as a checkout.
-                    run_git(checkout, "read-tree", "--reset", "-u", "HEAD", pass_fds=(lock_fd,))
-                yield checkout
+                tree_attributes = False
+                if probe:
+                    version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
+                    supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
+                    attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile",
+                                              absent_status=1)
+                    # Git 2.43 fixed merge-tree with --attr-source. A relative
+                    # attributes file can still need files from the checkout,
+                    # and an explicit attribute source takes precedence.
+                    tree_attributes = (supports_tree_attributes
+                                       and (not attributes_file or Path(attributes_file).is_absolute())
+                                       and "GIT_ATTR_SOURCE" not in os.environ
+                                       and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
+                    if not tree_attributes:
+                        run_git(checkout, "read-tree", "--reset", "-u", "HEAD", pass_fds=(lock_fd,))
+                yield checkout, tree_attributes
             finally:
                 if not (directory / "transaction").exists():
                     remove_temporary_target(self.path, directory, lock_fd)
@@ -537,7 +552,7 @@ class Repository:
     def merge_branch(self, task, base, *, run_git=None, publish=nullcontext, automatic=False, check=None):
         run_git = run_git or git
         target_git = run_git if automatic else partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
-        with self.local_target(base, run_git=target_git, check=check) as checkout:
+        with self.local_target(base, run_git=target_git, check=check) as (checkout, _):
             return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic)
 
     def merge_in_checkout(self, checkout, task, base, *, run_git, publish, automatic):
@@ -618,19 +633,40 @@ class Repository:
                 raise MergePending(f"Git did not confirm the pushed revision. {error}") from error
             raise
 
+    def branch_merge_methods(self, base, methods):
+        rows = self.github(f"/rules/branches/{quote(base, safe='')}?per_page=100", "--paginate", "--include",
+                           "--jq", ".[] | {type, parameters} | @json")
+        allowed = set(methods)
+        # All applicable repository and organization rulesets are enforced together.
+        for rule in map(json.loads, rows.splitlines()):
+            if rule["type"] == "required_linear_history":
+                allowed.discard("merge")
+            elif rule["type"] == "pull_request":
+                configured = (rule.get("parameters") or {}).get("allowed_merge_methods")
+                if configured is not None:
+                    allowed.intersection_update(configured)
+        return [method for method in methods if method in allowed]
+
     def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext, automatic=False):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
         # A linear method also works when classic branch protection requires linear history
         # and the GitHub token cannot read the protection settings.
-        methods = ("squash", "rebase", "merge") if automatic else ("merge", "squash", "rebase")
+        preference = ("squash", "rebase", "merge") if automatic else ("merge", "squash", "rebase")
         options = ("--include",) if automatic else ()
         with retry_github_reads() if automatic else nullcontext():
             settings = json.loads(self.github("", *options, "--jq", "{base:.default_branch, merge:.allow_merge_commit, "
                                              "squash:.allow_squash_merge, rebase:.allow_rebase_merge}"))
             if automatic and settings["base"] != base:
                 raise Invalid("The default branch changed since automatic merge started.")
+            methods = [method for method in preference if settings.get(method) is True]
+            if not methods:
+                raise Invalid("GitHub did not report an enabled merge method for this repository.")
+            if automatic:
+                methods = self.branch_merge_methods(base, methods)
+                if not methods:
+                    raise Invalid(f"No repository-enabled merge method is allowed by the GitHub rules for {base}.")
             pull = json.loads(self.github(endpoint, *options, "--jq",
                                          "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
                                          "base_id:.base.repo.id,revision:.head.sha,mergeable}"))
@@ -644,9 +680,7 @@ class Repository:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:
             raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
-        method = next((name for name in methods if settings.get(name) is True), None)
-        if method is None:
-            raise Invalid("GitHub did not report an enabled merge method for this repository.")
+        method = methods[0]
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
         try:

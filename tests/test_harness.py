@@ -696,7 +696,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "show", "main:incoming-only"), "keep incoming changes")
         self.assertIsNone(Repository(self.repo).target_checkout("main"))
 
-    def test_auto_merge_reuses_the_unchecked_target_and_reads_its_attributes(self):
+    def test_conflict_scan_reuses_the_unchecked_target_and_reads_its_attributes(self):
         (self.repo / ".gitattributes").write_text("feature merge=union\n")
         (self.repo / "feature").write_text("original\n")
         git(self.repo, "add", ".gitattributes", "feature")
@@ -706,6 +706,8 @@ class Harness(unittest.TestCase):
         (self.repo / "feature").write_text("main's change\n")
         git(self.repo, "commit", "-qam", "Edit feature on main")
         git(self.repo, "switch", "-qc", "release")
+        (self.repo / ".gitattributes").write_text("feature -merge\n")
+        git(self.repo, "commit", "-qam", "Use different attributes on release")
         self.service.start()
         self.wait_idle()
 
@@ -715,14 +717,30 @@ class Harness(unittest.TestCase):
         hook.chmod(0o700)
         tasks = [self.store.task(task["id"]) for task in (first, second)]
         repository = Repository(self.repo)
-        with patch.object(repository, "local_target", wraps=repository.local_target) as target:
-            status = repository.branch_status(tasks, "main", None, [], automatic=True)
-            self.assertEqual(target.call_count, 1)
+        native_version = git(self.repo, "version")
+        native_supports_attr_source = tuple(map(int, native_version.split()[2].split(".")[:2])) >= (2, 43)
+        for version, tree_attributes in ((native_version, native_supports_attr_source), ("git version 2.38.0", False)):
+            calls = []
 
-        self.assertEqual([task["id"] for task in status.ready], [first["id"], second["id"]])
-        self.assertEqual(status.conflicts, [])
-        self.assertFalse(notification.exists())
-        self.assertIsNone(repository.target_checkout("main"))
+            def run_git(checkout, *args, **kwargs):
+                calls.append(args)
+                return version if args == ("version",) else git(checkout, *args, **kwargs)
+
+            with (self.subTest(version=version),
+                  patch.object(repository, "local_target", wraps=repository.local_target) as target):
+                status = repository.branch_status(tasks, "main", None, [], run_git=run_git)
+                self.assertEqual(target.call_count, 1)
+                self.assertEqual(sum(args[0] == "read-tree" for args in calls), 0 if tree_attributes else 1)
+                self.assertEqual([task["id"] for task in status.ready], [first["id"], second["id"]])
+                self.assertEqual(status.conflicts, [])
+                self.assertFalse(notification.exists())
+                self.assertIsNone(repository.target_checkout("main"))
+
+        if native_supports_attr_source:
+            with patch.dict(os.environ, {"GIT_ATTR_SOURCE": "release"}):
+                status = repository.branch_status(tasks, "main", None, [])
+            self.assertEqual(status.ready, [])
+            self.assertEqual([task["id"] for task in status.conflicts], [first["id"], second["id"]])
 
     def check_target_branch_merge_driver(self, *, checkout_target):
         (self.repo / ".gitattributes").write_text("feature merge=main-only\n")
@@ -1705,6 +1723,9 @@ signal.pause()
     def test_auto_merge_waits_for_required_checks_and_recovers_an_unconfirmed_squash(self):
         self.check_github_retry_and_recovery(lose_put_response=False)
 
+    def test_auto_merge_uses_the_method_allowed_by_the_target_rules(self):
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge")
+
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
 
@@ -1739,6 +1760,8 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint == "/rules/branches/stable?per_page=100":
+                return ""
             if endpoint.startswith("/pulls?"):
                 requests.append("list")
                 return json.dumps(pull) if "revision" in pull else ""
@@ -1819,6 +1842,8 @@ signal.pause()
             nonlocal merged_revision
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint == "/rules/branches/stable?per_page=100":
+                return ""
             if endpoint.startswith("/pulls?"):
                 return ""
             if endpoint == "/pulls" and "state=closed" in args:
@@ -1871,7 +1896,7 @@ signal.pause()
         self.assertEqual((resolution["stage"], resolution["merge_target"]), ("implement", merged_revision))
         self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
 
-    def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False):
+    def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash"):
         draft = self.cmd("draft", title="Publish and merge", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
@@ -1894,8 +1919,14 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             nonlocal merged_revision
             if not endpoint:
-                # GitHub can enable merge commits for the repository even when the target requires linear history.
-                return json.dumps(dict(base="stable", owner="team", squash=True, merge=True))
+                return json.dumps(dict(base="stable", owner="team", squash=True, merge=True, rebase=True))
+            if endpoint == "/rules/branches/stable?per_page=100":
+                self.assertIn("--paginate", args)
+                self.assertIn("--include", args)
+                if method == "merge":
+                    return "\n".join(json.dumps(dict(type="pull_request", parameters=dict(allowed_merge_methods=allowed)))
+                                     for allowed in (["merge"], ["merge", "squash"]))
+                return json.dumps(dict(type="required_linear_history"))
             if endpoint.startswith("/pulls?"):
                 if merged_revision:
                     raise GitHubTimeout("Open PR listings are temporarily unavailable")
@@ -1917,15 +1948,18 @@ signal.pause()
                     raise GitHubError("Service unavailable", status=503)
                 return json.dumps(dict(pull, merged=bool(merged_revision), merge_revision=merged_revision))
             self.assertEqual(endpoint, "/pulls/8/merge")
-            self.assertIn("merge_method=squash", args)
+            self.assertIn(f"merge_method={method}", args)
             merges.append(args)
             self.assertIsNone(merged_revision)
             if not checks_passed.is_set():
                 request_in_flight.set()
                 self.assertTrue(release_request.wait(8))
                 raise GitHubError("Required checks are pending", status=405)
-            git(self.repo, "merge", "--squash", pull["revision"])
-            git(self.repo, "commit", "-qm", "Squash from GitHub")
+            if method == "merge":
+                git(self.repo, "merge", "--no-ff", "-m", "Merge from GitHub", pull["revision"])
+            else:
+                git(self.repo, "merge", "--squash", pull["revision"])
+                git(self.repo, "commit", "-qm", "Squash from GitHub")
             merged_revision = git(self.repo, "rev-parse", "HEAD")
             git(self.repo, "push", str(remote), "main:stable")
             if lose_put_response:
@@ -1955,8 +1989,11 @@ signal.pause()
             self.assertEqual(len(posts), 1)
             self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
             self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
-                                      "-f", "merge_method=squash")] * (merge["attempts"] - 1 - len(read_failures)))
-            self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
+                                      "-f", f"merge_method={method}")] * (merge["attempts"] - 1 - len(read_failures)))
+            if method == "merge":
+                self.assertEqual(git(remote, "rev-parse", "stable^2"), landed["revision"])
+            else:
+                self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
 
     def test_delete_before_remote_write_admission_prevents_github_merge(self):
         draft = self.cmd("draft", title="Delete before GitHub merge", auto_merge=True)
@@ -1975,6 +2012,8 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint == "/rules/branches/stable?per_page=100":
+                return ""
             if endpoint == "/pulls" and "state=closed" in args:
                 return ""
             pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
@@ -2002,11 +2041,12 @@ signal.pause()
         settings = {"base": "stable", "squash": True}
         pull = dict(state="open", draft=False, base="release", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
-        with patch.object(repository, "github", side_effect=[json.dumps(settings), json.dumps(pull)]) as github:
+        with patch.object(repository, "github", side_effect=[json.dumps(settings), "", json.dumps(pull)]) as github:
             with self.assertRaises(Invalid):
                 repository.merge_pull(8, repository.project, "stable", pull["revision"],
                                       expected_branch=pull["head"], automatic=True)
-            self.assertEqual([call.args[0] for call in github.call_args_list], ["", "/pulls/8"])
+            self.assertEqual([call.args[0] for call in github.call_args_list],
+                             ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
 
         destination = {"project": repository.project, "base": "stable", "number": 8}
         pinned = dict(pull, number=8, merged=False, base="stable")
@@ -2016,6 +2056,35 @@ signal.pause()
                 repository.auto_merge_status({"branch": pull["head"], "revision": pull["revision"]}, destination)
             self.assertEqual([call.args[0] for call in github.call_args_list], ["/pulls/8", ""])
 
+    def test_auto_merge_defers_a_rate_limited_branch_rule_lookup(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        base = "release/stable"
+        settings = {"base": base, "squash": True}
+        error = GitHubError("Rate limit", status=429, headers={"retry-after": "120"})
+        with (patch.object(repository, "github", side_effect=[json.dumps(settings), error]) as github,
+              patch("zavod.repositories.time", return_value=1000)):
+            with self.assertRaises(MergePending) as pending:
+                repository.merge_pull(8, repository.project, base, "1" * 40,
+                                      expected_branch="task-branch", automatic=True)
+            self.assertEqual(pending.exception.retry_at, 1120)
+            self.assertEqual([call.args[0] for call in github.call_args_list],
+                             ["", "/rules/branches/release%2Fstable?per_page=100"])
+
+    def test_auto_merge_reports_when_branch_rules_exclude_all_enabled_methods(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        settings = {"base": "main", "squash": True, "rebase": False, "merge": True}
+        rules = "\n".join(json.dumps(rule) for rule in (
+            {"type": "pull_request", "parameters": {"allowed_merge_methods": ["merge", "rebase"]}},
+            {"type": "required_linear_history"},
+        ))
+        with patch.object(repository, "github", side_effect=[json.dumps(settings), rules]) as github:
+            with self.assertRaisesRegex(Invalid, "No repository-enabled merge method"):
+                repository.merge_pull(8, repository.project, "main", "1" * 40,
+                                      expected_branch="task-branch", automatic=True)
+            self.assertEqual(github.call_count, 2)
+
     def test_validating_the_github_head_branch_does_not_change_manual_merge_mode(self):
         git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
         repository = Repository(self.repo)
@@ -2023,7 +2092,8 @@ signal.pause()
         pull = dict(state="open", draft=False, base="main", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
         for automatic, method, error in ((False, "merge", GitHubError), (True, "squash", MergePending)):
-            responses = [json.dumps(settings), json.dumps(pull), GitHubError("Checks pending", status=405)]
+            rules = [""] if automatic else []
+            responses = [json.dumps(settings), *rules, json.dumps(pull), GitHubError("Checks pending", status=405)]
             with self.subTest(automatic=automatic), patch.object(repository, "github", side_effect=responses) as github:
                 with self.assertRaises(error):
                     repository.merge_pull(8, repository.project, "main", pull["revision"],
