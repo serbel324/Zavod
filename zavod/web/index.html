@@ -68,7 +68,12 @@
       <div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon" type="button" aria-label="Close dialog" data-action="close">×</button></div>
       <div id="fields"></div>
       <p id="form-error" class="error" role="alert"></p>
-      <div class="dialog-foot"><button type="button" data-action="close">Cancel</button><button type="submit" class="primary" id="save"></button></div>
+      <p id="form-status" class="hint" role="status" hidden>You can close this dialog while Zavod continues.</p>
+      <div class="dialog-foot">
+        <button type="button" data-action="close">Cancel</button>
+        <button type="submit" class="primary" id="save"></button>
+        <button type="submit" class="primary" id="submit-task" hidden>Submit task</button>
+      </div>
     </form>
   </dialog>
 </body>
