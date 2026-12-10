@@ -108,7 +108,7 @@ class Service:
                 return result
             if name != "repository-status":
                 repository.configure_destination(upstream_id, fork_identity)
-                repository.check_project(project, source_project)
+                repository.check_project(project, source_project, origin_confirmation=data.get("origin_confirmation"))
             base = data.get("base")
             merged = []
             if name == "repository-status":

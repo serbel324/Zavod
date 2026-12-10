@@ -985,6 +985,88 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
+    def test_verified_origin_supports_pr_operations_with_an_unavailable_secondary_remote(self):
+        task = self.submit("Publish to the verified origin")
+        self.service.start()
+        self.wait_idle()
+        self.cmd("config", auto_resolve_conflicts=False)
+        approved = self.store.task(task["id"])["revision"]
+        ref = f"refs/heads/{task['branch']}"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        project = "github.com/team/project"
+        stale = "github.com/team/deleted"
+        git(self.repo, "remote", "add", "origin", f"https://{project}.git")
+        git(self.repo, "remote", "add", "stale", f"https://{stale}.git")
+        opened = False
+        merged = False
+        merge_revision = "2" * 40
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            nonlocal opened, merged
+            if project == stale:
+                self.assertEqual(endpoint, "")
+                raise Invalid("gh: Not Found (HTTP 404)")
+            self.assertEqual(project or repository.project, "github.com/team/project")
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", method="squash"))
+            if "state=closed" in args:
+                return ""
+            if endpoint == "/pulls" and "POST" in args:
+                self.assertEqual(git(remote, "rev-parse", ref), approved)
+                opened = True
+                return "8"
+            if endpoint == "/pulls/8/merge":
+                self.assertIn(f"sha={git(remote, 'rev-parse', ref)}", args)
+                merged = True
+                return json.dumps(dict(merged=True, sha=merge_revision))
+            pull = dict(number=8, head=task["branch"], base="stable", title=task["title"],
+                        source="team/project", source_id=1, base_id=1, state="open", draft=False,
+                        mergeable=True, merged=merged, revision=git(remote, "rev-parse", ref) if opened else None)
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(pull) if opened and not merged else ""
+            self.assertEqual(endpoint, "/pulls/8")
+            return json.dumps(pull)
+
+        def transport(checkout, *args):
+            self.assertIn("origin", args)
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+
+        request = dict(repo="source", project=project, base="stable", task=task["id"], revision=approved)
+        with patch.object(Repository, "github", autospec=True, side_effect=github), \
+                patch("zavod.repositories.network_git", side_effect=transport) as network:
+            status = self.cmd("repository-status", repo="source")
+            self.assertIn("stale", status["discovery_warning"])
+            self.assertNotIn("destination_error", status)
+            self.assertEqual((status["project"], status["base"]), (project, "stable"))
+            self.assertEqual([branch["id"] for branch in status["branches"]], [task["id"]])
+            self.assertEqual(status["origin_confirmation"], "github.com/1")
+            network.reset_mock()
+            for confirmation in (None, "github.com/2"):
+                with self.assertRaises(Invalid):
+                    self.cmd("create-pr", **request, origin_confirmation=confirmation)
+            network.assert_not_called()
+            request["origin_confirmation"] = status["origin_confirmation"]
+            self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual([pr["number"] for pr in status["pulls"]], [8])
+
+            (self.repo / "feature").write_text("independent implementation\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Conflicting change on stable")
+            git(self.repo, "push", str(remote), "main:stable")
+            self.cmd("resolve-conflicts", **request)
+            self.wait_idle()
+            status = self.cmd("repository-status", repo="source")
+            branch, = status["branches"]
+            self.assertEqual(branch["pull"], {"number": 8, "revision": approved})
+            update = {**request, "revision": branch["revision"], "number": 8, "pull_revision": approved}
+            self.assertEqual(self.cmd("update-pr", **update), {"number": 8})
+            self.assertEqual(git(remote, "rev-parse", ref), branch["revision"])
+            self.assertEqual(self.cmd("merge-pr", **update), {"number": 8, "revision": merge_revision})
+            self.assertEqual(self.store.task(task["id"])["state"], "merged")
+
     def configure_fork_remotes(self, fork_remote="origin", upstream_remote="canonical"):
         remotes = {fork_remote: self.root / "fork.git", upstream_remote: self.root / "original.git"}
         for remote, base in ((fork_remote, "fork-main"), (upstream_remote, "stable")):
@@ -1036,7 +1118,8 @@ signal.pause()
             if endpoint.startswith("/pulls?"):
                 return "\n".join(map(json.dumps, pulls[project]))
             if "state=closed" in args:
-                self.assertIn(f"head=team:{heads[project]}", args)
+                expected_head = branch if fork in unavailable else heads[project]
+                self.assertIn(f"head=team:{expected_head}", args)
                 return "\n".join(map(json.dumps, closed)) if project == original else ""
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
@@ -1061,11 +1144,12 @@ signal.pause()
             self.assertNotIn("destination_error", status)
 
             unavailable.add(fork)
-            transport.reset_mock()
             status = self.cmd("repository-status", repo="source")
-            self.assertIn("destination_error", status)
+            self.assertEqual(status["project"], "github.com/Team/Project")
+            self.assertEqual(status["origin_confirmation"], "github.com/1")
+            transport.reset_mock()
             with self.assertRaises(Invalid):
-                self.cmd("create-pr", **request, project=original, base="stable")
+                self.cmd("create-pr", **request, project=status["project"], base=status["base"])
             transport.assert_not_called()
             unavailable.remove(fork)
 
@@ -1098,6 +1182,44 @@ signal.pause()
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
             self.cmd("set-pr-target", repo="source", source_project=fork, project=fork)
             self.assertEqual(self.cmd("repository-status", repo="source")["project"], fork)
+
+    def test_removed_saved_fork_never_routes_delivery_to_original(self):
+        task = self.submit("Publish only to the saved fork")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        remotes, details, transport = self.configure_fork_remotes("workfork", "origin")
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            if endpoint:
+                self.assertEqual(repository.project, fork)
+                return "8" if "POST" in args else ""
+            return json.dumps(details[(project or repository.project).casefold()])
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=fork)
+            git(self.repo, "remote", "remove", "workfork")
+            self.close_store()
+            self.open_store()
+            self.assertEqual(self.store.pr_target(str(self.repo)), (None, "github.com/2"))
+            status = self.cmd("repository-status", repo="source")
+            self.assertIn("destination_error", status)
+            self.assertIsNone(status["project"])
+            self.assertEqual(status["checkout_branch"], "main")
+            self.assertNotIn("origin_confirmation", status)
+            request = dict(repo="source", task=task["id"], revision=revision)
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request, project="github.com/Team/Project", base="stable",
+                         origin_confirmation="github.com/1")
+            transport.assert_not_called()
+
+            git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
+            self.assertEqual(self.cmd("create-pr", **request, project=fork, base="fork-main"), {"number": 8})
+            self.assertEqual(git(remotes["workfork"], "rev-parse", task["branch"]), revision)
+            self.assertIsNone(git(remotes["origin"], "show-ref", "--verify", "--quiet",
+                                  f"refs/heads/{task['branch']}", absent_status=1))
 
     def test_named_fork_pair_routes_delivery_and_sync_with_an_unrelated_origin(self):
         task = self.submit("Publish through the named fork")
@@ -1419,6 +1541,18 @@ signal.pause()
                 self.cmd("sync-fork", **request)
             self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), fork_tip)
             self.assertEqual(git(remotes["canonical"], "rev-parse", "stable"), tip)
+
+            git(remotes["fork"], "update-ref", "refs/heads/fork-main", base)
+            run = transport.side_effect
+
+            def advance_fork_before_push(checkout, *args):
+                if "push" in args:
+                    git(remotes["fork"], "update-ref", "refs/heads/fork-main", fork_tip)
+                return run(checkout, *args)
+
+            with patch.object(transport, "side_effect", advance_fork_before_push), self.assertRaises(Invalid):
+                self.cmd("sync-fork", **request)
+            self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), fork_tip)
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")

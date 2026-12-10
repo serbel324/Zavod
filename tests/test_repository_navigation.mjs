@@ -52,7 +52,7 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
     FormData: function (form) { return form; },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
-      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "sync-fork"].includes(path.slice(5))) {
+      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
       }
       if (path === "/api/repository-status") {
@@ -247,6 +247,45 @@ test("an unavailable saved PR target keeps checkout details and allows a verifie
   assert.deepEqual(actions, [{repo, project: fork, source_project: fork}]);
   assert.match(content.innerHTML, /fork-main/);
   assert.doesNotMatch(content.innerHTML, /Original unavailable|data-action="reset-pr-target"/);
+});
+
+test("an unverified secondary remote keeps origin PRs visible and confirms origin in action dialogs", async () => {
+  const repo = "/checkouts/project";
+  const project = "github.com/team/project";
+  const confirmation = "github.com/1";
+  const branch = {id: 1, title: "Reviewed branch", branch: "task-1", revision: "abc123"};
+  const pull = {number: 7, title: "Open PR", base: "stable", head: "topic", revision: "def456"};
+  const actions = [];
+  const repositoryApi = (command, request) => {
+    if (command === "repository-status") {
+      return {connection: "network", remotes: ["origin", "stale"], remote: "origin", project,
+        source_project: project, base: "stable", origin_confirmation: confirmation,
+        discovery_warning: "Could not verify these GitHub remotes (stale).", branches: [branch], pulls: [pull]};
+    }
+    actions.push({command, request});
+    return {number: 8};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  const submit = () => element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  assert.match(element("#content").innerHTML, /href="https:\/\/github.com\/team\/project\/pull\/7"/);
+  await clickButton({integrate: "1"});
+  assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
+  assert.equal(actions.length, 0);
+  await submit();
+  await renderView();
+  await clickButton({mergePr: "7"});
+  assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
+  assert.equal(actions.length, 1);
+  await submit();
+  const destination = {repo, project, source_project: project, base: "stable", origin_confirmation: confirmation};
+  assert.deepEqual(actions, [
+    {command: "create-pr", request: {...destination, task: 1, revision: branch.revision}},
+    {command: "merge-pr", request: {...destination, number: 7, revision: pull.revision}},
+  ]);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {

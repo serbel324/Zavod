@@ -110,6 +110,7 @@ class Repository:
         self.source_details = None
         self.fork_identity = None
         self.discovery_warning = None
+        self.origin_confirmation = None
         self.verified_details = {}
         self.unverified_projects = set()
 
@@ -196,10 +197,8 @@ class Repository:
                 pairs[identity] = Fork(upstream, original.name, original.details)
 
         primary = next((identity for identity, entries in aliases.items() if entries[0].name == self.remote), None)
-        if fork_identity in aliases:
-            selected = fork_identity
-        elif upstream_id is not None and fork_identity:
-            selected = None
+        if fork_identity:
+            selected = fork_identity if fork_identity in aliases else None
         else:
             # Legacy preferences stored only the original's ID. Recover a unique fork even without a complete pair.
             choices = set(pairs) if upstream_id is None else {
@@ -213,8 +212,12 @@ class Repository:
         if selected is None:
             if failures and not aliases and upstream_id is not None:
                 raise next(iter(failures.values()))
-            if failures and upstream_id is None and primary not in original_ids:
-                raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
+            if failures and upstream_id is None and not fork_identity and primary not in original_ids:
+                if primary is None:
+                    raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
+                # An unavailable remote could be a fork. Keep the verified origin visible and
+                # require explicit confirmation before directing an operation there.
+                self.origin_confirmation = primary
             return None
 
         entry = aliases[selected][0]
@@ -234,6 +237,8 @@ class Repository:
 
     def configure_destination(self, upstream_id, fork_identity):
         self.fork = self.discover_fork(upstream_id, fork_identity)
+        if fork_identity and self.fork_identity is None:
+            raise Invalid("The saved fork is unavailable. Restore its remote and refresh.")
         if upstream_id is not None:
             if not self.fork or self.fork.upstream_details["id"] != upstream_id:
                 raise Invalid("The saved original repository is unavailable. Restore its remote and refresh.")
@@ -257,9 +262,11 @@ class Repository:
             return self.fork.upstream_details["id"], self.fork_identity
         raise Invalid("The original repository changed. Refresh before choosing a pull request target.")
 
-    def check_project(self, project, source_project):
+    def check_project(self, project, source_project, *, origin_confirmation):
         if project != self.project or (self.project != self.source_project and source_project != self.source_project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
+        if self.origin_confirmation is not None and origin_confirmation != self.origin_confirmation:
+            raise Invalid("Confirm the verified origin as the pull request destination before continuing.")
 
     def is_delivery_pull(self, pull):
         if self.project == self.source_project:
@@ -490,6 +497,8 @@ class Repository:
             return status, [], history_start
         if self.fork:
             status["upstream_project"] = self.fork.upstream_project
+        if self.origin_confirmation is not None:
+            status["origin_confirmation"] = self.origin_confirmation
         try:
             self.check_destination()
         except Invalid as error:
@@ -511,7 +520,9 @@ class Repository:
                     tasks, status["base"], owner, status["pulls"], history_start=history_start)
                 status["branches"] = result.ready
                 status["conflicts"] = result.conflicts
-                merged = result.merged
+                # Status must not mark tasks merged against an unconfirmed destination.
+                if self.origin_confirmation is None:
+                    merged = result.merged
                 next_history_start = result.next_history_start
                 if result.history_error is not None:
                     status["branch_error"] = str(result.history_error)

@@ -435,12 +435,22 @@ function syncFork() {
       outcome.updated ? `Synced the fork’s ${outcome.base} branch.` : `The fork’s ${outcome.base} branch is up to date.`));
 }
 
+function repositoryDestination(result) {
+  const {project, source_project, origin_confirmation} = result;
+  return {
+    destination: {project, source_project, origin_confirmation},
+    confirmation: origin_confirmation ?
+      '<p class="hint">This action uses the verified <code>origin</code> while other remotes are unavailable.</p>' : "",
+  };
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
   if (!branch) return;
-  const {project, base, source_project} = result;
-  const request = {task: id, revision: branch.revision, project, base, source_project};
+  const {project, base} = result;
+  const {destination, confirmation} = repositoryDestination(result);
+  const request = {task: id, revision: branch.revision, base, ...destination};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
   const {command, label} = integrationAction(result, branch);
@@ -450,7 +460,7 @@ function integrateBranch(id) {
     request.pull_revision = branch.pull.revision;
     title = `Update PR #${request.number}`;
   }
-  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
+  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}${confirmation}`, project ? label : title, () =>
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
       if (project) return `Created PR #${outcome.number}.`;
@@ -462,13 +472,14 @@ function resolveConflicts(id) {
   const {path, result} = repositoryPanel;
   const branch = result.conflicts.find(item => item.id === id);
   if (!branch) return;
-  const {project, base, source_project} = result;
+  const {project, base} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   modal("Resolve conflicts?", `<p>${escapeHTML(branch.title)}</p>
     <p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>
-    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>`,
+    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>${confirmation}`,
     "Resolve conflicts", () => repositoryAction(path, "resolve-conflicts",
-      {task: id, revision: branch.revision, project, base, source_project},
+      {task: id, revision: branch.revision, base, ...destination},
       () => `Queued conflict resolution for task #${id}.`));
 }
 
@@ -476,13 +487,14 @@ function mergePull(number) {
   const {path, result} = repositoryPanel;
   const pr = result.pulls.find(item => item.number === number);
   if (!pr || pr.draft) return;
-  const {project, source_project} = result;
+  const {project} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   const {base, revision} = pr;
   modal(`Merge pull request #${number}?`, `<p>${escapeHTML(pr.title)}</p>
     <p class="hint"><code>${escapeHTML(pr.head)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project)}</p>
-    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>`, "Merge pull request", () =>
-    repositoryAction(path, "merge-pr", {number, project, base, revision, source_project},
+    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>${confirmation}`, "Merge pull request", () =>
+    repositoryAction(path, "merge-pr", {number, base, revision, ...destination},
       () => `Merged PR #${number} into ${base}.`));
 }
 
