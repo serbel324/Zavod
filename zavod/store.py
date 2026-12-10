@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import uuid
 from pathlib import Path
@@ -12,14 +13,17 @@ GENERATED_TITLE_CHARS = 80
 
 
 def title_from_description(description):
-    # A generated title is also passed to Git as part of the commit subject.
-    description = description.replace("\0", " ").strip()
-    if not description:
+    for line in description.splitlines():
+        # Generated titles appear in terminal output and Git commit subjects.
+        title = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line).split())
+        if title:
+            break
+    else:
         raise Invalid("Enter a title or a description.")
-    title = " ".join(description.splitlines()[0].split())
     if len(title) > GENERATED_TITLE_CHARS:
         boundary = title.rfind(" ", 0, GENERATED_TITLE_CHARS + 1)
-        if boundary == -1:
+        # Keep part of a long second word if the cutoff would leave only the first.
+        if boundary == -1 or boundary == title.find(" "):
             boundary = GENERATED_TITLE_CHARS
         title = title[:boundary]
     return title

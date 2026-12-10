@@ -23,14 +23,13 @@ let turnsRepository = "";
 let view = null;
 let watching = null;
 let submitEditor = null;
-let submitError = null;
-let submitWarning = null;
+const taskSubmissions = new Map();
 let selectedRepository = "";
 let repositoryPanel = null;
 let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
-const sortOrders = {discussion: "oldest", issues: "oldest", turns: "newest"};
+const sortOrders = {discussion: "newest", issues: "newest", turns: "newest"};
 const repositoryMessages = new Map();
 const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
@@ -71,8 +70,7 @@ function disconnect(message = "") {
   token = "";
   view = null;
   selected = null;
-  submitError = null;
-  submitWarning = null;
+  taskSubmissions.clear();
   selectedRepository = "";
   repositoryPanel = null;
   buildHostsMarkup = null;
@@ -289,6 +287,12 @@ function detail(task) {
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
+  const submission = taskSubmissions.get(task.id);
+  let submit = "";
+  if (draft && registered) {
+    submit = submission?.pending ? '<button type="button" class="primary" disabled>Submitting…</button>' :
+      action("submit", "Submit task", true);
+  }
   const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
   const names = tabs.map(([key, name]) =>
     `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
@@ -306,9 +310,9 @@ function detail(task) {
     <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
     <div class="actions">${draft ? action("edit", "Edit draft") : ""}
-      ${draft && registered ? action("submit", "Submit task", true) : ""}${action("delete", "Delete task")}</div>
-    ${draft && submitError?.task === task.id ? `<p class="error" role="alert">${escapeHTML(submitError.message)}</p>` : ""}
-    ${!draft && submitWarning?.task === task.id ? `<p class="hint" role="status">${escapeHTML(submitWarning.message)}</p>` : ""}
+      ${submit}${action("delete", "Delete task")}</div>
+    ${draft && submission?.error ? `<p class="error" role="alert">${escapeHTML(submission.error)}</p>` : ""}
+    ${!draft && submission?.warning ? `<p class="hint" role="status">${escapeHTML(submission.warning)}</p>` : ""}
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
 
@@ -631,15 +635,50 @@ function field(name, title, value = "", type = "text", required = false) {
     : `<input name="${name}" type="${type}" value="${content}"${must}>`) + "</label>";
 }
 
-function modal(title, fields, submitText, callback) {
+function setEditorPending(pending) {
+  const submit = $("#submit-task");
+  const newTaskPending = pending && !submit.hidden;
+  $("#save").disabled = pending;
+  submit.disabled = pending;
+  $("#fields").inert = newTaskPending;
+  $("#form-status").hidden = !newTaskPending;
+  $(".dialog-foot [data-action=close]").textContent = newTaskPending ? "Close" : "Cancel";
+}
+
+function modal(title, fields, submitText, callback, {showSubmitTask = false} = {}) {
   $("#dialog-title").textContent = title;
   $("#fields").innerHTML = fields;
-  $("#save").textContent = submitText;
-  $("#save").disabled = false;
+  const save = $("#save");
+  save.textContent = submitText;
+  save.classList.toggle("primary", !showSubmitTask);
+  $("#submit-task").hidden = !showSubmitTask;
+  setEditorPending(false);
   $("#form-error").textContent = "";
   submitEditor = callback;
   $("#dialog").showModal();
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
+}
+
+async function submitTask(task) {
+  if (taskSubmissions.get(task)?.pending) return false;
+  const pending = {pending: true};
+  taskSubmissions.set(task, pending);
+  if (page === "tasks" && view?.detail?.id === task) paint();
+  let feedback;
+  try {
+    const {warning} = await api("submit", {task});
+    if (warning) feedback = {warning};
+    return true;
+  } catch (error) {
+    feedback = {error: error.message};
+    return false;
+  } finally {
+    // Disconnecting or deleting the task discards its pending submission feedback.
+    if (taskSubmissions.get(task) === pending) {
+      if (feedback) taskSubmissions.set(task, feedback);
+      else taskSubmissions.delete(task);
+    }
+  }
 }
 
 function taskForm(edit) {
@@ -659,7 +698,8 @@ function taskForm(edit) {
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
     <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
     <p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>`;
-  modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
+  modal(edit ? "Edit draft" : "New task", fields, "Save draft", async (form, submitter, isCurrent) => {
+    const submitNow = !edit && submitter === $("#submit-task");
     const values = {...Object.fromEntries(form), design: form.has("design"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
@@ -676,9 +716,16 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
-    submitError = null;
-    selectTasks(edit ? repository : result.repository, result.id);
-  });
+    if (submitNow) {
+      const submitted = await submitTask(result.id);
+      if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
+        if (submitted) watch();
+        else paint();
+      }
+    }
+    if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
+    if (edit || isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
+  }, {showSubmitTask: !edit});
 }
 
 function buildHostForm(host) {
@@ -815,7 +862,7 @@ function handleAction(id) {
         await api("delete", {task});
         selected = null;
         tab = "overview";
-        submitError = null;
+        taskSubmissions.delete(task);
       });
   }
   if (id === "helper" || id === "task-helper") return messageForm("helper", id === "helper" ? null : task);
@@ -869,15 +916,8 @@ document.addEventListener("click", async event => {
     else if (data.action === "submit") {
       const task = view.detail.id;
       button.disabled = true;
-      submitError = null;
-      try {
-        const result = await api("submit", {task});
-        submitWarning = result.warning ? {task, message: result.warning} : null;
-        watch();
-      } catch (error) {
-        submitError = {task, message: error.message};
-        paint();
-      }
+      if (await submitTask(task)) watch();
+      else paint();
     } else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(button);
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
@@ -915,16 +955,24 @@ $("#merged-filter").addEventListener("change", () => {
 
 $("#editor").addEventListener("submit", async event => {
   event.preventDefault();
+  const dialog = $("#dialog");
   if ($("#save").disabled) return;
-  $("#save").disabled = true;
+  const isNewTask = !$("#submit-task").hidden;
+  const editor = submitEditor;
+  // A dismissed request can finish after the user opens a different form.
+  const isCurrent = () => dialog.open && submitEditor === editor;
   try {
-    await submitEditor(new FormData(event.currentTarget));
-    $("#dialog").close();
-    watch();
+    const form = new FormData(event.currentTarget);
+    setEditorPending(true);
+    await editor(form, event.submitter, isCurrent);
+    const current = isCurrent();
+    if (current) dialog.close();
+    if (current || !isNewTask) watch();
   } catch (error) {
-    $("#form-error").textContent = error.message;
+    if (isCurrent()) $("#form-error").textContent = error.message;
+    else notice(error.message);
   } finally {
-    $("#save").disabled = false;
+    if (submitEditor === editor) setEditorPending(false);
   }
 });
 

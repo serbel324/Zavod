@@ -182,7 +182,9 @@ class Harness(unittest.TestCase):
         for description, expected in (
             (summary + " synchronization", summary),
             ("日" * 100, "日" * 80),
+            ("Fix https://example.invalid/" + "x" * 80, "Fix https://example.invalid/" + "x" * 52),
             ("\n\tFix\0  login\r\nExplain the failure", "Fix login"),
+            ("\0\b\x1b\x9b\nFix\b login\x1b\r\nExplain the failure", "Fix login"),
         ):
             with self.subTest(description=description):
                 task = self.cmd("draft", title=" \t", description=description)
@@ -190,7 +192,7 @@ class Harness(unittest.TestCase):
                 self.assertEqual(task["description"], description)
 
     def test_invalid_title_or_description_does_not_save_a_draft_change(self):
-        for fields in ({}, {"title": "  ", "description": "\n\t"},
+        for fields in ({}, {"title": "  ", "description": "\n\t"}, {"description": "\0\x1b\b"},
                        {"title": 42, "description": "A description"}, {"description": False}):
             with self.subTest(fields=fields), self.assertRaises(Invalid):
                 self.cmd("draft", **fields)
