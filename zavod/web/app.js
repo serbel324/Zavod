@@ -325,6 +325,7 @@ function repositoriesPage(path) {
   }[result.connection];
   const {project, source_project: source, upstream_project: upstream} = result;
   const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const destinationError = result.destination_error;
   const forkActions = upstream ? `<div class="actions fork-actions">
     <label for="pr-target">Pull request target</label>
     <select id="pr-target">
@@ -337,7 +338,8 @@ function repositoriesPage(path) {
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl>${forkActions}</div></section>`;
+    </dl>${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>` : forkActions}</div></section>`;
+  if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",

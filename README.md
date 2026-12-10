@@ -67,7 +67,7 @@ For a GitHub checkout, the tab lists open pull requests with their source and ta
 
 **Create PR** pushes the approved commit and opens a PR against the remote’s default branch using the task title and description. Zavod uses `origin` or the sole configured remote. Authenticate GitHub CLI on the server with `gh auth login` and configure Git push access. For HTTPS you can use `gh auth setup-git`. With Compose, run these commands inside the `zavod` container. When supplying an enterprise token through the environment, set `GH_HOST` to its intended GitHub Enterprise host.
 
-When `origin` is a GitHub fork and the original repository is configured as another remote, **Pull request target** selects which repository receives PRs. Zavod saves the choice per checkout and pushes task branches to the fork in either case. **Sync fork** fast-forwards the fork’s remote default branch from the original’s default branch.
+When the selected GitHub remote is a fork and the original repository is configured as another remote, **Pull request target** selects which repository receives PRs. If there is no `origin`, Zavod can identify a single fork and original pair by repository identity. Zavod saves the choice per checkout and pushes task branches to the fork in either case. If publishing a newer revision would change an open PR in the other repository, close that PR before publishing. **Sync fork** fast-forwards the fork’s remote default branch from the original’s default branch.
 
 ## Use the clients
 

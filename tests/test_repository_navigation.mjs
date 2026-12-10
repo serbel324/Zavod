@@ -204,6 +204,27 @@ test("fork controls change the PR target and sync the fork independently", async
   ]);
 });
 
+test("an unavailable saved PR target leaves checkout details and refresh visible", async () => {
+  const repo = "/checkouts/fork";
+  const repositoryApi = command => {
+    assert.equal(command, "repository-status");
+    return {connection: "network", remotes: ["fork", "upstream"], remote: "fork",
+      source_project: "github.com/team/fork", project: null, base: null, checkout_branch: "personal",
+      dirty: true, destination_error: "GitHub unavailable", branches: [], pulls: []};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  const {innerHTML} = element("#content");
+  assert.match(innerHTML, /Network remote/);
+  assert.match(innerHTML, /personal/);
+  assert.match(innerHTML, /Uncommitted changes/);
+  assert.match(innerHTML, /GitHub unavailable/);
+  assert.match(innerHTML, /data-action="refresh-repository"/);
+  assert.doesNotMatch(innerHTML, /id="pr-target"|data-action="sync-fork"|data-integrate|data-merge-pr/);
+});
+
 test("standalone Helper preselects the checkout in context or the configured default", async () => {
   const defaultRepository = "/checkouts/z-default";
   const other = "/checkouts/a-other";

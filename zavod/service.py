@@ -106,13 +106,14 @@ class Service:
                     self.repository_version += 1
                     self.notify()
                 return result
-            repository.configure_destination(upstream_id, discover=name == "repository-status")
             if name != "repository-status":
+                repository.configure_destination(upstream_id)
                 repository.check_project(project, source_project)
             base = data.get("base")
             merged = []
             if name == "repository-status":
-                result, landed, next_history_start = repository.status(tasks, history_start=history_start)
+                result, landed, next_history_start = repository.status(
+                    tasks, history_start=history_start, upstream_id=upstream_id)
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base)

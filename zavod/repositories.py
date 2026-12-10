@@ -8,7 +8,7 @@ import re
 import subprocess
 import tempfile
 from time import monotonic
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from .protocol import Invalid
 from .workspace import git
@@ -97,22 +97,15 @@ class Repository:
         self.fork = None
         self.source_details = None
 
-    def repository_details(self):
+    def repository_details(self, **options):
         return json.loads(self.github(
             "", "--jq", "{id,name,owner:.owner.login,base:.default_branch,"
-            "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}"))
+            "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
     def discover_fork(self):
-        if not self.project or len(self.remotes) < 2:
+        if len(self.remotes) < 2 or (self.remote and not self.source_project):
             return None
-        details = self.repository_details()
-        self.source_details = details
-        source = details.get("source")
-        if not source or not isinstance(source["name"], str):
-            return None
-        project = hosted_project(self.host, source["name"])
-        if not project or project.casefold() == self.source_project.casefold():
-            return None
+        projects = {self.remote: self.source_project} if self.remote else {}
         for remote in self.remotes:
             if remote == self.remote:
                 continue
@@ -121,24 +114,83 @@ class Repository:
                 _, host, path = remote_location(url)
             except ValueError:
                 continue
-            candidate = hosted_project(host, path)
-            if candidate and candidate.casefold() == project.casefold():
-                return Fork(details["id"], details["owner"], details["name"], details["base"],
-                            source["id"], project, remote)
-        return None
+            project = hosted_project(host, path)
+            if project:
+                projects[remote] = project
+
+        deadline = monotonic() + GITHUB_TIMEOUT
+        known = {}
+
+        def details_for(project):
+            key = project.casefold()
+            if key not in known:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise Invalid("GitHub repository discovery timed out. Refresh the repository and retry.")
+                known[key] = self.repository_details(project=project, timeout=remaining)
+            return known[key]
+
+        match = None
+        for remote in (self.remote,) if self.remote else projects:
+            project = projects[remote]
+            host = project.split("/", 1)[0]
+            candidates = [(name, candidate) for name, candidate in projects.items()
+                          if name != remote and candidate.startswith(host + "/")]
+            if not candidates:
+                continue
+            details = details_for(project)
+            if remote == self.remote:
+                self.source_details = details
+            source = details.get("source")
+            if not source or not source.get("id") or not isinstance(source.get("name"), str):
+                continue
+            upstream = hosted_project(host, source["name"])
+            if not upstream:
+                continue
+            # Prefer the current URL if both it and a redirect are configured.
+            candidates.sort(key=lambda item: item[1].casefold() != upstream.casefold())
+            error = None
+            for name, candidate in candidates:
+                try:
+                    candidate_id = details_for(candidate).get("id")
+                except Invalid as failure:
+                    if not self.remote:
+                        raise  # An unchecked remote could make the choice ambiguous.
+                    error = failure
+                    continue
+                if candidate_id != source["id"]:
+                    continue
+                fork = Fork(details["id"], details["owner"], details["name"], details["base"],
+                            source["id"], upstream, name)
+                if self.remote:
+                    return fork
+                if match is not None:
+                    return None
+                match = (remote, host, project, details, fork)
+            if error is not None:
+                raise error
+        if match is None:
+            return None
+        self.remote, self.host, self.source_project, self.source_details, fork = match
+        self.project = self.source_project
+        self.target_remote = self.remote
+        self.connection = "network"
+        return fork
 
     def select_upstream(self):
         self.project = self.fork.upstream_project
         self.target_remote = self.fork.upstream_remote
 
     def configure_destination(self, upstream_id, *, discover=False):
-        if discover or upstream_id is not None:
+        if discover or upstream_id is not None or self.connection == "multiple":
             try:
                 self.fork = self.discover_fork()
             except Invalid:
                 if upstream_id is not None:
                     raise
-        if upstream_id is not None and self.fork and self.fork.upstream_id == upstream_id:
+        if upstream_id is not None:
+            if not self.fork or self.fork.upstream_id != upstream_id:
+                raise Invalid("The saved original repository is unavailable. Restore its remote and refresh.")
             self.select_upstream()
 
     def pr_preference(self, project, fork_project):
@@ -164,8 +216,8 @@ class Repository:
             return same_repository(pull)
         return pull["source_id"] == self.fork.id and pull["base_id"] == self.fork.upstream_id
 
-    def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT):
-        host, name = self.project.split("/", 1)
+    def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT, project=None):
+        host, name = (project or self.project).split("/", 1)
         env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         # A registered Git remote can point to any host. gh's stored logins are host-specific,
         # but its enterprise token environment variables would also be sent to an unrelated host.
@@ -187,10 +239,14 @@ class Repository:
             raise Invalid(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.")
         return result.stdout.strip()
 
-    def open_pulls(self):
-        rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
+    def open_pulls(self, *, head=None, **options):
+        endpoint = "/pulls?state=open&per_page=100"
+        if head:
+            endpoint += "&head=" + quote(head, safe="")
+        rows = self.github(endpoint, "--paginate", "--jq",
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
-                           'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
+                           'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json',
+                           **options)
         return [{**pull, "same_repository": same_repository(pull)}
                 for pull in map(json.loads, rows.splitlines())]
 
@@ -198,10 +254,14 @@ class Repository:
         if not self.project:
             return "main", None
         # A transferred repository can still be reached through an old remote URL.
-        if use_discovery and self.project == self.source_project and self.source_details is not None:
+        if self.project == self.source_project:
+            if not use_discovery or self.source_details is None:
+                self.source_details = self.repository_details()
             repository = self.source_details
         else:
             repository = self.repository_details()
+            if repository["id"] != self.fork.upstream_id:
+                raise Invalid("The original repository changed. Refresh the repository and retry.")
         return repository["base"], repository["owner"]
 
     def previously_merged(self, task, base, owner, *, timeout):
@@ -320,15 +380,24 @@ class Repository:
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
         return result
 
-    def status(self, tasks, *, history_start=None):
+    def status(self, tasks, *, history_start=None, upstream_id=None):
+        destination_error = None
+        try:
+            self.configure_destination(upstream_id, discover=True)
+        except Invalid as error:
+            destination_error = str(error)
         status = {
             "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
-            "host": self.host, "project": self.project, "source_project": self.source_project,
+            "host": self.host, "project": self.project if destination_error is None else None,
+            "source_project": self.source_project,
             "checkout_branch": git(self.path, "symbolic-ref", "--quiet", "--short", "HEAD", absent_status=1),
             "dirty": bool(git(self.path, "--no-optional-locks", "status", "--porcelain",
                               "--untracked-files=normal", "--ignore-submodules=none")),
             "base": None, "pulls": [], "branches": [], "conflicts": [],
         }
+        if destination_error is not None:
+            status["destination_error"] = destination_error
+            return status, [], history_start
         if self.fork:
             status["upstream_project"] = self.fork.upstream_project
         try:
@@ -401,7 +470,7 @@ class Repository:
             pull = ready[0].get("pull")
             if not pull or pull != expected_pull:
                 raise Invalid("The pull request changed. Refresh before updating it.")
-            self.push_revision(task["branch"], task["revision"], previous_revision=pull["revision"])
+            self.push_delivery(task, previous_revision=pull["revision"])
             return {"number": pull["number"]}
         if self.project:
             if ready[0].get("pull"):
@@ -420,7 +489,7 @@ class Repository:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
     def create_pr(self, task, base):
-        self.push_revision(task["branch"], task["revision"])
+        self.push_delivery(task)
         head = task["branch"]
         head_repo = []
         if self.project != self.source_project:
@@ -429,6 +498,28 @@ class Repository:
         number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={head}", *head_repo,
                              "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
         return {"number": int(number)}
+
+    def push_delivery(self, task, *, previous_revision=None):
+        branch, revision = task["branch"], task["revision"]
+        details = self.source_details
+        source = details.get("source")
+        if source:
+            other = self.source_project
+            if self.project == self.source_project:
+                name = source.get("name")
+                other = hosted_project(self.host, name) if isinstance(name, str) else None
+                if not other:
+                    raise Invalid("Unable to verify the original repository’s pull requests.")
+            # Both destinations can have open PRs attached to this fork ref, even on different bases.
+            for pull in self.open_pulls(project=other, head=f"{details['owner']}:{branch}"):
+                if pull["source_id"] != details["id"] or pull["head"] != branch:
+                    continue
+                if pull["revision"] != revision or previous_revision not in (None, revision):
+                    raise Invalid(f"Publishing this revision would change PR #{pull['number']} in {other}. "
+                                  "Close that pull request before publishing this revision.")
+                # The shared head is already at the approved revision. Lease it so the push stays a no-op.
+                previous_revision = revision
+        self.push_revision(branch, revision, previous_revision=previous_revision)
 
     def push_revision(self, branch, revision, *, previous_revision=None):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
