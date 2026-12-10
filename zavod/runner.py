@@ -139,8 +139,11 @@ def prompt(context):
         instructions += "\n\n" + REVIEW_DIRECTIONS
     if stage not in ("help", "experiment"):
         instructions += (
-            " Use input for a material question requiring the human. A resumed turn receives the answer in the thread. "
-            "After interruption, inspect any partial work before continuing."
+            " Use input for a material decision requiring the human. Explain the dilemma in message so the human "
+            "can decide from the task overview: state what needs deciding, why, and the tradeoffs between the choices. "
+            "Supply two or three distinct, self-contained suggested answers in input_options. Zavod provides a custom "
+            "answer automatically. For other actions, leave input_options empty. A resumed turn receives the answer "
+            "in the thread. After interruption, inspect any partial work before continuing."
         )
         if task["experiments"]:
             if ROLES[stage] == "reviewer":

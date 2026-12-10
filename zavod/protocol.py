@@ -67,6 +67,8 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
         "action": {"type": "string", "enum": actions},
         "message": {"type": "string"},
     }
+    if "input" in actions:
+        fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
     if resolve_conflicts:
@@ -108,6 +110,17 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
     if result["action"] not in schema["properties"]["action"]["enum"]:
         raise Invalid("Invalid action for this role")
     nonempty(result["message"], "message")
+    if "input_options" in result:
+        options = result["input_options"]
+        if not isinstance(options, list):
+            raise Invalid("input_options must be an array")
+        if result["action"] == "input":
+            if not 2 <= len(options) <= 3:
+                raise Invalid("An input request needs two or three suggested answers")
+            if len({nonempty(option, "suggested answer").casefold() for option in options}) != len(options):
+                raise Invalid("Suggested answers must be distinct")
+        elif options:
+            raise Invalid("Suggested answers belong to an input request")
     if result["action"] == "edit_draft":
         changes = result["draft_changes"]
         if not isinstance(changes, dict) or set(changes) != set(DRAFT_FIELDS):
