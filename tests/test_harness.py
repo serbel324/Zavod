@@ -1838,7 +1838,68 @@ signal.pause()
     def test_original_target_pins_a_pre_upgrade_pr_during_its_first_conflict(self):
         self.update_pr_opened_directly_before_upgrade(already_pinned=False)
 
-    def update_pr_opened_directly_before_upgrade(self, *, already_pinned):
+    def test_fork_collision_preserves_the_pre_upgrade_original_head(self):
+        self.update_pr_opened_directly_before_upgrade(already_pinned=False, fork_collision=True)
+
+    def reopen_pre_fork_store(self):
+        # Reopen the populated fixture with the schema from before legacy heads were tracked.
+        columns = {row["name"] for row in self.store.rows("PRAGMA table_info(tasks)")}
+        if "legacy_publication_branch" in columns:
+            with self.store.db:
+                self.store.db.execute("ALTER TABLE tasks DROP COLUMN legacy_publication_branch")
+        self.close_store()
+        self.open_store()
+
+    def test_refresh_reconciles_an_unpinned_pre_upgrade_original_squash_merge(self):
+        task = self.submit("Recognize the original squash merge")
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        approved = self.store.task(task["id"])["revision"]
+        remotes, details, _ = self.configure_fork_remotes("workfork", "origin")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        head = task["branch"]
+        git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}")
+        git(self.repo, "merge", "--squash", head)
+        git(self.repo, "commit", "-qm", "Squash merge the original pull request")
+        git(self.repo, "push", str(remotes["origin"]), "main:stable", f":refs/heads/{head}")
+        self.assertIsNone(git(self.repo, "merge-base", "--is-ancestor", approved, "main", absent_status=1))
+        self.reopen_pre_fork_store()
+        delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
+        self.assertEqual((delivery["conflict_pull"], delivery["pull_pins"]), (None, []))
+
+        pull = dict(head=head, base="stable", source_id=1, base_id=1, revision=approved)
+        closed = [{**pull, **mismatch} for mismatch in
+                  (dict(head=head + "-2"), dict(base="next"), dict(source_id=2), dict(base_id=2, source_id=2),
+                   dict(revision=task["base"]))]
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            self.assertEqual(project, original)
+            if endpoint.startswith("/pulls?"):
+                return ""
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            self.assertIn("base=stable", args)
+            if f"head=team:{head}" in args:
+                return "\n".join(map(json.dumps, closed))
+            self.assertIn(f"head=team:zavod-upstream/1/{head}", args)
+            return ""
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            closed.append(pull)
+            status = self.cmd("repository-status", repo="source")
+            self.assertNotIn("branch_error", status)
+            self.assertEqual(status["branches"], [])
+            self.assertEqual(self.store.task(task["id"])["state"], "merged")
+
+    def update_pr_opened_directly_before_upgrade(self, *, already_pinned, fork_collision=False):
         task = self.submit("Update an existing same-repository PR")
         self.service.start()
         self.wait_idle()
@@ -1864,8 +1925,11 @@ signal.pause()
                 git(self.repo, "update-ref", self.service.merge_target_ref({"id": job_id}), target)
                 self.store.queue_conflict_resolution(task, "stable", target, None, job_id=job_id)
                 self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(legacy_pin), task["id"]))
+        self.reopen_pre_fork_store()
         merged = False
         other_pulls = []
+        fork_posts = []
+        fork_pins = []
 
         def github(repository, endpoint="", *args, timeout=None, project=None):
             project = (project or repository.project).casefold()
@@ -1879,11 +1943,30 @@ signal.pause()
                 return ""
             if endpoint == "/pulls" and "state=closed" in args:
                 return ""
+            if endpoint == "/pulls" and "POST" in args and project == fork and fork_collision:
+                fork_posts.append(next(arg.removeprefix("head=") for arg in args if arg.startswith("head=")))
+                return "8"
             if endpoint == "/pulls/7" and merged:
                 return json.dumps({**pull, "state": "closed", "merged": True, "revision": revision})
             self.fail(f"Unexpected GitHub request: {project} {endpoint} {args}")
 
         with patch.object(Repository, "github", autospec=True, side_effect=github):
+            fork_remote = remotes["workfork"]
+            if fork_collision:
+                git(fork_remote, "update-ref", f"refs/heads/{legacy_head}", task["base"])
+                request = dict(repo="source", source_project=fork, project=fork, base="fork-main",
+                               task=task["id"], revision=approved)
+                publication = self.cmd("create-pr", **request)
+                self.assertEqual(publication["number"], 8)
+                self.assertNotEqual(publication["branch"], legacy_head)
+                self.assertEqual(fork_posts, [publication["branch"]])
+                self.assertEqual(git(fork_remote, "rev-parse", publication["branch"]), approved)
+                self.assertEqual(git(fork_remote, "rev-parse", legacy_head), task["base"])
+                fork_pins.append(dict(number=8, revision=approved, base="fork-main", host="github.com", repository_id=2))
+                self.close_store()
+                self.open_store()
+            fork_refs = git(fork_remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
+            self.service.start()
             self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
             request = dict(repo="source", source_project=fork, project=original, base="stable",
                            task=task["id"], revision=approved)
@@ -1896,13 +1979,13 @@ signal.pause()
                 self.assertNotIn("pull", conflict)
                 other_pulls = []
                 delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
-                self.assertEqual((delivery["conflict_pull"], delivery["pull_pins"]), (None, []))
+                self.assertEqual((delivery["conflict_pull"], delivery["pull_pins"]), (None, fork_pins))
                 # Queue directly so a preceding status refresh cannot supply the pin.
                 job = self.cmd("resolve-conflicts", **request)
                 self.assertEqual(job["merge_target"], target)
                 row = self.store.one("SELECT pull_pins FROM tasks WHERE id=?", task["id"])
                 pin = dict(number=7, revision=approved, base="stable", host="github.com", repository_id=1)
-                self.assertEqual(json.loads(row["pull_pins"] or "[]"), [pin])
+                self.assertEqual(json.loads(row["pull_pins"] or "[]"), [*fork_pins, pin])
             self.cmd("resume")
             self.wait_idle()
             reviewed = self.store.task(task["id"])
@@ -1936,9 +2019,8 @@ signal.pause()
             transport.side_effect = git_transport
             self.assertEqual(self.cmd("update-pr", **request, number=7, pull_revision=approved), {"number": 7})
             self.assertEqual(git(remotes["origin"], "rev-parse", legacy_head), revision)
-            self.assertEqual(git(remotes["workfork"], "for-each-ref", "--format=%(refname)", "refs/heads"),
-                             f"refs/heads/fork-main\nrefs/heads/{branch}")
-            self.assertEqual(git(remotes["workfork"], "rev-parse", branch), approved)
+            self.assertEqual(git(fork_remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"),
+                             fork_refs)
             merged = True
             self.cmd("repository-status", repo="source")
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
@@ -2280,9 +2362,10 @@ signal.pause()
             self.assertEqual(self.cmd("update-pr", repo="source", project=fork, base="fork-main", task=task["id"],
                                       revision=reviewed["revision"], number=7, pull_revision=approved), {"number": 7})
             self.assertEqual(git(remotes["origin"], "rev-parse", branch), reviewed["revision"])
-            with patch.object(self.service, "release_merge_target", wraps=self.service.release_merge_target) as release:
-                self.cmd("delete", task=task["id"])
-                release.assert_not_called()
+            # A completed turn can leave its ref behind if cleanup was interrupted.
+            git(self.repo, "update-ref", self.service.merge_target_ref(job), target)
+            self.cmd("delete", task=task["id"])
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), foreign)
 
     def test_multiple_possible_forks_require_an_explicit_origin(self):
         remotes, details, transport = self.configure_fork_remotes("fork")

@@ -50,7 +50,7 @@ class Store:
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
                 conflict_pull TEXT, pull_pins TEXT, branch_reservation TEXT, publication_branch TEXT,
-                upstream_publication_branch TEXT,
+                upstream_publication_branch TEXT, legacy_publication_branch TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1
             );
@@ -95,6 +95,11 @@ class Store:
             for name in ("conflict_pull", "branch_reservation", "publication_branch", "pull_pins", "upstream_publication_branch"):
                 if name not in task_columns:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
+            if "legacy_publication_branch" not in task_columns:
+                # Preserve the old same-repository head before Fork can reserve a new name.
+                self.db.execute("ALTER TABLE tasks ADD COLUMN legacy_publication_branch TEXT")
+                self.db.execute("""UPDATE tasks SET legacy_publication_branch=coalesce(publication_branch, branch)
+                                   WHERE state!='draft' AND branch IS NOT NULL""")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -207,13 +212,14 @@ class Store:
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_tasks(self, repository):
-        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,publication_branch,upstream_publication_branch FROM tasks
+        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,
+                                    publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
                              WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
         return [load_delivery(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision):
         task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,
-                                  publication_branch,upstream_publication_branch
+                                  publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
@@ -250,7 +256,7 @@ class Store:
                                (repository, branch, revision)).rowcount
 
     def reserved_branches(self, repository):
-        branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch FROM tasks
+        branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
                                 WHERE repository=? AND state!='draft' AND branch IS NOT NULL""", repository)
         return {name for row in branches for name in row.values() if name is not None}
 

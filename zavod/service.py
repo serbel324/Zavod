@@ -405,17 +405,16 @@ class Service:
         if not jobs:
             return
         repository = jobs[0]["repository"]
-        refs = {self.merge_target_ref(job): job for job in jobs}
+        refs = {self.merge_target_ref(job) for job in jobs}
         try:
             checkout = self.workspace.checkout(repository, run_git=merge_ref_git)
             # Skip already released refs while including any left by an interrupted worker cleanup.
             remaining = merge_ref_git(checkout, "for-each-ref", "--format=%(refname)", *refs).splitlines()
+            updates = "".join(f"delete {ref}\n" for ref in remaining if ref in refs)
+            if updates:
+                merge_ref_git(checkout, "update-ref", "--no-deref", "--stdin", input_text=updates)
         except (Invalid, OSError) as error:
-            logging.getLogger(__name__).warning("Could not list merge targets in %s: %s", repository, error)
-            return
-        for ref in remaining:
-            if ref in refs:
-                self.release_merge_target(refs[ref])
+            logging.getLogger(__name__).warning("Could not release merge targets in %s: %s", repository, error)
 
     def release_merge_target(self, job):
         try:

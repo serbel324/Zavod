@@ -546,17 +546,15 @@ class Repository:
                 raise Invalid("The original repository changed. Refresh the repository and retry.")
         return repository["base"]
 
-    def previously_merged(self, task, base, *, timeout):
+    def merged_pulls(self, base, owner, head, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        owner = self.source_details["owner"]
-        head = self.delivery_head(task)
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{head}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
-                           "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
+                           "{source_id:.head.repo.id,base_id:.base.repo.id,head:.head.ref,base:.base.ref,"
+                           "revision:.head.sha} | @json",
                            timeout=timeout)
-        return any(pr["revision"] == task["revision"] and self.is_delivery_pull(pr)
-                   for pr in map(json.loads, filter(None, rows.split("\n"))))
+        return map(json.loads, filter(None, rows.split("\n")))
 
     @contextmanager
     def branch_tip(self, branch):
@@ -618,6 +616,7 @@ class Repository:
         remote_heads = None
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
+            legacy_head = task["legacy_publication_branch"] if original_target else None
             approved_head = heads.get(BRANCH_REF_PREFIX + branch) == revision
             common = None
             if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
@@ -644,7 +643,9 @@ class Repository:
                         result.check_error = error
                     continue
                 try:
-                    if self.previously_merged(task, base, timeout=remaining):
+                    closed_pulls = self.merged_pulls(base, self.source_details["owner"], self.delivery_head(task),
+                                                     timeout=remaining)
+                    if any(pr["revision"] == revision and self.is_delivery_pull(pr) for pr in closed_pulls):
                         result.merged.append(task)
                         continue
                     if (can_integrate or original_target) and (task["pull_pins"] or task["conflict_pull"]):
@@ -661,6 +662,14 @@ class Repository:
                                 result.merged.append(task)
                                 continue
                             pinned = None
+                    if legacy_head and pinned is None:
+                        remaining = history_time_remaining(history_deadline, monotonic())
+                        closed_pulls = self.merged_pulls(base, self.fork.upstream.details["owner"], legacy_head,
+                                                         timeout=remaining)
+                        if any(self.is_legacy_original_pull(pr) and pr["revision"] == revision
+                               and pr["head"] == legacy_head and pr["base"] == base for pr in closed_pulls):
+                            result.merged.append(task)
+                            continue
                 except Invalid as error:
                     # This task's merge status is unknown. Keep checking the other tasks.
                     if result.check_error is None:
@@ -690,10 +699,8 @@ class Repository:
             else:
                 matching = [candidate for candidate in candidates if candidate["revision"] == revision]
                 pr = next((candidate for candidate in matching if candidate["base"] == base), None)
-                if pr is None and legacy_original_pulls:
-                    # Before fork targets, same-repository PRs used the ordinary publication branch.
-                    legacy_branch = task["publication_branches"]["fork"] or branch
-                    pr = legacy_original_pulls.get((legacy_branch, revision))
+                if pr is None and legacy_head:
+                    pr = legacy_original_pulls.get((legacy_head, revision))
                     if pr is not None:
                         push_destination = self.fork.upstream
                 if pr is None and matching:
