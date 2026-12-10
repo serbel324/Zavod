@@ -4,11 +4,13 @@ import os
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
+from unicodedata import normalize
 
-from .protocol import Invalid
+from .protocol import BRANCH_FEATURE_BYTES, BRANCH_SEGMENT_BYTES, Invalid
 
 
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
+BRANCH_REF_PREFIX = "refs/heads/"
 
 
 def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
@@ -24,6 +26,76 @@ def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_stat
     if preserve_output:
         return os.fsdecode(result.stdout)
     return result.stdout.strip()
+
+
+def branch_segment(value, fallback):
+    # Cap the UTF-8 length with room for a numeric suffix on loose Git refs.
+    slug = re.sub(r"[\W_]+", "-", normalize("NFKC", value).casefold()).strip("-")
+    return slug[:60].rstrip("-") or fallback
+
+
+def branch_key(segment):
+    return normalize("NFC", segment).casefold()
+
+
+def available_segment(preferred, paths, *, leaf=False):
+    # A Git ref cannot be both a branch and a directory. On case-insensitive
+    # filesystems, the spelling of an existing directory also affects new refs.
+    used = {branch_key(part) for part, *rest in paths if leaf or not rest or part != branch_key(part)}
+    candidate = preferred
+    preferred_bytes = preferred.encode()
+    limit = BRANCH_FEATURE_BYTES if leaf else BRANCH_SEGMENT_BYTES
+    suffix = 2
+    while len(candidate.encode()) > limit or branch_key(candidate) in used:
+        ending = f"-{suffix}"
+        # Drop a partial UTF-8 character at the cut.
+        prefix = preferred_bytes[:limit - len(ending)].decode(errors="ignore")
+        candidate = prefix + ending
+        suffix += 1
+    return candidate
+
+
+def branch_paths_conflict(requested, existing):
+    for wanted, present in zip(requested, existing):
+        if branch_key(wanted) != branch_key(present):
+            return False
+        if wanted != present:
+            return True
+    return True  # The paths are identical or one is a prefix of the other.
+
+
+def generated_task_branch(repository, title, used, *, ambiguous=()):
+    paths = [branch.split("/") for branch in used]
+    area = available_segment(branch_segment(Path(repository).name, "repo"), paths)
+    within_area = [rest for part, *rest in paths if part == area and rest]
+    component = available_segment("tasks", within_area)
+    within_component = [rest for part, *rest in within_area if part == component and rest]
+    parent = f"{area}/{component}"
+    parent_key = branch_key(parent)
+    for name in ambiguous:
+        directory, _, feature = name.rpartition("/")
+        if directory == parent_key:
+            within_component.append([feature])
+    feature = available_segment(branch_segment(title, "task"), within_component, leaf=True)
+    return f"{parent}/{feature}"
+
+
+def alternate_task_branch(repository, title, branch, used):
+    parts = branch.split("/")
+    if len(parts) == 3:
+        area, component, feature = parts
+        prefix = f"{area}/{component}/"
+        parent_conflicts = any(branch_paths_conflict([area, component], name.split("/"))
+                               for name in used if not name.startswith(prefix))
+        if not parent_conflicts:
+            leaves = [name.removeprefix(prefix).split("/") for name in used if name.startswith(prefix)]
+            return prefix + available_segment(feature, leaves, leaf=True)
+    return generated_task_branch(repository, title, used)
+
+
+def local_branches(repository, run_git=git):
+    refs = run_git(repository, "for-each-ref", "--format=%(refname)", BRANCH_REF_PREFIX, preserve_output=True)
+    return {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs.split("\n") if ref}
 
 
 class Workspace:
@@ -43,17 +115,69 @@ class Workspace:
             raise Invalid(f"The registered checkout has moved: {repository}")
         return Path(repository)
 
-    def resolve_revision(self, repository, revision):
-        checkout = self.checkout(repository)
+    def resolve_revision(self, checkout, revision, run_git):
         ref = revision or "refs/heads/main"
         try:
-            return git(checkout, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
+            return run_git(checkout, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
         except Invalid as error:
             if revision is None:
                 raise Invalid(f"The local main branch in {checkout} has no commit. "
                               "Create main with a commit, or set an existing revision in Edit draft.") from error
             raise Invalid(f"Could not resolve {revision!r} to a commit in {checkout}. "
                           "Check the branch, tag, or commit in Edit draft.") from error
+
+    def task_branch(self, repository, title, requested, reserved, recovered, run_git):
+        refs = set(run_git(repository, "for-each-ref", "--format=%(refname)", preserve_output=True).split("\n")) - {""}
+        branches = {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs if ref.startswith(BRANCH_REF_PREFIX)}
+        # An unborn worktree HEAD claims a branch even though the ref does not exist yet.
+        worktrees = run_git(repository, "worktree", "list", "--porcelain", "-z",
+                            absent_status=129, preserve_output=True)
+        separator = "\0"
+        if worktrees is None:
+            # Git before 2.36 rejects -z with the usage exit status.
+            worktrees = run_git(repository, "worktree", "list", "--porcelain", preserve_output=True)
+            separator = "\n"
+        worktree_prefix = "branch " + BRANCH_REF_PREFIX
+        checked_out = {field.removeprefix(worktree_prefix)
+                       for field in worktrees.split(separator) if field.startswith(worktree_prefix)}
+        # Older Git looks up the short name before attaching a worktree. Loose
+        # refs can match case-equivalent spellings on case-insensitive filesystems.
+        ambiguous = {branch_key(ref) for ref in refs}
+        ambiguous.update(branch_key(ref.removeprefix("refs/")) for ref in refs)
+        ambiguous.update(branch_key(ref.removeprefix("refs/tags/"))
+                         for ref in refs if ref.startswith("refs/tags/"))
+        occupied = (branches - {recovered}) | checked_out | reserved
+
+        def taken(name):
+            parts = name.split("/")
+            return any(branch_paths_conflict(parts, other.split("/")) for other in occupied)
+
+        if requested:
+            run_git(repository, "check-ref-format", "--branch", requested)
+            if branch_key(requested) in ambiguous:
+                raise Invalid(f"Branch name {requested!r} is ambiguous with an existing Git ref. Choose another name.")
+            if taken(requested):
+                raise Invalid(f"Branch name {requested!r} overlaps an existing Git branch or task. Choose another name.")
+            return requested
+        if recovered and branch_key(recovered) not in ambiguous and not taken(recovered):
+            return recovered
+        return generated_task_branch(repository, title, branches | checked_out | reserved, ambiguous=ambiguous)
+
+    def owns_task_branch(self, repository, branch, revision, marker, run_git):
+        ref = BRANCH_REF_PREFIX + branch
+        refs = run_git(repository, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref,
+                       preserve_output=True)
+        if f"{ref}\0{revision}\0" not in refs.split("\n"):
+            return False
+        entry = run_git(repository, "reflog", "show", "-1", "--no-show-signature", "--format=%H%x00%gs",
+                        ref, "--", preserve_output=True)
+        return entry == f"{revision}\0{marker}\n"
+
+    def create_task_branch(self, repository, branch, revision, marker, run_git):
+        # The zero old OID prevents replacing a competing ref. The reflog records
+        # ownership even if the server stops before it commits the queued turn.
+        run_git(repository, "update-ref", "--no-deref", "--create-reflog", "-m", marker,
+                BRANCH_REF_PREFIX + branch, revision, "0" * len(revision))
 
     def prepare(self, task, job, run_git):
         path = self.state / "worktrees" / str(task["id"])
@@ -134,7 +258,7 @@ class Workspace:
                 (path / name).unlink(missing_ok=True)
 
     def check(self, path, task, job, run_git):
-        if run_git(path, "symbolic-ref", "--short", "HEAD") != task["branch"]:
+        if run_git(path, "symbolic-ref", "HEAD") != BRANCH_REF_PREFIX + task["branch"]:
             raise Invalid("The task worktree is on a different branch")
         head = run_git(path, "rev-parse", "HEAD")
         if job["stage"] == "implement":

@@ -39,7 +39,7 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
-                conflict_pull TEXT,
+                conflict_pull TEXT, branch_reservation TEXT, publication_branch TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
                 auto_merge INTEGER NOT NULL DEFAULT 0
@@ -83,8 +83,10 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_destination TEXT")
             if "retry_at" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
-            if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
-                self.db.execute("ALTER TABLE tasks ADD COLUMN conflict_pull TEXT")
+            task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            for name in ("conflict_pull", "branch_reservation", "publication_branch"):
+                if name not in task_columns:
+                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -96,8 +98,13 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
-            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_task_branches
-                               ON tasks(repository, branch, revision) WHERE state='delivered'""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
+                               ON tasks(repository, branch, publication_branch)
+                               WHERE state!='draft' AND branch IS NOT NULL""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_publication_branches
+                               ON tasks(repository, coalesce(publication_branch, branch), revision)
+                               WHERE state='delivered'""")
+            self.db.execute("DROP INDEX IF EXISTS delivered_task_branches")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def rows(self, sql, *args):
@@ -182,25 +189,26 @@ class Store:
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_tasks(self, repository):
-        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull FROM tasks
+        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,publication_branch FROM tasks
                              WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
         for task in tasks:
             task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
         return tasks
 
-    def delivered_task(self, task_id, repository, revision):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull
+    def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
-        if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
+        states = ("delivered", "merged") if allow_merged else ("delivered",)
+        if task["repository"] != repository or task["state"] not in states or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
         task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
         return task
 
-    def queue_conflict_resolution(self, task, project, base, target, pull, *, automatic=False):
+    def queue_conflict_resolution(self, task, project, base, target, pull, *, repository_id, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
         if pull:
-            pull = {**pull, "project": project, "base": base}
+            pull = {**pull, "project": project, "base": base, "repository_id": repository_id}
         self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
                         (json.dumps(pull) if pull else None, task_id))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
@@ -213,8 +221,47 @@ class Store:
 
     def mark_merged(self, repository, branch, revision):
         return self.db.execute("""UPDATE tasks SET state='merged'
-                                  WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
+                                  WHERE repository=? AND coalesce(publication_branch, branch)=?
+                                  AND revision=? AND state='delivered'""",
                                (repository, branch, revision)).rowcount
+
+    def reserved_branches(self, repository):
+        branches = self.rows("""SELECT branch,publication_branch FROM tasks
+                                WHERE repository=? AND state!='draft' AND branch IS NOT NULL""", repository)
+        return {name for row in branches for name in row.values() if name is not None}
+
+    def draft_for_submission(self, data):
+        task = self.task(data.get("task"))
+        repository = task["repository"]
+        if data.get("repo") is not None and self.select_repository(data["repo"]) != repository:
+            raise Invalid("This task belongs to a different repository")
+        self.select_repository(repository)
+        if task["state"] != "draft":
+            raise Invalid("Task is already submitted")
+        return task
+
+    def branch_reservation(self, task_id):
+        row = self.one("SELECT branch_reservation FROM tasks WHERE id=?", task_id)
+        return json.loads(row["branch_reservation"] or "null")
+
+    def save_branch_reservation(self, task_id, reservation):
+        self.db.execute("UPDATE tasks SET branch_reservation=? WHERE id=?", (json.dumps(reservation), task_id))
+
+    def queue_submission(self, task, priority, branch, revision, *, auto_merge):
+        task_id = task["id"]
+        self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?,auto_merge=?,
+                           branch_reservation=NULL WHERE id=?""", (priority, revision, revision, branch, auto_merge, task_id))
+        self.enqueue(task_id, "design" if task["design"] else "implement", revision)
+        return self.task(task_id)
+
+    def set_publication_branch(self, task, branch):
+        self.db.execute("UPDATE tasks SET publication_branch=?,conflict_pull=NULL WHERE id=?", (branch, task["id"]))
+        self.message(task["id"], "scheduler", f"Using {branch} for publication because the previous name is unavailable.",
+                     task["revision"])
+
+    def clear_conflict_pull(self, task):
+        self.db.execute("""UPDATE tasks SET conflict_pull=NULL
+                           WHERE id=? AND revision=? AND state='delivered'""", (task["id"], task["revision"]))
 
     def update_draft(self, task, values):
         if task["state"] != "draft":
@@ -359,20 +406,9 @@ class Store:
         if cmd == "edit":
             self.update_draft(task, data)
             return self.task(task_id)
-        if cmd in ("submit", "helper", "experiment"):
+        if cmd in ("helper", "experiment"):
             self.select_repository(task["repository"])
-        if cmd == "submit":
-            if task["state"] != "draft":
-                raise Invalid("Task is already submitted")
-            overrides = {key: data[key] for key in ("priority", "revision", "auto_merge") if key in data}
-            options = draft_values({"priority": task["priority"], "revision": task["revision"], **overrides})
-            revision = workspace.resolve_revision(task["repository"], options["revision"])
-            branch = f"zavod/{self.config()['instance']}/{task_id}"
-            self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?,auto_merge=?
-                               WHERE id=?""", (options["priority"], revision, revision, branch,
-                                               options.get("auto_merge", task["auto_merge"]), task_id))
-            self.enqueue(task_id, "design" if task["design"] else "implement", revision)
-        elif cmd == "helper":
+        if cmd == "helper":
             return self.queue_helper(task_id, data)
         elif cmd == "reply":
             body = nonempty(data.get("message"), "message")

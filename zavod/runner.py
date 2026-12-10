@@ -86,24 +86,33 @@ class Control:
 
     def run(self, kind, args, *, pass_fds, timeout=None, **kwargs):
         with guarded_command(kind, args, pass_fds=pass_fds) as (command, guard_fds, writer):
+            timed_out = False
+
+            def expire():
+                nonlocal timed_out
+                with self.lock:
+                    if self.cancel_pipe is writer:
+                        timed_out = True
+                        writer.close()
+
+            timer = threading.Timer(timeout, expire) if timeout is not None else None
             with self.lock:
                 self.check()
                 self.cancel_pipe = writer
-            timer = None
             try:
-                if timeout is not None:
-                    timer = threading.Timer(timeout, writer.close)
+                if timer is not None:
+                    # Let the guard reap the command group before returning from the timeout.
                     timer.start()
                 result = subprocess.run(command, pass_fds=guard_fds, start_new_session=True, **kwargs)
             finally:
-                if timer is not None:
-                    timer.cancel()
-                    timer.join()
                 with self.lock:
                     self.cancel_pipe = None
-            if timer is not None and writer.closed:
+                if timer is not None:
+                    timer.cancel()
+            if timer is not None:
                 self.check()
-                raise Invalid(f"{kind} timed out after {timeout} seconds.")
+            if timed_out:
+                raise subprocess.TimeoutExpired(args, timeout)
             return result
 
 

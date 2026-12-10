@@ -42,6 +42,7 @@ def parser():
         sub.add_argument("--criteria", help="Acceptance criteria")
         sub.add_argument("--priority", type=int, help="Higher priorities run first (default 0)")
         sub.add_argument("--revision", help="Base branch, tag or commit (blank uses main at submission)")
+        sub.add_argument("--branch", help="Task branch as area/component/feature (blank generates a name)")
         sub.add_argument("--design", action=argparse.BooleanOptionalAction, default=None,
                          help="Require a design review before implementation")
         sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
@@ -165,6 +166,9 @@ def main(argv=None):
                 raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")
             if result["experiments"] != body["experiments"]:
                 raise ValueError("The server returned a different experiment setting than requested.")
+        if command in ("draft", "edit") and "branch" in body:
+            if "branch" not in result or result["branch"] != (body["branch"].strip() or None):
+                raise ValueError("The server did not save the requested branch name.")
     except urllib.error.HTTPError as error:
         try:
             detail = json.load(error)["error"]
