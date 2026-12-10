@@ -1,6 +1,7 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+import fcntl
 from functools import partial
 from http import HTTPStatus
 import json
@@ -12,12 +13,12 @@ import shutil
 import signal
 import subprocess
 import tempfile
-from time import monotonic
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
 from .runner import Control
-from .workspace import check_merge_overwrites, git, untracked_paths
+from .workspace import check_merge_overwrites, check_tree_overwrites, git, untracked_paths
 
 
 GITHUB_TIMEOUT = 60
@@ -150,8 +151,26 @@ class Repository:
         repository = json.loads(self.github("", "--jq", "{base:.default_branch,owner:.owner.login}"))
         return repository["base"], repository["owner"]
 
-    def previously_merged(self, task, base, owner, *, timeout):
+    def previously_merged(self, task, base, owner, *, timeout, number=None):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
+        if number is not None:
+            try:
+                pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
+                                             "{merged,base:.base.ref,head:.head.ref,revision:.head.sha,"
+                                             "source_id:.head.repo.id,base_id:.base.repo.id}", timeout=timeout))
+            except GitHubError as error:
+                if error.status is not None and error.status < HTTPStatus.INTERNAL_SERVER_ERROR:
+                    raise
+                raise MergePending(f"Unable to confirm the status of PR #{number}. {error}") from error
+            except (GitHubTimeout, json.JSONDecodeError) as error:
+                raise MergePending(f"Unable to confirm the status of PR #{number}. {error}") from error
+            if pull["merged"]:
+                if pull["base"] != base or pull["head"] != task["branch"] or pull["revision"] != task["revision"]:
+                    raise Invalid(f"GitHub merged PR #{number} with a different head or target than the approved delivery.")
+                if not same_repository(pull):
+                    raise Invalid(f"GitHub merged PR #{number}. Unable to confirm it was from the task repository.")
+                return True
+            return False
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
@@ -160,13 +179,20 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def has_merge_conflicts(self, tip, revision, common):
-        return common != tip and git(
-            self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
-        ) is None
+    def has_merge_conflicts(self, tip, revision, common, run_git):
+        if common == tip:
+            return False
+        probe = nullcontext(self.path)
+        if run_git is not git and run_git(self.path, "config", "--name-only", "--get-regexp",
+                                          r"^merge\..*\.driver$", absent_status=1):
+            # A stopped external driver can leave Git's temporary merge files.
+            # Run the probe on the same committed tree used for merge preparation.
+            probe = self.temporary_worktree(tip, detached=True, run_git=run_git)
+        with probe as checkout:
+            return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
 
     def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None,
-                      include_published=False):
+                      include_published=False, pinned_pull=None, run_git=git):
         result = BranchStatus()
         if not tasks:
             return result
@@ -200,12 +226,12 @@ class Repository:
             common = None
             if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
                 common = git(self.path, "merge-base", tip, revision, absent_status=1)
-            if common == revision:
+            if common == revision and pinned_pull is None:
                 result.merged.append(task)
                 continue
             can_integrate = approved_head and common is not None
             # Only conflicting branches need GitHub history for post-merge scheduling.
-            if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common)):
+            if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common, run_git)):
                 continue
             if self.project:
                 now = monotonic()
@@ -221,7 +247,7 @@ class Repository:
                             "GitHub pull request history timed out. Refresh the repository and retry.")
                     continue
                 try:
-                    if self.previously_merged(task, base, owner, timeout=remaining):
+                    if self.previously_merged(task, base, owner, timeout=remaining, number=pinned_pull):
                         result.merged.append(task)
                         continue
                 except Invalid as error:
@@ -232,6 +258,9 @@ class Repository:
                         # Give a failed check that used the remaining budget one full-budget attempt.
                         result.next_history_start = task["id"]
                     continue
+            if common == revision:
+                result.merged.append(task)
+                continue
             if not can_integrate:
                 continue
             pull = None
@@ -247,7 +276,7 @@ class Repository:
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
                         continue
-            has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
+            has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common, run_git)
             if not include_published and not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
@@ -315,18 +344,20 @@ class Repository:
             raise Invalid("The target branch changed. Refresh before continuing.")
         return self.check_delivery(task, base, owner)
 
-    def auto_merge_status(self, task, destination):
+    def auto_merge_status(self, task, destination, *, run_git=git):
         self.check_destination()
         if destination and destination["project"] != self.project:
             raise Invalid("The repository destination changed since automatic merge started.")
         base, owner = self.integration_target()
         if destination and destination["base"] != base:
             raise Invalid("The default target branch changed since automatic merge started.")
-        return base, self.check_delivery(task, base, owner, include_published=True)
+        return base, self.check_delivery(task, base, owner, include_published=True,
+                                         pinned_pull=destination["number"] if destination else None, run_git=run_git)
 
-    def check_delivery(self, task, base, owner, *, include_published=False):
+    def check_delivery(self, task, base, owner, *, include_published=False, pinned_pull=None, run_git=git):
         pulls = self.open_pulls() if self.project else []
-        result = self.branch_status([task], base, owner, pulls, include_published=include_published)
+        result = self.branch_status([task], base, owner, pulls, include_published=include_published,
+                                    pinned_pull=pinned_pull, run_git=run_git)
         if result.history_error is not None:
             raise result.history_error
         return result
@@ -337,13 +368,20 @@ class Repository:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
 
-    def conflicts_after_merge(self, tasks, base, merged_revision):
+    def conflicts_after_merge(self, tasks, base, merged_revision, *, run_git=git):
         # Delivered branches integrate into the default target. Other PR bases are independent.
         target, owner = self.integration_target()
         if target != base:
             return BranchStatus()
         pulls = self.open_pulls() if self.project else []
-        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
+        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision, run_git=run_git)
+
+    def recover_local_publication(self, *, run_git, check=None):
+        directory = publication_directory(self.path, run_git)
+        if (directory / "transaction").exists():
+            with publication_lock(directory, check) as lock_fd:
+                if (directory / "transaction").exists():
+                    reconcile_publication(directory, lock_fd)
 
     def integrate(self, command, task, project, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
@@ -386,11 +424,13 @@ class Repository:
 
     def merge_in_checkout(self, checkout, task, base, *, run_git, publish):
         revision = task["revision"]
-        head, _ = check_merge_checkout(checkout, base, revision, run_git=run_git or git)
+        head, untracked = check_merge_checkout(checkout, base, run_git=run_git or git)
         message = f"Merge {task['branch']}"
         options = ("--ff", "-m", message)
         hook_error = None
         if run_git is None:
+            if untracked:
+                check_merge_overwrites(checkout, head, revision, untracked, git)
             git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
             divergent = git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
@@ -478,7 +518,7 @@ class Repository:
         except GitHubError as error:
             if automatic and error.status == HTTPStatus.METHOD_NOT_ALLOWED:
                 raise MergePending(f"GitHub is blocking the merge of PR #{number}. {error}") from error
-            if automatic and error.status is not None and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+            if automatic and (error.status is None or error.status >= HTTPStatus.INTERNAL_SERVER_ERROR):
                 raise MergePending(f"GitHub did not confirm the merge of PR #{number}. {error}") from error
             raise
         except (GitHubTimeout, json.JSONDecodeError) as error:
@@ -506,7 +546,7 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def check_merge_checkout(checkout, base, revision, *, run_git=git):
+def check_merge_checkout(checkout, base, *, run_git=git):
     base_ref = f"refs/heads/{base}"
     if run_git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
@@ -518,19 +558,17 @@ def check_merge_checkout(checkout, base, revision, *, run_git=git):
                "--ignore-submodules=none"):
         raise Invalid(f"Commit or stash changes in {checkout} before merging.")
     head = run_git(checkout, "rev-parse", "HEAD")
-    untracked = untracked_paths(checkout, run_git)
-    if untracked:
-        check_merge_overwrites(checkout, head, revision, untracked, run_git)
-    return head, untracked
+    return head, untracked_paths(checkout, run_git)
 
 
 @contextmanager
-def prepare_ref_update(checkout, ref, head, revision, message, check):
+def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
     # Keep Git's ref locks through the checkout update. Updating the current
     # branch also locks HEAD for its reflog, so recheck its identity after prepare.
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         ["git", "-C", str(checkout), "update-ref", "-m", message, "--stdin"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
+        pass_fds=(lock_fd,),
         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     ) as process:
         try:
@@ -578,50 +616,137 @@ def wait_for_ref_update(process, errors, ref, phase, check):
         raise Invalid(os.fsdecode(errors.read(4096)).strip() or f"Git could not {phase} the update of {ref}.")
 
 
+def publication_directory(checkout, run_git):
+    common_dir = run_git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(common_dir) / "zavod-publication"
+
+
+@contextmanager
+def publication_lock(directory, check):
+    directory.mkdir(exist_ok=True)
+    with (directory / "lock").open("a") as lock:
+        # A Git child can still be releasing locks after the parent dies. It
+        # inherits this descriptor so recovery cannot race its final writes.
+        deadline = monotonic() + LOCAL_GIT_TIMEOUT
+        while True:
+            if check:
+                check()
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                if monotonic() >= deadline:
+                    raise Invalid("Timed out waiting for the interrupted local merge to stop.") from error
+                sleep(0.1)
+        yield lock.fileno()
+
+
+def index_lock_path(index):
+    return index.with_name(index.name + ".lock")
+
+
+def clear_publication_indexes(directory):
+    for name in ("original-index", "updated-index", "restored-index"):
+        path = directory / name
+        path.unlink(missing_ok=True)
+        index_lock_path(path).unlink(missing_ok=True)
+
+
+def finish_publication(directory, journal, lock):
+    lock.unlink(missing_ok=True)
+    journal.unlink()
+    clear_publication_indexes(directory)
+
+
+def reconcile_publication(directory, lock_fd):
+    # A stopped turn can still repair the checkout with an independent deadline.
+    run_git = partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT), pass_fds=(lock_fd,))
+    journal = directory / "transaction"
+    saved = json.loads(journal.read_text())
+    checkout, index = Path(saved["checkout"]), Path(saved["index"])
+    lock = index_lock_path(index)
+    if not lock.exists() or not lock.samefile(directory / "lock"):
+        # The record precedes acquisition and outlives release of our index lock.
+        journal.unlink()
+        clear_publication_indexes(directory)
+        return False
+    head, revision, ref = saved["head"], saved["revision"], saved["ref"]
+    updated = directory / "updated-index"
+    tip = run_git(checkout, "rev-parse", "--verify", "--quiet", ref, absent_status=1)
+    if tip == revision:
+        if updated.exists():
+            updated.replace(index)
+        elif run_git(checkout, "diff-index", "--cached", "--quiet", revision, "--", absent_status=1) is None:
+            raise Invalid(f"Unable to recover the index for the interrupted merge in {checkout}.")
+        finish_publication(directory, journal, lock)
+        return True
+    try:
+        if tip != head:
+            raise Invalid(f"The target changed during local merge publication in {checkout}. Check its status before retrying.")
+        # Git installs this output index only after a successful checkout. A
+        # refusal or incomplete checkout gives us no basis to overwrite files.
+        # Leave those paths available as edits against the untouched real index.
+        restored = directory / "restored-index"
+        if updated.exists() and not restored.exists():
+            if run_git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != ref:
+                raise Invalid(f"The checkout changed during local merge publication in {checkout}.")
+            index_lock_path(updated).unlink(missing_ok=True)
+            checkout_git = partial(run_git, env={"GIT_INDEX_FILE": str(updated)})
+            try:
+                untracked = untracked_paths(checkout, checkout_git)
+                if untracked:
+                    check_tree_overwrites(checkout, revision, head, untracked, checkout_git)
+                checkout_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules", f"--index-output={restored}",
+                             revision, head)
+            except Invalid as error:
+                raise Invalid(f"Unable to roll back the interrupted merge in {checkout}. "
+                              f"Check local changes before retrying. {error}") from error
+    finally:
+        finish_publication(directory, journal, lock)
+    return False
+
+
 def publish_checkout(checkout, base, head, revision, message, check, run_git):
     index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
-    lock = index.with_name(index.name + ".lock")
-    ref = f"refs/heads/{base}"
-    try:
-        lock.touch(exist_ok=False)
-    except FileExistsError as error:
-        raise Invalid(f"Another Git operation is using the index in {checkout}.") from error
-    try:
-        with tempfile.TemporaryDirectory(prefix="zavod-index-", dir=index.parent) as directory:
-            staged_index = Path(directory) / "index"
+    directory = publication_directory(checkout, run_git)
+    with publication_lock(directory, check) as lock_fd:
+        journal = directory / "transaction"
+        if journal.exists():
+            raise Invalid("An interrupted local merge needs recovery. Refresh the repository before merging.")
+        ref = f"refs/heads/{base}"
+        original = directory / "original-index"
+        updated = directory / "updated-index"
+        clear_publication_indexes(directory)
+        # Record the expected ref and the checkout before acquiring its index lock.
+        # Recovery installs the updated index only when the ref commit landed.
+        temporary = journal.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"checkout": str(checkout), "index": str(index), "ref": ref,
+                                         "head": head, "revision": revision}))
+        temporary.replace(journal)
+        try:
+            os.link(directory / "lock", index_lock_path(index))
+        except OSError as error:
+            journal.unlink()
+            raise Invalid(f"Unable to acquire the index lock in {checkout}. {error}") from error
+        try:
             if index.exists():
-                shutil.copyfile(index, staged_index)
-            index_env = {"GIT_INDEX_FILE": str(staged_index)}
-            previous_untracked = None
-            try:
-                with prepare_ref_update(checkout, ref, head, revision, message, check):
-                    current, untracked = check_merge_checkout(checkout, base, revision, run_git=run_git)
-                    if current != head:
-                        raise Invalid(f"The local {base} tip changed while preparing the merge.")
-                    if check:
-                        check()
-                    previous_untracked = untracked
-                    run_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules", head, revision, env=index_env)
-                    if check:
-                        check()
-            except Exception:
-                if previous_untracked is None:
-                    raise
-                # Delete waits for reconciliation. Use an independent deadline
-                # so the stopped turn can still repair the checkout.
-                repair_git = partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
-                if repair_git(checkout, "rev-parse", "--verify", ref) != revision:
-                    # A failed checkout can leave added files before it writes the
-                    # staged index. Remove only incoming paths absent before publication.
-                    staged_index.with_suffix(".lock").unlink(missing_ok=True)
-                    checkout_git = partial(repair_git, env=index_env)
-                    checkout_git(checkout, "read-tree", "--reset", "-u", "--no-recurse-submodules", head)
-                    added = repair_git(checkout, "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z",
-                                       head, revision, "--", preserve_output=True).split("\0")
-                    for name in (untracked_paths(checkout, checkout_git) - previous_untracked).intersection(added):
-                        (checkout / name).unlink()
-                    raise
-                # Git can commit the ref before the final acknowledgement arrives.
-            staged_index.replace(index)
-    finally:
-        lock.unlink()
+                shutil.copyfile(index, original)
+            with prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
+                current, untracked = check_merge_checkout(checkout, base, run_git=run_git)
+                if current != head:
+                    raise Invalid(f"The local {base} tip changed while preparing the merge.")
+                if untracked:
+                    check_tree_overwrites(checkout, head, revision, untracked, run_git)
+                if check:
+                    check()
+                run_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules", f"--index-output={updated}",
+                        head, revision, env={"GIT_INDEX_FILE": str(original)}, pass_fds=(lock_fd,))
+                if check:
+                    check()
+        except Exception:
+            # Deletion waits for reconciliation. The ref may already have been committed.
+            if not reconcile_publication(directory, lock_fd):
+                raise
+        else:
+            updated.replace(index)
+            finish_publication(directory, journal, index_lock_path(index))

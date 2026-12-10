@@ -3,6 +3,7 @@ import json
 import os
 import selectors
 import shlex
+import signal
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -13,7 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import GitHubError, Repository, prepare_ref_update
+from zavod.repositories import GitHubError, Repository, check_merge_checkout, prepare_ref_update
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -398,16 +399,26 @@ class Harness(unittest.TestCase):
         self.assertFalse((self.repo / "feature").exists())
 
     def test_auto_merge_restores_checkout_if_ref_update_aborts(self):
+        self.abort_local_publication(edit_after_checkout=False)
+
+    def test_auto_merge_preserves_a_file_edited_after_checkout_if_ref_update_aborts(self):
+        self.abort_local_publication(edit_after_checkout=True)
+
+    def abort_local_publication(self, *, edit_after_checkout):
         draft = self.cmd("draft", title="Abort local ref update", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
+        feature = self.repo / "feature"
+        local_edit = b"edit saved after Git updated the worktree\n"
 
         @contextmanager
         def abort_transaction(*args):
             with prepare_ref_update(*args):
                 yield
-                self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+                self.assertEqual(feature.read_text(), "implemented\n")
                 with self.assertRaises(Invalid):
                     git(self.repo, "symbolic-ref", "HEAD", "refs/heads/another-branch")
+                if edit_after_checkout:
+                    feature.write_bytes(local_edit)
                 raise Invalid("Aborted before committing the branch update")
 
         with patch("zavod.repositories.prepare_ref_update", side_effect=abort_transaction):
@@ -415,10 +426,108 @@ class Harness(unittest.TestCase):
             self.wait_idle()
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
-        self.assertIn("Aborted before committing", detail["turns"][-1]["error"])
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+        self.assertFalse((self.repo / ".git" / "index.lock").exists())
+        if edit_after_checkout:
+            self.assertIn("Check local changes", detail["turns"][-1]["error"])
+            self.assertEqual(git(self.repo, "status", "--porcelain"), "?? feature")
+            self.assertEqual(feature.read_bytes(), local_edit)
+        else:
+            self.assertIn("Aborted before committing", detail["turns"][-1]["error"])
+            self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+            self.assertFalse(feature.exists())
+
+    def test_auto_merge_preserves_a_tracked_edit_made_after_preflight(self):
+        feature = self.repo / "feature"
+        feature.write_text("original\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Track feature before the task changes it")
+        draft = self.cmd("draft", title="Concurrent tracked edit", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        edited = b"unsaved-to-git editor contents\0\n"
+        index_lock = self.repo / ".git" / "index.lock"
+
+        def edit_after_preflight(*args, **kwargs):
+            result = check_merge_checkout(*args, **kwargs)
+            if index_lock.exists():
+                feature.write_bytes(edited)
+            return result
+
+        with patch("zavod.repositories.check_merge_checkout", side_effect=edit_after_preflight):
+            self.service.start()
+            self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), task["base"])
+        self.assertEqual(git(self.repo, "show", ":feature"), "original")
+        self.assertEqual(feature.read_bytes(), edited)
+        self.assertFalse(index_lock.exists())
+
+    def test_auto_merge_recovers_process_death_before_ref_commit(self):
+        self.recover_local_publication_after_process_death(commit_ref=False)
+
+    def test_auto_merge_recovers_process_death_after_ref_commit(self):
+        self.recover_local_publication_after_process_death(commit_ref=True)
+
+    def recover_local_publication_after_process_death(self, *, commit_ref):
+        (self.repo / "baseline").write_text("already tracked\n")
+        git(self.repo, "add", "baseline")
+        git(self.repo, "commit", "-qm", "Populate the original index")
+        draft = self.cmd("draft", title="Resume publication after process death", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        self.close_store()
+        worker = """
+from contextlib import contextmanager
+import os
+import signal
+import sys
+from unittest.mock import patch
+from zavod.repositories import prepare_ref_update
+from zavod.runner import Runner
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace
+
+@contextmanager
+def interrupt(*args):
+    with prepare_ref_update(*args):
+        yield
+        if sys.argv[3] == 'before':
+            os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
+
+workspace = Workspace(sys.argv[1])
+service = Service(Store(workspace.state / 'state.db'), Runner(workspace, sys.argv[2]), workspace, 1)
+with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
+    service.start()
+    service.scheduler.join()
+"""
+        result = subprocess.run([sys.executable, "-c", worker, str(self.ws.state), FAKE,
+                                 "after" if commit_ref else "before"], timeout=20)
+        self.open_store()
+        self.assertEqual(result.returncode, -signal.SIGKILL)
+        approved = git(self.repo, "rev-parse", task["branch"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved if commit_ref else task["base"])
+        self.assertEqual(git(self.repo, "ls-files"), "baseline")
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+        self.assertTrue((self.repo / ".git" / "index.lock").exists())
+
+        check_delivery = Repository.check_delivery
+        recovered = []
+
+        def observe_recovery(repository, *args, **kwargs):
+            recovered.append((git(self.repo, "status", "--porcelain"), git(self.repo, "ls-files"),
+                              (self.repo / ".git" / "index.lock").exists()))
+            return check_delivery(repository, *args, **kwargs)
+
+        with patch.object(Repository, "check_delivery", autospec=True, side_effect=observe_recovery):
+            self.service.start()
+            self.wait_idle()
+        self.assertEqual(recovered, [("", "baseline\nfeature" if commit_ref else "baseline", False)])
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("merged", 2))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
-        self.assertFalse((self.repo / "feature").exists())
 
     def test_remove_repository_does_not_stop_a_claimed_auto_merge(self):
         draft = self.cmd("draft", title="Merge during unregister", auto_merge=True)
@@ -1148,6 +1257,12 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_auto_merge_waits_for_required_checks_and_recovers_an_unconfirmed_squash(self):
+        self.check_github_retry_and_recovery(lose_put_response=False)
+
+    def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
+        self.check_github_retry_and_recovery(lose_put_response=True)
+
+    def check_github_retry_and_recovery(self, *, lose_put_response):
         draft = self.cmd("draft", title="Publish and merge", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
@@ -1174,7 +1289,8 @@ signal.pause()
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if posts and not merged_revision else ""
             if endpoint == "/pulls" and "state=closed" in args:
-                return json.dumps(pull) if merged_revision else ""
+                self.assertIsNone(merged_revision, "Recovery must confirm the pinned PR directly")
+                return ""
             if endpoint == "/pulls" and "POST" in args:
                 pull["revision"] = git(remote, "rev-parse", task["branch"])
                 self.assertIn(f"head={task['branch']}", args)
@@ -1182,9 +1298,9 @@ signal.pause()
                 posts.append(args)
                 return str(pull["number"])
             if endpoint == "/pulls/8":
-                if merged_revision:
+                if merged_revision and "--include" not in args:
                     raise Invalid("Connection was lost before confirmation")
-                return json.dumps(pull)
+                return json.dumps(dict(pull, merged=bool(merged_revision)))
             self.assertEqual(endpoint, "/pulls/8/merge")
             self.assertIn("merge_method=squash", args)
             merges.append(args)
@@ -1197,6 +1313,8 @@ signal.pause()
             git(self.repo, "commit", "-qm", "Squash from GitHub")
             merged_revision = git(self.repo, "rev-parse", "HEAD")
             git(self.repo, "push", str(remote), "main:stable")
+            if lose_put_response:
+                raise GitHubError("Connection closed without HTTP headers")
             return json.dumps(dict(merged=True, sha=merged_revision))
 
         with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.3),
@@ -1868,6 +1986,50 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), detail["revision"])
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+
+    def test_shutdown_interrupts_auto_merge_conflict_probe_before_publication(self):
+        self.configure_blocking_merge_driver()
+        draft = self.cmd("draft", title="Blocked merge driver", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        (self.repo / "feature").write_text("changed on main\n")
+        git(self.repo, "commit", "-qam", "Advance target")
+        target = git(self.repo, "rev-parse", "HEAD")
+
+        with self.blocked_commit_hooks(hook_name="merge-driver") as wait_for_driver:
+            self.service.start()
+            wait_for_driver()
+            self.stop_service_during_hook()
+        self.close_store()
+        self.open_store()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "queued"))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_shutdown_interrupts_conflict_scan_after_auto_merge(self):
+        self.configure_blocking_merge_driver()
+        conflicting = self.cmd("submit", task=self.cmd("draft", title="Other delivery")["id"])
+        draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+
+        with self.blocked_commit_hooks(hook_name="merge-driver") as wait_for_driver:
+            self.service.start()
+            wait_for_driver()
+            self.stop_service_during_hook()
+        self.close_store()
+        self.open_store()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["outcome"]), ("merged", "merged"))
+        self.assertEqual(self.cmd("show", task=conflicting["id"])["state"], "delivered")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), detail["revision"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def configure_blocking_merge_driver(self):
+        (self.repo / ".gitattributes").write_text("feature merge=blocking\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Configure external merge driver for feature")
+        git(self.repo, "config", "merge.blocking.driver", shlex.quote(str(self.repo / ".git" / "hooks" / "merge-driver")))
 
     def stop_service_during_hook(self):
         closing = threading.Thread(target=self.service.close)

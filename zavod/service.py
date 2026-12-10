@@ -105,6 +105,7 @@ class Service:
                 elif name != "merge-pr":
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
+            repository.recover_local_publication(run_git=git)
             base = data.get("base")
             merged = []
             if name == "repository-status":
@@ -159,7 +160,7 @@ class Service:
                     self.notify()
             return result
 
-    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision):
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, *, run_git=git):
         with self.changed:
             if not self.store.config()["auto_resolve_conflicts"]:
                 return {}
@@ -167,7 +168,7 @@ class Service:
         if not tasks:
             return {}
         try:
-            status = repository.conflicts_after_merge(tasks, base, merged_revision)
+            status = repository.conflicts_after_merge(tasks, base, merged_revision, run_git=run_git)
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
@@ -357,7 +358,9 @@ class Service:
 
             repository = Repository(self.workspace.checkout(path))
             destination = json.loads(job["auto_merge_destination"] or "null")
-            base, status = repository.auto_merge_status(task, destination)
+            run_git = partial(git, run=partial(control.run, "git", timeout=LOCAL_GIT_TIMEOUT))
+            repository.recover_local_publication(run_git=run_git, check=control.check)
+            base, status = repository.auto_merge_status(task, destination, run_git=run_git)
             with self.changed, self.store.db:
                 control.check()
                 if destination is None:
@@ -397,7 +400,6 @@ class Service:
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
-                run_git = partial(git, run=partial(control.run, "git", timeout=LOCAL_GIT_TIMEOUT))
                 publish = partial(self.publish_local, task_id, control)
                 result = repository.merge_branch(task, base, run_git=run_git, publish=publish)
                 merged_revision = result["revision"]
@@ -409,7 +411,7 @@ class Service:
                 self.store.mark_merged(path, task["branch"], revision)
                 self.store.finish_auto_merge(job, "merged", message)
                 self.notify()
-            result = self.schedule_post_merge_conflicts(repository, path, base, merged_revision)
+            result = self.schedule_post_merge_conflicts(repository, path, base, merged_revision, run_git=run_git)
             if "conflict_check_error" in result:
                 with self.changed, self.store.db:
                     if self.store.rows("SELECT id FROM jobs WHERE id=?", job["id"]):
