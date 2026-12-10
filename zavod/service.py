@@ -278,7 +278,7 @@ class Service:
                         continue
                     retry_at = self.store.next_retry_at()
                     if retry_at is not None:
-                        timeout = max(0, retry_at - time())
+                        timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
                 self.changed.wait(timeout)
 
     def work(self, job, control, model):
@@ -304,7 +304,10 @@ class Service:
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
                 elif isinstance(error, MergePending):
-                    self.store.defer_auto_merge(job, time() + GITHUB_MERGE_RETRY_INTERVAL, str(error))
+                    retry_at = time() + GITHUB_MERGE_RETRY_INTERVAL
+                    if error.retry_at is not None:
+                        retry_at = max(retry_at, error.retry_at)
+                    self.store.defer_auto_merge(job, retry_at, str(error))
                 else:
                     updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
                                                        WHERE id=? AND status='running'""", (str(error), turn))
@@ -344,6 +347,7 @@ class Service:
 
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
+        destination = json.loads(job["auto_merge_destination"] or "null")
         with self.changed:
             lock = self.repository_locks[path]
         # Serialize with manual integration and post-merge conflict scheduling.
@@ -351,16 +355,22 @@ class Service:
             with self.changed, self.store.db:
                 control.check()
                 task = self.store.task(task_id)
-                if task["state"] != "delivered" or task["revision"] != revision:
+                # Repository Overview can recognize a landed PR while its pinned
+                # merge turn is queued for confirmation and conflict scheduling.
+                reconciling = (task["state"] == "merged" and destination is not None
+                               and destination["number"] is not None)
+                if task["revision"] != revision or (task["state"] != "delivered" and not reconciling):
                     self.store.finish_auto_merge(job, "skipped", "The revision is no longer awaiting merge.")
                     return
-                task = self.store.delivered_task(task_id, path, revision)
+                if not reconciling:
+                    task = self.store.delivered_task(task_id, path, revision)
 
             repository = Repository(self.workspace.checkout(path))
-            destination = json.loads(job["auto_merge_destination"] or "null")
             run_git = partial(git, run=partial(control.run, "git", timeout=LOCAL_GIT_TIMEOUT))
             repository.recover_local_publication(run_git=run_git, check=control.check)
             base, status = repository.auto_merge_status(task, destination, run_git=run_git)
+            if reconciling and not status.merged:
+                raise MergePending(f"Waiting for GitHub to confirm the merge of PR #{destination['number']}.")
             with self.changed, self.store.db:
                 control.check()
                 if destination is None:

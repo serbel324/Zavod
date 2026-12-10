@@ -10,6 +10,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+from time import time
 import unittest
 from unittest.mock import patch
 
@@ -345,6 +346,12 @@ class Harness(unittest.TestCase):
         self.assertEqual((self.repo / "feature").read_text(), "implemented\nnew main content\n")
 
     def test_auto_merge_preserves_ignored_collision_in_divergent_target(self):
+        self.check_divergent_auto_merge_hooks(configured=False)
+
+    def test_auto_merge_defers_configured_post_merge_hooks(self):
+        self.check_divergent_auto_merge_hooks(configured=True)
+
+    def check_divergent_auto_merge_hooks(self, *, configured):
         draft = self.cmd("draft", title="Track a previously ignored file", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         (self.repo / ".gitignore").write_text("/feature\n")
@@ -355,6 +362,28 @@ class Harness(unittest.TestCase):
         original = b"private local data\0\n"
         feature.write_bytes(original)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        hooks = self.root / "merge hooks"
+        hooks.mkdir()
+        validations = self.root / "pre-merge"
+        notifications = self.root / "post-merge"
+        pre_merge = hooks / "pre-merge-commit"
+        pre_merge.write_text(f'#!/bin/sh\nprintf "validated\\n" >> {shlex.quote(str(validations))}\n')
+        pre_merge.chmod(0o700)
+        post_merge = hooks / "post-merge"
+        post_merge.write_text('#!/bin/sh\n'
+                              'printf "%s\\n" "$(git rev-parse --show-toplevel)" "$(git rev-parse main)" "$1" '
+                              f'>> {shlex.quote(str(notifications))}\n')
+        post_merge.chmod(0o700)
+        if configured:
+            git(self.repo, "config", "hook.validate.event", "pre-merge-commit")
+            git(self.repo, "config", "hook.validate.command", shlex.quote(str(pre_merge)))
+            git(self.repo, "config", "hook.notify.event", "post-merge")
+            git(self.repo, "config", "hook.notify.command", shlex.quote(str(post_merge)))
+            probe = subprocess.run(["git", "-C", str(self.repo), "hook", "list", "post-merge"], capture_output=True)
+            if probe.returncode:
+                self.skipTest("Git does not support configured hooks")
+        else:
+            git(self.repo, "config", "core.hooksPath", str(hooks))
 
         self.service.start()
         self.wait_idle()
@@ -365,6 +394,8 @@ class Harness(unittest.TestCase):
         self.assertEqual(feature.read_bytes(), original)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual(validations.read_text().splitlines(), ["validated"])
+        self.assertFalse(notifications.exists())
 
         backup = self.repo / ".git" / "saved-feature"
         feature.rename(backup)
@@ -374,6 +405,8 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [target, detail["revision"]])
         self.assertEqual(feature.read_bytes(), b"implemented\n")
         self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(validations.read_text().splitlines(), ["validated", "validated"])
+        self.assertEqual(notifications.read_text().splitlines(), [str(self.repo), git(self.repo, "rev-parse", "HEAD"), "0"])
 
     def test_auto_merge_rejects_checkout_switch_before_publication(self):
         draft = self.cmd("draft", title="Switch checkout during automatic merge", auto_merge=True)
@@ -473,12 +506,19 @@ class Harness(unittest.TestCase):
         self.recover_local_publication_after_process_death(phase="committed-hook")
 
     def test_auto_merge_honors_target_checkout_signature_verification(self):
+        self.check_auto_merge_signature_policy("merge.verifySignatures", "true")
+
+    def test_auto_merge_honors_target_branch_signature_verification(self):
+        self.check_auto_merge_signature_policy(
+            "branch.main.mergeOptions", '--no-verify-signatures "--verify-signatures" -m "--no-verify-signatures"')
+
+    def check_auto_merge_signature_policy(self, key, value):
         baseline = self.repo / "baseline"
         baseline.write_text("already tracked\n")
         git(self.repo, "add", "baseline")
         git(self.repo, "commit", "-qm", "Populate the index")
         git(self.repo, "config", "extensions.worktreeConfig", "true")
-        git(self.repo, "config", "--worktree", "merge.verifySignatures", "true")
+        git(self.repo, "config", "--worktree", key, value)
         draft = self.cmd("draft", title="Reject an unsigned fast-forward", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         index = self.repo / ".git" / "index"
@@ -1047,6 +1087,24 @@ signal.pause()
             self.assertEqual(error.exception.status, 405)
             self.assertEqual(repository.github("/pulls/8/merge", "--include"), '{"merged":true}')
 
+    def test_github_rate_limit_uses_retry_after_and_reset_headers(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        for status, headers, retry in (
+                (429, "Retry-After: 80\r\n", 1080),
+                (403, "X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1090\r\n", 1090),
+                (429, "", 1060),
+                (403, "X-RateLimit-Remaining: 100\r\n", None)):
+            with self.subTest(status=status, headers=headers):
+                response = subprocess.CompletedProcess(
+                    [], 1, stdout=f"HTTP/2.0 {status} Error\n{headers}\r\n{{}}", stderr="Rejected")
+                with (patch("zavod.repositories.time", return_value=1000),
+                      patch("zavod.repositories.subprocess.run", return_value=response),
+                      self.assertRaises(GitHubError) as error):
+                    repository.github("/pulls/8/merge", "--include")
+                with patch("zavod.repositories.time", return_value=1000):
+                    self.assertEqual(error.exception.rate_limit_retry_at(), retry)
+
     def test_remote_status_retains_checkout_details_when_github_is_unavailable(self):
         git(self.repo, "remote", "add", "origin", "https://user:fixture@github.com/team/project.git")
         with patch.object(Repository, "github", side_effect=Invalid("GitHub unavailable")):
@@ -1310,6 +1368,80 @@ signal.pause()
 
     def test_auto_merge_retries_a_transient_read_of_the_pinned_github_pr(self):
         self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
+
+    def test_auto_merge_reconciles_and_schedules_conflicts_after_overview_marks_it_merged(self):
+        conflicting = self.submit("Other delivery")
+        draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
+                    state="open", mergeable=True, source_id=1, base_id=1)
+        merged_revision = None
+        writes = []
+        now = time()
+        retry_at = int(now) + 3600
+
+        def transport(checkout, *args):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+
+        def github(endpoint="", *args, timeout=None):
+            nonlocal merged_revision
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?"):
+                return ""
+            if endpoint == "/pulls" and "state=closed" in args:
+                if merged_revision and f"head=team:{task['branch']}" in args:
+                    return json.dumps(pull)
+                return ""
+            if endpoint == "/pulls" and "POST" in args:
+                pull["revision"] = git(remote, "rev-parse", task["branch"])
+                return str(pull["number"])
+            if endpoint == "/pulls/8":
+                return json.dumps(dict(pull, merged=bool(merged_revision), merge_revision=merged_revision))
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            writes.append(args)
+            if len(writes) == 1:
+                raise GitHubError("Rate limit", status=403, headers={
+                    "x-ratelimit-remaining": "0", "x-ratelimit-reset": str(retry_at)})
+            self.assertIsNone(merged_revision)
+            git(self.repo, "merge", "--squash", pull["revision"])
+            git(self.repo, "commit", "-qm", "Squash from GitHub")
+            merged_revision = git(self.repo, "rev-parse", "HEAD")
+            git(self.repo, "push", str(remote), "main:stable")
+            raise GitHubError("Connection closed without HTTP headers")
+
+        def pending_merge():
+            return self.store.rows("SELECT retry_at FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=transport),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait(pending_merge)
+            self.assertEqual(pending_merge(), [{"retry_at": retry_at}])
+            self.assertEqual(len(writes), 1)
+            with self.service.changed:
+                now = retry_at
+                self.service.notify()
+            self.wait(lambda: merged_revision is not None and pending_merge())
+            self.cmd("repository-status", repo="source")
+            self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+            with self.service.changed:
+                now = pending_merge()[0]["retry_at"]
+                self.service.notify()
+            self.wait_idle()
+
+        landed = self.cmd("show", task=task["id"])
+        self.assertEqual(landed["turns"][-1]["outcome"], "merged")
+        self.assertEqual(writes, [writes[0]] * 2)
+        resolution, review = self.cmd("show", task=conflicting["id"])["turns"][-2:]
+        self.assertEqual((resolution["stage"], resolution["merge_target"]), ("implement", merged_revision))
+        self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
 
     def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False):
         draft = self.cmd("draft", title="Publish and merge", auto_merge=True)

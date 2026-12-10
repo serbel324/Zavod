@@ -9,10 +9,11 @@ import os
 from pathlib import Path
 import re
 import selectors
+import shlex
 import shutil
 import subprocess
 import tempfile
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 from urllib.parse import urlsplit
 
 from .guard import guarded_command
@@ -27,9 +28,25 @@ MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-s
 
 
 class GitHubError(Invalid):
-    def __init__(self, message, status=None):
+    def __init__(self, message, status=None, headers=None):
         super().__init__(message)
         self.status = status
+        self.headers = headers or {}
+
+    def rate_limit_retry_at(self):
+        retry_after = self.headers.get("retry-after")
+        exhausted = self.headers.get("x-ratelimit-remaining") == "0"
+        if self.status != HTTPStatus.TOO_MANY_REQUESTS and (
+                self.status != HTTPStatus.FORBIDDEN or (retry_after is None and not exhausted)):
+            return None
+        now = time()
+        deadlines = []
+        if retry_after is not None and re.fullmatch(r"[0-9]{1,12}", retry_after):
+            deadlines.append(now + int(retry_after))
+        reset = self.headers.get("x-ratelimit-reset", "")
+        if exhausted and re.fullmatch(r"[0-9]{1,12}", reset):
+            deadlines.append(int(reset))
+        return max(deadlines, default=now + 60)
 
 
 class GitHubTimeout(Invalid):
@@ -41,7 +58,9 @@ class GitRemoteTimeout(Invalid):
 
 
 class MergePending(Invalid):
-    pass
+    def __init__(self, message, *, retry_at=None):
+        super().__init__(message)
+        self.retry_at = retry_at
 
 
 @contextmanager
@@ -49,10 +68,11 @@ def retry_github_reads():
     try:
         yield
     except GitHubError as error:
+        retry_at = error.rate_limit_retry_at()
         if (error.status is not None and error.status < HTTPStatus.INTERNAL_SERVER_ERROR
-                and error.status not in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS)):
+                and error.status != HTTPStatus.REQUEST_TIMEOUT and retry_at is None):
             raise
-        raise MergePending(f"Unable to read GitHub merge status. {error}") from error
+        raise MergePending(f"Unable to read GitHub merge status. {error}", retry_at=retry_at) from error
     except (GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError) as error:
         raise MergePending(f"Unable to read GitHub merge status. {error}") from error
 
@@ -143,15 +163,20 @@ class Repository:
             raise GitHubTimeout("GitHub timed out. Refresh the repository and retry.") from error
         output = result.stdout
         status = None
+        headers = {}
         if "--include" in args:
             # gh prints the HTTP status line and headers even when it exits with an error.
-            headers, _, output = output.partition("\n\n")
-            match = re.match(r"HTTP/\S+ (\d{3})\b", headers)
+            raw_headers, _, output = output.replace("\r\n", "\n").partition("\n\n")
+            match = re.match(r"HTTP/\S+ (\d{3})\b", raw_headers)
             if match:
                 status = int(match[1])
+                for line in raw_headers.splitlines()[1:]:
+                    name, separator, value = line.partition(":")
+                    if separator:
+                        headers[name.lower()] = value.strip()
         if result.returncode:
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
-                              status)
+                              status, headers)
         return output.strip()
 
     def open_pulls(self):
@@ -191,12 +216,11 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def has_merge_conflicts(self, tip, revision, common, run_git):
+    def has_merge_conflicts(self, tip, revision, common, run_git, *, isolate_driver):
         if common == tip:
             return False
         probe = nullcontext(self.path)
-        if run_git is not git and run_git(self.path, "config", "--name-only", "--get-regexp",
-                                          r"^merge\..*\.driver$", absent_status=1):
+        if isolate_driver:
             # A stopped external driver can leave Git's temporary merge files.
             # Run the probe on the same committed tree used for merge preparation.
             probe = self.temporary_worktree(tip, detached=True, run_git=run_git)
@@ -232,6 +256,9 @@ class Repository:
             tasks = tasks[start_index:] + tasks[:start_index]
         # Bound remote history checks while still checking ancestry for every task.
         history_deadline = None
+        isolate_driver = run_git is not git and bool(run_git(
+            self.path, "config", "--name-only", "--get-regexp", r"^merge\..*\.driver$", absent_status=1))
+        has_conflicts = partial(self.has_merge_conflicts, run_git=run_git, isolate_driver=isolate_driver)
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
             approved_head = heads.get(f"refs/heads/{branch}") == revision
@@ -243,7 +270,7 @@ class Repository:
                 continue
             can_integrate = approved_head and common is not None
             # Only conflicting branches need GitHub history for post-merge scheduling.
-            if conflicts_only and (not can_integrate or not self.has_merge_conflicts(tip, revision, common, run_git)):
+            if conflicts_only and (not can_integrate or not has_conflicts(tip, revision, common)):
                 continue
             if self.project and check_history:
                 now = monotonic()
@@ -285,13 +312,13 @@ class Repository:
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
                         continue
-            has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common, run_git)
-            if not include_published and not has_conflicts and pull is not None and pull["revision"] == revision:
+            conflicted = conflicts_only or has_conflicts(tip, revision, common)
+            if not include_published and not conflicted and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
             if pull:
                 entry["pull"] = pull
-            if has_conflicts:
+            if conflicted:
                 result.conflicts.append(entry)
             else:
                 result.ready.append(entry)
@@ -454,7 +481,7 @@ class Repository:
                 check_merge_overwrites(checkout, head, revision, untracked, git)
             git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
-            if run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1) == "true":
+            if verify_merge_signatures(checkout, base, run_git):
                 # Git merge defaults to marginal trust only when gpg.minTrustLevel is unset.
                 trust = run_git(checkout, "config", "--get", "gpg.minTrustLevel", absent_status=1)
                 config = ("-c", "gpg.minTrustLevel=marginal") if trust is None else ()
@@ -466,7 +493,9 @@ class Repository:
             with preparation as scratch:
                 if scratch is not None:
                     # The target can have worktree-specific signing configuration.
-                    run_git(scratch, "merge", *options, *MERGE_OPTIONS, "--no-verify-signatures", "--", revision)
+                    with preparation_hooks(checkout, scratch, run_git) as hook_options:
+                        run_git(scratch, *hook_options, "merge", *options, *MERGE_OPTIONS,
+                                "--no-verify-signatures", "--", revision)
                     candidate, *parents = git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
                     if parents != [head, revision]:
                         raise Invalid("The prepared merge does not have the expected parents.")
@@ -544,6 +573,8 @@ class Repository:
                 result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
                                                "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         except GitHubError as error:
+            if automatic and (retry_at := error.rate_limit_retry_at()) is not None:
+                raise MergePending(f"GitHub rate-limited the merge of PR #{number}. {error}", retry_at=retry_at) from error
             if automatic and error.status == HTTPStatus.METHOD_NOT_ALLOWED:
                 raise MergePending(f"GitHub is blocking the merge of PR #{number}. {error}") from error
             if automatic and (error.status is None or error.status >= HTTPStatus.INTERNAL_SERVER_ERROR):
@@ -572,6 +603,57 @@ class Repository:
         if base == settings["base"] and same_repository(pull):
             branch = pull["head"]
         return {"number": number, "revision": result["sha"]}, branch
+
+
+def verify_merge_signatures(checkout, base, run_git):
+    verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1) == "true"
+    options = run_git(checkout, "config", "--get", f"branch.{base}.mergeOptions", absent_status=1)
+    if not options:
+        return verify
+    # Git uses the same quoting rules for aliases and branch merge options.
+    quoted = run_git(checkout, "-c", f"alias.zavod-merge-options=rev-parse --sq-quote {options}",
+                     "zavod-merge-options")
+    value_options = ("--strategy", "--strategy-option", "--file", "--message", "--into-name", "--cleanup")
+    arguments = iter(shlex.split(quoted))
+    for argument in arguments:
+        if argument == "--":
+            break
+        if argument.startswith("--veri") and "--verify-signatures".startswith(argument):
+            verify = True
+        elif argument.startswith("--no-verify-") and "--no-verify-signatures".startswith(argument):
+            verify = False
+        elif re.fullmatch(r"-[enqv]*[sXmF]", argument) or (
+                argument.startswith("--") and any(option.startswith(argument) for option in value_options)):
+            # A required argument may contain the literal signature option (for example -m).
+            next(arguments, None)
+    return verify
+
+
+@contextmanager
+def preparation_hooks(checkout, scratch, run_git):
+    hooks = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+    configured = run_git(scratch, "config", "--null", "--get-regexp", r"^hook\..*\.event$",
+                         absent_status=1, preserve_output=True)
+    options = []
+    # Git also supports hooks registered through config. Keep their event order.
+    if configured:
+        events = [entry.partition("\n")[::2] for entry in configured.rstrip("\0").split("\0")]
+        if any(event == "post-merge" for _, event in events):
+            for key in dict.fromkeys(key for key, _ in events):
+                options.extend(("-c", f"{key}="))
+            for key, event in events:
+                if event != "post-merge":
+                    options.extend(("-c", f"{key}={event}"))
+    with tempfile.TemporaryDirectory(prefix="hooks-", dir=scratch.parent) as directory:
+        # Keep Git's pre-merge and message hooks in their normal order. Dispatch via
+        # the real path so hooks can still locate sibling files relative to $0.
+        if hooks.is_dir():
+            for hook in hooks.iterdir():
+                if hook.name != "post-merge" and hook.is_file() and os.access(hook, os.X_OK):
+                    wrapper = Path(directory) / hook.name
+                    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(hook))} "$@"\n')
+                    wrapper.chmod(0o700)
+        yield ("-c", f"core.hooksPath={directory}", *options)
 
 
 def check_merge_checkout(checkout, base, *, run_git=git):
