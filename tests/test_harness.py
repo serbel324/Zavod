@@ -623,6 +623,68 @@ class Harness(unittest.TestCase):
         self.assertEqual((self.repo / "feature").read_text(), "Keep these local bytes\n")
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
+    def test_manual_journaled_fast_forward_runs_the_legacy_target_hook_after_publication(self):
+        task = self.submit("Fast-forward and notify from the target checkout")
+        git(self.repo, "switch", "-qc", "development")
+        target = self.root / "target checkout"
+        git(self.repo, "worktree", "add", str(target), "main")
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        git(target, "config", "--worktree", "core.hooksPath", "merge hooks")
+        hooks = target / "merge hooks"
+        hooks.mkdir()
+        exclude = Path(git(target, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude"))
+        with exclude.open("a") as stream:
+            stream.write("\n/merge hooks/\n/local-settings\n")
+        ignored = target / "local-settings"
+        ignored.write_bytes(b"operator settings\0\n")
+        notifications = self.root / "merge notifications"
+        hook = self.root / "notify-merge"
+        hook.write_text('#!/bin/sh\n'
+                        'printf "%s\\n" "$PWD" "$(git rev-parse HEAD)" "$1" "$(dirname "$0")" "$GIT_DIR" '
+                        f'>> {shlex.quote(str(notifications))}\n'
+                        'echo "Notification delivery failed" >&2\nexit 17\n')
+        hook.chmod(0o700)
+        (hooks / "post-merge").symlink_to(hook)
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+
+        git_executable = shutil.which("git")
+        bin_dir = self.root / "legacy-git"
+        bin_dir.mkdir()
+        shim = bin_dir / "git"
+        shim.write_text('#!/bin/sh\ncase "$3" in\n'
+                        f'  --list-cmds=builtins) {shlex.quote(git_executable)} "$@" | sed \'/^hook$/d\'; exit $? ;;\n'
+                        '  hook) exit 1 ;;\n'
+                        f'esac\nexec {shlex.quote(git_executable)} "$@"\n')
+        shim.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=revision,
+                              base="main", project=None)
+
+        self.assertEqual(result, {"revision": revision, "hook_error": "Notification delivery failed"})
+        self.assertEqual(notifications.read_text().splitlines(),
+                         [str(target), revision, "0", str(hooks), git(target, "rev-parse", "--git-dir")])
+        self.assertEqual(ignored.read_bytes(), b"operator settings\0\n")
+        self.assertEqual(git(target, "status", "--porcelain"), "")
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_auto_merge_invalidates_overviews_for_linked_worktrees_only(self):
+        linked = self.root / "linked checkout"
+        git(self.repo, "worktree", "add", "-b", "observer", str(linked), "main")
+        self.cmd("add-repo", path=str(linked))
+        unrelated = self.make_repo("unrelated")
+        self.cmd("add-repo", path=str(unrelated))
+        draft = self.cmd("draft", title="Merge to the shared main branch", auto_merge=True, repo="source")
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        versions = self.service.view({"repo": str(linked)})["repository_versions"]
+        self.assertEqual(set(versions), {str(self.repo), str(linked)})
+        self.assertEqual(versions[str(self.repo)], versions[str(linked)])
+
     def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
         draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
@@ -2294,6 +2356,32 @@ signal.pause()
 
         with patch("zavod.repositories.git", side_effect=legacy_git):
             self.check_auto_merge_verified_push(reject=True)
+
+    def test_legacy_verified_push_preserves_remote_proxy_settings(self):
+        url = "https://github.com/team/project.git"
+        git(self.repo, "remote", "add", "origin", url)
+        git(self.repo, "config", "remote.origin.proxy", "")
+        git(self.repo, "config", "remote.origin.proxyAuthMethod", "digest")
+        repo = Repository(self.repo)
+        observed = self.root / "transport parameters"
+        helper = self.root / "git-remote-https"
+        helper.write_text('#!/bin/sh\n'
+                          '{ printf "%s\\n" "$2"; git config --get "remote.$1.proxy"; '
+                          'git config --get "remote.$1.proxyAuthMethod"; } '
+                          f'> {shlex.quote(str(observed))}\n'
+                          'echo "Fixture transport stopped" >&2\nexit 1\n')
+        helper.chmod(0o700)
+
+        def legacy_git(checkout, *args, **kwargs):
+            return "git version 2.35.0" if args == ("version",) else git(checkout, *args, **kwargs)
+
+        task = {"branch": "task", "revision": git(self.repo, "rev-parse", "HEAD")}
+        with (patch.dict(os.environ, {"GIT_EXEC_PATH": str(self.root)}),
+              patch("zavod.repositories.git", side_effect=legacy_git),
+              self.assertRaisesRegex(Invalid, "Fixture transport stopped")):
+            repo.push_branch(task, automatic=True)
+
+        self.assertEqual(observed.read_text().splitlines(), [url, "", "digest"])
 
     def check_auto_merge_verified_push(self, *, reject, remote_name="origin"):
         task = self.submit("Publish the approved revision to the verified endpoint")

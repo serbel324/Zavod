@@ -6,7 +6,8 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
-function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, submitWarning} = {}) {
+function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, submitWarning,
+  overview = {connection: "local", remotes: [], branches: []}, mergeResult} = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
@@ -55,7 +56,7 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
-        const status = response({connection: "local", remotes: [], branches: []});
+        const status = response(overview);
         if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
         return Promise.resolve(status);
       }
@@ -67,6 +68,9 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
         const task = tasks.find(candidate => candidate.id === id);
         task.state = "active";
         return Promise.resolve(response({...task, warning: submitWarning}));
+      }
+      if (path === "/api/merge-branch") {
+        return Promise.resolve(response(mergeResult));
       }
       if (path === "/api/add-repo") {
         const {path: repository} = JSON.parse(body);
@@ -164,6 +168,23 @@ test("Overview refreshes only for changes to its selected checkout", async () =>
 
   await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
   assert.deepEqual(overviews, [first, first]);
+});
+
+test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
+  const repository = "/checkouts/source";
+  const branch = {id: 1, title: "Ready branch", branch: "feature", revision: "approved-sha"};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [], {
+    overview: {connection: "local", remotes: [], base: "main", project: null, branches: [branch]},
+    mergeResult: {revision: branch.revision, hook_error: "Notification failed <hook>"},
+  });
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({integrate: String(branch.id)});
+  await element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+  await renderView();
+  assert.match(element("#content").innerHTML,
+    /Merged feature into local main\. The post-merge hook reported an error\. Notification failed &lt;hook&gt;/);
 });
 
 test("repository status refresh preserves the New task button for a registered checkout", async () => {

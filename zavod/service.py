@@ -307,8 +307,9 @@ class Service:
                 if name in ("merge-branch", "merge-pr"):
                     result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"]))
             finally:
+                linked = self.linked_checkouts(path)
                 with self.changed:
-                    self.invalidate_repository(path)
+                    self.invalidate_repository(path, linked=linked)
                     self.notify()
             return result
 
@@ -354,9 +355,36 @@ class Service:
         self.changed.notify_all()
         self.build_hosts_changed.notify_all()
 
-    def invalidate_repository(self, path):
+    def linked_checkouts(self, path):
+        try:
+            worktrees = git(path, "worktree", "list", "--porcelain", "-z", absent_status=129, preserve_output=True)
+            if worktrees is not None:
+                return {record.partition("\0")[0].removeprefix("worktree ")
+                        for record in worktrees.split("\0\0") if record.startswith("worktree ")}
+            # Older Git prints raw worktree paths, which can contain newlines.
+            # Use the Git directory identity of registered checkouts instead.
+            common = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir", preserve_output=True)
+        except (Invalid, OSError):
+            return set()
+        with self.changed:
+            repositories = self.store.repositories()
+        linked = set()
+        for checkout in repositories:
+            if checkout != path:
+                try:
+                    if git(checkout, "rev-parse", "--path-format=absolute", "--git-common-dir",
+                           preserve_output=True) == common:
+                        linked.add(checkout)
+                except (Invalid, OSError):
+                    continue
+        return linked
+
+    def invalidate_repository(self, path, *, linked=()):
         self.repository_version += 1
         self.repository_versions[path] = self.repository_version
+        if linked:
+            for checkout in set(self.store.repositories()).intersection(linked):
+                self.repository_versions[checkout] = self.repository_version
 
     def notify_build_hosts(self):
         self.build_hosts_serial += 1
@@ -492,9 +520,10 @@ class Service:
         try:
             yield control.check
         finally:
+            linked = self.linked_checkouts(path)
             with self.changed:
                 self.publishing_local.remove(task_id)
-                self.invalidate_repository(path)
+                self.invalidate_repository(path, linked=linked)
                 self.changed.notify_all()
 
     @contextmanager
@@ -513,10 +542,12 @@ class Service:
             may_have_changed = error.is_ambiguous()
             raise
         finally:
+            path = str(repository.path)
+            linked = self.linked_checkouts(path) if may_have_changed else ()
             with self.changed:
                 self.publishing_remote.remove(task_id)
                 if may_have_changed:
-                    self.invalidate_repository(str(repository.path))
+                    self.invalidate_repository(path, linked=linked)
 
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
@@ -601,7 +632,7 @@ class Service:
             else:
                 publish = partial(self.publish_local, path, task_id, control)
                 result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
-                                                 check=control.check)
+                                                 control=control)
                 merged_revision = result["revision"]
                 message = f"Automatically merged the approved revision into local {base}."
                 if "hook_error" in result:

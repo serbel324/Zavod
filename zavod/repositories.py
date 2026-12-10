@@ -124,16 +124,38 @@ def network_git(checkout, *args, **kwargs):
         raise GitRemoteTimeout("The Git remote timed out. Refresh the repository and retry.") from error
 
 
+def run_guarded_local(control, args, **options):
+    try:
+        return control.run("git", args, timeout=LOCAL_GIT_TIMEOUT, **options)
+    except subprocess.TimeoutExpired as error:
+        raise Invalid(f"Git timed out after {LOCAL_GIT_TIMEOUT} seconds.") from error
+
+
 def guarded_local_git(control=None, *, run_git=git, **kwargs):
     control = Control() if control is None else control
+    return partial(run_git, run=partial(run_guarded_local, control), **kwargs)
 
-    def run(args, **options):
-        try:
-            return control.run("git", args, timeout=LOCAL_GIT_TIMEOUT, **options)
-        except subprocess.TimeoutExpired as error:
-            raise Invalid(f"Git timed out after {LOCAL_GIT_TIMEOUT} seconds.") from error
 
-    return partial(run_git, run=run, **kwargs)
+def run_post_merge_hook(checkout, run_git, control):
+    if "hook" in run_git(checkout, "--list-cmds=builtins").splitlines():
+        run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0", preserve_output=True)
+        return
+    # Git 2.35 runs executable hook files but has no hook subcommand.
+    hook = checkout / run_git(checkout, "rev-parse", "--git-path", "hooks/post-merge",
+                              preserve_output=True).removesuffix("\n")
+    if not os.access(hook, os.X_OK):
+        return
+    env = {**os.environ, "GIT_PREFIX": "", "GIT_TERMINAL_PROMPT": "0"}
+    git_dir = run_git(checkout, "rev-parse", "--git-dir", preserve_output=True).removesuffix("\n")
+    if git_dir != ".git":
+        # Git exports the actual metadata directory for a linked worktree.
+        env["GIT_DIR"] = git_dir
+    # The shell also handles executable hook files that omit an interpreter line.
+    result = run_guarded_local(control, ["sh", "-c", 'exec "$@"', "sh", str(hook), "0"], cwd=checkout,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               pass_fds=(), env=env)
+    if result.returncode:
+        raise Invalid(os.fsdecode(result.stdout).strip() or f"post-merge exited with status {result.returncode}.")
 
 
 def same_repository(pull):
@@ -684,13 +706,16 @@ class Repository:
                 for revision, ref in (line.split("\t", 1) for line in refs.split("\n") if line)}
 
 
-    def merge_branch(self, task, base, *, run_git=None, publish=nullcontext, automatic=False, check=None):
-        run_git = run_git or git
-        target_git = run_git if automatic else guarded_local_git()
+    def merge_branch(self, task, base, *, run_git=None, publish=nullcontext, automatic=False, control=None):
+        control = Control() if control is None else control
+        run_git = run_git or (guarded_local_git(control) if automatic else git)
+        target_git = run_git if automatic else guarded_local_git(control)
+        check = control.check if automatic else None
         with self.local_target(base, run_git=target_git, check=check) as (checkout, _):
-            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic)
+            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic,
+                                          control=control)
 
-    def merge_in_checkout(self, checkout, task, base, *, run_git, publish, automatic):
+    def merge_in_checkout(self, checkout, task, base, *, run_git, publish, automatic, control):
         revision = task["revision"]
         head, untracked = check_merge_checkout(checkout, base, run_git=run_git)
         message = f"Merge {task['branch']}"
@@ -701,7 +726,7 @@ class Repository:
         else:
             if not automatic:
                 # Checkout filters can block while holding the journal's lock.
-                run_git = guarded_local_git(run_git=run_git)
+                run_git = guarded_local_git(control, run_git=run_git)
             verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1)
             divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
             # With ignored files present, check the tree actually produced by
@@ -713,7 +738,7 @@ class Repository:
             # Notification runs after the ref, index and worktree agree. A stopped
             # notification leaves a landed revision that the next turn can confirm.
             try:
-                run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0")
+                run_post_merge_hook(checkout, run_git, control)
             except Invalid as error:
                 hook_error = str(error)
         tip = git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{base}^{{commit}}", absent_status=1)
@@ -791,7 +816,8 @@ class Repository:
     def verified_push(self, push_url):
         # Git already applied URL rewrites when resolving the push destination.
         # Remove a one-use prefix during transport setup to recover that exact URL.
-        prefix = f"zavod-push-{uuid4().hex}:"
+        alias = f"zavod-push-{uuid4().hex}"
+        prefix = alias + ":"
         address = prefix + push_url
         rewrites = ("-c", f"url..insteadOf={prefix}", "-c", f"url..pushInsteadOf={prefix}")
         version = re.match(r"git version (\d+)\.(\d+)", git(self.path, "version"))
@@ -805,21 +831,31 @@ class Repository:
             return
 
         # Older Git appends push URLs even when the value is empty. Push through
-        # the alias and pass the original remote and Git's ref input to its hook.
+        # a private remote with the same transport settings and pass the original
+        # remote name and Git's ref input to its hook.
+        config = [*rewrites, f"--config-env=remote.{alias}.url=ZAVOD_PUSH_ADDRESS",
+                  f"--config-env=remote.{alias}.pushurl=ZAVOD_PUSH_ADDRESS"]
+        env = {"ZAVOD_PUSH_ADDRESS": address, "ZAVOD_PUSH_CONFIG": os.environ.get("GIT_CONFIG_PARAMETERS")}
+        for key in ("proxy", "proxyAuthMethod", "receivepack", "vcs"):
+            values = git(self.path, "config", "--null", "--get-all", f"remote.{self.remote}.{key}",
+                         absent_status=1, preserve_output=True)
+            if values is not None:
+                # Git uses the first receive-pack command and the last of the other settings.
+                env_key = f"ZAVOD_PUSH_{key.upper()}"
+                configured = values.removesuffix("\0").split("\0")
+                env[env_key] = configured[0] if key == "receivepack" else configured[-1]
+                config.append(f"--config-env=remote.{alias}.{key}={env_key}")
         with tempfile.TemporaryDirectory(prefix="zavod-push-") as hooks:
             hook = Path(hooks) / "pre-push"
-            saved = os.environ.get("GIT_CONFIG_PARAMETERS")
             # Nested Git commands in the hook should see the original config.
-            restore = ("unset GIT_CONFIG_PARAMETERS" if saved is None
+            restore = ("unset GIT_CONFIG_PARAMETERS" if env["ZAVOD_PUSH_CONFIG"] is None
                        else 'export GIT_CONFIG_PARAMETERS="$ZAVOD_PUSH_CONFIG"')
-            hook.write_text(f'#!/bin/sh\n{restore}\nunset ZAVOD_PUSH_CONFIG\n'
+            hook.write_text(f'#!/bin/sh\n{restore}\nunset {" ".join(env)}\n'
                             'hook=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || exit $?\n'
                             '[ -x "$hook" ] || exit 0\n'
-                            'case "$1" in\n'
-                            f'  {prefix}*) set -- {shlex.quote(self.remote)} "$2" ;;\n'
-                            'esac\nexec "$hook" "$@"\n')
+                            f'exec "$hook" {shlex.quote(self.remote)} "$2"\n')
             hook.chmod(0o700)
-            yield (*rewrites, "-c", f"core.hooksPath={hooks}"), address, {"ZAVOD_PUSH_CONFIG": saved}
+            yield (*config, "-c", f"core.hooksPath={hooks}"), alias, env
 
     def branch_merge_methods(self, base, methods):
         rows = self.github(f"/rules/branches/{quote(base, safe='')}?per_page=100", "--paginate", "--include",

@@ -388,6 +388,9 @@ async function repositoryAction(path, command, request, success) {
   try {
     const outcome = await api(command, {repo: path, ...request});
     let message = success(outcome);
+    if (outcome.hook_error) {
+      message += ` The post-merge hook reported an error. ${outcome.hook_error}`;
+    }
     if (outcome.conflict_resolution_tasks?.length) {
       const tasks = outcome.conflict_resolution_tasks.map(id => `#${id}`).join(", ");
       message += ` Queued conflict resolution for ${tasks}.`;
