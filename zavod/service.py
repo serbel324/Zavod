@@ -10,7 +10,7 @@ import uuid
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import LOCAL_GIT_TIMEOUT, MergePending, Repository, recover_local_publication
+from .repositories import GitHubError, LOCAL_GIT_TIMEOUT, MergePending, Repository, recover_local_publication
 from .runner import Control, Interrupted
 from .workspace import git
 
@@ -40,6 +40,7 @@ class Service:
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
         self.repository_version = 0
+        self.repository_versions = {}
         self.closing = False
         self.epoch = uuid.uuid4().hex
         self.serial = 0
@@ -147,7 +148,7 @@ class Service:
                     task = self.store.delivered_task(task["id"], path, task["revision"])
                     with self.store.db:
                         job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull)
-                    self.repository_version += 1
+                    self.invalidate_repository(path)
                     self.notify()
                     return job
             elif name == "merge-pr":
@@ -183,7 +184,7 @@ class Service:
                     result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"]))
             finally:
                 with self.changed:
-                    self.repository_version += 1
+                    self.invalidate_repository(path)
                     self.notify()
             return result
 
@@ -226,6 +227,10 @@ class Service:
         self.serial += 1
         self.changed.notify_all()
         self.build_hosts_changed.notify_all()
+
+    def invalidate_repository(self, path):
+        self.repository_version += 1
+        self.repository_versions[path] = self.repository_version
 
     def notify_build_hosts(self):
         self.build_hosts_serial += 1
@@ -278,6 +283,7 @@ class Service:
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
+                    "repository_versions": dict(self.repository_versions),
                     "counts": self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),
@@ -348,13 +354,10 @@ class Service:
         finally:
             with self.changed:
                 del self.active[turn]
-                if job["stage"] == "auto_merge":
-                    # Publishing a PR can change the repository view even when its merge fails.
-                    self.repository_version += 1
                 self.notify()
 
     @contextmanager
-    def publish_local(self, task_id, control):
+    def publish_local(self, path, task_id, control):
         with self.changed:
             if task_id in self.deleting:
                 raise Interrupted()
@@ -365,20 +368,27 @@ class Service:
         finally:
             with self.changed:
                 self.publishing_local.remove(task_id)
+                self.invalidate_repository(path)
                 self.changed.notify_all()
 
     @contextmanager
-    def publish_remote(self, task_id, control):
+    def publish_remote(self, path, task_id, control):
         with self.changed:
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
             self.publishing_remote.add(task_id)
+        may_have_changed = True
         try:
             yield
+        except GitHubError as error:
+            may_have_changed = error.is_ambiguous()
+            raise
         finally:
             with self.changed:
                 self.publishing_remote.remove(task_id)
+                if may_have_changed:
+                    self.invalidate_repository(path)
 
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
@@ -425,7 +435,7 @@ class Service:
             elif not status.ready:
                 raise Invalid("The approved branch or its pull request changed. Check the repository before merging.")
             elif repository.project:
-                publish = partial(self.publish_remote, task_id, control)
+                publish = partial(self.publish_remote, path, task_id, control)
                 pull = status.ready[0].get("pull")
                 pinned_number = destination["number"] if destination else None
                 if pinned_number is not None and (not pull or pull["number"] != pinned_number):
@@ -445,7 +455,7 @@ class Service:
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
-                publish = partial(self.publish_local, task_id, control)
+                publish = partial(self.publish_local, path, task_id, control)
                 result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
                                                  check=control.check)
                 merged_revision = result["revision"]

@@ -151,7 +151,11 @@ class Repository:
             self.project = hosted_project(self.host, project_path)
 
     def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT):
-        host, name = self.project.split("/", 1)
+        name = self.project.split("/", 1)[1]
+        return self.github_api(f"repos/{name}{endpoint}", *args, timeout=timeout)
+
+    def github_api(self, resource, *args, timeout=GITHUB_TIMEOUT):
+        host = self.host
         env = {**os.environ, "GH_PROMPT_DISABLED": "1"}
         # A registered Git remote can point to any host. gh's stored logins are host-specific,
         # but its enterprise token environment variables would also be sent to an unrelated host.
@@ -163,7 +167,7 @@ class Repository:
                 env.pop("GITHUB_TOKEN", None)
         try:
             result = subprocess.run(
-                ["gh", "api", "--hostname", host, f"repos/{name}{endpoint}", *args],
+                ["gh", "api", "--hostname", host, resource, *args],
                 cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
         except FileNotFoundError as error:
             raise Invalid("Install GitHub CLI (gh) on the server and run gh auth login.") from error
@@ -241,14 +245,19 @@ class Repository:
 
     @contextmanager
     def conflict_probe(self, base, tip, run_git, *, automatic, check):
+        if not automatic and not self.project:
+            # A temporary target checkout inherits the recovery lock while filters run.
+            # The guard releases it after stopping Git if the server dies.
+            run_git = partial(run_git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
         with ExitStack() as stack:
             checkout = None
             attribute_options = ()
             isolate = False
             use_merge_command = False
+            scratch_git = None
 
             def has_conflicts(revision, common):
-                nonlocal checkout, attribute_options, isolate, use_merge_command
+                nonlocal checkout, attribute_options, isolate, use_merge_command, scratch_git
                 if common == tip:
                     return False
                 if checkout is None:
@@ -266,19 +275,23 @@ class Repository:
                     return run_git(checkout, *attribute_options, "merge-tree", "--write-tree", tip, revision,
                                    absent_status=1) is None
 
-                # Drivers and strategies can leave files behind. Keep each run isolated.
-                with isolated_merge_checkout(checkout, base, tip, run_git) as (_, scratch_git):
-                    if not use_merge_command:
-                        return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
-                    # Let Git parse the target's options and choose its strategy.
-                    # Stop before signing or running merge commit hooks.
-                    result = scratch_git("merge", "--ff", *MERGE_OPTIONS, "--no-commit",
-                                         "--no-verify-signatures", "--", revision, absent_status=1)
-                    if result is not None:
-                        return False
-                    if scratch_git("ls-files", "--unmerged"):
-                        return True
-                    raise Invalid("Git could not check for conflicts with the configured merge strategy.")
+                if scratch_git is None:
+                    _, scratch_git = stack.enter_context(isolated_merge_checkout(checkout, base, tip, run_git))
+                else:
+                    # Discard the previous strategy's merge state and any files left by drivers.
+                    scratch_git("reset", "--hard", "--no-recurse-submodules", tip)
+                    scratch_git("clean", "-ffdx")
+                if not use_merge_command:
+                    return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
+                # Let Git parse the target's options and choose its strategy.
+                # Stop before signing or running merge commit hooks.
+                result = scratch_git("merge", "--ff", *MERGE_OPTIONS, "--no-commit",
+                                     "--no-verify-signatures", "--", revision, absent_status=1)
+                if result is not None:
+                    return False
+                if scratch_git("ls-files", "--unmerged"):
+                    return True
+                raise Invalid("Git could not check for conflicts with the configured merge strategy.")
 
             yield has_conflicts
 
@@ -647,6 +660,14 @@ class Repository:
                     allowed.intersection_update(configured)
         return [method for method in methods if method in allowed]
 
+    def can_rebase_pull(self, node_id, base, revision):
+        query = "query($id: ID!) { node(id: $id) { ... on PullRequest { baseRefName headRefOid canBeRebased } } }"
+        result = json.loads(self.github_api("graphql", "--include", "-f", f"query={query}",
+                                            "-f", f"id={node_id}", "--jq", ".data.node"))
+        if not result or result["baseRefName"] != base or result["headRefOid"] != revision:
+            raise Invalid("The pull request changed. Refresh and review it before merging.")
+        return result["canBeRebased"]
+
     def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext, automatic=False):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
@@ -668,7 +689,7 @@ class Repository:
                 if not methods:
                     raise Invalid(f"No repository-enabled merge method is allowed by the GitHub rules for {base}.")
             pull = json.loads(self.github(endpoint, *options, "--jq",
-                                         "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
+                                         "{node_id,state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
                                          "base_id:.base.repo.id,revision:.head.sha,mergeable}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
@@ -680,6 +701,13 @@ class Repository:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:
             raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
+        if automatic and methods[0] == "rebase":
+            # A clean final tree does not imply every intermediate commit can be replayed.
+            with retry_github_reads():
+                if not self.can_rebase_pull(pull["node_id"], base, revision):
+                    methods.remove("rebase")
+            if not methods:
+                raise MergePending(f"GitHub cannot rebase PR #{number}, and {base} allows no other enabled merge method.")
         method = methods[0]
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."

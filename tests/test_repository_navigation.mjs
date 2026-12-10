@@ -10,6 +10,7 @@ function mockWorkspace(repositories, tasks = []) {
   const elements = new Map();
   const views = [];
   const drafts = [];
+  const overviews = [];
   let click;
   const element = selector => {
     if (!elements.has(selector)) {
@@ -41,9 +42,10 @@ function mockWorkspace(repositories, tasks = []) {
     FormData: function (form) { return form; },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
-      if (path === "/api/repository-status") return Promise.resolve(response({
-        connection: "local", remotes: [], branches: [],
-      }));
+      if (path === "/api/repository-status") {
+        overviews.push(JSON.parse(body).repo);
+        return Promise.resolve(response({connection: "local", remotes: [], branches: []}));
+      }
       if (path === "/api/draft") {
         return new Promise(resolve => drafts.push({request: JSON.parse(body), resolve: data => resolve(response(data))}));
       }
@@ -64,7 +66,7 @@ function mockWorkspace(repositories, tasks = []) {
     },
   });
   const clickButton = dataset => click({target: {closest: () => ({dataset})}});
-  async function renderView(view = views.at(-1), registered = repositories) {
+  async function renderView(view = views.at(-1), registered = repositories, changes = {}) {
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
@@ -72,11 +74,11 @@ function mockWorkspace(repositories, tasks = []) {
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
       config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, jobs: [], helper: [], repo,
       detail: visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1),
-      counts: {queued: 0, waiting: 0}, active: 0,
+      counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
-  return {element, views, drafts, clickButton, renderView};
+  return {element, views, drafts, overviews, clickButton, renderView};
 }
 
 test("repository actions wait for the latest checkout to render", async () => {
@@ -113,6 +115,24 @@ test("repository actions wait for the latest checkout to render", async () => {
   checkOverview("first", true);
   await renderView(views.at(-1));
   checkOverview("second", false);
+});
+
+test("Overview refreshes only for changes to its selected checkout", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const repos = [first, second];
+  const {overviews, clickButton, renderView} = mockWorkspace(repos);
+
+  await renderView();
+  await clickButton({repository: first});
+  await renderView(undefined, repos, {repository_versions: {}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 1, repository_versions: {[second]: 1}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
+  assert.deepEqual(overviews, [first, first]);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {

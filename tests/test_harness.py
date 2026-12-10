@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
 from zavod.repositories import (GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending, Repository, check_merge_checkout,
-                                prepare_ref_update, retry_github_reads)
+                                isolated_merge_checkout, prepare_ref_update, retry_github_reads)
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -741,6 +741,85 @@ class Harness(unittest.TestCase):
                 status = repository.branch_status(tasks, "main", None, [])
             self.assertEqual(status.ready, [])
             self.assertEqual([task["id"] for task in status.conflicts], [first["id"], second["id"]])
+
+    def test_conflict_scan_reuses_its_mirror_with_a_clean_worktree_for_each_probe(self):
+        (self.repo / ".gitattributes").write_text("feature merge=probe\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Select a custom merge driver")
+        first = self.submit("First delivery")
+        second = self.submit("Second delivery")
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
+        self.service.start()
+        self.wait_idle()
+
+        driver = self.root / "merge-driver"
+        driver.write_text('#!/bin/sh\ntest ! -e probe-marker || exit 1\ntouch probe-marker\ncp "$1" "$2"\n')
+        driver.chmod(0o700)
+        git(self.repo, "config", "merge.probe.driver", f"{shlex.quote(str(driver))} %B %A")
+        git(self.repo, "config", "branch.main.mergeOptions", "-Xours")
+        tasks = [self.store.task(task["id"]) for task in (first, second)]
+        with patch("zavod.repositories.isolated_merge_checkout", wraps=isolated_merge_checkout) as mirror:
+            status = Repository(self.repo).branch_status(tasks, "main", None, [])
+        self.assertEqual(mirror.call_count, 1)
+        self.assertEqual([item["id"] for item in status.ready], [first["id"], second["id"]])
+        self.assertEqual(status.conflicts, [])
+        self.assertFalse((self.repo / "probe-marker").exists())
+
+    def test_overview_releases_an_unchecked_target_after_process_death_in_smudge_filter(self):
+        (self.repo / ".gitattributes").write_text("with-filter filter=overview\n")
+        (self.repo / "with-filter").write_text("target file\n")
+        git(self.repo, "add", ".gitattributes", "with-filter")
+        git(self.repo, "commit", "-qm", "Add a file with a checkout filter")
+        task = self.submit("Divergent delivery")
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-qc", "release")
+        self.service.start()
+        self.wait_idle()
+        self.close_store()
+
+        worker = """
+import sys
+from zavod.runner import Runner
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace
+
+workspace = Workspace(sys.argv[1])
+service = Service(Store(workspace.state / 'state.db'), Runner(workspace, sys.argv[2]), workspace, 1)
+service.command('repository-status', {'repo': 'source'})
+"""
+        # A regular status check runs in the registered checkout before reaching the fallback.
+        # Only the temporary checkout of main should invoke the filter.
+        git(self.repo, "config", "attr.tree", "main")
+        with self.blocked_commit_hooks(hook_name="overview-smudge") as wait_for_filter:
+            filter_path = self.repo / ".git" / "hooks" / "overview-smudge"
+            config = self.root / "main.gitconfig"
+            git(self.repo, "config", "--file", str(config), "filter.overview.smudge", shlex.quote(str(filter_path)))
+            git(self.repo, "config", "includeIf.onbranch:main.path", str(config))
+            with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE]) as process:
+                try:
+                    wait_for_filter()
+                    checkout = Repository(self.repo).target_checkout("main")
+                    self.assertIsNotNone(checkout)
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=8), -signal.SIGKILL)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+            self.open_store()
+            with patch("zavod.repositories.LOCAL_GIT_TIMEOUT", 5):
+                self.service.start()
+            self.assertIsNone(Repository(self.repo).target_checkout("main"))
+            self.assertFalse(checkout.exists())
+            self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "release")
+        git(self.repo, "config", "--unset", "includeIf.onbranch:main.path")
+        git(self.repo, "switch", "main")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
+        self.assertEqual((self.repo / "with-filter").read_text(), "target file\n")
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
 
     def check_target_branch_merge_driver(self, *, checkout_target):
         (self.repo / ".gitattributes").write_text("feature merge=main-only\n")
@@ -1726,6 +1805,9 @@ signal.pause()
     def test_auto_merge_uses_the_method_allowed_by_the_target_rules(self):
         self.check_github_retry_and_recovery(lose_put_response=False, method="merge")
 
+    def test_auto_merge_uses_a_merge_commit_when_intermediate_commits_prevent_rebase(self):
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True)
+
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
 
@@ -1896,14 +1978,24 @@ signal.pause()
         self.assertEqual((resolution["stage"], resolution["merge_target"]), ("implement", merged_revision))
         self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
 
-    def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash"):
+    def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash",
+                                       check_rebase=False):
+        if check_rebase:
+            (self.repo / "overlap").write_text("original\n")
+            git(self.repo, "add", "overlap")
+            git(self.repo, "commit", "-qm", "Add shared file")
         draft = self.cmd("draft", title="Publish and merge", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
+        if check_rebase:
+            (self.repo / "overlap").write_text("target change\n")
+            git(self.repo, "commit", "-qam", "Edit shared file on target")
+        other = self.make_repo("other")
+        self.cmd("add-repo", path=str(other))
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
+        pull = dict(number=8, node_id="PR_fixture", head=task["branch"], base="stable", draft=False,
                     state="open", mergeable=True, source_id=1, base_id=1)
         posts = []
         merges = []
@@ -1912,6 +2004,24 @@ signal.pause()
         checks_passed = threading.Event()
         merged_revision = None
         read_failures = []
+        invoke = self.runner.invoke
+
+        def author_commits(path, temp, context, *args, **kwargs):
+            if check_rebase and context["turn"]["stage"] == "implement":
+                (path / "overlap").write_text("intermediate task change\n")
+                git(path, "commit", "-qam", "Edit shared file on task")
+                git(path, "revert", "--no-edit", "HEAD")
+            return invoke(path, temp, context, *args, **kwargs)
+
+        def graphql(resource, *args):
+            self.assertEqual(resource, "graphql")
+            self.assertIn("--include", args)
+            self.assertIn(f"id={pull['node_id']}", args)
+            self.assertTrue(any("canBeRebased" in arg for arg in args))
+            self.assertIsNone(git(remote, "merge-tree", "--write-tree", "stable", pull["revision"] + "^^",
+                                  absent_status=1))
+            git(remote, "merge-tree", "--write-tree", "stable", pull["revision"])
+            return json.dumps(dict(baseRefName="stable", headRefOid=pull["revision"], canBeRebased=False))
 
         def transport(checkout, *args):
             return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
@@ -1919,10 +2029,12 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             nonlocal merged_revision
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", squash=True, merge=True, rebase=True))
+                return json.dumps(dict(base="stable", owner="team", squash=not check_rebase, merge=True, rebase=True))
             if endpoint == "/rules/branches/stable?per_page=100":
                 self.assertIn("--paginate", args)
                 self.assertIn("--include", args)
+                if check_rebase:
+                    return json.dumps(dict(type="pull_request", parameters=dict(allowed_merge_methods=["merge", "rebase"])))
                 if method == "merge":
                     return "\n".join(json.dumps(dict(type="pull_request", parameters=dict(allowed_merge_methods=allowed)))
                                      for allowed in (["merge"], ["merge", "squash"]))
@@ -1967,18 +2079,23 @@ signal.pause()
             return json.dumps(dict(merged=True, sha=merged_revision))
 
         with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.3),
+              patch.object(self.runner, "invoke", side_effect=author_commits),
               patch("zavod.repositories.network_git", side_effect=transport),
-              patch.object(Repository, "github", side_effect=github)):
+              patch.object(Repository, "github", side_effect=github),
+              patch.object(Repository, "github_api", side_effect=graphql) as eligibility):
             self.service.start()
             try:
                 self.assertTrue(request_in_flight.wait(8))
                 with self.assertRaisesRegex(Invalid, "GitHub write is in progress"):
                     self.cmd("delete", task=task["id"])
                 self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+                after_creation = self.service.view({})["repository_versions"]
+                self.assertEqual(set(after_creation), {str(self.repo)})
             finally:
                 release_request.set()
             self.wait(lambda: self.store.rows("SELECT id FROM jobs WHERE stage='auto_merge' AND retry_at>0"))
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+            self.assertEqual(self.service.view({})["repository_versions"], after_creation)
             checks_passed.set()
             self.wait_idle()
             landed = self.cmd("show", task=task["id"])
@@ -1987,6 +2104,10 @@ signal.pause()
             self.assertEqual(merge["outcome"], "merged")
             self.assertGreaterEqual(merge["attempts"], 3)
             self.assertEqual(len(posts), 1)
+            self.assertEqual(eligibility.call_count, len(merges) if check_rebase else 0)
+            after_merge = self.service.view({})["repository_versions"]
+            self.assertEqual(set(after_merge), {str(self.repo)})
+            self.assertGreater(after_merge[str(self.repo)], after_creation[str(self.repo)])
             self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
             self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
                                       "-f", f"merge_method={method}")] * (merge["attempts"] - 1 - len(read_failures)))

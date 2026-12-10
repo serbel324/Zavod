@@ -304,7 +304,8 @@ function taskBoard() {
 function repositoriesPage(path) {
   if (!path) return '<section class="panel blank"><h2>No repositories yet</h2><p class="hint">Add a Git checkout to see its branches and pull requests.</p></section>';
   const delivered = view.tasks.filter(task => task.repository === path && task.state === "delivered");
-  const key = JSON.stringify([path, view.version.split("-")[0], view.repository_version,
+  const revision = view.repository_versions ? (view.repository_versions[path] ?? 0) : view.repository_version;
+  const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const panel = {key, path};
