@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -212,24 +213,104 @@ class Harness(unittest.TestCase):
     def test_branch_taken_during_submission_rolls_back_queued_turn(self):
         branch = "storage/disk/improve-trim-admission"
         task = self.cmd("draft", title="TRIM", branch=branch)
+        competitor = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main for submission")
+        main = git(self.repo, "rev-parse", "HEAD")
         create = self.ws.create_task_branch
 
-        def claim_after_check(repository, name, revision):
-            git(repository, "branch", name, "main")
-            create(repository, name, revision)
+        def claim_after_check(repository, name, revision, marker, run_git):
+            git(repository, "branch", name, competitor)
+            create(repository, name, revision, marker, run_git)
 
         with patch.object(self.ws, "create_task_branch", side_effect=claim_after_check):
             with self.assertRaises(Invalid):
                 self.cmd("submit", task=task["id"])
         self.assertEqual(self.store.task(task["id"]), task)
         self.assertEqual(self.cmd("jobs"), [])
-        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), git(self.repo, "rev-parse", "main"))
+        ref = f"refs/heads/{branch}"
+        self.assertEqual(git(self.repo, "rev-parse", ref), competitor)
+        git(self.repo, "update-ref", ref, main, competitor)
+        # A matching OID alone cannot prove this task reserved the ref.
+        with self.assertRaisesRegex(Invalid, "overlaps"):
+            self.cmd("submit", task=task["id"])
+
+    def test_submit_cancels_stalled_reservation_and_recovers_it_after_restart(self):
+        branch = "storage/disk/improve-trim-admission"
+        task = self.cmd("draft", title="TRIM", branch=branch)
+        base = git(self.repo, "rev-parse", "HEAD")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        self.service.start()
+        with ThreadPoolExecutor() as pool, self.blocked_commit_hooks(reference_phase="committed") as wait_for_hook:
+            submission = pool.submit(self.cmd, "submit", task=task["id"])
+            wait_for_hook()
+            other = pool.submit(self.submit, "Other change", repo="other").result(timeout=8)
+            self.wait(lambda: self.store.task(other["id"])["state"] == "delivered")
+            self.assertEqual(self.cmd("show", task=task["id"])["turns"], [])
+            self.stop_service_during_hook()
+            with self.assertRaisesRegex(Invalid, "shutting down"):
+                submission.result(timeout=8)
+
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.store.task(task["id"]), task)
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main after interruption")
+        submitted = self.cmd("submit", task=task["id"])
+        self.assertEqual((submitted["branch"], submitted["base"]), (branch, base))
+        turns = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual([(turn["revision"], turn["status"]) for turn in turns], [(base, "queued")])
+
+    def test_halt_interrupts_prepared_reservation_without_leaving_ref_lock(self):
+        branch = "storage/disk/improve-trim-admission"
+        task = self.cmd("draft", title="TRIM", branch=branch)
+        with ThreadPoolExecutor() as pool, self.blocked_commit_hooks(reference_phase="prepared") as wait_for_hook:
+            submission = pool.submit(self.cmd, "submit", task=task["id"])
+            wait_for_hook()
+            self.assertTrue(pool.submit(self.cmd, "halt").result(timeout=8)["halted"])
+            with self.assertRaisesRegex(Invalid, "interrupted"):
+                submission.result(timeout=8)
+        self.assertEqual(self.store.task(task["id"]), task)
+        self.assertEqual(self.cmd("jobs"), [])
+        self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch)
+
+    def test_non_commit_tag_collision_is_reported_while_task_is_editable(self):
+        branch = "source/tasks/trim"
+        git(self.repo, "tag", branch, "HEAD^{tree}")
+        task = self.cmd("draft", title="TRIM", branch=branch)
+        with self.assertRaisesRegex(Invalid, "ambiguous"):
+            self.cmd("submit", task=task["id"])
+        self.assertEqual(self.store.task(task["id"]), task)
+        self.assertEqual(self.cmd("jobs"), [])
+        self.cmd("edit", task=task["id"], branch="")
+        submitted = self.cmd("submit", task=task["id"])
+        self.assertEqual(submitted["branch"], branch + "-2")
+
+    def test_submit_checks_live_remote_heads_while_branch_is_editable(self):
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "--", str(remote))
+        git(self.repo, "push", str(remote), "main:refs/heads/source/tasks/trim")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        branch = "source/tasks/trim"
+        task = self.cmd("draft", title="TRIM", branch=branch)
+        run = Control.run
+
+        def transport(control, kind, args, **kwargs):
+            if "ls-remote" in args:
+                args = [*args[:-1], str(remote)]
+            return run(control, kind, args, **kwargs)
+
+        with patch.object(Control, "run", autospec=True, side_effect=transport):
+            with self.assertRaisesRegex(Invalid, "overlaps"):
+                self.cmd("submit", task=task["id"])
+            self.assertEqual(self.store.task(task["id"]), task)
+            self.assertEqual(self.cmd("jobs"), [])
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", f"refs/heads/{branch}"), "")
+            self.cmd("edit", task=task["id"], branch="")
+            self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch + "-2")
 
     def test_requested_branch_names_the_worktree_and_delivery(self):
-        branch = "storage/disk/improve-trim-admission"
+        branch = "storage/disk/fix\u2028trim"
         task = self.cmd("draft", title="Improve TRIM admission")
         self.assertEqual(self.cmd("edit", task=task["id"], branch=branch)["branch"], branch)
-        git(self.repo, "tag", branch)
         self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch)
 
         self.service.start()
@@ -886,7 +967,8 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
 
-            rebased = self.submit("merge the approved GitHub pull request by rebase")
+            with patch.object(Repository, "remote_heads", return_value={task["branch"]: revision}):
+                rebased = self.submit("merge the approved GitHub pull request by rebase")
             self.wait_idle()
             rebase_head = self.store.task(rebased["id"])["revision"]
             number = 8
@@ -985,11 +1067,15 @@ signal.pause()
                       revision=request["revision"], source_id=2, base_id=1)]
         merged = []
         posts = []
+        ref = f"refs/heads/{task['branch']}"
+        competing = []
 
-        def transport(checkout, *args):
+        def transport(checkout, *args, **kwargs):
             # Exercise real Git transport in a private bare repo in place of GitHub.
+            if "push" in args and competing:
+                git(remote, "update-ref", ref, competing.pop())
             args = [str(remote) if arg == "origin" else arg for arg in args]
-            return git(checkout, *args)
+            return git(checkout, *args, **kwargs)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1021,8 +1107,8 @@ signal.pause()
                 self.cmd("merge-branch", **request)
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **{**request, "base": "main"})
-            ref = f"refs/heads/{task['branch']}"
-            git(self.repo, "push", str(remote), f"{task['base']}:{ref}")
+            # A competing ref appears after the remote heads are read.
+            competing.append(task["base"])
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **request)
             self.assertEqual(git(remote, "rev-parse", ref), task["base"])
@@ -1051,6 +1137,63 @@ signal.pause()
             merged.append(dict(source_id=1, base_id=1, revision=request["revision"]))
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_create_pr_recovers_from_remote_collision_and_keeps_reviewed_revision(self):
+        task = self.submit("Publish change")
+        self.service.start()
+        self.wait_idle()
+        self.close_store()
+        self.open_store()
+        branch = task["branch"]
+        alias = branch + "-3"
+        ref = f"refs/heads/{branch}"
+        alias_ref = f"refs/heads/{alias}"
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "--", str(remote))
+        git(self.repo, "push", str(remote), "main:stable", f"main:{ref}", f"main:{ref}-2/child")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        revision = self.store.task(task["id"])["revision"]
+        request = dict(repo="source", task=task["id"], revision=revision, project="github.com/team/project", base="stable")
+        attempts = []
+        merged = False
+
+        def transport(checkout, *args, **kwargs):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team"))
+            if endpoint.startswith("/pulls?"):
+                return ""
+            if "state=closed" in args:
+                if merged:
+                    self.assertIn(f"head=team:{alias}", args)
+                    return json.dumps(dict(source_id=1, base_id=1, revision=revision))
+                return ""
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("POST", args)
+            self.assertIn(f"head={alias}", args)
+            self.assertEqual(git(remote, "rev-parse", alias_ref), revision)
+            attempts.append(alias)
+            if len(attempts) == 1:
+                raise Invalid("Simulated provider failure")
+            return "8"
+
+        with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
+            with self.assertRaisesRegex(Invalid, "Simulated provider failure"):
+                self.cmd("create-pr", **request)
+            self.close_store()
+            self.open_store()
+            delivery, = self.cmd("repository-status", repo="source")["branches"]
+            self.assertEqual((delivery["branch"], delivery["revision"]), (alias, revision))
+            self.assertEqual(self.cmd("create-pr", **request), {"number": 8, "branch": alias})
+            self.assertEqual(attempts, [alias, alias])
+            self.assertEqual(git(remote, "rev-parse", ref), task["base"])
+            self.assertEqual(git(self.repo, "rev-parse", ref), revision)
+            self.assertEqual(git(self.ws.state / "worktrees" / str(task["id"]), "symbolic-ref", "HEAD"), ref)
+            merged = True
+            self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
@@ -1099,10 +1242,10 @@ signal.pause()
         closed = None
         rewind_before_push = False
 
-        def transport(checkout, *args):
+        def transport(checkout, *args, **kwargs):
             if rewind_before_push and "push" in args:
                 git(remote, "update-ref", ref, task["base"])
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args), **kwargs)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1523,17 +1666,22 @@ signal.pause()
         return task
 
     @contextmanager
-    def blocked_commit_hooks(self, *, detached_helper=False):
+    def blocked_commit_hooks(self, *, detached_helper=False, reference_phase=None):
         ready = self.root / "hook-ready"
         release = self.root / "hook-release"
         os.mkfifo(ready)
         os.mkfifo(release)
         hook_name = "post-commit" if detached_helper else "pre-commit"
+        if reference_phase:
+            hook_name = "reference-transaction"
         hook = self.repo / ".git" / "hooks" / hook_name
         git(self.repo, "config", "core.hooksPath", str(hook.parent))
         hook.write_text(f"""#!{sys.executable}
 import os
 import signal
+import sys
+if {reference_phase!r} and sys.argv[1] != {reference_phase!r}:
+    sys.exit(0)
 if {detached_helper!r}:
     if os.fork():
         os._exit(0)

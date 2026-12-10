@@ -423,7 +423,9 @@ function integrateBranch(id) {
   modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
-      if (project) return `Created PR #${outcome.number}.`;
+      if (project) {
+        return outcome.branch ? `Created PR #${outcome.number} from ${outcome.branch}.` : `Created PR #${outcome.number}.`;
+      }
       return `Merged ${branch.branch} into local ${base}.`;
     }));
 }

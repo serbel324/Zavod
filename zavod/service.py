@@ -1,12 +1,17 @@
 from collections import defaultdict
+from functools import partial
 import threading
 import uuid
 
 from .build_hosts import BuildHostMonitor
-from .protocol import ROLES, Invalid, integer, nonempty
+from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import Repository
+from .repositories import Repository, publication_branch
 from .runner import Control, Interrupted
+from .workspace import generated_task_branch, git, local_branches
+
+
+SUBMISSION_TIMEOUT = 25
 
 
 class ShuttingDown(Invalid):
@@ -25,6 +30,7 @@ class Service:
         self.changed = threading.Condition(lock)
         self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
+        self.submissions = {}
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
         self.repository_version = 0
@@ -43,6 +49,8 @@ class Service:
     def command(self, name, data):
         if name == "provider-quotas":
             return self.provider_quotas.read()
+        if name == "submit":
+            return self.submit(data)
         if name in ("repository-status", "merge-branch", "create-pr", "merge-pr", "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
         with self.changed:
@@ -62,12 +70,102 @@ class Service:
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name in ("halt", "delete"):
-                for job, control in self.active.values():
-                    if name == "halt" or job["task"] == result["id"]:
+                operations = [(job["task"], control) for job, control in self.active.values()]
+                for task_id, control in [*operations, *self.submissions.values()]:
+                    if name == "halt" or task_id == result["id"]:
                         control.cancel()
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
             return result
+
+    def submit(self, data):
+        with self.changed:
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            task = self.store.draft_for_submission(data)
+            path, task_id = task["repository"], task["id"]
+            if path in self.submissions:
+                raise Invalid("Another submission is in progress in this checkout. Retry shortly.")
+            options = draft_values({key: data.get(key, task[key]) for key in ("priority", "revision")})
+            saved = self.store.branch_reservation(task_id)
+            control = Control()
+            self.submissions[path] = (task_id, control)
+
+        timer = threading.Timer(SUBMISSION_TIMEOUT, control.cancel)
+        run_git = partial(git, run=partial(control.run, "git"))
+        try:
+            timer.start()
+            checkout = self.workspace.checkout(path, run_git)
+            remote = Repository(checkout, run_git=run_git).remote_heads(run_git=run_git)
+            # Revalidate the editable draft after checking the remote.
+            with self.changed:
+                control.check()
+                self.check_submission(data, task)
+                reserved = self.store.reserved_branches(path)
+            requested = task["branch"]
+            request = [requested, None if requested else task["title"], options["revision"]]
+            recovered = None
+            if saved and saved["request"] == request and self.workspace.owns_task_branch(
+                checkout, saved["branch"], saved["revision"], saved["marker"], run_git
+            ):
+                recovered = saved["branch"]
+            branch = self.workspace.task_branch(checkout, task["title"], requested, reserved | remote.keys(),
+                                                recovered, run_git)
+            if branch == recovered:
+                revision = saved["revision"]
+                marker = saved["marker"]
+            else:
+                revision = self.workspace.resolve_revision(checkout, options["revision"], run_git)
+                marker = f"Zavod reservation {uuid.uuid4().hex}"
+                # Commit the reservation before entering Git. No scheduler lock or
+                # database transaction is held while a ref hook runs.
+                with self.changed, self.store.db:
+                    control.check()
+                    self.check_submission(data, task)
+                    self.store.save_branch_reservation(
+                        task_id, dict(branch=branch, revision=revision, request=request, marker=marker))
+                self.workspace.create_task_branch(checkout, branch, revision, marker, run_git)
+            if not self.workspace.owns_task_branch(checkout, branch, revision, marker, run_git):
+                raise Invalid(f"Could not verify the reservation for {branch!r}. Check the branch and retry.")
+            with self.changed, self.store.db:
+                control.check()
+                self.check_submission(data, task)
+                result = self.store.queue_submission(task, options["priority"], branch, revision)
+                self.notify()
+                return result
+        except (Invalid, Interrupted) as error:
+            if control.stopped:
+                with self.changed:
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down") from error
+                raise Invalid("Submission interrupted or timed out. Retry the draft.") from error
+            raise
+        finally:
+            timer.cancel()
+            with self.changed:
+                del self.submissions[path]
+                self.changed.notify_all()
+
+    def check_submission(self, data, task):
+        if self.store.draft_for_submission(data) != task:
+            raise Invalid("The draft changed during submission. Submit the updated draft.")
+
+    def reserve_publication_branch(self, task, remote):
+        path = task["repository"]
+        local = local_branches(path)
+        with self.changed:
+            reserved = self.store.reserved_branches(path)
+        branch = generated_task_branch(path, task["title"], local | reserved | remote.keys())
+        with self.changed, self.store.db:
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            self.store.delivered_task(task["id"], path, task["revision"])
+            if path in self.submissions or self.store.reserved_branches(path) != reserved:
+                raise Invalid("Task branch reservations changed. Retry creating the pull request.")
+            self.store.set_publication_branch(task, branch)
+            self.repository_version += 1
+            self.notify()
+        return branch
 
     def repository_command(self, name, data):
         with self.changed:
@@ -89,7 +187,7 @@ class Service:
             merged = []
             if name == "repository-status":
                 result, landed, next_history_start = repository.status(tasks, history_start=history_start)
-                merged = [(task["branch"], task["revision"]) for task in landed]
+                merged = [(publication_branch(task), task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, data.get("project"), base)
                 with self.changed:
@@ -115,9 +213,10 @@ class Service:
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
-                result = repository.integrate(name, task, data.get("project"), base, expected_pull=expected_pull)
+                result = repository.integrate(name, task, data.get("project"), base, expected_pull=expected_pull,
+                                              reserve_publication_branch=self.reserve_publication_branch)
                 if name == "merge-branch":
-                    merged.append((task["branch"], task["revision"]))
+                    merged.append((publication_branch(task), task["revision"]))
             with self.changed:
                 with self.store.db:
                     updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
@@ -287,10 +386,10 @@ class Service:
     def close(self):
         with self.changed:
             self.closing = True
-            for _, control in self.active.values():
+            for _, control in [*self.active.values(), *self.submissions.values()]:
                 control.cancel()
             self.changed.notify_all()
             self.build_hosts_changed.notify_all()
-            self.changed.wait_for(lambda: not self.active)
+            self.changed.wait_for(lambda: not self.active and not self.submissions)
         self.scheduler.join()
         self.build_hosts.join()

@@ -11,7 +11,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
-from .workspace import git
+from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, git
 
 
 GITHUB_TIMEOUT = 60
@@ -41,9 +41,9 @@ def hosted_project(host, path):
     return None
 
 
-def network_git(checkout, *args):
+def network_git(checkout, *args, **kwargs):
     try:
-        return git(checkout, *args, run=partial(subprocess.run, timeout=60))
+        return git(checkout, *args, run=partial(subprocess.run, timeout=60), **kwargs)
     except subprocess.TimeoutExpired as error:
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
 
@@ -51,6 +51,10 @@ def network_git(checkout, *args):
 def same_repository(pull):
     # GitHub keeps repository IDs stable across renames and transfers. A deleted head repository has no ID.
     return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
+
+
+def publication_branch(task):
+    return task.get("publication_branch") or task["branch"]
 
 
 @dataclass
@@ -64,9 +68,9 @@ class BranchStatus:
 
 
 class Repository:
-    def __init__(self, path):
+    def __init__(self, path, *, run_git=git):
         self.path = path
-        self.remotes = git(path, "remote").splitlines()
+        self.remotes = [name for name in run_git(path, "remote", preserve_output=True).split("\n") if name]
         self.remote = None
         self.project = None
         self.host = None
@@ -78,7 +82,7 @@ class Repository:
         elif self.remotes:
             self.connection = "multiple"
         if self.remote:
-            url = git(path, "remote", "get-url", "--", self.remote)
+            url = run_git(path, "remote", "get-url", "--", self.remote)
             self.connection, self.host, project_path = remote_location(url)
             self.project = hosted_project(self.host, project_path)
 
@@ -110,7 +114,7 @@ class Repository:
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [{**pull, "same_repository": same_repository(pull)}
-                for pull in map(json.loads, rows.splitlines())]
+                for pull in map(json.loads, filter(None, rows.split("\n")))]
 
     def integration_target(self):
         if not self.project:
@@ -122,12 +126,12 @@ class Repository:
     def previously_merged(self, task, base, owner, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
-                           "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
+                           "-f", f"head={owner}:{publication_branch(task)}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
                            "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
                            timeout=timeout)
         return any(pr["revision"] == task["revision"] and same_repository(pr)
-                   for pr in map(json.loads, rows.splitlines()))
+                   for pr in map(json.loads, filter(None, rows.split("\n"))))
 
     def has_merge_conflicts(self, tip, revision, common):
         return common != tip and git(
@@ -138,8 +142,9 @@ class Repository:
         result = BranchStatus()
         if not tasks:
             return result
-        refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
-        heads = dict(line.split(" ", 1) for line in refs.splitlines())
+        refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", BRANCH_REF_PREFIX,
+                   preserve_output=True)
+        heads = dict(line.split(" ", 1) for line in refs.split("\n") if line)
         published = {}
         for pr in pulls:
             if pr["same_repository"]:
@@ -164,7 +169,7 @@ class Repository:
         history_deadline = None
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
-            approved_head = heads.get(f"refs/heads/{branch}") == revision
+            approved_head = heads.get(BRANCH_REF_PREFIX + branch) == revision
             common = None
             if approved_head or git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
                 common = git(self.path, "merge-base", tip, revision, absent_status=1)
@@ -203,8 +208,9 @@ class Repository:
             if not can_integrate:
                 continue
             pull = None
-            if branch in published:
-                pr = next((pr for pr in published[branch] if pr["base"] == base), None)
+            source = publication_branch(task) if self.project else branch
+            if source in published:
+                pr = next((pr for pr in published[source] if pr["base"] == base), None)
                 if pr is None:
                     continue
                 pull = {"number": pr["number"], "revision": pr["revision"]}
@@ -219,6 +225,7 @@ class Repository:
             if not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
+            entry["branch"] = source
             if pull:
                 entry["pull"] = pull
             if has_conflicts:
@@ -301,7 +308,7 @@ class Repository:
         pulls = self.open_pulls() if self.project else []
         return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
 
-    def integrate(self, command, task, project, base, *, expected_pull=None):
+    def integrate(self, command, task, project, base, *, expected_pull=None, reserve_publication_branch):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
         ready = self.delivery_status(task, project, base).ready
@@ -316,7 +323,7 @@ class Repository:
         if self.project:
             if ready[0].get("pull"):
                 raise Invalid("This branch already has an open pull request. Refresh before updating it.")
-            return self.create_pr(task, base)
+            return self.create_pr(task, base, reserve_publication_branch)
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
         if checkout:
             return merge_in_checkout(Path(checkout), task, base)
@@ -329,11 +336,29 @@ class Repository:
             finally:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
-    def create_pr(self, task, base):
+    def remote_heads(self, *, run_git=None):
+        if not self.project:
+            return {}
+        run_git = run_git or network_git
+        refs = run_git(self.path, "ls-remote", "--heads", "--", self.remote, preserve_output=True)
+        return {ref.removeprefix(BRANCH_REF_PREFIX): revision
+                for revision, ref in (line.split("\t", 1) for line in refs.split("\n") if line)}
+
+    def create_pr(self, task, base, reserve_publication_branch):
+        branch = publication_branch(task)
+        remote = self.remote_heads()
+        parts = branch.split("/")
+        if any(branch_paths_conflict(parts, name.split("/")) for name, revision in remote.items()
+               if name != branch or revision != task["revision"]):
+            branch = reserve_publication_branch(task, remote)
+            task = {**task, "publication_branch": branch}
         self.push_branch(task)
-        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
+        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={branch}",
                              "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
-        return {"number": int(number)}
+        result = {"number": int(number)}
+        if branch != task["branch"]:
+            result["branch"] = branch
+        return result
 
     def push_branch(self, task, *, previous_revision=None):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
@@ -342,7 +367,7 @@ class Repository:
         _, host, path = remote_location(push_urls[0])
         if (hosted_project(host, path) or "").casefold() != self.project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
-        ref = f"refs/heads/{task['branch']}"
+        ref = BRANCH_REF_PREFIX + publication_branch(task)
         # A new PR can publish an unused name or retry an already up-to-date push.
         # Updating a PR requires the exact remote tip previously checked for ancestry.
         options = ["--no-follow-tags", f"--force-with-lease={ref}:{previous_revision or ''}"]

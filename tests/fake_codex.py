@@ -32,7 +32,7 @@ def app_server():
 def main():
     if sys.argv[1] == "app-server":
         return app_server()
-    context = json.loads(sys.stdin.read().splitlines()[-1])
+    context = json.loads(sys.stdin.read().rsplit("\n", 1)[-1])
     job = context["turn"]
     task = context["task"] or {}
     title = task.get("title", "")
