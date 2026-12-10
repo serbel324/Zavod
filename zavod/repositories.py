@@ -63,6 +63,17 @@ class BranchStatus:
     next_history_start: int | None = None
 
 
+@dataclass(frozen=True)
+class Fork:
+    id: int
+    owner: str
+    name: str
+    base: str
+    upstream_id: int
+    upstream_project: str
+    upstream_remote: str
+
+
 class Repository:
     def __init__(self, path):
         self.path = path
@@ -81,6 +92,77 @@ class Repository:
             url = git(path, "remote", "get-url", "--", self.remote)
             self.connection, self.host, project_path = remote_location(url)
             self.project = hosted_project(self.host, project_path)
+        self.source_project = self.project
+        self.target_remote = self.remote
+        self.fork = None
+        self.source_details = None
+
+    def repository_details(self):
+        return json.loads(self.github(
+            "", "--jq", "{id,name,owner:.owner.login,base:.default_branch,"
+            "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}"))
+
+    def discover_fork(self):
+        if not self.project or len(self.remotes) < 2:
+            return None
+        details = self.repository_details()
+        self.source_details = details
+        source = details.get("source")
+        if not source or not isinstance(source["name"], str):
+            return None
+        project = hosted_project(self.host, source["name"])
+        if not project or project.casefold() == self.source_project.casefold():
+            return None
+        for remote in self.remotes:
+            if remote == self.remote:
+                continue
+            url = git(self.path, "remote", "get-url", "--", remote)
+            try:
+                _, host, path = remote_location(url)
+            except ValueError:
+                continue
+            candidate = hosted_project(host, path)
+            if candidate and candidate.casefold() == project.casefold():
+                return Fork(details["id"], details["owner"], details["name"], details["base"],
+                            source["id"], project, remote)
+        return None
+
+    def select_upstream(self):
+        self.project = self.fork.upstream_project
+        self.target_remote = self.fork.upstream_remote
+
+    def configure_destination(self, upstream_id, *, discover=False):
+        if discover or upstream_id is not None:
+            try:
+                self.fork = self.discover_fork()
+            except Invalid:
+                if upstream_id is not None:
+                    raise
+        if upstream_id is not None and self.fork and self.fork.upstream_id == upstream_id:
+            self.select_upstream()
+
+    def pr_preference(self, project, fork_project):
+        fork = self.require_fork(fork_project)
+        if project == self.source_project:
+            return None
+        if project == fork.upstream_project:
+            return fork.upstream_id
+        raise Invalid("The original repository changed. Refresh before choosing a pull request target.")
+
+    def require_fork(self, project):
+        fork = self.discover_fork()
+        if not fork or project != self.source_project:
+            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
+        return fork
+
+    def check_project(self, project, source_project):
+        if project != self.project or (self.project != self.source_project and source_project != self.source_project):
+            raise Invalid("The repository destination changed. Refresh before continuing.")
+
+    def is_delivery_pull(self, pull):
+        if self.project == self.source_project:
+            return same_repository(pull)
+        return pull["source_id"] == self.fork.id and pull["base_id"] == self.fork.upstream_id
 
     def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT):
         host, name = self.project.split("/", 1)
@@ -112,22 +194,33 @@ class Repository:
         return [{**pull, "same_repository": same_repository(pull)}
                 for pull in map(json.loads, rows.splitlines())]
 
-    def integration_target(self):
+    def integration_target(self, *, use_discovery=False):
         if not self.project:
             return "main", None
         # A transferred repository can still be reached through an old remote URL.
-        repository = json.loads(self.github("", "--jq", "{base:.default_branch,owner:.owner.login}"))
+        if use_discovery and self.project == self.source_project and self.source_details is not None:
+            repository = self.source_details
+        else:
+            repository = self.repository_details()
         return repository["base"], repository["owner"]
 
     def previously_merged(self, task, base, owner, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
+        if self.project != self.source_project:
+            owner = self.fork.owner
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
                            ".[] | select(.merged_at != null) | "
                            "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
                            timeout=timeout)
-        return any(pr["revision"] == task["revision"] and same_repository(pr)
+        return any(pr["revision"] == task["revision"] and self.is_delivery_pull(pr)
                    for pr in map(json.loads, rows.splitlines()))
+
+    def fetch_branch(self, remote, branch):
+        tracking_ref = f"refs/remotes/{remote}/{branch}"
+        network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+                    remote, f"+refs/heads/{branch}:{tracking_ref}")
+        return git(self.path, "rev-parse", "--verify", tracking_ref + "^{commit}")
 
     def has_merge_conflicts(self, tip, revision, common):
         return common != tip and git(
@@ -142,15 +235,12 @@ class Repository:
         heads = dict(line.split(" ", 1) for line in refs.splitlines())
         published = {}
         for pr in pulls:
-            if pr["same_repository"]:
+            if self.is_delivery_pull(pr):
                 published.setdefault(pr["head"], []).append(pr)
-        base_ref = f"refs/heads/{base}"
         if self.project:
-            tracking_ref = f"refs/remotes/{self.remote}/{base}"
-            network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
-                        self.remote, f"+{base_ref}:{tracking_ref}")
-            base_ref = tracking_ref
-        tip = git(self.path, "rev-parse", "--verify", base_ref + "^{commit}")
+            tip = self.fetch_branch(self.target_remote, base)
+        else:
+            tip = git(self.path, "rev-parse", "--verify", f"refs/heads/{base}^{{commit}}")
         result.tip = tip
         conflicts_only = merged_revision is not None
         if conflicts_only and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
@@ -233,12 +323,14 @@ class Repository:
     def status(self, tasks, *, history_start=None):
         status = {
             "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
-            "host": self.host, "project": self.project,
+            "host": self.host, "project": self.project, "source_project": self.source_project,
             "checkout_branch": git(self.path, "symbolic-ref", "--quiet", "--short", "HEAD", absent_status=1),
             "dirty": bool(git(self.path, "--no-optional-locks", "status", "--porcelain",
                               "--untracked-files=normal", "--ignore-submodules=none")),
             "base": None, "pulls": [], "branches": [], "conflicts": [],
         }
+        if self.fork:
+            status["upstream_project"] = self.fork.upstream_project
         try:
             self.check_destination()
         except Invalid as error:
@@ -252,7 +344,7 @@ class Repository:
         merged = []
         next_history_start = history_start
         try:
-            status["base"], owner = self.integration_target()
+            status["base"], owner = self.integration_target(use_discovery=True)
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
@@ -274,10 +366,8 @@ class Repository:
         if self.connection == "network" and not self.project:
             raise Invalid("Remote integration requires a GitHub remote with an owner and repository name.")
 
-    def delivery_status(self, task, project, base):
+    def delivery_status(self, task, base):
         self.check_destination()
-        if project != self.project:
-            raise Invalid("The repository destination changed. Refresh before continuing.")
         target, owner = self.integration_target()
         if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
@@ -287,8 +377,8 @@ class Repository:
             raise result.history_error
         return result
 
-    def conflict_target(self, task, project, base):
-        result = self.delivery_status(task, project, base)
+    def conflict_target(self, task, base):
+        result = self.delivery_status(task, base)
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
@@ -301,17 +391,17 @@ class Repository:
         pulls = self.open_pulls() if self.project else []
         return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
 
-    def integrate(self, command, task, project, base, *, expected_pull=None):
+    def integrate(self, command, task, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
-        ready = self.delivery_status(task, project, base).ready
+        ready = self.delivery_status(task, base).ready
         if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if command == "update-pr":
             pull = ready[0].get("pull")
             if not pull or pull != expected_pull:
                 raise Invalid("The pull request changed. Refresh before updating it.")
-            self.push_branch(task, previous_revision=pull["revision"])
+            self.push_revision(task["branch"], task["revision"], previous_revision=pull["revision"])
             return {"number": pull["number"]}
         if self.project:
             if ready[0].get("pull"):
@@ -330,29 +420,51 @@ class Repository:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
     def create_pr(self, task, base):
-        self.push_branch(task)
-        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
+        self.push_revision(task["branch"], task["revision"])
+        head = task["branch"]
+        head_repo = []
+        if self.project != self.source_project:
+            head = f"{self.fork.owner}:{head}"
+            head_repo = ["-f", f"head_repo={self.fork.name}"]
+        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={head}", *head_repo,
                              "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
         return {"number": int(number)}
 
-    def push_branch(self, task, *, previous_revision=None):
+    def push_revision(self, branch, revision, *, previous_revision=None):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
         if len(push_urls) != 1:
             raise Invalid("Configure one push destination for this remote.")
         _, host, path = remote_location(push_urls[0])
-        if (hosted_project(host, path) or "").casefold() != self.project.casefold():
+        if (hosted_project(host, path) or "").casefold() != self.source_project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
-        ref = f"refs/heads/{task['branch']}"
+        ref = f"refs/heads/{branch}"
         options = ["--no-follow-tags"]
         if previous_revision:
-            # branch_status already verified ancestry. The lease also rejects a concurrent rewind.
+            # Callers verify ancestry. The lease also rejects any concurrent change to the ref.
             options.append(f"--force-with-lease={ref}:{previous_revision}")
         network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
-                    self.remote, f"{task['revision']}:{ref}")
+                    self.remote, f"{revision}:{ref}")
 
-    def merge_pull(self, number, project, base, revision):
-        if not self.project or self.project != project:
-            raise Invalid("The repository destination changed. Refresh before continuing.")
+    def sync_fork(self, project, upstream_project):
+        self.fork = self.require_fork(project)
+        if upstream_project != self.fork.upstream_project:
+            raise Invalid("The original repository changed. Refresh before syncing the fork.")
+        self.select_upstream()
+        upstream_base, _ = self.integration_target()
+        base = self.fork.base
+        source_tip = self.fetch_branch(self.target_remote, upstream_base)
+        fork_tip = self.fetch_branch(self.remote, base)
+        common = git(self.path, "merge-base", fork_tip, source_tip, absent_status=1)
+        if common == source_tip:
+            return {"base": base, "updated": False}
+        if common != fork_tip:
+            raise Invalid(f"The fork's {base} branch has diverged from {upstream_base}. Sync requires a fast-forward.")
+        self.push_revision(base, source_tip, previous_revision=fork_tip)
+        return {"base": base, "updated": True}
+
+    def merge_pull(self, number, base, revision):
+        if not self.project:
+            raise Invalid("Choose a GitHub repository before merging a pull request.")
         endpoint = f"/pulls/{number}"
         pull = json.loads(self.github(endpoint, "--jq",
                                      "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,base_id:.base.repo.id,"
@@ -387,7 +499,7 @@ class Repository:
             raise Invalid(f"GitHub merged PR #{number} into {landed['base']}. The requested target was {base}.")
 
         branch = None
-        if base == settings["base"] and same_repository(pull):
+        if base == settings["base"] and self.is_delivery_pull(pull):
             branch = pull["head"]
         return {"number": number, "revision": result["sha"]}, branch
 

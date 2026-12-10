@@ -128,6 +128,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .repository-facts dt { color: var(--muted); font-size: .8rem; margin-bottom: 4px }
 .repository-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere }
 .repository-facts small { display: block; color: var(--muted); font-weight: 400 }
+.fork-actions { margin-top: 16px }
 .repository-message { background: var(--soft); border-radius: 6px; padding: 8px 12px; margin-bottom: 14px; overflow-wrap: anywhere }
 .repository-lists { display: grid; align-items: start; gap: 17px }
 .repository-lists.with-pulls { grid-template-columns: repeat(2, minmax(0, 1fr)) }

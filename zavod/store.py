@@ -17,7 +17,8 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS repositories (
-                path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1
+                path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1,
+                pr_upstream INTEGER
             );
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -68,8 +69,11 @@ class Store:
                             (uuid.uuid4().hex[:12],))
             if "auto_resolve_conflicts" not in {row["name"] for row in self.rows("PRAGMA table_info(settings)")}:
                 self.db.execute("ALTER TABLE settings ADD COLUMN auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1")
-            if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
+            repository_columns = {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}
+            if "registered" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
+            if "pr_upstream" not in repository_columns:
+                self.db.execute("ALTER TABLE repositories ADD COLUMN pr_upstream INTEGER")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
@@ -133,6 +137,12 @@ class Store:
 
     def repositories(self):
         return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
+
+    def pr_upstream(self, repository):
+        return self.one("SELECT pr_upstream FROM repositories WHERE path=?", repository)["pr_upstream"]
+
+    def set_pr_upstream(self, repository, upstream):
+        self.db.execute("UPDATE repositories SET pr_upstream=? WHERE path=?", (upstream, repository))
 
     def build_hosts(self):
         return self.rows("SELECT * FROM build_hosts ORDER BY id")

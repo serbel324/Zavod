@@ -6,7 +6,7 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
-function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false} = {}) {
+function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, repositoryApi} = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
@@ -52,6 +52,9 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false}
     FormData: function (form) { return form; },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "sync-fork"].includes(path.slice(5))) {
+        return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
+      }
       if (path === "/api/repository-status") {
         const status = response({connection: "local", remotes: [], branches: []});
         if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
@@ -149,6 +152,56 @@ test("repository status refresh preserves the New task button for a registered c
   await setImmediate();
   assert.match(element("#content").innerHTML, /Local only/);
   assert.equal(actions.firstElementChild, newTask);
+});
+
+test("fork controls change the PR target and sync the fork independently", async () => {
+  const repo = "/checkouts/fork";
+  const fork = "github.com/team/fork";
+  const original = "github.com/team/project";
+  const branch = {id: 1, title: "Reviewed branch", branch: "task-1", revision: "abc123"};
+  const actions = [];
+  let project = fork;
+  const repositoryApi = (command, request) => {
+    if (command === "repository-status") {
+      return {connection: "network", remotes: ["origin", "upstream"], remote: "origin", project,
+        source_project: fork, upstream_project: original, base: project === fork ? "fork-main" : "stable",
+        branches: [branch], pulls: [{number: 7, title: "Open PR", base: "stable", head: "topic"}]};
+    }
+    actions.push({command, request});
+    if (command === "set-pr-target") project = request.project;
+    if (command === "create-pr") return {number: 8};
+    if (command === "sync-fork") return {base: "fork-main", updated: true};
+    return {project};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  const content = element("#content");
+  const submit = () => element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  assert.match(content.innerHTML, /<option value="github.com\/team\/fork" selected>/);
+  assert.match(content.innerHTML, /data-action="sync-fork"/);
+  await content.listeners.get("change")({target: {id: "pr-target", value: original}});
+  await setImmediate();
+  assert.match(content.innerHTML, /<option value="github.com\/team\/project" selected>/);
+  assert.match(content.innerHTML, /href="https:\/\/github.com\/team\/project\/pull\/7"/);
+  await clickButton({integrate: "1"});
+  assert.match(element("#fields").innerHTML, /<code>stable<\/code>/);
+  await submit();
+  await renderView();
+  await clickButton({action: "sync-fork"});
+  assert.equal(element("#dialog-title").textContent, "Sync fork?");
+  await submit();
+  await renderView();
+  assert.match(content.innerHTML, /Synced the fork’s fork-main branch/);
+  assert.match(content.innerHTML, /<option value="github.com\/team\/project" selected>/);
+  assert.deepEqual(actions, [
+    {command: "set-pr-target", request: {repo, project: original, source_project: fork}},
+    {command: "create-pr", request: {repo, task: 1, revision: branch.revision, project: original, base: "stable",
+      source_project: fork}},
+    {command: "sync-fork", request: {repo, source_project: fork, upstream_project: original}},
+  ]);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {

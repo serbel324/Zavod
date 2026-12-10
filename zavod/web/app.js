@@ -323,14 +323,21 @@ function repositoriesPage(path) {
   const connection = {
     local: "Local only", filesystem: "Filesystem remote", network: "Network remote", multiple: "Multiple remotes",
   }[result.connection];
-  const remote = [result.remote, result.project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const {project, source_project: source, upstream_project: upstream} = result;
+  const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const forkActions = upstream ? `<div class="actions fork-actions">
+    <label for="pr-target">Pull request target</label>
+    <select id="pr-target">
+      <option value="${escapeHTML(source)}"${project === source ? " selected" : ""}>Fork · ${escapeHTML(source)}</option>
+      <option value="${escapeHTML(upstream)}"${project === upstream ? " selected" : ""}>Original · ${escapeHTML(upstream)}</option>
+    </select>${action("sync-fork", "Sync fork")}</div>` : "";
   const summary = head + `<dl class="repository-facts">
     <div><dt>Connection</dt><dd>${escapeHTML(connection)}${remote ? `<small class="mono">${escapeHTML(remote)}</small>` : ""}</dd></div>
     <div><dt>Checkout</dt><dd>${escapeHTML(result.checkout_branch || "Detached HEAD")}
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl></div></section>`;
+    </dl>${forkActions}</div></section>`;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",
@@ -405,12 +412,21 @@ function integrationAction(result, branch) {
   return {command: "merge-branch", label: "Merge"};
 }
 
+function syncFork() {
+  const {path, result} = repositoryPanel;
+  const {source_project, upstream_project} = result;
+  modal("Sync fork?", `<p>Fast-forward the default branch of <code>${escapeHTML(source_project)}</code>
+    from <code>${escapeHTML(upstream_project)}</code>.</p>`, "Sync fork", () =>
+    repositoryAction(path, "sync-fork", {source_project, upstream_project}, outcome =>
+      outcome.updated ? `Synced the fork’s ${outcome.base} branch.` : `The fork’s ${outcome.base} branch is up to date.`));
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
   if (!branch) return;
-  const {project, base} = result;
-  const request = {task: id, revision: branch.revision, project, base};
+  const {project, base, source_project} = result;
+  const request = {task: id, revision: branch.revision, project, base, source_project};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
   const {command, label} = integrationAction(result, branch);
@@ -432,26 +448,27 @@ function resolveConflicts(id) {
   const {path, result} = repositoryPanel;
   const branch = result.conflicts.find(item => item.id === id);
   if (!branch) return;
-  const {project, base} = result;
+  const {project, base, source_project} = result;
   modal("Resolve conflicts?", `<p>${escapeHTML(branch.title)}</p>
     <p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>
     <p class="hint">The author will resolve the conflicts and send the task for another review.</p>`,
     "Resolve conflicts", () => repositoryAction(path, "resolve-conflicts",
-      {task: id, revision: branch.revision, project, base}, () => `Queued conflict resolution for task #${id}.`));
+      {task: id, revision: branch.revision, project, base, source_project},
+      () => `Queued conflict resolution for task #${id}.`));
 }
 
 function mergePull(number) {
   const {path, result} = repositoryPanel;
   const pr = result.pulls.find(item => item.number === number);
   if (!pr || pr.draft) return;
-  const {project} = result;
+  const {project, source_project} = result;
   const {base, revision} = pr;
   modal(`Merge pull request #${number}?`, `<p>${escapeHTML(pr.title)}</p>
     <p class="hint"><code>${escapeHTML(pr.head)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project)}</p>
     <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>`, "Merge pull request", () =>
-    repositoryAction(path, "merge-pr", {number, project, base, revision},
+    repositoryAction(path, "merge-pr", {number, project, base, revision, source_project},
       () => `Merged PR #${number} into ${base}.`));
 }
 
@@ -719,6 +736,7 @@ function handleAction(id) {
     return watch();
   }
   if (id === "add-build-host") return buildHostForm();
+  if (id === "sync-fork") return syncFork();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;
@@ -832,6 +850,19 @@ document.addEventListener("click", async event => {
 $("#repo-filter").addEventListener("change", event => {
   turnsRepository = event.target.value;
   watch();
+});
+
+$("#content").addEventListener("change", async event => {
+  if (event.target.id !== "pr-target") return;
+  const {path, result} = repositoryPanel;
+  const project = event.target.value;
+  event.target.disabled = true;
+  try {
+    await repositoryAction(path, "set-pr-target", {project, source_project: result.source_project},
+      () => `Pull request target set to ${project}.`);
+  } catch (error) {
+    notice(error.message);
+  }
 });
 
 $("#merged-filter").addEventListener("change", () => {

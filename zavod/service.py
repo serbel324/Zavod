@@ -43,7 +43,8 @@ class Service:
     def command(self, name, data):
         if name == "provider-quotas":
             return self.provider_quotas.read()
-        if name in ("repository-status", "merge-branch", "create-pr", "merge-pr", "resolve-conflicts", "update-pr"):
+        if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
+                    "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
         with self.changed:
             if self.closing:
@@ -79,19 +80,42 @@ class Service:
                 if self.closing:
                     raise ShuttingDown("Server is shutting down")
                 self.store.select_repository(path)
+                upstream_id = self.store.pr_upstream(path)
                 if name == "repository-status":
                     tasks = self.store.delivered_tasks(path)
                     history_start = self.repository_history_starts.get(path)
-                elif name != "merge-pr":
+                elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
+            project = data.get("project")
+            source_project = data.get("source_project")
+            if name == "set-pr-target":
+                upstream_id = repository.pr_preference(project, source_project)
+                with self.changed, self.store.db:
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down")
+                    self.store.select_repository(path)
+                    self.store.set_pr_upstream(path, upstream_id)
+                    self.repository_history_starts.pop(path, None)
+                    self.repository_version += 1
+                    self.notify()
+                return {"project": project}
+            if name == "sync-fork":
+                result = repository.sync_fork(source_project, data.get("upstream_project"))
+                with self.changed:
+                    self.repository_version += 1
+                    self.notify()
+                return result
+            repository.configure_destination(upstream_id, discover=name == "repository-status")
+            if name != "repository-status":
+                repository.check_project(project, source_project)
             base = data.get("base")
             merged = []
             if name == "repository-status":
                 result, landed, next_history_start = repository.status(tasks, history_start=history_start)
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
-                target, pull = repository.conflict_target(task, data.get("project"), base)
+                target, pull = repository.conflict_target(task, base)
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
@@ -107,7 +131,7 @@ class Service:
                 if number <= 0:
                     raise Invalid("Choose a positive pull request number.")
                 revision = data.get("revision")
-                result, branch = repository.merge_pull(number, data.get("project"), base, revision)
+                result, branch = repository.merge_pull(number, base, revision)
                 if branch is not None:
                     merged.append((branch, revision))
             else:
@@ -115,7 +139,7 @@ class Service:
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
-                result = repository.integrate(name, task, data.get("project"), base, expected_pull=expected_pull)
+                result = repository.integrate(name, task, base, expected_pull=expected_pull)
                 if name == "merge-branch":
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
