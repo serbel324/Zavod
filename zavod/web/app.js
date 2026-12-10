@@ -30,7 +30,7 @@ let repositoryPanel = null;
 let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
-const sortOrders = {discussion: "oldest", issues: "oldest", turns: "newest"};
+const sortOrders = {discussion: "newest", issues: "newest", turns: "newest"};
 const repositoryMessages = new Map();
 const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
