@@ -493,7 +493,10 @@ class Repository:
                 # resolving without a PR. The PR listing can lag behind the Git ref.
                 if remote_heads is None:
                     try:
-                        remote_heads = self.remote_heads()
+                        with retry_github_reads() if retry_scan_reads else nullcontext():
+                            remote_heads = self.remote_heads()
+                    except MergePending:
+                        raise
                     except Invalid as error:
                         remote_heads = {}
                         if result.check_error is None:
@@ -985,9 +988,14 @@ def isolated_merge_checkout(checkout, base, head, run_git):
         scratch_env = dict.fromkeys(run_git(checkout, "rev-parse", "--local-env-vars").splitlines())
         scratch_env.update(SCRATCH_CONFIG_ENV)
         scratch_git = partial(run_git, env=scratch_env)
-        clone = partial(run_git, directory, "clone", "--quiet", "--shared", "--mirror", "--template=", "--",
-                        env={**scratch_env, "GIT_ALLOW_PROTOCOL": "file"})
-        clone(str(checkout), str(metadata))
+        clone = partial(run_git, directory, env={**scratch_env, "GIT_ALLOW_PROTOCOL": "file"})
+        clone_args = ("clone", "--quiet", "--shared", "--mirror", "--template=", "--")
+        configured_paths = run_git(checkout, "config", "--local", "--bool", "--get",
+                                   "extensions.submodulePathConfig", absent_status=1) == "true"
+        # Initialize the mirror with Git's configured submodule layout when the
+        # target uses it. Its gitdir mappings are private to the mirror.
+        init_options = ("-c", "init.defaultSubmodulePathConfig=true") if configured_paths else ()
+        clone(*init_options, *clone_args, str(checkout), str(metadata))
         scratch_git(scratch, "config", "--local", "--remove-section", "remote.origin")
         scratch_git(scratch, "config", "--local", "core.bare", "false")
         ref = f"refs/heads/{base}"
@@ -1021,11 +1029,12 @@ def isolated_merge_checkout(checkout, base, head, run_git):
             stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred)))
         scratch_git = partial(scratch_git, scratch, "-c", f"core.hooksPath={wrappers}")
         scratch_git("read-tree", "--reset", "-u", "HEAD")
-        mirror_submodules(checkout, scratch, run_git, scratch_git, clone)
+        mirror_submodules(checkout, scratch, run_git, scratch_git, partial(clone, *clone_args),
+                          configured_paths=configured_paths)
         yield scratch, scratch_git
 
 
-def mirror_submodules(checkout, scratch, run_git, scratch_git, clone):
+def mirror_submodules(checkout, scratch, run_git, scratch_git, clone, *, configured_paths):
     paths = []
     has_gitmodules = False
     index = scratch_git("ls-files", "--stage", "-z", preserve_output=True)
@@ -1050,22 +1059,34 @@ def mirror_submodules(checkout, scratch, run_git, scratch_git, clone):
 
     modules = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "modules",
                            preserve_output=True).removesuffix("\n"))
-    for path in paths:
+    for module_index, path in enumerate(paths):
         name = names.get(path)
         # Git looks for a populated gitlink first and then for a named module.
         # The mirror gets its own refs and shares only the local object store.
         source = checkout / path / ".git"
-        if not source.exists() and name is not None:
-            source = modules / name
+        destination = scratch / path / ".git"
+        if name is not None:
+            if configured_paths:
+                # Names can overlap (for example, library and library/child).
+                # Give Git a distinct path for each name, even for absent modules.
+                destination = scratch / ".git" / "modules" / str(module_index)
+                key = f"submodule.{name}.gitdir"
+                scratch_git("config", "--local", key, str(destination))
+                if not source.exists():
+                    configured = run_git(checkout, "config", "--get", key, absent_status=1, preserve_output=True)
+                    if not configured:
+                        continue
+                    source = checkout / configured.removesuffix("\n")
+            else:
+                destination = scratch / ".git" / "modules" / name
+                if not source.exists():
+                    source = modules / name
         if not source.exists():
             continue
         git_dir = run_git(checkout, "rev-parse", "--resolve-git-dir", str(source), absent_status=128,
                           preserve_output=True)
         if git_dir is None:
             continue
-        destination = scratch / path / ".git"
-        if name is not None:
-            destination = scratch / ".git" / "modules" / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         clone(str(checkout / git_dir.removesuffix("\n")), str(destination))
         scratch_git(f"--git-dir={destination}", "config", "--local", "--remove-section", "remote.origin")
@@ -1095,6 +1116,8 @@ def scratch_merge_config(config, checkout, deferred_hooks):
         section, _, remainder = key.partition(".")
         if section in ("include", "includeif", "extensions") or key in (
                 "core.bare", "core.worktree", "core.repositoryformatversion", "core.hookspath"):
+            continue
+        if section == "submodule" and key.endswith(".gitdir"):
             continue
         if section == "hook" and key.endswith(".event") and value in deferred_hooks:
             continue

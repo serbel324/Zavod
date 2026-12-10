@@ -747,36 +747,46 @@ class Harness(unittest.TestCase):
         git(self.repo, "config", "branch.main.mergeOptions", "-s ort")
         self.check_divergent_submodule_merge(embedded=True)
 
-    def check_divergent_submodule_merge(self, *, embedded):
+    def test_auto_merge_resolves_submodules_with_nested_names_and_configured_gitdirs(self):
+        git(self.repo, "-c", "init.defaultSubmodulePathConfig=true", "init", "-q")
+        if git(self.repo, "config", "--bool", "--get", "extensions.submodulePathConfig", absent_status=1) != "true":
+            self.skipTest("Git requires the submodulePathConfig extension")
+        self.check_divergent_submodule_merge(embedded=False, configured_paths=True)
+
+    def check_divergent_submodule_merge(self, *, embedded, configured_paths=False):
         dependency = self.make_repo("dependency")
         first = git(dependency, "rev-parse", "HEAD")
         git(dependency, "commit", "--allow-empty", "-qm", "Second dependency revision")
         second = git(dependency, "rev-parse", "HEAD")
         git(dependency, "commit", "--allow-empty", "-qm", "Third dependency revision")
         third = git(dependency, "rev-parse", "HEAD")
-        subpath = "vendor/dependency with spaces"
-        module = self.repo / subpath
-        if embedded:
-            git(self.repo, "clone", "-q", "--", str(dependency), subpath)
-        else:
-            git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "--name", "library/dependency",
-                "--", str(dependency), subpath)
-        git(module, "switch", "--detach", first)
+        submodules = [("library/dependency", "vendor/dependency with spaces")]
+        if configured_paths:
+            submodules.append(("library", "vendor/other dependency"))
+        for name, subpath in submodules:
+            if embedded:
+                git(self.repo, "clone", "-q", "--", str(dependency), subpath)
+            else:
+                git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "--name", name,
+                    "--", str(dependency), subpath)
+            git(self.repo / subpath, "switch", "--detach", first)
         git(self.repo, "-c", "advice.addEmbeddedRepo=false", "add", "--all")
         git(self.repo, "commit", "-qm", "Add dependency at the common ancestor")
 
         task = self.cmd("submit", task=self.cmd("draft", title="Update the dependency", auto_merge=True)["id"])
         topic = self.root / "topic"
         git(self.repo, "worktree", "add", "-q", str(topic), task["branch"])
-        git(topic, "update-index", "--cacheinfo", f"160000,{third},{subpath}")
+        for _, subpath in submodules:
+            git(topic, "update-index", "--cacheinfo", f"160000,{third},{subpath}")
         git(topic, "commit", "-qm", "Update dependency on the approved branch")
         approved = git(topic, "rev-parse", "HEAD")
         git(self.repo, "worktree", "remove", str(topic))
 
-        git(module, "switch", "--detach", second)
+        for _, subpath in submodules:
+            git(self.repo / subpath, "switch", "--detach", second)
         git(self.repo, "commit", "-qam", "Independently update dependency on main")
         target = git(self.repo, "rev-parse", "HEAD")
-        module_refs = git(module, "show-ref")
+        module_refs = {subpath: git(self.repo / subpath, "show-ref") for _, subpath in submodules}
         with self.store.db:
             author = self.store.claim(1)
             self.store.finish(author, {"action": "submit", "message": "Updated dependency"}, approved)
@@ -789,9 +799,10 @@ class Harness(unittest.TestCase):
         landed = self.cmd("show", task=task["id"])
         self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"), landed["turns"])
         self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [target, approved])
-        self.assertEqual(git(self.repo, "rev-parse", f"main:{subpath}", f":{subpath}").splitlines(), [third, third])
-        self.assertEqual(git(module, "rev-parse", "HEAD"), second)
-        self.assertEqual(git(module, "show-ref"), module_refs)
+        for _, subpath in submodules:
+            self.assertEqual(git(self.repo, "rev-parse", f"main:{subpath}", f":{subpath}").splitlines(), [third, third])
+            self.assertEqual(git(self.repo / subpath, "rev-parse", "HEAD"), second)
+            self.assertEqual(git(self.repo / subpath, "show-ref"), module_refs[subpath])
 
     def test_auto_merge_preserves_ignored_collision_in_divergent_target(self):
         self.check_divergent_auto_merge_hooks(configured=False)
@@ -2639,9 +2650,12 @@ signal.pause()
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "push", str(remote), f"{conflicting['base']}:refs/heads/{conflicting['branch']}")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
                     source_id=1, base_id=1, merged=False, merge_revision=None)
+        competing_pull = dict(number=9, head=conflicting["branch"], base="stable", draft=False, state="open",
+                              source_id=1, base_id=1, revision=conflicting["base"])
         writes = []
         failed_reads = []
         now = time()
@@ -2656,7 +2670,7 @@ signal.pause()
                 if pull["merged"] and not failed_reads:
                     failed_reads.append("listing")
                     raise GitHubError("Temporarily unavailable", status=503)
-                return ""
+                return json.dumps(competing_pull) if pull["merged"] else ""
             if endpoint == "/pulls" and "state=closed" in args:
                 if pull["merged"] and failed_reads == ["listing"]:
                     failed_reads.append("history")
@@ -2681,12 +2695,19 @@ signal.pause()
         def merge_turn():
             return self.store.rows("SELECT status,retry_at,auto_merge_scan_revision FROM jobs WHERE stage='auto_merge'")[0]
 
+        def network(checkout, *args, **kwargs):
+            if args[0] == "ls-remote" and pull["merged"] and failed_reads == ["listing", "history"]:
+                failed_reads.append("remote heads")
+                raise GitRemoteTimeout("Timed out while checking the competing ref")
+            return git_with_bare_remote(remote, checkout, *args, **kwargs)
+
         with (patch("zavod.service.time", side_effect=lambda: now),
               patch("zavod.store.time", side_effect=lambda: now),
-              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch("zavod.repositories.network_git", side_effect=network),
               patch.object(Repository, "github", side_effect=github)):
             self.service.start()
-            for attempt, deadline in ((["listing"], now + 30), (["listing", "history"], rate_limit)):
+            for attempt, deadline in ((["listing"], now + 30), (["listing", "history"], rate_limit),
+                                      (["listing", "history", "remote heads"], rate_limit + 30)):
                 self.wait(lambda: failed_reads == attempt and merge_turn()["status"] != "running")
                 self.assertEqual(merge_turn(), dict(status="queued", retry_at=deadline,
                                                    auto_merge_scan_revision=pull["merge_revision"]))
