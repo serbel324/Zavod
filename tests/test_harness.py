@@ -20,7 +20,7 @@ from unittest.mock import patch
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
 from zavod.repositories import (GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending, Repository, check_merge_checkout,
                                 hosted_project, isolated_merge_checkout, network_git, prepare_ref_update,
-                                remote_location, retry_github_reads)
+                                remote_location, retry_github_reads, submodule_check_refs)
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -3765,13 +3765,45 @@ signal.pause()
                          tracking_refs - {"refs/remotes/origin/main", "refs/remotes/origin/HEAD"}
                          | {f"refs/remotes/origin/{task['branch']}"})
 
+    def test_stalled_temporary_ref_cleanup_preserves_the_operation_result(self):
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "main", str(remote))
+        git(self.repo, "push", str(remote), "main")
+        git(self.repo, "remote", "add", "origin", str(remote))
+        tip = git(self.repo, "rev-parse", "main")
+        hook = self.repo / git(self.repo, "rev-parse", "--git-path", "hooks/reference-transaction")
+        hook.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = prepared ] || exit 0\n'
+            "while read -r old new ref; do\n"
+            '  case "$new" in *[!0]*) continue;; esac\n'
+            '  case "$ref" in\n'
+            "    refs/zavod/fetch/*|refs/remotes/zavod-test/*) exec sleep 15;;\n"
+            "  esac\n"
+            "done\n")
+        hook.chmod(0o700)
+
+        pending = MergePending("Retry publication", retry_at=42)
+        with patch("zavod.repositories.TEMPORARY_REF_TIMEOUT", 1), self.assertLogs("zavod.repositories") as logs:
+            with Repository(self.repo).fetch_tip("origin", str(remote), "main") as fetched:
+                self.assertEqual(fetched, tip)
+            with self.assertRaises(MergePending) as error, submodule_check_refs(
+                    self.repo, "origin", "zavod-test", (tip,)):
+                raise pending
+        self.assertIs(error.exception, pending)
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(all("Git timed out" in message for message in logs.output), logs.output)
+
     def test_auto_merge_original_recovers_after_a_lost_merge_response(self):
         self.check_auto_merge_original(change_destination=False)
 
     def test_auto_merge_original_retry_does_not_follow_a_changed_preference(self):
         self.check_auto_merge_original(change_destination=True)
 
-    def check_auto_merge_original(self, *, change_destination):
+    def test_auto_merge_original_defers_rate_limited_discovery_after_a_lost_merge_response(self):
+        self.check_auto_merge_original(change_destination=False, rate_limit_discovery=True)
+
+    def check_auto_merge_original(self, *, change_destination, rate_limit_discovery=False):
         draft = self.cmd("draft", title="Merge into the original", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         fork, original = "github.com/alice/project", "github.com/team/project"
@@ -3789,13 +3821,20 @@ signal.pause()
         head = f"zavod-upstream/31/{task['branch']}"
         writes = []
         pull = {}
+        discovery_limited = False
+        retry_after = 120
 
         def transport(checkout, *args, environment=None, **options):
             return local_transport(checkout, args, urls[transport_endpoint(environment)], environment, **options)
 
         def github(repository, endpoint="", *args, project=None, timeout=None):
+            nonlocal discovery_limited
             project = project or repository.project
             if not endpoint:
+                if discovery_limited and project == original:
+                    discovery_limited = False
+                    raise GitHubError("Rate limit during original discovery", status=429,
+                                      headers={"retry-after": str(retry_after)})
                 return json.dumps({**details[project], "squash": True})
             if endpoint.startswith("/pulls?") or (endpoint == "/pulls" and "state=closed" in args):
                 return ""
@@ -3823,12 +3862,14 @@ signal.pause()
             raise GitHubTimeout("Connection closed after the merge")
 
         def deferred():
-            return self.store.rows("SELECT retry_at FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+            return self.store.rows("""SELECT retry_at, attempts, auto_merge_destination FROM jobs
+                                      WHERE stage='auto_merge' AND status='queued' AND retry_at>0""")
 
         now = time()
         with (patch("zavod.service.time", side_effect=lambda: now),
               patch("zavod.store.time", side_effect=lambda: now),
-              patch("zavod.repositories.network_git", side_effect=transport),
+              patch("zavod.repositories.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=transport) as git_transport,
               patch.object(Repository, "github", autospec=True, side_effect=github)):
             self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             self.service.start()
@@ -3836,6 +3877,21 @@ signal.pause()
             self.assertEqual(writes, ["create", "merge"])
             if change_destination:
                 self.cmd("set-pr-target", repo="source", project=fork, source_project=fork)
+            if rate_limit_discovery:
+                first, = deferred()
+                self.assertEqual(json.loads(first["auto_merge_destination"]),
+                                 dict(project=original, repository_id=31, publishing_id=30, base="stable",
+                                      number=8, head=head, source_id=30))
+                git_transport.reset_mock()
+                with self.service.changed:
+                    discovery_limited = True
+                    now = first["retry_at"]
+                    self.service.notify()
+                self.wait(lambda: any(job["retry_at"] > now for job in deferred())
+                          or self.store.rows("SELECT 1 FROM jobs WHERE stage='auto_merge' AND status='failed'"))
+                self.assertEqual(deferred(), [{**first, "retry_at": now + retry_after, "attempts": 2}])
+                self.assertEqual(writes, ["create", "merge"])
+                git_transport.assert_not_called()
             with self.service.changed:
                 now = deferred()[0]["retry_at"]
                 self.service.notify()
@@ -3853,6 +3909,8 @@ signal.pause()
             self.assertEqual(git(remotes[original], "rev-parse", "stable"), task["base"])
         else:
             self.assertEqual((detail["state"], detail["turns"][-1]["outcome"]), ("merged", "merged"))
+            if rate_limit_discovery:
+                self.assertEqual(detail["turns"][-1]["attempts"], 3)
             self.assertEqual(git(remotes[original], "rev-parse", "stable"), pull["merge_revision"])
 
     def test_auto_merge_waits_for_required_checks_and_recovers_an_unconfirmed_squash(self):

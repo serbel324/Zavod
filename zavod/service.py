@@ -11,7 +11,8 @@ import uuid
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication)
+from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
+                           retry_github_reads)
 from .runner import Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
@@ -721,7 +722,8 @@ class Service:
             run_git = guarded_local_git(control)
             repository = Repository(self.workspace.checkout(path, run_git), run_git=run_git)
             recover_local_publication(repository.path, run_git=run_git, check=control.check)
-            repository.configure_destination(upstream_id, fork_identity)
+            with retry_github_reads():
+                repository.configure_destination(upstream_id, fork_identity)
             if scan_revision is not None:
                 self.finish_auto_merge_scan(job, repository, destination, scan_revision, fetch_refs, run_git, control)
                 return

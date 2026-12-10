@@ -5,6 +5,7 @@ import fcntl
 from functools import partial
 from http import HTTPStatus
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -25,6 +26,7 @@ from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_over
 
 GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
+TEMPORARY_REF_TIMEOUT = 8
 TEMPORARY_TARGET_RECORD = "temporary-target"
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash")
 SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
@@ -73,17 +75,34 @@ class MergePending(Invalid):
         self.retry_at = retry_at
 
 
+class DestinationUnavailable(Invalid):
+    def __init__(self, message, read_errors):
+        super().__init__(message)
+        self.read_errors = tuple(read_errors)
+
+
+def github_read_retry(error):
+    retry_at = None
+    if isinstance(error, GitHubError):
+        retry_at = error.rate_limit_retry_at()
+        if retry_at is None and not error.is_ambiguous():
+            return None
+    elif not isinstance(error, (GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError)):
+        return None
+    return MergePending(f"Unable to read GitHub merge status. {error}", retry_at=retry_at)
+
+
 @contextmanager
 def retry_github_reads():
     try:
         yield
-    except GitHubError as error:
-        retry_at = error.rate_limit_retry_at()
-        if retry_at is None and not error.is_ambiguous():
+    except (DestinationUnavailable, GitHubError, GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError) as error:
+        failures = error.read_errors if isinstance(error, DestinationUnavailable) else (error,)
+        retries = (retry for failure in failures if (retry := github_read_retry(failure)) is not None)
+        pending = max(retries, default=None, key=lambda retry: retry.retry_at or 0)
+        if pending is None:
             raise
-        raise MergePending(f"Unable to read GitHub merge status. {error}", retry_at=retry_at) from error
-    except (GitHubTimeout, GitRemoteTimeout, json.JSONDecodeError) as error:
-        raise MergePending(f"Unable to read GitHub merge status. {error}") from error
+        raise pending from error
 
 
 def history_time_remaining(deadline, now):
@@ -129,16 +148,18 @@ def network_git(checkout, *args, environment=None, **options):
         raise GitRemoteTimeout("The Git remote timed out. Refresh the repository and retry.") from error
 
 
-def run_guarded_local(control, args, **options):
+def run_guarded_local(control, args, *, timeout=None, **options):
+    if timeout is None:
+        timeout = LOCAL_GIT_TIMEOUT
     try:
-        return control.run("git", args, timeout=LOCAL_GIT_TIMEOUT, **options)
+        return control.run("git", args, timeout=timeout, **options)
     except subprocess.TimeoutExpired as error:
-        raise Invalid(f"Git timed out after {LOCAL_GIT_TIMEOUT} seconds.") from error
+        raise Invalid(f"Git timed out after {timeout} seconds.") from error
 
 
-def guarded_local_git(control=None, *, run_git=git, **kwargs):
+def guarded_local_git(control=None, *, run_git=git, timeout=None, **kwargs):
     control = Control() if control is None else control
-    return partial(run_git, run=partial(run_guarded_local, control), **kwargs)
+    return partial(run_git, run=partial(run_guarded_local, control, timeout=timeout), **kwargs)
 
 
 def run_post_merge_hook(checkout, run_git, control):
@@ -163,6 +184,14 @@ def run_post_merge_hook(checkout, run_git, control):
         raise Invalid(os.fsdecode(result.stdout).strip() or f"post-merge exited with status {result.returncode}.")
 
 
+def release_temporary_refs(checkout, *args, **options):
+    try:
+        # Cleanup must still run if the turn was canceled. Use a fresh, bounded control.
+        guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT)(checkout, "update-ref", "--no-deref", *args, **options)
+    except (Invalid, OSError) as error:
+        logging.getLogger(__name__).warning("Could not release temporary Git refs in %s: %s", checkout, error)
+
+
 @contextmanager
 def submodule_check_refs(checkout, remote, alias, published_tips):
     # Git excludes --remotes=<push remote> when finding new gitlinks. Give the
@@ -170,11 +199,12 @@ def submodule_check_refs(checkout, remote, alias, published_tips):
     tracking_tips = git(checkout, "for-each-ref", "--format=%(objectname)", f"refs/remotes/{remote}/")
     tips = sorted(set(tracking_tips.splitlines()) | set(published_tips))
     refs = {f"refs/remotes/{alias}/{tip}": tip for tip in tips}
-    git(checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
     try:
+        guarded_local_git(timeout=TEMPORARY_REF_TIMEOUT)(
+            checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
         yield
     finally:
-        git(checkout, "update-ref", "--stdin", input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
+        release_temporary_refs(checkout, "--stdin", input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
 
 
 def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, published_tips=(), **kwargs):
@@ -258,7 +288,7 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, pub
                 if value is None:
                     lines.append(f"\t{setting}")
                 else:
-                    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+                    escaped = value.translate(CONFIG_VALUE_ESCAPES)
                     lines.append(f'\t{setting} = "{escaped}"')
             config.write_bytes(os.fsencode("\n".join(lines) + "\n"))
             environment.update({
@@ -344,7 +374,7 @@ class Repository:
         self.discovery_warning = None
         self.origin_confirmation = None
         self.verified_details = {}
-        self.unverified_projects = set()
+        self.discovery_failures = {}
         self.legacy_repository_ids = {}
 
     def repository_details(self, **options):
@@ -409,7 +439,7 @@ class Repository:
                 try:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
-                        raise Invalid("GitHub repository discovery timed out. Refresh the repository and retry.")
+                        raise GitHubTimeout("GitHub repository discovery timed out. Refresh the repository and retry.")
                     # Leave time for the other remotes if this candidate does not respond.
                     details = self.repository_details(project=project, timeout=remaining / pending)
                     if not isinstance(details, dict) or not details.get("id"):
@@ -418,7 +448,7 @@ class Repository:
                 except Invalid as error:
                     failures[key] = error
                 except json.JSONDecodeError:
-                    failures[key] = Invalid("GitHub did not report valid repository metadata.")
+                    failures[key] = GitHubError("GitHub did not report valid repository metadata.")
                 pending -= 1
             if key in failures:
                 unavailable.append(remote)
@@ -430,7 +460,7 @@ class Repository:
 
         if unavailable:
             self.discovery_warning = "Could not verify these GitHub remotes (" + ", ".join(unavailable) + ")."
-            self.unverified_projects.update(failures)
+        self.discovery_failures = failures
         original_ids = {}
         pairs = {}
         for identity, entries in aliases.items():
@@ -464,7 +494,7 @@ class Repository:
                 selected = next(iter(choices), None)
         if selected is None:
             if failures and not aliases and upstream_id is not None:
-                raise next(iter(failures.values()))
+                raise DestinationUnavailable(str(next(iter(failures.values()))), failures.values())
             if failures and upstream_id is None and not fork_identity and primary not in original_ids:
                 if primary is None:
                     raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
@@ -490,10 +520,18 @@ class Repository:
     def configure_destination(self, upstream_id, fork_identity):
         self.fork = self.discover_fork(upstream_id, fork_identity)
         if fork_identity and self.fork_identity is None:
-            raise Invalid("The saved fork is unavailable. Restore its remote and refresh.")
+            raise DestinationUnavailable("The saved fork is unavailable. Restore its remote and refresh.",
+                                         self.discovery_failures.values())
         if upstream_id is not None:
             if not self.fork or self.fork.upstream.details["id"] != upstream_id:
-                raise Invalid("The saved original repository is unavailable. Restore its remote and refresh.")
+                failures = self.discovery_failures.values()
+                if self.fork_identity:
+                    # A failed lookup can still be an alias of this fork's original.
+                    source = self.source_details.get("source") or {}
+                    failures = (error for project, error in self.discovery_failures.items()
+                                if source.get("id") == upstream_id and project.startswith(self.host + "/"))
+                raise DestinationUnavailable("The saved original repository is unavailable. Restore its remote and refresh.",
+                                             failures)
             self.select_upstream()
 
     def can_reset_to_fork(self, upstream_id):
@@ -583,7 +621,7 @@ class Repository:
                         return pin
                     if key in self.verified_details:
                         old_id = self.verified_details[key]["id"]
-                    elif key in self.unverified_projects:
+                    elif key in self.discovery_failures:
                         old_id = None
                     else:
                         # A legacy slug may redirect after a transfer. Verify its identity before reuse.
@@ -734,7 +772,7 @@ class Repository:
             git_at_verified_url(self.path, remote, url, "fetch", *options, refspec=f"+refs/heads/{branch}:{ref}")
             yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
         finally:
-            git(self.path, "update-ref", "-d", ref)
+            release_temporary_refs(self.path, "-d", ref)
 
     def has_merge_driver(self, checkout, run_git):
         return bool(run_git(checkout, "config", "--name-only", "--get-regexp",
