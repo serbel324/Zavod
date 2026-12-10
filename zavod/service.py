@@ -1,12 +1,20 @@
 from collections import defaultdict
+from contextlib import contextmanager
+from functools import partial
+import json
 import threading
+from time import time
 import uuid
 
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import Repository
+from .repositories import MergePending, Repository
 from .runner import Control, Interrupted
+from .workspace import git
+
+
+GITHUB_MERGE_RETRY_INTERVAL = 30
 
 
 class ShuttingDown(Invalid):
@@ -25,6 +33,7 @@ class Service:
         self.changed = threading.Condition(lock)
         self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
+        self.publishing_local = set()
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
         self.repository_version = 0
@@ -59,12 +68,19 @@ class Service:
                 self.build_hosts.refresh(host)
                 self.build_hosts_changed.notify_all()
                 return {"id": host}
+            if name == "delete":
+                task_id = self.store.command_task(data)["id"]
+                for job, control in self.active.values():
+                    if job["task"] == task_id:
+                        control.cancel()
+                # If publication already started, let Git finish updating the ref, index and
+                # worktree before removing the task. Preparation can be interrupted immediately.
+                self.changed.wait_for(lambda: task_id not in self.publishing_local)
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
-            if name in ("halt", "delete"):
-                for job, control in self.active.values():
-                    if name == "halt" or job["task"] == result["id"]:
-                        control.cancel()
+            if name == "halt":
+                for _, control in self.active.values():
+                    control.cancel()
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
             return result
@@ -241,6 +257,7 @@ class Service:
         with self.changed:
             while not self.closing:
                 config = self.store.config()
+                timeout = None
                 if not config["halted"] and len(self.active) < config["parallelism"]:
                     # A deleted turn still owns its slots until its worker exits.
                     active_stages = [job["stage"] for job, _ in self.active.values()]
@@ -254,7 +271,10 @@ class Service:
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
-                self.changed.wait()
+                    retry_at = self.store.next_retry_at()
+                    if retry_at is not None:
+                        timeout = max(0, retry_at - time())
+                self.changed.wait(timeout)
 
     def work(self, job, control, model):
         turn = job["id"]
@@ -278,6 +298,8 @@ class Service:
                     if updated.rowcount:
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
+                elif isinstance(error, MergePending):
+                    self.store.defer_auto_merge(job, time() + GITHUB_MERGE_RETRY_INTERVAL, str(error))
                 else:
                     updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
                                                        WHERE id=? AND status='running'""", (str(error), turn))
@@ -292,6 +314,18 @@ class Service:
                     self.repository_version += 1
                 self.notify()
 
+    @contextmanager
+    def publish_local(self, task_id, control):
+        with self.changed:
+            control.check()
+            self.publishing_local.add(task_id)
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.publishing_local.remove(task_id)
+                self.changed.notify_all()
+
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
         with self.changed:
@@ -300,7 +334,6 @@ class Service:
         with lock:
             with self.changed, self.store.db:
                 control.check()
-                self.store.select_repository(path)
                 task = self.store.task(task_id)
                 if task["state"] != "delivered" or task["revision"] != revision:
                     self.store.finish_auto_merge(job, "skipped", "The revision is no longer awaiting merge.")
@@ -308,10 +341,12 @@ class Service:
                 task = self.store.delivered_task(task_id, path, revision)
 
             repository = Repository(self.workspace.checkout(path))
-            base, status = repository.auto_merge_status(task)
+            destination = json.loads(job["auto_merge_destination"] or "null")
+            base, status = repository.auto_merge_status(task, destination)
             with self.changed, self.store.db:
                 control.check()
-                self.store.select_repository(path)
+                if destination is None:
+                    self.store.pin_auto_merge_destination(job, repository.project, base)
                 if status.conflicts and self.store.config()["auto_resolve_conflicts"]:
                     self.store.queue_conflict_resolution(task, repository.project, base, status.tip,
                                                          status.conflicts[0].get("pull"), automatic=True)
@@ -328,19 +363,27 @@ class Service:
                 raise Invalid("The approved branch or its pull request changed. Check the repository before merging.")
             elif repository.project:
                 pull = status.ready[0].get("pull")
+                pinned_number = destination["number"] if destination else None
+                if pinned_number is not None and (not pull or pull["number"] != pinned_number):
+                    raise Invalid("The pull request changed since automatic merge started.")
                 if pull:
                     number = pull["number"]
                     if pull["revision"] != revision:
                         repository.push_branch(task, previous_revision=pull["revision"])
                 else:
                     number = repository.create_pr(task, base, before_post=control.check)["number"]
-                control.check()
+                with self.changed, self.store.db:
+                    control.check()
+                    if pinned_number is None:
+                        self.store.pin_auto_merge_destination(job, repository.project, base, number)
                 result, _ = repository.merge_pull(number, repository.project, base, revision,
                                                   expected_branch=task["branch"], before_merge=control.check)
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
-                merged_revision = repository.merge_branch(task, base)["revision"]
+                run_git = partial(git, run=partial(control.run, "git"))
+                publish = partial(self.publish_local, task_id, control)
+                merged_revision = repository.merge_branch(task, base, run_git=run_git, publish=publish)["revision"]
                 message = f"Automatically merged the approved revision into local {base}."
 
             with self.changed, self.store.db:

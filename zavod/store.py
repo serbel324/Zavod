@@ -2,6 +2,7 @@ import json
 import sqlite3
 import uuid
 from pathlib import Path
+from time import time
 
 from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
@@ -48,7 +49,7 @@ class Store:
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
-                merge_target TEXT,
+                merge_target TEXT, auto_merge_destination TEXT, retry_at REAL NOT NULL DEFAULT 0,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -75,8 +76,13 @@ class Store:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
-            if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
+            job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
+            if "merge_target" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
+            if "auto_merge_destination" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_destination TEXT")
+            if "retry_at" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
             if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN conflict_pull TEXT")
             for table in ("tasks", "jobs"):
@@ -263,6 +269,12 @@ class Store:
         self.db.execute("UPDATE issues SET state=? WHERE id=?", (state, issue))
         self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
 
+    def command_task(self, data):
+        task = self.task(data.get("task"))
+        if data.get("repo") is not None and self.select_repository(data["repo"]) != task["repository"]:
+            raise Invalid("This task belongs to a different repository")
+        return task
+
     def command(self, cmd, data, workspace):
         if cmd == "repos":
             return self.repositories()
@@ -327,10 +339,8 @@ class Store:
             self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
             self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
             return self.job(job["id"])
-        task = self.task(data.get("task"))
+        task = self.command_task(data)
         task_id = task["id"]
-        if data.get("repo") is not None and self.select_repository(data["repo"]) != task["repository"]:
-            raise Invalid("This task belongs to a different repository")
         if cmd == "delete":
             self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
             self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
@@ -400,17 +410,22 @@ class Store:
         row = self.db.execute("""
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
-            WHERE j.status='queued' AND r.registered=1
+            WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
               AND (j.stage!='help' OR (? AND NOT EXISTS (
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
                  WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id)))
               AND (j.stage!='experiment' OR ?)
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
-        """, ("help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
+        """, (time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
-        self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1 WHERE id=?", (row["id"],))
+        self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL WHERE id=?",
+                        (row["id"],))
         return self.job(row["id"])
+
+    def next_retry_at(self):
+        return self.one("""SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
+                           WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0""")["retry_at"]
 
     def context(self, job):
         task_id = job["task"]
@@ -429,6 +444,19 @@ class Store:
                                      WHERE id=?""", (outcome, job["revision"], job["id"]))
         if updated.rowcount:
             self.message(job["task"], "scheduler", message, job["revision"], job["id"])
+
+    def pin_auto_merge_destination(self, job, project, base, number=None):
+        destination = {"project": project, "base": base, "number": number}
+        self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
+        if project and not job["auto_merge_destination"] and number is None:
+            self.message(job["task"], "scheduler", f"Automatic merge targets {base}. GitHub enforces the approved head SHA. "
+                         "Zavod checks the target before and after the request. The merge API cannot guard against "
+                         "someone retargeting the PR during the request.",
+                         job["revision"], job["id"])
+
+    def defer_auto_merge(self, job, retry_at, reason):
+        self.db.execute("UPDATE jobs SET status='queued',retry_at=?,error=? WHERE id=? AND status='running'",
+                        (retry_at, reason, job["id"]))
 
     def finish(self, job, result, revision, *, draft_snapshot=None):
         task = job["task"]

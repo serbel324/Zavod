@@ -1,6 +1,8 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
+from http import HTTPStatus
 import json
 import os
 from pathlib import Path
@@ -11,10 +13,25 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
-from .workspace import git
+from .workspace import check_merge_overwrites, git, untracked_paths
 
 
 GITHUB_TIMEOUT = 60
+MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash", "--commit")
+
+
+class GitHubError(Invalid):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+
+class GitHubTimeout(Invalid):
+    pass
+
+
+class MergePending(Invalid):
+    pass
 
 
 def remote_location(url):
@@ -100,10 +117,19 @@ class Repository:
         except FileNotFoundError as error:
             raise Invalid("Install GitHub CLI (gh) on the server and run gh auth login.") from error
         except subprocess.TimeoutExpired as error:
-            raise Invalid("GitHub timed out. Refresh the repository and retry.") from error
+            raise GitHubTimeout("GitHub timed out. Refresh the repository and retry.") from error
+        output = result.stdout
+        status = None
+        if "--include" in args:
+            # gh prints the HTTP status line and headers even when it exits with an error.
+            headers, _, output = output.partition("\n\n")
+            match = re.match(r"HTTP/\S+ (\d{3})\b", headers)
+            if match:
+                status = int(match[1])
         if result.returncode:
-            raise Invalid(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.")
-        return result.stdout.strip()
+            raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
+                              status)
+        return output.strip()
 
     def open_pulls(self):
         rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
@@ -284,9 +310,13 @@ class Repository:
             raise Invalid("The target branch changed. Refresh before continuing.")
         return self.check_delivery(task, base, owner)
 
-    def auto_merge_status(self, task):
+    def auto_merge_status(self, task, destination):
         self.check_destination()
+        if destination and destination["project"] != self.project:
+            raise Invalid("The repository destination changed since automatic merge started.")
         base, owner = self.integration_target()
+        if destination and destination["base"] != base:
+            raise Invalid("The default target branch changed since automatic merge started.")
         return base, self.check_delivery(task, base, owner, include_published=True)
 
     def check_delivery(self, task, base, owner, *, include_published=False):
@@ -328,18 +358,51 @@ class Repository:
             return self.create_pr(task, base)
         return self.merge_branch(task, base)
 
-    def merge_branch(self, task, base):
-        checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
-        if checkout:
-            return merge_in_checkout(Path(checkout), task, base)
-        # Acquire main in its own worktree so another checked-out branch and its edits stay intact.
+    @contextmanager
+    def temporary_worktree(self, ref, *, detached=False):
         with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
             checkout = Path(directory) / "checkout"
-            git(self.path, "worktree", "add", "--quiet", "--", str(checkout), base)
+            options = ("--detach",) if detached else ()
+            git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
             try:
-                return merge_in_checkout(checkout, task, base)
+                yield checkout
             finally:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
+
+    def merge_branch(self, task, base, *, run_git=None, publish=nullcontext):
+        checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
+        if checkout:
+            return self.merge_in_checkout(Path(checkout), task, base, run_git=run_git, publish=publish)
+        # Acquire main in its own worktree so another checked-out branch and its edits stay intact.
+        with self.temporary_worktree(base) as checkout:
+            return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish)
+
+    def merge_in_checkout(self, checkout, task, base, *, run_git, publish):
+        revision = task["revision"]
+        head = check_merge_checkout(checkout, base, revision)
+        options = ("--ff", "-m", f"Merge {task['branch']}")
+        if run_git is None:
+            git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
+        else:
+            divergent = git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
+            # Git can change the index and files before its pre-merge hook. Cancellation
+            # during that phase must leave only a disposable checkout to clean up.
+            preparation = self.temporary_worktree(head, detached=True) if divergent else nullcontext()
+            with preparation as scratch:
+                if scratch is not None:
+                    run_git(scratch, "merge", *options, *MERGE_OPTIONS, "--", revision)
+                    candidate, *parents = git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
+                    if parents != [head, revision]:
+                        raise Invalid("The prepared merge does not have the expected parents.")
+                    revision = candidate
+                    if check_merge_checkout(checkout, base, revision) != head:
+                        raise Invalid(f"The local {base} tip changed while preparing the merge.")
+                with publish():
+                    git(checkout, "merge", "--ff-only", *MERGE_OPTIONS, "--", revision)
+        tip = git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{base}^{{commit}}", absent_status=1)
+        if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
+            raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
+        return {"revision": tip}
 
     def create_pr(self, task, base, *, before_post=None):
         self.push_branch(task)
@@ -368,6 +431,13 @@ class Repository:
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
+        settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
+                                         'method:(if .allow_merge_commit then "merge" '
+                                         'elif .allow_squash_merge then "squash" '
+                                         'elif .allow_rebase_merge then "rebase" else null end)}'))
+        automatic = expected_branch is not None
+        if automatic and settings["base"] != base:
+            raise Invalid("The default branch changed since automatic merge started.")
         pull = json.loads(self.github(endpoint, "--jq",
                                      "{state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,base_id:.base.repo.id,"
                                      "revision:.head.sha,mergeable}"))
@@ -375,31 +445,42 @@ class Repository:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
-        if expected_branch is not None and (pull["head"] != expected_branch or not same_repository(pull)):
+        if automatic and (pull["head"] != expected_branch or not same_repository(pull)):
             raise Invalid("The pull request does not match the approved task branch.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
-        settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
-                                         'method:(if .allow_merge_commit then "merge" '
-                                         'elif .allow_squash_merge then "squash" '
-                                         'elif .allow_rebase_merge then "rebase" else null end)}'))
-        if expected_branch is not None and settings["base"] != base:
-            raise Invalid("The default branch changed. Retry automatic merge to check the current target.")
+        if automatic and pull["mergeable"] is None:
+            raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
         method = settings["method"]
         if method not in ("merge", "squash", "rebase"):
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
-        # GitHub checks the expected head during the merge. The target needs a separate check.
+        # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         if before_merge:
             before_merge()
-        result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT",
-                                       "-f", f"sha={revision}", "-f", f"merge_method={method}"))
-        if result.get("merged") is not True:
-            raise Invalid(result.get("message") or "GitHub did not merge the pull request.")
-
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
+        options = ("--include",) if automatic else ()
+        try:
+            result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
+                                           "-f", f"sha={revision}", "-f", f"merge_method={method}"))
+        except GitHubError as error:
+            if automatic and error.status == HTTPStatus.METHOD_NOT_ALLOWED:
+                raise MergePending(f"GitHub is blocking the merge of PR #{number}. {error}") from error
+            if automatic and error.status is not None and error.status >= HTTPStatus.INTERNAL_SERVER_ERROR:
+                raise MergePending(f"GitHub did not confirm the merge of PR #{number}. {error}") from error
+            raise
+        except (GitHubTimeout, json.JSONDecodeError) as error:
+            if automatic:
+                raise MergePending(f"GitHub did not confirm the merge of PR #{number}. {error}") from error
+            raise
+        if result.get("merged") is not True:
+            error_type = MergePending if automatic and result.get("merged") is False else Invalid
+            raise error_type(result.get("message") or "GitHub did not merge the pull request.")
+
         try:
             landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,revision:.head.sha}"))
         except (Invalid, json.JSONDecodeError) as error:
+            if automatic:
+                raise MergePending(unverified) from error
             raise Invalid(unverified) from error
         if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
             raise Invalid(unverified)
@@ -412,7 +493,7 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def merge_in_checkout(checkout, task, base):
+def check_merge_checkout(checkout, base, revision):
     base_ref = f"refs/heads/{base}"
     if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
@@ -422,9 +503,8 @@ def merge_in_checkout(checkout, task, base):
         raise Invalid(f"Finish the Git operation in {checkout} before merging.")
     if git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
         raise Invalid(f"Commit or stash changes in {checkout} before merging.")
-    git(checkout, "merge", "--ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
-        "--no-squash", "--commit", "-m", f"Merge {task['branch']}", "--", task["revision"])
-    tip = git(checkout, "rev-parse", "--verify", "--quiet", base_ref + "^{commit}", absent_status=1)
-    if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
-        raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
-    return {"revision": tip}
+    head = git(checkout, "rev-parse", "HEAD")
+    untracked = untracked_paths(checkout, git)
+    if untracked:
+        check_merge_overwrites(checkout, head, revision, untracked, git)
+    return head

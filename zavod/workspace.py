@@ -199,7 +199,7 @@ def parent_paths(names):
 
 def check_merge_overwrites(path, head, target, untracked, run_git):
     # Git's ort strategy can overwrite ignored files even with --no-overwrite-ignore.
-    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", "HEAD", target, ok_status=(0, 1))
+    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", head, target, ok_status=(0, 1))
     tree = preview.split("\n", 1)[0]
     paths = run_git(path, "diff", "--name-only", "--diff-filter=A", "--no-renames", "--ignore-submodules=none",
                     "-z", head, tree, "--", preserve_output=True)
