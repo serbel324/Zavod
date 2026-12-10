@@ -7,7 +7,7 @@ import subprocess
 import threading
 
 from .guard import guarded_command
-from .protocol import ROLES, Invalid, result_schema, validate_result
+from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
 
@@ -109,6 +109,8 @@ class Control:
                     self.cancel_pipe = None
                 if timer is not None:
                     timer.cancel()
+            if timer is not None:
+                self.check()
             if timed_out:
                 raise subprocess.TimeoutExpired(args, timeout)
             return result
@@ -137,7 +139,7 @@ def prompt(context):
         )
     if ROLES[stage] == "reviewer":
         instructions += "\n\n" + REVIEW_DIRECTIONS
-    if stage not in ("help", "experiment"):
+    if "input" in ACTIONS[stage]:
         instructions += (
             " Use input for a material decision requiring the human. Explain the dilemma in message so the human "
             "can decide from the task overview: state what needs deciding, why, and the tradeoffs between the choices. "
@@ -145,6 +147,7 @@ def prompt(context):
             "answer automatically. For other actions, leave input_options empty. A resumed turn receives the answer "
             "in the thread. After interruption, inspect any partial work before continuing."
         )
+    if "experiment" in ACTIONS[stage]:
         if task["experiments"]:
             if ROLES[stage] == "reviewer":
                 instructions += (

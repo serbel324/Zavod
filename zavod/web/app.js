@@ -5,7 +5,7 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
   ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch]);
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
-  design_review: "Design review", experiment: "Experiment", help: "Helper",
+  design_review: "Design review", experiment: "Experiment", help: "Helper", auto_merge: "Automatic merge",
   waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
@@ -202,6 +202,7 @@ function overview(task) {
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
+    ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
@@ -328,7 +329,8 @@ function taskBoard() {
 function repositoriesPage(path) {
   if (!path) return '<section class="panel blank"><h2>No repositories yet</h2><p class="hint">Add a Git checkout to see its branches and pull requests.</p></section>';
   const delivered = view.tasks.filter(task => task.repository === path && task.state === "delivered");
-  const key = JSON.stringify([path, view.version.split("-")[0], view.repository_version,
+  const revision = view.repository_versions ? (view.repository_versions[path] ?? 0) : view.repository_version;
+  const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const panel = {key, path};
@@ -408,6 +410,9 @@ async function repositoryAction(path, command, request, success) {
   try {
     const outcome = await api(command, {repo: path, ...request});
     let message = success(outcome);
+    if (outcome.hook_error) {
+      message += ` The post-merge hook reported an error. ${outcome.hook_error}`;
+    }
     if (outcome.conflict_resolution_tasks?.length) {
       const tasks = outcome.conflict_resolution_tasks.map(id => `#${id}`).join(", ");
       message += ` Queued conflict resolution for ${tasks}.`;
@@ -650,16 +655,18 @@ function taskForm(edit) {
     field("branch", "Branch name (optional)", task.branch) +
     '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
-    <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
+    <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
+    <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
+    <p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
-      experiments: form.has("experiments"),
+      experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
       branch: form.get("branch").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
       const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
-        branch: task.branch ?? null};
+        branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
@@ -723,7 +730,6 @@ async function answerTurn(button) {
   button.disabled = true;
   try {
     await send(turn.input_request.options[Number(choice)]);
-    watch();
   } catch (error) {
     button.disabled = false;
     throw error;

@@ -90,6 +90,24 @@ class CliTest(unittest.TestCase):
                     self.assertEqual((code, stderr, bodies), (0, "", requested))
                     self.assertEqual(json.loads(stdout), result)
 
+    def test_auto_merge_flags_set_or_override_the_draft_option(self):
+        for args, body in ((["draft", "Task"], {"title": "Task"}), (["edit", "1"], {"task": 1}),
+                           (["submit", "1"], {"task": 1})):
+            for enabled, flag in ((True, "--auto-merge"), (False, "--no-auto-merge")):
+                with self.subTest(command=args[0], flag=flag):
+                    responses = [{"auto_merge": int(enabled)}]
+                    expected = [{**body, "auto_merge": enabled}]
+                    if args[0] == "submit":
+                        responses.insert(0, {"auto_merge": 0})
+                        expected.insert(0, body)
+                    code, _, stderr, bodies = self.run_cli(*args, flag, responses=responses)
+                    self.assertEqual((code, stderr, bodies), (0, "", expected))
+
+    def test_submit_with_auto_merge_checks_server_support_before_queueing(self):
+        code, stdout, stderr, bodies = self.run_cli("submit", "1", "--auto-merge", responses=[{"id": 1}])
+        self.assertEqual((code, stdout, bodies), (1, "", [{"task": 1}]))
+        self.assertIn("Upgrade or restart the Zavod server", stderr)
+
     def test_branch_name_can_be_set_on_draft_and_cleared_on_edit(self):
         branch = "storage/disk/improve-trim-admission"
         created = {"id": 1, "title": "TRIM", "branch": branch}

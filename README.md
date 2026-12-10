@@ -75,7 +75,7 @@ Set an optional **Priority** while drafting. Higher numbers run first and a blan
 
 Set **Branch name** to `area/component/feature`, for example `storage/disk/improve-trim-admission`. Use `--branch` with `draft` or `edit` in the CLI. A blank name generates `<checkout>/tasks/<task-title>` with Git-safe segments and numeric suffixes for conflicts. When you submit the draft, Zavod checks local names and the GitHub remote, then reserves the local branch. If the remote name is taken later, **Create PR** can publish the approved commit under a free name.
 
-When a task is **Waiting for input**, open it and find the decision under **Needs attention** on its **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**.
+When a task is **Waiting for input**, open it and find the decision under **Needs attention** on its **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
 
 The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 

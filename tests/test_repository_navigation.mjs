@@ -7,12 +7,14 @@ import {runInNewContext} from "node:vm";
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
 function mockWorkspace(repositories, tasks = [], {
-  deferRepositoryStatus = false, submitWarning, threads = new Map(), jobs = [],
+  deferRepositoryStatus = false, submitWarning, overview = {connection: "local", remotes: [], branches: []},
+  mergeResult, threads = new Map(), jobs = [],
 } = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
   const replies = [];
+  const overviews = [];
   const repositoryStatuses = [];
   let click;
   const element = selector => {
@@ -56,7 +58,8 @@ function mockWorkspace(repositories, tasks = [], {
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/repository-status") {
-        const status = response({connection: "local", remotes: [], branches: []});
+        overviews.push(JSON.parse(body).repo);
+        const status = response(overview);
         if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
         return Promise.resolve(status);
       }
@@ -79,6 +82,9 @@ function mockWorkspace(repositories, tasks = [], {
         task.waiting_input = false;
         return Promise.resolve(response(task));
       }
+      if (path === "/api/merge-branch") {
+        return Promise.resolve(response(mergeResult));
+      }
       if (path === "/api/add-repo") {
         const {path: repository} = JSON.parse(body);
         repositories.push(repository);
@@ -96,7 +102,7 @@ function mockWorkspace(repositories, tasks = [], {
     },
   });
   const clickButton = dataset => click({target: {closest: () => ({dataset})}});
-  async function renderView(view = views.at(-1), registered = repositories) {
+  async function renderView(view = views.at(-1), registered = repositories, changes = {}) {
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
@@ -106,11 +112,11 @@ function mockWorkspace(repositories, tasks = [], {
       config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, helper: [], repo, detail,
       thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
       jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
-      counts: {queued: 0, waiting: 0}, active: 0,
+      counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
-  return {element, views, drafts, replies, repositoryStatuses, clickButton, renderView};
+  return {element, views, drafts, replies, overviews, repositoryStatuses, clickButton, renderView};
 }
 
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
@@ -212,9 +218,12 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
   assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  const pendingView = views.at(-1);
   await clickButton({answer: "7", choice: "1"});
   assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
-  await renderView();
+  assert.equal(views.at(-1), pendingView);
+  assert.equal(content.inert, false);
+  await renderView(pendingView);
   assert.doesNotMatch(content.innerHTML, /data-answer/);
   assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
 
@@ -269,6 +278,41 @@ test("repository actions wait for the latest checkout to render", async () => {
   checkOverview("first", true);
   await renderView(views.at(-1));
   checkOverview("second", false);
+});
+
+test("Overview refreshes only for changes to its selected checkout", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const repos = [first, second];
+  const {overviews, clickButton, renderView} = mockWorkspace(repos);
+
+  await renderView();
+  await clickButton({repository: first});
+  await renderView(undefined, repos, {repository_versions: {}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 1, repository_versions: {[second]: 1}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
+  assert.deepEqual(overviews, [first, first]);
+});
+
+test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
+  const repository = "/checkouts/source";
+  const branch = {id: 1, title: "Ready branch", branch: "feature", revision: "approved-sha"};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [], {
+    overview: {connection: "local", remotes: [], base: "main", project: null, branches: [branch]},
+    mergeResult: {revision: branch.revision, hook_error: "Notification failed <hook>"},
+  });
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({integrate: String(branch.id)});
+  await element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+  await renderView();
+  assert.match(element("#content").innerHTML,
+    /Merged feature into local main\. The post-merge hook reported an error\. Notification failed &lt;hook&gt;/);
 });
 
 test("repository status refresh preserves the New task button for a registered checkout", async () => {
@@ -449,17 +493,20 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   await clickButton({action: "new"});
   assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
+  assert.match(element("#fields").innerHTML, /can land it on the new target branch/);
   assert.match(element("#fields").innerHTML, /name="branch"/);
   // Choose another checkout and leave Allow experiments unchecked.
   const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: "",
-    branch: " storage/disk/improve-trim-admission "}));
+    branch: " storage/disk/improve-trim-admission ", auto_merge: "on"}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
   const {request, resolve} = drafts[0];
   assert.equal(request.repo, first);
   assert.equal(request.experiments, false);
+  assert.equal(request.auto_merge, true);
   assert.equal(request.branch, "storage/disk/improve-trim-admission");
   const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
-    branch: request.branch, experiments: Number(request.experiments), turns: []};
+    branch: request.branch, experiments: Number(request.experiments), auto_merge: Number(request.auto_merge), turns: []};
   tasks.push(newDraft);
   resolve(newDraft);
   // Let the save response start processing, then deliver the outgoing poll's response.
@@ -475,4 +522,7 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
   assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
   assert.match(element("#content").innerHTML, /<dt>Branch<\/dt><dd class="mono">storage\/disk\/improve-trim-admission<\/dd>/);
+  assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  await clickButton({action: "edit"});
+  assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
