@@ -1131,6 +1131,60 @@ service.command('repository-status', {'repo': 'source'})
         self.assertEqual((self.repo / "with-filter").read_text(), "target file\n")
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
 
+    def test_manual_merge_recovers_after_process_death_in_journaled_checkout(self):
+        (self.repo / ".gitignore").write_text("local-cache\n")
+        (self.repo / ".gitattributes").write_text("feature filter=manual-merge\n")
+        git(self.repo, "add", ".gitignore", ".gitattributes")
+        git(self.repo, "commit", "-qm", "Configure checkout attributes")
+        ignored = self.repo / "local-cache"
+        ignored.write_bytes(b"operator data\x00\n")
+        task = self.submit("Manual journaled merge")
+        self.service.start()
+        self.wait_idle()
+        task = self.store.task(task["id"])
+        self.close_store()
+        staged = git(self.repo, "ls-files", "--stage")
+
+        worker = """
+import sys
+from zavod.runner import Runner
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace
+
+workspace = Workspace(sys.argv[1])
+service = Service(Store(workspace.state / 'state.db'), Runner(workspace, sys.argv[2]), workspace, 1)
+service.command('merge-branch', {'repo': 'source', 'task': int(sys.argv[3]), 'base': 'main', 'revision': sys.argv[4]})
+"""
+        with self.blocked_commit_hooks(hook_name="manual-smudge") as wait_for_filter:
+            filter_path = self.repo / ".git" / "hooks" / "manual-smudge"
+            git(self.repo, "config", "filter.manual-merge.smudge", shlex.quote(str(filter_path)))
+            index_lock = self.repo / ".git" / "index.lock"
+            journal = self.repo / ".git" / "zavod-publication" / "transaction"
+            with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE,
+                                   str(task["id"]), task["revision"]]) as process:
+                try:
+                    wait_for_filter()
+                    self.assertTrue(journal.exists())
+                    self.assertTrue(index_lock.exists())
+                    self.assertEqual(git(self.repo, "rev-parse", "main"), task["base"])
+                    process.kill()
+                    self.assertEqual(process.wait(timeout=8), -signal.SIGKILL)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+            self.open_store()
+            with patch("zavod.repositories.LOCAL_GIT_TIMEOUT", 5):
+                self.service.start()
+                status = self.cmd("repository-status", repo="source")
+            self.assertEqual([branch["id"] for branch in status["branches"]], [task["id"]])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.assertFalse(index_lock.exists())
+            self.assertFalse(journal.exists())
+            self.assertEqual(git(self.repo, "rev-parse", "main"), task["base"])
+            self.assertEqual(git(self.repo, "ls-files", "--stage"), staged)
+            self.assertEqual(ignored.read_bytes(), b"operator data\x00\n")
+
     def check_target_branch_merge_driver(self, *, checkout_target):
         (self.repo / ".gitattributes").write_text("feature merge=main-only\n")
         (self.repo / "feature").write_text("original\n")
@@ -2226,6 +2280,22 @@ signal.pause()
         self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
 
     def test_auto_merge_push_uses_the_verified_url_when_origin_changes(self):
+        self.check_auto_merge_verified_push(reject=False)
+
+    def test_auto_merge_pins_the_url_of_a_remote_with_an_equals_sign(self):
+        self.check_auto_merge_verified_push(reject=False, remote_name="up=stream")
+
+    def test_auto_merge_push_honors_a_hook_that_rejects_origin(self):
+        self.check_auto_merge_verified_push(reject=True)
+
+    def test_auto_merge_push_preserves_hook_arguments_on_legacy_git(self):
+        def legacy_git(checkout, *args, **kwargs):
+            return "git version 2.39.0" if args == ("version",) else git(checkout, *args, **kwargs)
+
+        with patch("zavod.repositories.git", side_effect=legacy_git):
+            self.check_auto_merge_verified_push(reject=True)
+
+    def check_auto_merge_verified_push(self, *, reject, remote_name="origin"):
         task = self.submit("Publish the approved revision to the verified endpoint")
         self.service.start()
         self.wait_idle()
@@ -2236,12 +2306,21 @@ signal.pause()
             git(self.repo, "push", str(remote), "main:stable")
         origin = "git@github.com:team/project.git"
         replacement = "git@github.com:team/replacement.git"
-        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
-        git(self.repo, "remote", "set-url", "--push", "origin", "push-alias:project.git")
+        git(self.repo, "remote", "add", remote_name, "https://github.com/team/project.git")
+        git(self.repo, "remote", "set-url", "--push", remote_name, "push-alias:project.git")
         git(self.repo, "config", "url.git@github.com:team/.insteadOf", "push-alias:")
         for rewrite in ("insteadOf", "pushInsteadOf"):
             git(self.repo, "config", f"url.{replacement}.{rewrite}", origin)
-        self.assertEqual(git(self.repo, "remote", "get-url", "--push", "origin"), origin)
+        self.assertEqual(git(self.repo, "remote", "get-url", "--push", remote_name), origin)
+        if reject:
+            observed = self.root / "pre-push-arguments"
+            hooks = self.repo / "custom hooks"
+            hooks.mkdir()
+            hook = hooks / "pre-push"
+            hook.write_text(f'#!/bin/sh\n{{ printf "%s\\n" "$@"; cat; }} > {shlex.quote(str(observed))}\n'
+                            'if [ "$1" = origin ]; then\n  echo "origin is protected" >&2\n  exit 1\nfi\n')
+            hook.chmod(0o700)
+            git(self.repo, "config", "core.hooksPath", hooks.name)
 
         ssh = self.root / "ssh-fixture.py"
         routes = {route: str(remote) for route, remote in remotes.items()}
@@ -2256,21 +2335,33 @@ signal.pause()
 
         def verify_destination(endpoint, *args):
             self.assertEqual(endpoint, "")
-            git(self.repo, "remote", "set-url", "--push", "origin", replacement)
+            git(self.repo, "remote", "set-url", "--push", remote_name, replacement)
             return json.dumps(dict(base="stable", owner="team", id=1))
 
         with (patch.dict(os.environ, {"GIT_SSH_COMMAND": shlex.join([sys.executable, str(ssh)]),
                                       "GIT_SSH_VARIANT": "simple"}),
               patch.object(repository, "github", side_effect=verify_destination) as github):
             publish = partial(self.service.publish_remote, repository, task["id"], Control(), destination)
-            repository.push_branch(task, publish=publish, automatic=True)
+            if reject:
+                with self.assertRaisesRegex(Invalid, "origin is protected"):
+                    repository.push_branch(task, publish=publish, automatic=True)
+            else:
+                repository.push_branch(task, publish=publish, automatic=True)
             self.assertEqual(github.call_count, 1)
 
-        self.assertEqual(git(self.repo, "remote", "get-url", "--push", "origin"), replacement)
+        self.assertEqual(git(self.repo, "remote", "get-url", "--push", remote_name), replacement)
         other = remotes["team/replacement.git"]
         self.assertEqual(git(other, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
         self.assertIsNone(git(other, "cat-file", "-e", task["revision"], absent_status=1))
-        self.assertEqual(git(remotes["team/project.git"], "rev-parse", task["branch"]), task["revision"])
+        verified = remotes["team/project.git"]
+        if reject:
+            name, url, update = observed.read_text().splitlines()
+            self.assertEqual((name, url), ("origin", origin))
+            self.assertEqual(update.split()[1:], [task["revision"], f"refs/heads/{task['branch']}", "0" * 40])
+            self.assertEqual(git(verified, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+            self.assertIsNone(git(verified, "cat-file", "-e", task["revision"], absent_status=1))
+        else:
+            self.assertEqual(git(verified, "rev-parse", task["branch"]), task["revision"])
 
     def test_auto_merge_does_not_publish_to_a_replacement_repository_after_restart(self):
         draft = self.cmd("draft", title="Publish to the original repository", auto_merge=True)
@@ -2399,6 +2490,33 @@ signal.pause()
         resolution, review = self.cmd("show", task=conflicting["id"])["turns"][-2:]
         self.assertEqual((resolution["stage"], resolution["merge_target"]), ("implement", merged_revision))
         self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
+
+    def test_auto_merge_reports_a_required_github_queue_without_attempting_a_merge(self):
+        draft = self.cmd("draft", title="Merge to a queued branch", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        git(self.repo, "update-ref", "refs/remotes/origin/stable", task["base"])
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", id=1, squash=True))
+            if endpoint == "/rules/branches/stable?per_page=100":
+                return json.dumps(dict(type="merge_queue"))
+            if endpoint == "/pulls" and "state=closed" in args:
+                return ""
+            self.assertIn(endpoint, ("/pulls?state=open&per_page=100", "/pulls/8"))
+            return json.dumps(dict(number=8, head=task["branch"], base="stable", state="open", draft=False,
+                                   source_id=1, base_id=1, revision=git(self.repo, "rev-parse", task["branch"])))
+
+        with (patch("zavod.repositories.network_git"),
+              patch.object(Repository, "github", side_effect=github) as provider):
+            self.service.start()
+            self.wait_idle()
+            self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
+        result = self.cmd("show", task=task["id"])
+        turn = result["turns"][-1]
+        self.assertEqual((result["state"], turn["status"], turn["attempts"]), ("delivered", "failed", 1))
+        self.assertIn("Add the pull request to the queue in GitHub", turn["error"])
 
     def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash",
                                        check_rebase=False, competing_branch=False, wait_for_checks=True):

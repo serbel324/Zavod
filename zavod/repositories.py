@@ -699,6 +699,9 @@ class Repository:
         if not automatic and not untracked:
             run_git(checkout, "merge", *options, *MERGE_OPTIONS, "--commit", "--", revision)
         else:
+            if not automatic:
+                # Checkout filters can block while holding the journal's lock.
+                run_git = guarded_local_git(run_git=run_git)
             verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1)
             divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
             # With ignored files present, check the tree actually produced by
@@ -773,21 +776,50 @@ class Repository:
                 if remote_head == f"{task['revision']}\t{ref}":
                     raise MergePending("Waiting for GitHub to report the updated pull request head.")
             if automatic:
-                # Git has already applied the checkout's URL rewrites. A one-use
-                # prefix lets Git recover this exact URL without rewriting it again
-                # or reading the named remote's push URL at dispatch.
-                prefix = f"zavod-push-{uuid4().hex}:"
-                config = ("-c", f"url..insteadOf={prefix}", "-c", f"url..pushInsteadOf={prefix}")
-                address = prefix + push_url
+                destination = self.verified_push(push_url)
             else:
-                config = ("-c", f"remote.{self.remote}.mirror=false")
-                address = self.remote
-            with publish():
-                network_git(self.path, *config, "push", *options, "--", address, f"{task['revision']}:{ref}")
+                destination = nullcontext((("-c", f"remote.{self.remote}.mirror=false"), self.remote, None))
+            with destination as (config, address, env), publish():
+                network_git(self.path, *config, "push", *options, "--", address,
+                            f"{task['revision']}:{ref}", env=env)
         except GitRemoteTimeout as error:
             if automatic:
                 raise MergePending(f"Git did not confirm the pushed revision. {error}") from error
             raise
+
+    @contextmanager
+    def verified_push(self, push_url):
+        # Git already applied URL rewrites when resolving the push destination.
+        # Remove a one-use prefix during transport setup to recover that exact URL.
+        prefix = f"zavod-push-{uuid4().hex}:"
+        address = prefix + push_url
+        rewrites = ("-c", f"url..insteadOf={prefix}", "-c", f"url..pushInsteadOf={prefix}")
+        version = re.match(r"git version (\d+)\.(\d+)", git(self.path, "version"))
+        if version and tuple(map(int, version.groups())) >= (2, 46):
+            remote = f"remote.{self.remote}"
+            # Keep the named remote valid even if its URLs are removed before dispatch.
+            config = (*rewrites, f"--config-env={remote}.url=ZAVOD_PUSH_ADDRESS",
+                      f"--config-env={remote}.pushurl=ZAVOD_PUSH_EMPTY", f"--config-env={remote}.pushurl=ZAVOD_PUSH_ADDRESS",
+                      f"--config-env={remote}.mirror=ZAVOD_PUSH_EMPTY")
+            yield config, self.remote, {"ZAVOD_PUSH_ADDRESS": address, "ZAVOD_PUSH_EMPTY": ""}
+            return
+
+        # Older Git appends push URLs even when the value is empty. Push through
+        # the alias and pass the original remote and Git's ref input to its hook.
+        with tempfile.TemporaryDirectory(prefix="zavod-push-") as hooks:
+            hook = Path(hooks) / "pre-push"
+            saved = os.environ.get("GIT_CONFIG_PARAMETERS")
+            # Nested Git commands in the hook should see the original config.
+            restore = ("unset GIT_CONFIG_PARAMETERS" if saved is None
+                       else 'export GIT_CONFIG_PARAMETERS="$ZAVOD_PUSH_CONFIG"')
+            hook.write_text(f'#!/bin/sh\n{restore}\nunset ZAVOD_PUSH_CONFIG\n'
+                            'hook=$(git rev-parse --path-format=absolute --git-path hooks/pre-push) || exit $?\n'
+                            '[ -x "$hook" ] || exit 0\n'
+                            'case "$1" in\n'
+                            f'  {prefix}*) set -- {shlex.quote(self.remote)} "$2" ;;\n'
+                            'esac\nexec "$hook" "$@"\n')
+            hook.chmod(0o700)
+            yield (*rewrites, "-c", f"core.hooksPath={hooks}"), address, {"ZAVOD_PUSH_CONFIG": saved}
 
     def branch_merge_methods(self, base, methods):
         rows = self.github(f"/rules/branches/{quote(base, safe='')}?per_page=100", "--paginate", "--include",
@@ -795,6 +827,8 @@ class Repository:
         allowed = set(methods)
         # All applicable repository and organization rulesets are enforced together.
         for rule in map(json.loads, rows.splitlines()):
+            if rule["type"] == "merge_queue":
+                raise Invalid(f"GitHub requires a merge queue for {base}. Add the pull request to the queue in GitHub.")
             if rule["type"] == "required_linear_history":
                 allowed.discard("merge")
             elif rule["type"] == "pull_request":
