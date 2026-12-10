@@ -150,6 +150,17 @@ class Harness(unittest.TestCase):
         submitted = self.cmd("submit", task=task["id"], revision=" ", priority=7)
         self.assertEqual((submitted["base"], submitted["priority"]), (main, 7))
 
+    def test_auto_merge_is_an_opt_in_draft_setting(self):
+        task = self.cmd("draft", title="Automatic merge settings")
+        self.assertFalse(task["auto_merge"])
+        self.assertNotIn("auto_merge", DRAFT_FIELDS)
+        task = self.cmd("edit", task=task["id"], auto_merge=True)
+        self.assertTrue(task["auto_merge"])
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task["id"], auto_merge="false")
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "draft")
+        self.assertFalse(self.cmd("submit", task=task["id"], auto_merge=False)["auto_merge"])
+
     def test_missing_main_and_repairing_explicit_revision(self):
         git(self.repo, "branch", "-m", "stable")
         git(self.repo, "tag", "main")
@@ -277,6 +288,59 @@ class Harness(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in status()["branches"]], [compatible["id"]])
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
+
+    def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
+        draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        notes = self.repo / "notes"
+        notes.write_text("uncommitted")
+        self.service.start()
+        self.wait_idle()
+
+        approved = self.cmd("show", task=task["id"])
+        self.assertEqual(approved["state"], "delivered")
+        self.assertEqual(approved["issues"][0]["state"], "resolved")
+        self.assertEqual([(turn["stage"], turn["outcome"]) for turn in approved["turns"][:-1]], [
+            ("design", "submit"), ("design_review", "approve"), ("implement", "submit"),
+            ("code_review", "changes"), ("implement", "submit"), ("code_review", "approve"),
+        ])
+        merge = approved["turns"][-1]
+        self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
+                         ("auto_merge", "failed", approved["revision"]))
+        self.assertEqual(notes.read_text(), "uncommitted")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+
+        notes.unlink()
+        self.close_store()
+        self.open_store()
+        self.cmd("retry", job=merge["id"])
+        self.service.start()
+        self.wait_idle()
+        landed = self.cmd("show", task=task["id"])
+        self.assertEqual(landed["state"], "merged")
+        self.assertEqual(landed["turns"][-1]["outcome"], "merged")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved["revision"])
+
+    def test_auto_merge_returns_conflicting_delivery_for_review(self):
+        draft = self.cmd("draft", title="Conflicting change", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        (self.repo / "feature").write_text("new main content\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Advance main")
+        target = git(self.repo, "rev-parse", "HEAD")
+        self.service.start()
+        self.wait_idle()
+
+        landed = self.cmd("show", task=task["id"])
+        self.assertEqual(landed["state"], "merged")
+        original, resolution, review, merge = landed["turns"][2:]
+        self.assertEqual((original["stage"], original["outcome"]), ("auto_merge", "conflicts"))
+        self.assertEqual(resolution["merge_target"], target)
+        self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
+        self.assertEqual((merge["stage"], merge["outcome"]), ("auto_merge", "merged"))
+        self.assertEqual(merge["revision"], review["revision"])
+        self.assertNotEqual(merge["revision"], original["revision"])
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\nnew main content\n")
 
     def test_merge_queues_conflicting_deliveries_for_resolution_and_review(self):
         incoming, competitor, other_competitor, compatible = (
@@ -969,6 +1033,60 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
+    def test_auto_merge_uses_the_same_approved_pull_request_after_provider_rejection(self):
+        draft = self.cmd("draft", title="Publish and merge", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
+                    state="open", mergeable=True, source_id=1, base_id=1)
+        posts = []
+        merges = []
+
+        def transport(checkout, *args):
+            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", method="squash"))
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(pull) if posts else ""
+            if endpoint == "/pulls" and "state=closed" in args:
+                return ""
+            if endpoint == "/pulls" and "POST" in args:
+                pull["revision"] = git(remote, "rev-parse", task["branch"])
+                self.assertIn(f"head={task['branch']}", args)
+                self.assertIn("base=stable", args)
+                posts.append(args)
+                return str(pull["number"])
+            if endpoint == "/pulls/8":
+                return json.dumps({**pull, "merged": len(merges) == 2})
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            merges.append(args)
+            if len(merges) == 1:
+                return json.dumps(dict(merged=False, message="Required checks are pending"))
+            return json.dumps(dict(merged=True, sha="2" * 40))
+
+        with (patch("zavod.repositories.network_git", side_effect=transport),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait_idle()
+            approved = self.cmd("show", task=task["id"])
+            self.assertEqual(approved["state"], "delivered")
+            merge = approved["turns"][-1]
+            self.assertEqual((merge["stage"], merge["status"]), ("auto_merge", "failed"))
+
+            self.cmd("retry", job=merge["id"])
+            self.wait_idle()
+            landed = self.cmd("show", task=task["id"])
+            self.assertEqual(landed["state"], "merged")
+            self.assertEqual(landed["turns"][-1]["outcome"], "merged")
+            self.assertEqual(len(posts), 1)
+            self.assertEqual(merges, [("--method", "PUT", "-f", f"sha={approved['revision']}",
+                                      "-f", "merge_method=squash")] * 2)
+
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
         self.service.start()
@@ -1175,6 +1293,7 @@ signal.pause()
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             self.assertTrue(store.task(9)["experiments"])
+            self.assertFalse(store.task(9)["auto_merge"])
             for turn in (12, 13):
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
@@ -1369,7 +1488,8 @@ signal.pause()
         self.assertEqual(models, {**configured["models"], "author": None, "helper": "helper-test"})
 
     def test_issue_dismissal_belongs_to_opener_and_approval_race(self):
-        task = self.submit("issue")["id"]
+        draft = self.cmd("draft", title="issue", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])["id"]
         self.cmd("issue", task=task, message="User finding")
         with self.store.db:
             reviewer_issue = self.store.new_issue(task, "reviewer", "Reviewer finding")
@@ -1388,6 +1508,7 @@ signal.pause()
         with self.store.db:
             self.store.finish(review, {"action": "approve", "message": "ready"}, review["revision"])
         turns = self.cmd("show", task=task)["turns"]
+        self.assertEqual([turn["stage"] for turn in turns], ["implement", "code_review", "implement"])
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
 

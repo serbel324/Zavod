@@ -134,7 +134,8 @@ class Repository:
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
         ) is None
 
-    def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None):
+    def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None,
+                      include_published=False):
         result = BranchStatus()
         if not tasks:
             return result
@@ -216,7 +217,7 @@ class Repository:
                            absent_status=1) is None:
                         continue
             has_conflicts = conflicts_only or self.has_merge_conflicts(tip, revision, common)
-            if not has_conflicts and pull is not None and pull["revision"] == revision:
+            if not include_published and not has_conflicts and pull is not None and pull["revision"] == revision:
                 continue
             entry = {key: task[key] for key in ("id", "title", "branch", "revision")}
             if pull:
@@ -281,8 +282,16 @@ class Repository:
         target, owner = self.integration_target()
         if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
+        return self.check_delivery(task, base, owner)
+
+    def auto_merge_status(self, task):
+        self.check_destination()
+        base, owner = self.integration_target()
+        return base, self.check_delivery(task, base, owner, include_published=True)
+
+    def check_delivery(self, task, base, owner, *, include_published=False):
         pulls = self.open_pulls() if self.project else []
-        result = self.branch_status([task], base, owner, pulls)
+        result = self.branch_status([task], base, owner, pulls, include_published=include_published)
         if result.history_error is not None:
             raise result.history_error
         return result
@@ -317,6 +326,9 @@ class Repository:
             if ready[0].get("pull"):
                 raise Invalid("This branch already has an open pull request. Refresh before updating it.")
             return self.create_pr(task, base)
+        return self.merge_branch(task, base)
+
+    def merge_branch(self, task, base):
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
         if checkout:
             return merge_in_checkout(Path(checkout), task, base)
@@ -329,8 +341,10 @@ class Repository:
             finally:
                 git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
-    def create_pr(self, task, base):
+    def create_pr(self, task, base, *, before_post=None):
         self.push_branch(task)
+        if before_post:
+            before_post()
         number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
                              "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
         return {"number": int(number)}
@@ -350,7 +364,7 @@ class Repository:
         network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
                     self.remote, f"{task['revision']}:{ref}")
 
-    def merge_pull(self, number, project, base, revision):
+    def merge_pull(self, number, project, base, revision, *, expected_branch=None, before_merge=None):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
@@ -361,16 +375,22 @@ class Repository:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
+        if expected_branch is not None and (pull["head"] != expected_branch or not same_repository(pull)):
+            raise Invalid("The pull request does not match the approved task branch.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
         settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
                                          'method:(if .allow_merge_commit then "merge" '
                                          'elif .allow_squash_merge then "squash" '
                                          'elif .allow_rebase_merge then "rebase" else null end)}'))
+        if expected_branch is not None and settings["base"] != base:
+            raise Invalid("The default branch changed. Retry automatic merge to check the current target.")
         method = settings["method"]
         if method not in ("merge", "squash", "rebase"):
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
         # GitHub checks the expected head during the merge. The target needs a separate check.
+        if before_merge:
+            before_merge()
         result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT",
                                        "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         if result.get("merged") is not True:

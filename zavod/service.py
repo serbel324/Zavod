@@ -249,7 +249,7 @@ class Service:
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
-                        model = config["models"][ROLES[job["stage"]]]
+                        model = config["models"][ROLES[job["stage"]]] if job["stage"] != "auto_merge" else None
                         threading.Thread(target=self.work, args=(job, control, model),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
@@ -259,6 +259,9 @@ class Service:
     def work(self, job, control, model):
         turn = job["id"]
         try:
+            if job["stage"] == "auto_merge":
+                self.auto_merge(job, control)
+                return
             with self.changed:
                 control.check()
                 context = self.store.context(job)
@@ -270,19 +273,86 @@ class Service:
         except Exception as error:
             with self.changed, self.store.db:
                 if isinstance(error, Interrupted) or control.stopped:
-                    updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=?", (turn,))
+                    updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'",
+                                                    (turn,))
                     if updated.rowcount:
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
                 else:
-                    self.store.db.execute("UPDATE jobs SET status='failed',error=? WHERE id=?",
-                                          (str(error), turn))
-                    self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
-                                       job["revision"], turn)
+                    updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
+                                                       WHERE id=? AND status='running'""", (str(error), turn))
+                    if updated.rowcount:
+                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
+                                           job["revision"], turn)
         finally:
             with self.changed:
                 del self.active[turn]
+                if job["stage"] == "auto_merge":
+                    # Publishing a PR can change the repository view even when its merge fails.
+                    self.repository_version += 1
                 self.notify()
+
+    def auto_merge(self, job, control):
+        path, task_id, revision = job["repository"], job["task"], job["revision"]
+        with self.changed:
+            lock = self.repository_locks[path]
+        # Serialize with manual integration and post-merge conflict scheduling.
+        with lock:
+            with self.changed, self.store.db:
+                control.check()
+                self.store.select_repository(path)
+                task = self.store.task(task_id)
+                if task["state"] != "delivered" or task["revision"] != revision:
+                    self.store.finish_auto_merge(job, "skipped", "The revision is no longer awaiting merge.")
+                    return
+                task = self.store.delivered_task(task_id, path, revision)
+
+            repository = Repository(self.workspace.checkout(path))
+            base, status = repository.auto_merge_status(task)
+            with self.changed, self.store.db:
+                control.check()
+                self.store.select_repository(path)
+                if status.conflicts and self.store.config()["auto_resolve_conflicts"]:
+                    self.store.queue_conflict_resolution(task, repository.project, base, status.tip,
+                                                         status.conflicts[0].get("pull"), automatic=True)
+                    self.store.finish_auto_merge(job, "conflicts", "Automatic merge needs conflict resolution and review.")
+                    return
+
+            if status.merged:
+                # A previous attempt can land the revision before recording its result.
+                merged_revision = status.tip
+                message = f"Confirmed that the approved revision is already merged into {base}."
+            elif status.conflicts:
+                raise Invalid("The approved revision has merge conflicts. Resolve them before merging.")
+            elif not status.ready:
+                raise Invalid("The approved branch or its pull request changed. Check the repository before merging.")
+            elif repository.project:
+                pull = status.ready[0].get("pull")
+                if pull:
+                    number = pull["number"]
+                    if pull["revision"] != revision:
+                        repository.push_branch(task, previous_revision=pull["revision"])
+                else:
+                    number = repository.create_pr(task, base, before_post=control.check)["number"]
+                control.check()
+                result, _ = repository.merge_pull(number, repository.project, base, revision,
+                                                  expected_branch=task["branch"], before_merge=control.check)
+                merged_revision = result["revision"]
+                message = f"Automatically merged pull request #{number} into {base}."
+            else:
+                merged_revision = repository.merge_branch(task, base)["revision"]
+                message = f"Automatically merged the approved revision into local {base}."
+
+            with self.changed, self.store.db:
+                self.store.mark_merged(path, task["branch"], revision)
+                self.store.finish_auto_merge(job, "merged", message)
+                self.notify()
+            result = self.schedule_post_merge_conflicts(repository, path, base, merged_revision)
+            if "conflict_check_error" in result:
+                with self.changed, self.store.db:
+                    if self.store.rows("SELECT id FROM jobs WHERE id=?", job["id"]):
+                        self.store.message(task_id, "scheduler", f"Post-merge conflict check: {result['conflict_check_error']}",
+                                           revision, job["id"])
 
     def close(self):
         with self.changed:

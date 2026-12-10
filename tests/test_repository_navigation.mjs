@@ -270,14 +270,16 @@ test("saving a new draft keeps its checkout when the Overview poll resolves at t
   await clickButton({action: "new"});
   assert.match(element("#fields").innerHTML, /Repository <code>\/checkouts\/second<\/code>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
   // Leave Allow experiments unchecked on submission.
-  const form = new Map(Object.entries({title: "New draft", priority: "", revision: ""}));
+  const form = new Map(Object.entries({title: "New draft", priority: "", revision: "", auto_merge: "on"}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
   const {request, resolve} = drafts[0];
   assert.equal(request.repo, second);
   assert.equal(request.experiments, false);
+  assert.equal(request.auto_merge, true);
   const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
-    experiments: Number(request.experiments), turns: []};
+    experiments: Number(request.experiments), auto_merge: Number(request.auto_merge), turns: []};
   tasks.push(newDraft);
   resolve(newDraft);
   // Let the save response start processing, then deliver the outgoing poll's response.
@@ -292,4 +294,7 @@ test("saving a new draft keeps its checkout when the Overview poll resolves at t
   assert.equal(element("#page-title").textContent, "second");
   assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
   assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
+  assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  await clickButton({action: "edit"});
+  assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });

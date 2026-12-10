@@ -40,7 +40,8 @@ class Store:
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
                 conflict_pull TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
-                experiments INTEGER NOT NULL DEFAULT 1
+                experiments INTEGER NOT NULL DEFAULT 1,
+                auto_merge INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -72,6 +73,8 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
+            if "auto_merge" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
             if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
@@ -168,7 +171,7 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments
+                                  experiments,auto_merge
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_tasks(self, repository):
@@ -347,11 +350,13 @@ class Store:
         if cmd == "submit":
             if task["state"] != "draft":
                 raise Invalid("Task is already submitted")
-            options = draft_values({key: data.get(key, task[key]) for key in ("priority", "revision")})
+            overrides = {key: data[key] for key in ("priority", "revision", "auto_merge") if key in data}
+            options = draft_values({"priority": task["priority"], "revision": task["revision"], **overrides})
             revision = workspace.resolve_revision(task["repository"], options["revision"])
             branch = f"zavod/{self.config()['instance']}/{task_id}"
-            self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?
-                               WHERE id=?""", (options["priority"], revision, revision, branch, task_id))
+            self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?,auto_merge=?
+                               WHERE id=?""", (options["priority"], revision, revision, branch,
+                                               options.get("auto_merge", task["auto_merge"]), task_id))
             self.enqueue(task_id, "design" if task["design"] else "implement", revision)
         elif cmd == "helper":
             return self.queue_helper(task_id, data)
@@ -419,6 +424,12 @@ class Store:
         return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
                 "thread": history, "issues": self.issues(task_id)}
 
+    def finish_auto_merge(self, job, outcome, message):
+        updated = self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?
+                                     WHERE id=?""", (outcome, job["revision"], job["id"]))
+        if updated.rowcount:
+            self.message(job["task"], "scheduler", message, job["revision"], job["id"])
+
     def finish(self, job, result, revision, *, draft_snapshot=None):
         task = job["task"]
         turn = job["id"]
@@ -477,5 +488,7 @@ class Store:
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)
+                if self.task(task)["auto_merge"]:
+                    self.enqueue(task, "auto_merge", revision)
                 if result.get("followup_scenario"):
                     self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"])

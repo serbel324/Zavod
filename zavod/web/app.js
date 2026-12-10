@@ -5,7 +5,7 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
   ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch]);
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
-  design_review: "Design review", experiment: "Experiment", help: "Helper",
+  design_review: "Design review", experiment: "Experiment", help: "Helper", auto_merge: "Automatic merge",
   waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
@@ -199,6 +199,7 @@ function overview(task) {
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
+    ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
@@ -603,15 +604,17 @@ function taskForm(edit) {
       ${field("revision", "Starting revision (optional)", task.revision)}</div>` +
     '<p class="hint">Defaults to priority 0 and the latest local main commit at submission.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
-    <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
+    <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
+    <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
-      experiments: form.has("experiments"),
+      experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null};
     if (!edit) values.repo = repository;
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
-      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments)};
+      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
+        auto_merge: Boolean(task.auto_merge)};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
