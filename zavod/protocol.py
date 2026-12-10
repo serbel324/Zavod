@@ -30,7 +30,8 @@ BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 
 def draft_values(data):
     values = {}
-    for key, kind in DRAFT_FIELDS.items():
+    # Automatic merging is an operator setting. Draft helpers cannot change it.
+    for key, kind in (DRAFT_FIELDS | {"auto_merge": "boolean"}).items():
         if key not in data:
             continue
         value = data[key]

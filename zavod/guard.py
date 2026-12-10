@@ -33,6 +33,8 @@ def forward_git_output(child, control_fd):
                 chunk = os.read(key.fd, 64 * 1024)
                 if chunk:
                     key.data.write(chunk)
+                    # Interactive Git commands acknowledge input before reading the next command.
+                    key.data.flush()
                 else:
                     selector.unregister(key.fd)
 

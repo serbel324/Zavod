@@ -7,12 +7,15 @@ import {runInNewContext} from "node:vm";
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
 function mockWorkspace(repositories, tasks = [], {
-  deferRepositoryStatus = false, submitWarning, firstSubmitError, threads = new Map(), jobs = [],
+  deferRepositoryStatus = false, submitWarning, firstSubmitError, submissionGate,
+  overview = {connection: "local", remotes: [], branches: []},
+  mergeResult, threads = new Map(), jobs = [],
 } = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
   const submissions = [];
+  const overviews = [];
   const repositoryStatuses = [];
   let click;
   const element = selector => {
@@ -43,6 +46,7 @@ function mockWorkspace(repositories, tasks = [], {
     return elements.get(selector);
   };
   const response = data => ({ok: true, json: async () => data});
+  const failure = error => ({ok: false, status: 400, json: async () => ({error})});
   runInNewContext(source, {
     document: {
       querySelector: element,
@@ -52,11 +56,15 @@ function mockWorkspace(repositories, tasks = [], {
     sessionStorage: {getItem: () => "test-token", setItem() {}},
     location: {hash: ""},
     AbortController, URLSearchParams, performance,
-    FormData: function (form) { return form; },
+    FormData: function (form) {
+      assert.equal(element("#fields").inert, false);
+      return form;
+    },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/repository-status") {
-        const status = response({connection: "local", remotes: [], branches: []});
+        overviews.push(JSON.parse(body).repo);
+        const status = response(overview);
         if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
         return Promise.resolve(status);
       }
@@ -68,17 +76,22 @@ function mockWorkspace(repositories, tasks = [], {
           tasks.push(draft);
           resolve(response(draft));
           return draft;
-        }}));
+        }, reject(error) { resolve(failure(error)); }}));
       }
       if (path === "/api/submit") {
         const {task: id} = JSON.parse(body);
         submissions.push(id);
         if (firstSubmitError && submissions.length === 1) {
-          return Promise.resolve({ok: false, status: 400, json: async () => ({error: firstSubmitError})});
+          return Promise.resolve(failure(firstSubmitError));
         }
-        const task = tasks.find(candidate => candidate.id === id);
-        task.state = "active";
-        return Promise.resolve(response({...task, warning: submitWarning}));
+        return Promise.resolve(submissionGate).then(() => {
+          const task = tasks.find(candidate => candidate.id === id);
+          task.state = "active";
+          return response({...task, warning: submitWarning});
+        });
+      }
+      if (path === "/api/merge-branch") {
+        return Promise.resolve(response(mergeResult));
       }
       if (path === "/api/add-repo") {
         const {path: repository} = JSON.parse(body);
@@ -100,7 +113,7 @@ function mockWorkspace(repositories, tasks = [], {
   const submitForm = (fields, submitter) => element("#editor").listeners.get("submit")({
     preventDefault() {}, currentTarget: new Map(Object.entries(fields)), submitter,
   });
-  async function renderView(view = views.at(-1), registered = repositories) {
+  async function renderView(view = views.at(-1), registered = repositories, changes = {}) {
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
@@ -110,11 +123,11 @@ function mockWorkspace(repositories, tasks = [], {
       config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, helper: [], repo, detail,
       thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
       jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
-      counts: {queued: 0, waiting: 0}, active: 0,
+      counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
-  return {element, views, drafts, submissions, repositoryStatuses, clickButton, submitForm, renderView};
+  return {element, views, drafts, submissions, overviews, repositoryStatuses, clickButton, submitForm, renderView};
 }
 
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
@@ -234,6 +247,41 @@ test("repository actions wait for the latest checkout to render", async () => {
   checkOverview("first", true);
   await renderView(views.at(-1));
   checkOverview("second", false);
+});
+
+test("Overview refreshes only for changes to its selected checkout", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const repos = [first, second];
+  const {overviews, clickButton, renderView} = mockWorkspace(repos);
+
+  await renderView();
+  await clickButton({repository: first});
+  await renderView(undefined, repos, {repository_versions: {}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 1, repository_versions: {[second]: 1}});
+  assert.deepEqual(overviews, [first]);
+
+  await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
+  assert.deepEqual(overviews, [first, first]);
+});
+
+test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
+  const repository = "/checkouts/source";
+  const branch = {id: 1, title: "Ready branch", branch: "feature", revision: "approved-sha"};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [], {
+    overview: {connection: "local", remotes: [], base: "main", project: null, branches: [branch]},
+    mergeResult: {revision: branch.revision, hook_error: "Notification failed <hook>"},
+  });
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({integrate: String(branch.id)});
+  await element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+  await renderView();
+  assert.match(element("#content").innerHTML,
+    /Merged feature into local main\. The post-merge hook reported an error\. Notification failed &lt;hook&gt;/);
 });
 
 test("repository status refresh preserves the New task button for a registered checkout", async () => {
@@ -414,13 +462,16 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   await clickButton({action: "new"});
   assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
+  assert.match(element("#fields").innerHTML, /can land it on the new target branch/);
   assert.match(element("#fields").innerHTML, /name="branch"/);
   // Choose another checkout and leave Allow experiments unchecked.
   const saved = submitForm({title: "New draft", repo: first, priority: "", revision: "",
-    branch: " storage/disk/improve-trim-admission "}, element("#save"));
+    branch: " storage/disk/improve-trim-admission ", auto_merge: "on"}, element("#save"));
   const {request, save} = drafts[0];
   assert.equal(request.repo, first);
   assert.equal(request.experiments, false);
+  assert.equal(request.auto_merge, true);
   assert.equal(request.branch, "storage/disk/improve-trim-admission");
   const newDraft = save();
   // Let the save response start processing, then deliver the outgoing poll's response.
@@ -437,14 +488,19 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
   assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
   assert.match(element("#content").innerHTML, /<dt>Branch<\/dt><dd class="mono">storage\/disk\/improve-trim-admission<\/dd>/);
+  assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  await clickButton({action: "edit"});
+  assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
 
 test("submitting a new task saves its fields and queues it in the chosen checkout", async () => {
   const first = "/checkouts/first";
   const second = "/checkouts/second";
   const warning = "Remote branch availability could not be checked.";
+  let finishSubmission;
+  const submissionGate = new Promise(resolve => { finishSubmission = resolve; });
   const {element, views, drafts, submissions, clickButton, submitForm, renderView} =
-    mockWorkspace([first, second], [], {submitWarning: warning});
+    mockWorkspace([first, second], [], {submitWarning: warning, submissionGate});
   await renderView();
   await clickButton({repository: first});
   await renderView();
@@ -456,8 +512,10 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   dialog.querySelectorAll = () => [close];
 
   const fields = {title: "Submit immediately", repo: second, description: "Implement the change",
-    criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on"};
+    criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on",
+    auto_merge: "on"};
   const queued = submitForm(fields, element("#submit-task"));
+  assert.equal(element("#fields").inert, true);
   assert.equal(element("#save").disabled, true);
   assert.equal(element("#submit-task").disabled, true);
   assert.equal(close.disabled, true);
@@ -468,19 +526,50 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   assert.equal(drafts.length, 1);
   assert.deepEqual(submissions, []);
   assert.deepEqual(drafts[0].request, {...fields, priority: 7, revision: "main", branch: null,
-    design: true, experiments: true});
+    design: true, experiments: true, auto_merge: true});
   const draft = drafts[0].save();
+  await setImmediate();
+  assert.deepEqual(submissions, [draft.id]);
+  assert.equal(element("#fields").inert, true);
+  finishSubmission();
   await queued;
 
-  assert.deepEqual(submissions, [draft.id]);
   assert.equal(dialog.open, false);
+  assert.equal(element("#fields").inert, false);
   assert.equal(close.disabled, false);
   assert.equal(views.at(-1).request.task, draft.id);
   assert.equal(views.at(-1).request.repo, second);
   await renderView();
   assert.match(element("#content").innerHTML, /<h2>Submit immediately<\/h2>/);
   assert.match(element("#content").innerHTML, /class="badge active"/);
+  assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
   assert.ok(element("#content").innerHTML.includes(warning));
+});
+
+test("a failed new task save restores editing and allows a corrected draft to be saved", async () => {
+  const repository = "/checkouts/source";
+  const {element, drafts, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository]);
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({action: "new"});
+  const fields = {title: "Correct the branch", repo: repository, priority: "", revision: "", branch: "feature"};
+  const queued = submitForm(fields, element("#submit-task"));
+  const error = "Enter a branch name in the form area/component/feature";
+  drafts[0].reject(error);
+  await queued;
+
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#fields").inert, false);
+  assert.equal(element("#save").disabled, false);
+  assert.equal(element("#submit-task").disabled, false);
+  assert.equal(element("#form-error").textContent, error);
+  const saved = submitForm({...fields, branch: "area/component/feature"}, element("#save"));
+  assert.equal(drafts[1].request.branch, "area/component/feature");
+  drafts[1].save();
+  await saved;
+  assert.equal(element("#dialog").open, false);
+  assert.deepEqual(submissions, []);
 });
 
 test("a failed new task submission opens the saved draft and can be retried", async () => {

@@ -109,6 +109,8 @@ class Control:
                     self.cancel_pipe = None
                 if timer is not None:
                     timer.cancel()
+            if timer is not None:
+                self.check()
             if timed_out:
                 raise subprocess.TimeoutExpired(args, timeout)
             return result
