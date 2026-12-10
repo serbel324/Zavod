@@ -2,6 +2,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from functools import partial
 import json
+import logging
 import threading
 from time import time
 import uuid
@@ -9,7 +10,7 @@ import uuid
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import LOCAL_GIT_TIMEOUT, MergePending, Repository
+from .repositories import LOCAL_GIT_TIMEOUT, MergePending, Repository, recover_local_publication
 from .runner import Control, Interrupted
 from .workspace import git
 
@@ -48,6 +49,18 @@ class Service:
                                             lambda: self.closing, store.build_hosts())
 
     def start(self):
+        recovery_git = partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
+        for path in self.store.repositories():
+            try:
+                checkout = self.workspace.checkout(path, run_git=recovery_git)
+            except Invalid:
+                continue
+            try:
+                # Release owned branch checkouts even when the queue is halted
+                # or a crash interrupted a scan after its merge was recorded.
+                recover_local_publication(checkout, run_git=recovery_git, temporary_only=True)
+            except (Invalid, OSError, ValueError) as error:
+                logging.getLogger(__name__).warning("Could not recover the temporary merge checkout for %s: %s", path, error)
         self.scheduler.start()
         self.build_hosts.start()
 
@@ -117,7 +130,7 @@ class Service:
                 elif name != "merge-pr":
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
-            repository.recover_local_publication(run_git=git)
+            recover_local_publication(repository.path, run_git=git)
             base = data.get("base")
             merged = []
             if name == "repository-status":
@@ -172,7 +185,8 @@ class Service:
                     self.notify()
             return result
 
-    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, *, run_git=git, automatic=False):
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, *, run_git=git, automatic=False,
+                                      check=None):
         with self.changed:
             if not self.store.config()["auto_resolve_conflicts"]:
                 return {}
@@ -180,7 +194,8 @@ class Service:
         if not tasks:
             return {}
         try:
-            status = repository.conflicts_after_merge(tasks, base, merged_revision, run_git=run_git, automatic=automatic)
+            status = repository.conflicts_after_merge(tasks, base, merged_revision, run_git=run_git, automatic=automatic,
+                                                      check=check)
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
@@ -385,8 +400,8 @@ class Service:
 
             repository = Repository(self.workspace.checkout(path))
             run_git = partial(git, run=partial(control.run, "git", timeout=LOCAL_GIT_TIMEOUT))
-            repository.recover_local_publication(run_git=run_git, check=control.check)
-            base, status = repository.auto_merge_status(task, destination, run_git=run_git)
+            recover_local_publication(repository.path, run_git=run_git, check=control.check)
+            base, status = repository.auto_merge_status(task, destination, run_git=run_git, check=control.check)
             if reconciling and not status.merged:
                 raise MergePending(f"Waiting for GitHub to confirm the merge of PR #{destination['number']}.")
             with self.changed, self.store.db:
@@ -416,7 +431,7 @@ class Service:
                 if pull:
                     number = pull["number"]
                     if pull["revision"] != revision:
-                        repository.push_branch(task, previous_revision=pull["revision"], publish=publish)
+                        repository.push_branch(task, previous_revision=pull["revision"], publish=publish, automatic=True)
                 else:
                     number = repository.create_pr(task, base, publish=publish, automatic=True)["number"]
                 with self.changed, self.store.db:
@@ -429,7 +444,8 @@ class Service:
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
                 publish = partial(self.publish_local, task_id, control)
-                result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True)
+                result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
+                                                 check=control.check)
                 merged_revision = result["revision"]
                 message = f"Automatically merged the approved revision into local {base}."
                 if "hook_error" in result:
@@ -440,7 +456,7 @@ class Service:
                 self.store.finish_auto_merge(job, "merged", message)
                 self.notify()
             result = self.schedule_post_merge_conflicts(
-                repository, path, base, merged_revision, run_git=run_git, automatic=True)
+                repository, path, base, merged_revision, run_git=run_git, automatic=True, check=control.check)
             if "conflict_check_error" in result:
                 with self.changed, self.store.db:
                     if self.store.rows("SELECT id FROM jobs WHERE id=?", job["id"]):

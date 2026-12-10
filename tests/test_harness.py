@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import (GitHubError, GitHubTimeout, MergePending, Repository, check_merge_checkout,
+from zavod.repositories import (GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending, Repository, check_merge_checkout,
                                 prepare_ref_update, retry_github_reads)
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
@@ -292,6 +292,26 @@ class Harness(unittest.TestCase):
         self.assertEqual([entry["id"] for entry in status()["branches"]], [compatible["id"]])
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
+
+    def test_manual_merge_checks_ignored_collisions_against_the_configured_strategy(self):
+        task = self.submit("The ours strategy keeps the target tree")
+        (self.repo / ".gitignore").write_text("feature\n")
+        git(self.repo, "add", ".gitignore")
+        git(self.repo, "commit", "-qm", "Ignore a local file on main")
+        (self.repo / "feature").write_text("Keep these local bytes\n")
+        git(self.repo, "config", "branch.main.mergeOptions", "-s ours")
+        target = git(self.repo, "rev-parse", "HEAD")
+
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        result = self.cmd("merge-branch", repo="source", task=task["id"], revision=revision, base="main", project=None)
+
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), result["revision"])
+        self.assertEqual(git(self.repo, "rev-list", "--parents", "-1", "HEAD").split()[1:], [target, revision])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^{tree}"), git(self.repo, "rev-parse", f"{target}^{{tree}}"))
+        self.assertEqual((self.repo / "feature").read_text(), "Keep these local bytes\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
         draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)
@@ -570,6 +590,12 @@ class Harness(unittest.TestCase):
     def test_auto_merge_recovers_process_death_during_committed_ref_hook(self):
         self.recover_local_publication_after_process_death(phase="committed-hook")
 
+    def test_auto_merge_releases_an_unchecked_target_after_process_death_before_commit(self):
+        self.recover_local_publication_after_process_death(phase="before", checkout_target=False)
+
+    def test_auto_merge_releases_an_unchecked_target_after_process_death_in_committed_hook(self):
+        self.recover_local_publication_after_process_death(phase="committed-hook", checkout_target=False)
+
     def test_auto_merge_honors_target_checkout_signature_verification(self):
         self.check_auto_merge_signature_policy("merge.verifySignatures", "true")
 
@@ -634,6 +660,34 @@ class Harness(unittest.TestCase):
 
     def test_auto_merge_probes_with_the_driver_for_an_unchecked_out_target(self):
         self.check_target_branch_merge_driver(checkout_target=False)
+
+    def test_auto_merge_reuses_the_unchecked_target_and_reads_its_attributes(self):
+        (self.repo / ".gitattributes").write_text("feature merge=union\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Select the union merge driver")
+        first = self.submit("First delivery")
+        second = self.submit("Second delivery")
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
+        git(self.repo, "switch", "-qc", "release")
+        self.service.start()
+        self.wait_idle()
+
+        notification = self.root / "post-checkout"
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(notification))}\n')
+        hook.chmod(0o700)
+        tasks = [self.store.task(task["id"]) for task in (first, second)]
+        repository = Repository(self.repo)
+        with patch.object(repository, "local_target", wraps=repository.local_target) as target:
+            status = repository.branch_status(tasks, "main", None, [], automatic=True)
+            self.assertEqual(target.call_count, 1)
+
+        self.assertEqual([task["id"] for task in status.ready], [first["id"], second["id"]])
+        self.assertEqual(status.conflicts, [])
+        self.assertFalse(notification.exists())
+        self.assertIsNone(repository.target_checkout("main"))
 
     def check_target_branch_merge_driver(self, *, checkout_target):
         (self.repo / ".gitattributes").write_text("feature merge=main-only\n")
@@ -729,12 +783,15 @@ class Harness(unittest.TestCase):
         self.assertFalse((self.repo / "feature").exists())
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
-    def recover_local_publication_after_process_death(self, *, phase):
+    def recover_local_publication_after_process_death(self, *, phase, checkout_target=True):
         (self.repo / "baseline").write_text("already tracked\n")
         git(self.repo, "add", "baseline")
         git(self.repo, "commit", "-qm", "Populate the original index")
         draft = self.cmd("draft", title="Resume publication after process death", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
+        if not checkout_target:
+            git(self.repo, "switch", "-qc", "release")
+        registered_index = (self.repo / ".git" / "index").read_bytes()
         self.close_store()
         worker = """
 from contextlib import contextmanager
@@ -769,8 +826,11 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         recovered = []
 
         def observe_recovery(repository, *args, **kwargs):
-            recovered.append((git(self.repo, "status", "--porcelain"), git(self.repo, "ls-files"),
-                              (self.repo / ".git" / "index.lock").exists()))
+            if checkout_target:
+                recovered.append((git(self.repo, "status", "--porcelain"), git(self.repo, "ls-files"),
+                                  (self.repo / ".git" / "index.lock").exists()))
+            else:
+                recovered.append(repository.target_checkout("main"))
             return check_delivery(repository, *args, **kwargs)
 
         hook = self.blocked_commit_hooks(hook_name="reference-transaction") if phase == "committed-hook" else nullcontext()
@@ -793,16 +853,35 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
                         process.kill()
             self.open_store()
             approved = git(self.repo, "rev-parse", task["branch"])
-            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved if commit_ref else task["base"])
-            self.assertEqual(git(self.repo, "ls-files"), "baseline")
-            self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
-            self.assertTrue((self.repo / ".git" / "index.lock").exists())
+            checkout = Repository(self.repo).target_checkout("main")
+            self.assertIsNotNone(checkout)
+            self.assertEqual(git(checkout, "rev-parse", "HEAD"), approved if commit_ref else task["base"])
+            self.assertEqual(git(checkout, "ls-files"), "baseline")
+            self.assertEqual((checkout / "feature").read_text(), "implemented\n")
+            index_lock = Path(git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+            self.assertTrue(index_lock.exists())
 
             with (patch.object(Repository, "check_delivery", autospec=True, side_effect=observe_recovery),
                   patch("zavod.repositories.LOCAL_GIT_TIMEOUT", 8)):
+                if not checkout_target:
+                    self.cmd("halt")
                 self.service.start()
+                if not checkout_target:
+                    self.assertIsNone(Repository(self.repo).target_checkout("main"))
+                    self.assertFalse(checkout.exists())
+                    self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+                    self.cmd("resume")
                 self.wait_idle()
-        self.assertEqual(recovered, [("", "baseline\nfeature" if commit_ref else "baseline", False)])
+        if checkout_target:
+            self.assertEqual(recovered, [("", "baseline\nfeature" if commit_ref else "baseline", False)])
+        else:
+            self.assertEqual(recovered, [None])
+            self.assertFalse(checkout.exists())
+            self.assertFalse(index_lock.exists())
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+            self.assertEqual((self.repo / ".git" / "index").read_bytes(), registered_index)
+            self.assertFalse((self.repo / "feature").exists())
+            git(self.repo, "switch", "main")
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("merged", 2))
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved)
@@ -1583,7 +1662,7 @@ signal.pause()
     def test_auto_merge_retries_a_transient_read_of_the_pinned_github_pr(self):
         self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
 
-    def test_auto_merge_resumes_rate_limited_pr_creation_and_recovers_the_created_pr(self):
+    def test_auto_merge_recovers_push_timeout_and_rate_limited_pr_creation(self):
         draft = self.cmd("draft", title="Publish and merge after a rate limit", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
@@ -1593,11 +1672,20 @@ signal.pause()
         pull = dict(number=8, head=task["branch"], base="stable", draft=False,
                     state="open", mergeable=True, source_id=1, base_id=1)
         requests = []
+        transport_calls = []
         now = int(time())
         retry_after = 120
 
         def transport(checkout, *args):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+            result = git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+            if "push" in args:
+                transport_calls.append("push")
+                if transport_calls.count("push") == 1:
+                    self.assertEqual(args[-1], f"{git(remote, 'rev-parse', task['branch'])}:refs/heads/{task['branch']}")
+                    raise GitRemoteTimeout("Connection closed after pushing the approved revision")
+            elif "ls-remote" in args:
+                transport_calls.append("read")
+            return result
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -1636,13 +1724,19 @@ signal.pause()
               patch.object(Repository, "github", side_effect=github)):
             self.service.start()
             self.wait(deferred)
+            self.assertEqual(requests, ["list"])
+            self.assertEqual(transport_calls, ["read", "push"])
+            with self.service.changed:
+                now = deferred()[0]["retry_at"]
+                self.service.notify()
+            self.wait(lambda: deferred() and deferred()[0]["retry_at"] > now)
             self.assertEqual(deferred(), [{"retry_at": now + retry_after}])
-            self.assertEqual(requests, ["list", "post"])
+            self.assertEqual(requests, ["list", "list", "post"])
             with self.service.changed:
                 now = deferred()[0]["retry_at"]
                 self.service.notify()
             self.wait(lambda: "revision" in pull and deferred() and deferred()[0]["retry_at"] > now)
-            self.assertEqual(requests, ["list", "post", "list", "post"])
+            self.assertEqual(requests, ["list", "list", "post", "list", "post"])
             with self.service.changed:
                 now = deferred()[0]["retry_at"]
                 self.service.notify()
@@ -1650,7 +1744,8 @@ signal.pause()
 
         landed = self.cmd("show", task=task["id"])
         self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"))
-        self.assertEqual(requests, ["list", "post", "list", "post", "list", "put"])
+        self.assertEqual(requests, ["list", "list", "post", "list", "post", "list", "put"])
+        self.assertEqual(transport_calls, ["read", "push", "read", "read"])
         self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
 
     def test_auto_merge_reconciles_and_schedules_conflicts_after_overview_marks_it_merged(self):
@@ -2374,7 +2469,9 @@ import os
 import signal
 import sys
 if {hook_name == "reference-transaction"!r}:
-    if sys.argv[1] != "committed" or not any(line.rstrip().endswith(" refs/heads/main") for line in sys.stdin):
+    if sys.argv[1] != "committed" or not any(
+        ref == "refs/heads/main" and old != new for old, new, ref in map(str.split, sys.stdin)
+    ):
         sys.exit(0)
 if {detached_helper!r}:
     if os.fork():
