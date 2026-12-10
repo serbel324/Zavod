@@ -25,6 +25,10 @@ from .workspace import check_merge_overwrites, check_tree_overwrites, git, untra
 GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash", "--commit")
+SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                      "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
+CONFIG_VALUE_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\b": "\\b"})
+CONFIG_SUBSECTION_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"'})
 
 
 class GitHubError(Invalid):
@@ -168,22 +172,29 @@ class Repository:
         status = None
         headers = {}
         if "--include" in args:
-            # gh prints the HTTP status line and headers even when it exits with an error.
-            raw_headers, _, output = output.replace("\r\n", "\n").partition("\n\n")
-            match = re.match(r"HTTP/\S+ (\d{3})\b", raw_headers)
-            if match:
-                status = int(match[1])
-                for line in raw_headers.splitlines()[1:]:
+            # gh interleaves headers with each page of JSON rows, including a failed page.
+            pages = re.split(r"(?m)^HTTP/\S+ (\d{3})\b[^\n]*\n", output.replace("\r\n", "\n"))
+            bodies = [pages[0]]
+            for code, page in zip(pages[1::2], pages[2::2]):
+                status = int(code)
+                headers = {}
+                raw_headers, _, body = ("\n" + page).partition("\n\n")
+                for line in raw_headers.splitlines():
                     name, separator, value = line.partition(":")
                     if separator:
                         headers[name.lower()] = value.strip()
+                bodies.append(body.strip())
+            output = "\n".join(body for body in bodies if body)
         if result.returncode:
+            if status is not None and status < HTTPStatus.BAD_REQUEST:
+                # The last page may have succeeded before a transport or output failure.
+                status, headers = None, {}
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
                               status, headers)
         return output.strip()
 
     def open_pulls(self):
-        rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--jq",
+        rows = self.github("/pulls?state=open&per_page=100", "--paginate", "--include", "--jq",
                            '.[] | {number,title,draft,author:.user.login,head:.head.ref,revision:.head.sha,'
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [{**pull, "same_repository": same_repository(pull)}
@@ -212,7 +223,7 @@ class Repository:
     def previously_merged(self, task, base, owner, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
-                           "-f", f"head={owner}:{task['branch']}", "--paginate", "--jq",
+                           "-f", f"head={owner}:{task['branch']}", "--paginate", "--include", "--jq",
                            ".[] | select(.merged_at != null) | "
                            "{source_id:.head.repo.id,base_id:.base.repo.id,revision:.head.sha} | @json",
                            timeout=timeout)
@@ -493,36 +504,19 @@ class Repository:
                 check_merge_overwrites(checkout, head, revision, untracked, run_git)
             run_git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
-            branch_options = run_git(checkout, "config", "--null", "--get", f"branch.{base}.mergeOptions",
-                                     absent_status=1, preserve_output=True)
-            branch_options = (branch_options or "").removesuffix("\0")
+            branch_options = run_git(checkout, "config", "--get", f"branch.{base}.mergeOptions", absent_status=1)
             verify = run_git(checkout, "config", "--bool", "--get", "merge.verifySignatures", absent_status=1)
             divergent = run_git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
-            # Keep the candidate reachable until publication. Git starts the scratch
-            # checkout with the target's worktree config, including validation hooks.
-            preparation = nullcontext()
             if divergent or branch_options or verify == "true":
-                preparation = self.temporary_worktree(head, source=checkout, detached=True, run_git=run_git)
-            with preparation as scratch:
-                if scratch is not None:
-                    # In detached HEAD, Git reads branch.HEAD.mergeOptions. Let Git
-                    # parse the target's defaults separately from Zavod's merge flags.
-                    with preparation_hooks(checkout, scratch, run_git) as hook_options:
-                        run_git(scratch, "-c", f"branch.HEAD.mergeOptions={branch_options}",
-                                "-c", f"merge.verifySignatures={verify or 'false'}", *hook_options,
-                                "merge", *options, *MERGE_OPTIONS, "--", revision)
-                    candidate, *parents = run_git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
-                    if (divergent or candidate != revision) and parents != [head, revision]:
-                        raise Invalid("The prepared merge does not have the expected parents.")
-                    revision = candidate
-                with publish() as check:
-                    publish_checkout(checkout, base, head, revision, message, check, run_git)
-                # Notification runs after the ref, index and worktree agree. A stopped
-                # notification leaves a landed revision that the next turn can confirm.
-                try:
-                    run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0")
-                except Invalid as error:
-                    hook_error = str(error)
+                revision = prepare_local_merge(checkout, base, head, revision, options, run_git)
+            with publish() as check:
+                publish_checkout(checkout, base, head, revision, message, check, run_git)
+            # Notification runs after the ref, index and worktree agree. A stopped
+            # notification leaves a landed revision that the next turn can confirm.
+            try:
+                run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0")
+            except Invalid as error:
+                hook_error = str(error)
         tip = git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{base}^{{commit}}", absent_status=1)
         if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
             raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
@@ -634,31 +628,86 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-@contextmanager
-def preparation_hooks(checkout, scratch, run_git):
-    hooks = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
-    configured = run_git(scratch, "config", "--null", "--get-regexp", r"^hook\..*\.event$",
-                         absent_status=1, preserve_output=True)
-    options = []
-    # Git also supports hooks registered through config. Keep their event order.
-    if configured:
-        events = [entry.partition("\n")[::2] for entry in configured.rstrip("\0").split("\0")]
-        if any(event == "post-merge" for _, event in events):
-            for key in dict.fromkeys(key for key, _ in events):
-                options.extend(("-c", f"{key}="))
-            for key, event in events:
-                if event != "post-merge":
-                    options.extend(("-c", f"{key}={event}"))
-    with tempfile.TemporaryDirectory(prefix="hooks-", dir=scratch.parent) as directory:
-        # Keep Git's pre-merge and message hooks in their normal order. Dispatch via
-        # the real path so hooks can still locate sibling files relative to $0.
+def prepare_local_merge(checkout, base, head, revision, options, run_git):
+    # A linked worktree shares branch refs. A local mirror gives validation hooks
+    # the real branch name and candidate index while keeping ref writes isolated.
+    with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
+        scratch = Path(directory) / "checkout"
+        scratch.mkdir()
+        metadata = scratch / ".git"
+        # A Git environment inherited from the launcher can otherwise redirect
+        # the mirror's index, object directory or working tree into a live checkout.
+        scratch_env = dict.fromkeys(run_git(checkout, "rev-parse", "--local-env-vars").splitlines())
+        scratch_env.update(SCRATCH_CONFIG_ENV)
+        scratch_git = partial(run_git, env=scratch_env)
+        run_git(scratch, "clone", "--quiet", "--shared", "--mirror", "--template=", "--",
+                str(checkout), str(metadata), env={**scratch_env, "GIT_ALLOW_PROTOCOL": "file"})
+        scratch_git(scratch, "config", "--local", "--remove-section", "remote.origin")
+        scratch_git(scratch, "config", "--local", "core.bare", "false")
+        ref = f"refs/heads/{base}"
+        scratch_git(scratch, "update-ref", ref, head)
+        scratch_git(scratch, "symbolic-ref", "HEAD", ref)
+
+        for name in ("info/attributes", "info/exclude", "info/sparse-checkout"):
+            source = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", name))
+            if source.is_file():
+                (metadata / name).parent.mkdir(exist_ok=True)
+                shutil.copyfile(source, metadata / name)
+
+        # Ref validation and notification belong to the live publication. Keep the
+        # merge and message hooks in Git's normal order while making the candidate.
+        deferred = {"post-merge", "reference-transaction"}
+        hooks = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
+        wrappers = Path(directory) / "hooks"
+        wrappers.mkdir()
+        # Dispatch via the real path so hooks can locate sibling files relative to $0.
         if hooks.is_dir():
             for hook in hooks.iterdir():
-                if hook.name != "post-merge" and hook.is_file() and os.access(hook, os.X_OK):
-                    wrapper = Path(directory) / hook.name
+                if hook.name not in deferred and hook.is_file() and os.access(hook, os.X_OK):
+                    wrapper = wrappers / hook.name
                     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(hook))} "$@"\n')
                     wrapper.chmod(0o700)
-        yield ("-c", f"core.hooksPath={directory}", *options)
+
+        # Resolve conditional includes in the target checkout, where both its Git
+        # directory and branch are visible, before applying that policy to the mirror.
+        config = run_git(checkout, "config", "--includes", "--null", "--list", preserve_output=True)
+        with (metadata / "config").open("ab") as stream:
+            stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred)))
+        hooks_option = ("-c", f"core.hooksPath={wrappers}")
+        scratch_git(scratch, *hooks_option, "read-tree", "--reset", "-u", "HEAD")
+        scratch_git(scratch, *hooks_option, "merge", *options, *MERGE_OPTIONS, "--", revision)
+        candidate, *parents = scratch_git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
+        if candidate != revision:
+            if parents != [head, revision]:
+                raise Invalid("The prepared merge does not have the expected parents.")
+            # Import the candidate objects without updating refs or FETCH_HEAD.
+            run_git(checkout, "fetch", "--no-write-fetch-head", "--no-tags", "--no-prune", "--no-prune-tags",
+                    "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", str(scratch), candidate,
+                    env={"GIT_ALLOW_PROTOCOL": "file"})
+        return candidate
+
+
+def scratch_merge_config(config, checkout, deferred_hooks):
+    # The mirror owns the storage settings. Keep the target's effective config
+    # order, repeated values and implicit booleans for merge and hook policy.
+    paths = ("core.attributesfile", "gpg.ssh.allowedsignersfile", "gpg.ssh.revocationfile")
+    entries = []
+    for entry in config.split("\0")[:-1]:
+        key, has_value, value = entry.partition("\n")
+        section, _, remainder = key.partition(".")
+        if section in ("include", "includeif", "extensions") or key in (
+                "core.bare", "core.worktree", "core.repositoryformatversion", "core.hookspath"):
+            continue
+        if section == "hook" and key.endswith(".event") and value in deferred_hooks:
+            continue
+        if key in paths and value and not value.startswith(("~", "%(prefix)/")):
+            value = str(checkout / value)
+        subsection, _, name = remainder.rpartition(".")
+        if subsection:
+            section += f' "{subsection.translate(CONFIG_SUBSECTION_ESCAPES)}"'
+        setting = f' = "{value.translate(CONFIG_VALUE_ESCAPES)}"' if has_value else ""
+        entries.append(f"[{section}]\n\t{name}{setting}\n")
+    return "".join(entries)
 
 
 def check_merge_checkout(checkout, base, *, run_git=git):

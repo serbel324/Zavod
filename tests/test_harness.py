@@ -16,7 +16,8 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import GitHubError, GitHubTimeout, Repository, check_merge_checkout, prepare_ref_update
+from zavod.repositories import (GitHubError, GitHubTimeout, MergePending, Repository, check_merge_checkout,
+                                prepare_ref_update, retry_github_reads)
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -357,11 +358,16 @@ class Harness(unittest.TestCase):
         task = self.cmd("submit", task=draft["id"])
         target = self.make_linked_merge_target()
         tip = git(target, "rev-parse", "HEAD")
+        index = Path(git(target, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        original_index = index.read_bytes()
         validation = self.root / "validation"
         notification = self.root / "notification"
         reject = self.root / "reject"
         reject.touch()
-        validate = f'test -f feature && echo checked >> {shlex.quote(str(validation))} && test ! -f {shlex.quote(str(reject))}'
+        validate = (f'test -f feature && git symbolic-ref --quiet --short HEAD >> {shlex.quote(str(validation))}\n'
+                    'if test "$(git symbolic-ref --quiet --short HEAD)" = main; then\n'
+                    f'    test ! -f {shlex.quote(str(reject))}\n'
+                    'fi')
         notify = self.root / "notify"
         notify.write_text('#!/bin/sh\n'
                           'printf "%s\\n" "$(git rev-parse --show-toplevel)" "$(git rev-parse main)" "$1" '
@@ -381,9 +387,11 @@ class Harness(unittest.TestCase):
         turn = detail["turns"][-1]
         self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
         self.assertEqual(git(target, "rev-parse", "HEAD"), tip)
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertEqual((target / "baseline").read_text(), "already tracked\n")
         self.assertFalse((target / "feature").exists())
         self.assertEqual(git(target, "status", "--porcelain"), "")
-        self.assertEqual(validation.read_text().splitlines(), ["checked"])
+        self.assertEqual(validation.read_text().splitlines(), ["main"])
         self.assertFalse(notification.exists())
 
         reject.unlink()
@@ -391,7 +399,7 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
         self.assertEqual(git(target, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [tip, detail["revision"]])
-        self.assertEqual(validation.read_text().splitlines(), ["checked", "checked"])
+        self.assertEqual(validation.read_text().splitlines(), ["main", "main"])
         self.assertEqual(notification.read_text().splitlines(), [str(target), git(target, "rev-parse", "HEAD"), "0"])
         self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "registered")
         self.assertFalse((self.repo / "feature").exists())
@@ -422,7 +430,9 @@ class Harness(unittest.TestCase):
         validations = self.root / "pre-merge"
         notifications = self.root / "post-merge"
         pre_merge = hooks / "pre-merge-commit"
-        pre_merge.write_text(f'#!/bin/sh\nprintf "validated\\n" >> {shlex.quote(str(validations))}\n')
+        pre_merge.write_text('#!/bin/sh\n'
+                             'test "$(git symbolic-ref --quiet --short HEAD)" = main || exit 1\n'
+                             f'printf "validated\\n" >> {shlex.quote(str(validations))}\n')
         pre_merge.chmod(0o700)
         post_merge = hooks / "post-merge"
         post_merge.write_text('#!/bin/sh\n'
@@ -566,6 +576,58 @@ class Harness(unittest.TestCase):
     def test_auto_merge_honors_target_branch_signature_verification(self):
         self.check_auto_merge_signature_policy(
             "branch.main.mergeOptions", '--no-verify-signatures "--verify-signatures" -m "--no-verify-signatures"')
+
+    def test_auto_merge_rejects_signer_revoked_by_target_branch_config(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("SSH signing requires ssh-keygen")
+        baseline = self.repo / "baseline"
+        baseline.write_text("already tracked\n")
+        git(self.repo, "add", "baseline")
+        git(self.repo, "commit", "-qm", "Populate the index")
+        draft = self.cmd("draft", title="Reject a revoked signer", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+
+        metadata = self.repo / ".git"
+        index = metadata / "index"
+        original_index = index.read_bytes()
+        key = self.root / "signing-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        public_key = key.with_suffix(".pub").read_text()
+        allowed = metadata / "allowed-signers"
+        allowed.write_text(f"test@example.invalid {public_key}")
+        (metadata / "revoked").write_text(public_key)
+        git(self.repo, "config", "merge.verifySignatures", "true")
+        git(self.repo, "config", "gpg.ssh.allowedSignersFile", str(allowed))
+        git(self.repo, "config", "includeIf.onbranch:main.path", "main-trust")
+        git(self.repo, "config", "--file", str(metadata / "main-trust"), "gpg.ssh.revocationFile", ".git/revoked")
+
+        author = self.ws.state / "worktrees" / str(task["id"])
+        author.parent.mkdir()
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        git(self.repo, "worktree", "add", "-b", task["branch"], str(author), task["base"])
+        git(author, "config", "--worktree", "gpg.format", "ssh")
+        git(author, "config", "--worktree", "user.signingKey", str(key))
+        git(author, "config", "--worktree", "commit.gpgSign", "true")
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), task["base"])
+        self.assertEqual(index.read_bytes(), original_index)
+        self.assertEqual(baseline.read_text(), "already tracked\n")
+        self.assertFalse((self.repo / "feature").exists())
+        git(author, "verify-commit", detail["revision"])
+        with self.assertRaises(Invalid):
+            git(self.repo, "merge", "--ff-only", detail["revision"])
+
+        git(self.repo, "config", "--unset", "includeIf.onbranch:main.path")
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), detail["revision"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_auto_merge_signs_divergent_candidate_using_target_branch_options(self):
         if not shutil.which("ssh-keygen"):
@@ -1195,6 +1257,27 @@ signal.pause()
                     repository.github("/pulls/8/merge", "--include")
                 with patch("zavod.repositories.time", return_value=1000):
                     self.assertEqual(error.exception.rate_limit_retry_at(), retry)
+
+    def test_paginated_github_reads_keep_rows_and_use_the_failing_pages_rate_limit(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        first = 'HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 1\r\n\r\n{"number":1,"source_id":2,"base_id":2}\n\n'
+        second = 'HTTP/2.0 200 OK\n\n{"number":2,"source_id":2,"base_id":2}\n'
+        limited = 'HTTP/2.0 429 Too Many Requests\nRetry-After: 150\n\n{}\n'
+        responses = [subprocess.CompletedProcess([], 0, stdout=first + second),
+                     subprocess.CompletedProcess([], 1, stdout=first + limited, stderr="Rate limit"),
+                     subprocess.CompletedProcess([], 1, stdout=first, stderr="Connection closed")]
+        with (patch("zavod.repositories.time", return_value=1000),
+              patch("zavod.repositories.subprocess.run", side_effect=responses) as request):
+            self.assertEqual([pull["number"] for pull in repository.open_pulls()], [1, 2])
+            with self.assertRaises(MergePending) as pending, retry_github_reads():
+                repository.open_pulls()
+            with self.assertRaises(MergePending) as interrupted, retry_github_reads():
+                repository.open_pulls()
+            for call in request.call_args_list:
+                self.assertIn("--include", call.args[0])
+        self.assertEqual(pending.exception.retry_at, 1150)
+        self.assertIsNone(interrupted.exception.retry_at)
 
     def test_remote_status_retains_checkout_details_when_github_is_unavailable(self):
         git(self.repo, "remote", "add", "origin", "https://user:fixture@github.com/team/project.git")
