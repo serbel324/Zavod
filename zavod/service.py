@@ -80,7 +80,7 @@ class Service:
                 if self.closing:
                     raise ShuttingDown("Server is shutting down")
                 self.store.select_repository(path)
-                upstream_id = self.store.pr_upstream(path)
+                upstream_id, fork_identity = self.store.pr_target(path)
                 if name == "repository-status":
                     tasks = self.store.delivered_tasks(path)
                     history_start = self.repository_history_starts.get(path)
@@ -90,40 +90,41 @@ class Service:
             project = data.get("project")
             source_project = data.get("source_project")
             if name == "set-pr-target":
-                upstream_id = repository.pr_preference(project, source_project, upstream_id)
+                upstream_id, fork_identity = repository.pr_preference(project, source_project, upstream_id, fork_identity)
                 with self.changed, self.store.db:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
                     self.store.select_repository(path)
-                    self.store.set_pr_upstream(path, upstream_id)
+                    self.store.set_pr_target(path, upstream_id, fork_identity)
                     self.repository_history_starts.pop(path, None)
                     self.repository_version += 1
                     self.notify()
                 return {"project": project}
             if name == "sync-fork":
-                result = repository.sync_fork(source_project, data.get("upstream_project"))
+                result = repository.sync_fork(source_project, data.get("upstream_project"), upstream_id, fork_identity)
                 with self.changed:
                     self.repository_version += 1
                     self.notify()
                 return result
             if name != "repository-status":
-                repository.configure_destination(upstream_id)
+                repository.configure_destination(upstream_id, fork_identity)
                 repository.check_project(project, source_project)
             base = data.get("base")
             merged = []
             if name == "repository-status":
                 result, landed, next_history_start = repository.status(
-                    tasks, history_start=history_start, upstream_id=upstream_id)
+                    tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity)
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base)
+                pin = repository.conflict_pin(base, pull)
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
                     with self.store.db:
-                        job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull)
+                        job = self.store.queue_conflict_resolution(task, base, target, pin)
                     self.repository_version += 1
                     self.notify()
                     return job
@@ -190,8 +191,8 @@ class Service:
             for task in status.conflicts:
                 if delivered.get(task["id"]) != task["revision"]:
                     continue
-                self.store.queue_conflict_resolution(task, repository.project, base, status.tip, task.get("pull"),
-                                                     automatic=True)
+                pin = repository.conflict_pin(base, task.get("pull"))
+                self.store.queue_conflict_resolution(task, base, status.tip, pin, automatic=True)
                 queued.append(task["id"])
             if queued:
                 result["conflict_resolution_tasks"] = queued

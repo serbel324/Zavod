@@ -70,6 +70,22 @@ class Fork:
     upstream_details: dict
 
 
+@dataclass(frozen=True)
+class HostedRemote:
+    name: str
+    project: str
+    details: dict
+
+    @property
+    def host(self):
+        return self.project.split("/", 1)[0]
+
+    @property
+    def identity(self):
+        # Repository IDs are scoped to a GitHub host.
+        return f"{self.host}/{self.details['id']}"
+
+
 class Repository:
     def __init__(self, path):
         self.path = path
@@ -92,18 +108,18 @@ class Repository:
         self.target_remote = self.remote
         self.fork = None
         self.source_details = None
+        self.fork_identity = None
+        self.discovery_warning = None
+        self.verified_details = {}
+        self.unverified_projects = set()
 
     def repository_details(self, **options):
         return json.loads(self.github(
             "", "--jq", "{id,name,owner:.owner.login,base:.default_branch,"
             "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
-    def discover_fork(self, *, verify_source=False):
-        if self.remote and not self.source_project:
-            return None
-        if len(self.remotes) < 2 and not (verify_source and self.source_project):
-            return None
-        projects = {self.remote: self.source_project} if self.remote else {}
+    def hosted_remotes(self):
+        projects = {self.remote: self.source_project} if self.source_project else {}
         for remote in self.remotes:
             if remote == self.remote:
                 continue
@@ -115,116 +131,131 @@ class Repository:
             project = hosted_project(host, path)
             if project:
                 projects[remote] = project
+        return projects
 
-        deadline = monotonic() + GITHUB_TIMEOUT
-        known = {}
-
-        def details_for(project):
-            key = project.casefold()
-            if key not in known:
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise Invalid("GitHub repository discovery timed out. Refresh the repository and retry.")
-                known[key] = self.repository_details(project=project, timeout=remaining)
-            return known[key]
-
-        primary = None
-        sources = projects
-        if self.source_project:
-            primary = self.source_details = details_for(self.source_project)
-            if primary.get("source"):
-                # An explicit fork origin takes precedence over other forks of the same original.
-                sources = {self.remote: self.source_project}
-            else:
-                sources = {name: project for name, project in projects.items()
-                           if name != self.remote and project.startswith(self.host + "/")}
-
-        match = None
-        matched_identity = None
-        for remote, project in sources.items():
+    def discover_fork(self, upstream_id, fork_identity):
+        projects = self.hosted_remotes()
+        projects_by_host = {}
+        for project in projects.values():
             host = project.split("/", 1)[0]
-            candidates = [(name, candidate) for name, candidate in projects.items()
-                          if name != remote and candidate.startswith(host + "/")]
-            if not candidates:
+            projects_by_host.setdefault(host, set()).add(project.casefold())
+        preferred_host = fork_identity.split("/", 1)[0] if fork_identity else None
+        eligible_hosts = {host for host, names in projects_by_host.items()
+                          if len(names) > 1 or host == preferred_host or (upstream_id is not None and not fork_identity)}
+        pending = sum(len(projects_by_host[host]) for host in eligible_hosts)
+        deadline = monotonic() + GITHUB_TIMEOUT
+        failures = {}
+        unavailable = []
+        aliases = {}
+        for remote, project in projects.items():
+            if project.split("/", 1)[0] not in eligible_hosts:
                 continue
-            details = details_for(project)
-            source = details.get("source")
+            key = project.casefold()
+            if key not in self.verified_details and key not in failures:
+                try:
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise Invalid("GitHub repository discovery timed out. Refresh the repository and retry.")
+                    # Leave time for the other remotes if this candidate does not respond.
+                    details = self.repository_details(project=project, timeout=remaining / pending)
+                    if not isinstance(details, dict) or not details.get("id"):
+                        raise Invalid("GitHub did not report a repository identity.")
+                    self.verified_details[key] = details
+                except Invalid as error:
+                    failures[key] = error
+                except json.JSONDecodeError:
+                    failures[key] = Invalid("GitHub did not report valid repository metadata.")
+                pending -= 1
+            if key in failures:
+                unavailable.append(remote)
+                continue
+            entry = HostedRemote(remote, project, self.verified_details[key])
+            aliases.setdefault(entry.identity, []).append(entry)
+            if remote == self.remote:
+                self.source_details = entry.details
+
+        if unavailable:
+            self.discovery_warning = "Could not verify these GitHub remotes (" + ", ".join(unavailable) + ")."
+            self.unverified_projects.update(failures)
+        original_ids = {}
+        pairs = {}
+        for identity, entries in aliases.items():
+            # The primary remote is examined first, so aliases retain the configured origin preference.
+            entry = entries[0]
+            source = entry.details.get("source")
             if not source or not source.get("id") or not isinstance(source.get("name"), str):
                 continue
-            if primary is not None and remote != self.remote and source["id"] != primary["id"]:
-                continue
-            upstream = hosted_project(host, source["name"])
+            upstream = hosted_project(entry.host, source["name"])
             if not upstream:
                 continue
-            identity = (host, details["id"])
-            if identity == matched_identity:
-                continue
-            # Multiple aliases for the same original describe one pair. Prefer its current URL.
-            candidates.sort(key=lambda item: item[1].casefold() != upstream.casefold())
-            error = None
-            for name, candidate in candidates:
-                try:
-                    upstream_details = details_for(candidate)
-                except Invalid as failure:
-                    error = failure
-                    continue
-                if upstream_details.get("id") != source["id"]:
-                    continue
-                if match is not None:
-                    return None
-                matched_identity = identity
-                match = (remote, host, project, details, Fork(upstream, name, upstream_details))
-                break
+            original_ids[identity] = source["id"]
+            originals = aliases.get(f"{entry.host}/{source['id']}")
+            if originals:
+                # Redirected and current URLs for the same original count as one repository.
+                original = min(originals, key=lambda candidate: candidate.project.casefold() != upstream.casefold())
+                pairs[identity] = Fork(upstream, original.name, original.details)
+
+        primary = next((identity for identity, entries in aliases.items() if entries[0].name == self.remote), None)
+        if fork_identity in aliases:
+            selected = fork_identity
+        elif upstream_id is not None and fork_identity:
+            selected = None
+        else:
+            # Legacy preferences stored only the original's ID. Recover a unique fork even without a complete pair.
+            choices = set(pairs) if upstream_id is None else {
+                identity for identity, original_id in original_ids.items() if original_id == upstream_id}
+            if primary in choices:
+                selected = primary
+            elif len(choices) > 1:
+                raise Invalid("Several GitHub forks match this checkout. Set the intended fork as origin to continue.")
             else:
-                if error is not None:
-                    raise error
-        if match is None:
+                selected = next(iter(choices), None)
+        if selected is None:
+            if failures and not aliases and upstream_id is not None:
+                raise next(iter(failures.values()))
+            if failures and upstream_id is None and primary not in original_ids:
+                raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
             return None
-        self.remote, self.host, self.source_project, self.source_details, fork = match
+
+        entry = aliases[selected][0]
+        self.remote = entry.name
+        self.host = entry.host
+        self.source_project = entry.project
+        self.source_details = entry.details
         self.project = self.source_project
         self.target_remote = self.remote
         self.connection = "network"
-        return fork
+        self.fork_identity = selected
+        return pairs.get(selected)
 
     def select_upstream(self):
         self.project = self.fork.upstream_project
         self.target_remote = self.fork.upstream_remote
 
-    def configure_destination(self, upstream_id):
-        try:
-            self.fork = self.discover_fork(verify_source=upstream_id is not None)
-        except Invalid:
-            if upstream_id is not None:
-                raise
+    def configure_destination(self, upstream_id, fork_identity):
+        self.fork = self.discover_fork(upstream_id, fork_identity)
         if upstream_id is not None:
             if not self.fork or self.fork.upstream_details["id"] != upstream_id:
                 raise Invalid("The saved original repository is unavailable. Restore its remote and refresh.")
             self.select_upstream()
 
     def can_reset_to_fork(self, upstream_id):
-        source = self.source_details and self.source_details.get("source")
-        return upstream_id is not None and bool(source and source.get("id") == upstream_id)
+        return upstream_id is not None and self.fork_identity is not None
 
-    def pr_preference(self, project, fork_project, upstream_id):
+    def pr_preference(self, project, fork_project, upstream_id, fork_identity):
         try:
-            self.configure_destination(upstream_id)
+            self.configure_destination(upstream_id, fork_identity)
         except Invalid:
             if self.can_reset_to_fork(upstream_id) and project == fork_project == self.source_project:
-                return None
+                return None, self.fork_identity
             raise
         if not self.fork or fork_project != self.source_project:
             raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
         if project == self.source_project:
-            return None
+            return None, self.fork_identity
         if project == self.fork.upstream_project:
-            return self.fork.upstream_details["id"]
+            return self.fork.upstream_details["id"], self.fork_identity
         raise Invalid("The original repository changed. Refresh before choosing a pull request target.")
-
-    def require_fork(self, project):
-        fork = self.discover_fork()
-        if not fork or project != self.source_project:
-            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
-        return fork
 
     def check_project(self, project, source_project):
         if project != self.project or (self.project != self.source_project and source_project != self.source_project):
@@ -243,6 +274,35 @@ class Repository:
         if self.project != self.source_project:
             return self.upstream_head_prefix() + branch
         return branch
+
+    def conflict_pin(self, base, pull):
+        if pull is None:
+            return None
+        details = self.source_details if self.project == self.source_project else self.fork.upstream_details
+        return {**pull, "base": base, "host": self.host, "repository_id": details["id"]}
+
+    def matches_conflict_pin(self, pin, pull, base, repository_id):
+        if not pin or any(pin.get(key) != value for key, value in {**pull, "base": base}.items()):
+            return False
+        if "repository_id" in pin:
+            return pin["host"] == self.host and pin["repository_id"] == repository_id
+
+        # Older pins contain the repository URL. A redirect is sufficient only if its ID matches.
+        project = pin.get("project")
+        if project == self.project:
+            return True
+        if not project or not project.startswith(self.host + "/"):
+            return False
+        key = project.casefold()
+        if key in self.unverified_projects:
+            return False
+        if key not in self.verified_details:
+            try:
+                self.verified_details[key] = self.repository_details(project=project)
+            except (Invalid, json.JSONDecodeError):
+                self.unverified_projects.add(key)
+                return False
+        return self.verified_details[key].get("id") == repository_id
 
     def github(self, endpoint="", *args, timeout=GITHUB_TIMEOUT, project=None):
         host, name = (project or self.project).split("/", 1)
@@ -386,7 +446,7 @@ class Repository:
                 pull = {"number": pr["number"], "revision": pr["revision"]}
                 if pull["revision"] != revision:
                     # A PR can still be at the head pinned when this task went back to the author.
-                    if task.get("conflict_pull") != {**pull, "project": self.project, "base": base}:
+                    if not self.matches_conflict_pin(task.get("conflict_pull"), pull, base, pr["base_id"]):
                         continue
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
@@ -406,10 +466,10 @@ class Repository:
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
         return result
 
-    def status(self, tasks, *, history_start=None, upstream_id=None):
+    def status(self, tasks, *, history_start=None, upstream_id=None, fork_identity=None):
         destination_error = None
         try:
-            self.configure_destination(upstream_id)
+            self.configure_destination(upstream_id, fork_identity)
         except Invalid as error:
             destination_error = str(error)
         status = {
@@ -421,6 +481,8 @@ class Repository:
                               "--untracked-files=normal", "--ignore-submodules=none")),
             "base": None, "pulls": [], "branches": [], "conflicts": [],
         }
+        if self.discovery_warning:
+            status["discovery_warning"] = self.discovery_warning
         if destination_error is not None:
             status["destination_error"] = destination_error
             if self.can_reset_to_fork(upstream_id):
@@ -542,8 +604,10 @@ class Repository:
         network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
                     self.remote, f"{revision}:{ref}")
 
-    def sync_fork(self, project, upstream_project):
-        self.fork = self.require_fork(project)
+    def sync_fork(self, project, upstream_project, upstream_id, fork_identity):
+        self.configure_destination(upstream_id, fork_identity)
+        if not self.fork or project != self.source_project:
+            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
         if upstream_project != self.fork.upstream_project:
             raise Invalid("The original repository changed. Refresh before syncing the fork.")
         self.select_upstream()

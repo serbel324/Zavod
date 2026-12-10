@@ -163,8 +163,9 @@ test("fork controls change the PR target and sync the fork independently", async
   let project = fork;
   const repositoryApi = (command, request) => {
     if (command === "repository-status") {
-      return {connection: "network", remotes: ["origin", "upstream"], remote: "origin", project,
+      return {connection: "network", remotes: ["origin", "upstream", "stale"], remote: "origin", project,
         source_project: fork, upstream_project: original, base: project === fork ? "fork-main" : "stable",
+        discovery_warning: "Could not verify these GitHub remotes (stale).",
         branches: [branch], pulls: [{number: 7, title: "Open PR", base: "stable", head: "topic"}]};
     }
     actions.push({command, request});
@@ -181,6 +182,7 @@ test("fork controls change the PR target and sync the fork independently", async
   await clickButton({repository: repo});
   await renderView();
   assert.match(content.innerHTML, /<option value="github.com\/team\/fork" selected>/);
+  assert.match(content.innerHTML, /Could not verify these GitHub remotes \(stale\)/);
   assert.match(content.innerHTML, /data-action="sync-fork"/);
   await content.listeners.get("change")({target: {id: "pr-target", value: original}});
   await setImmediate();

@@ -339,7 +339,8 @@ function repositoriesPage(path) {
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl>${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}</div></section>`;
+    </dl>${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
+    ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}</div></section>`;
   if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {

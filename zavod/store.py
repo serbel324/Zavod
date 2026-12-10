@@ -18,7 +18,7 @@ class Store:
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS repositories (
                 path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1,
-                pr_upstream INTEGER
+                pr_upstream INTEGER, pr_fork TEXT
             );
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
@@ -74,6 +74,8 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "pr_upstream" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN pr_upstream INTEGER")
+            if "pr_fork" not in repository_columns:
+                self.db.execute("ALTER TABLE repositories ADD COLUMN pr_fork TEXT")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
@@ -138,11 +140,12 @@ class Store:
     def repositories(self):
         return [row["path"] for row in self.rows("SELECT path FROM repositories WHERE registered=1 ORDER BY path")]
 
-    def pr_upstream(self, repository):
-        return self.one("SELECT pr_upstream FROM repositories WHERE path=?", repository)["pr_upstream"]
+    def pr_target(self, repository):
+        row = self.one("SELECT pr_upstream,pr_fork FROM repositories WHERE path=?", repository)
+        return row["pr_upstream"], row["pr_fork"]
 
-    def set_pr_upstream(self, repository, upstream):
-        self.db.execute("UPDATE repositories SET pr_upstream=? WHERE path=?", (upstream, repository))
+    def set_pr_target(self, repository, upstream, fork):
+        self.db.execute("UPDATE repositories SET pr_upstream=?,pr_fork=? WHERE path=?", (upstream, fork, repository))
 
     def build_hosts(self):
         return self.rows("SELECT * FROM build_hosts ORDER BY id")
@@ -196,13 +199,11 @@ class Store:
         task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
         return task
 
-    def queue_conflict_resolution(self, task, project, base, target, pull, *, automatic=False):
+    def queue_conflict_resolution(self, task, base, target, pull_pin, *, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
-        if pull:
-            pull = {**pull, "project": project, "base": base}
         self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
-                        (json.dumps(pull) if pull else None, task_id))
+                        (json.dumps(pull_pin) if pull_pin else None, task_id))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
         if automatic:
             self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",
