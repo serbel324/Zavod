@@ -207,14 +207,15 @@ class Service:
                 result, landed, next_history_start = repository.status(tasks, history_start=history_start)
                 merged = [(publication_branch(task), task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
-                target, pull = repository.conflict_target(task, data.get("project"), base)
+                target, pull, repository_id = repository.conflict_target(task, data.get("project"), base)
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
                     with self.store.db:
-                        job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull)
+                        job = self.store.queue_conflict_resolution(task, repository.project, base, target, pull,
+                                                                   repository_id=repository_id)
                     self.repository_version += 1
                     self.notify()
                     return job
@@ -238,6 +239,9 @@ class Service:
             with self.changed:
                 with self.store.db:
                     updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
+                    if name == "create-pr" and task["conflict_pull"]:
+                        # Creation can replace a closed pin even when it reuses the same branch name.
+                        self.store.clear_conflict_pull(task)
                 if name == "repository-status":
                     if next_history_start is None:
                         self.repository_history_starts.pop(path, None)
@@ -283,7 +287,7 @@ class Service:
                 if delivered.get(task["id"]) != task["revision"]:
                     continue
                 self.store.queue_conflict_resolution(task, repository.project, base, status.tip, task.get("pull"),
-                                                     automatic=True)
+                                                     repository_id=status.repository_id, automatic=True)
                 queued.append(task["id"])
             if queued:
                 result["conflict_resolution_tasks"] = queued

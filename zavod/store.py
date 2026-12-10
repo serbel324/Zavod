@@ -193,11 +193,11 @@ class Store:
         task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
         return task
 
-    def queue_conflict_resolution(self, task, project, base, target, pull, *, automatic=False):
+    def queue_conflict_resolution(self, task, project, base, target, pull, *, repository_id, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
         if pull:
-            pull = {**pull, "project": project, "base": base}
+            pull = {**pull, "project": project, "base": base, "repository_id": repository_id}
         self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
                         (json.dumps(pull) if pull else None, task_id))
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
@@ -247,6 +247,10 @@ class Store:
         self.db.execute("UPDATE tasks SET publication_branch=?,conflict_pull=NULL WHERE id=?", (branch, task["id"]))
         self.message(task["id"], "scheduler", f"Using {branch} for publication because the previous name is unavailable.",
                      task["revision"])
+
+    def clear_conflict_pull(self, task):
+        self.db.execute("""UPDATE tasks SET conflict_pull=NULL
+                           WHERE id=? AND revision=? AND state='delivered'""", (task["id"], task["revision"]))
 
     def update_draft(self, task, values):
         if task["state"] != "draft":

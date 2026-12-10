@@ -127,13 +127,18 @@ class Workspace:
     def task_branch(self, repository, title, requested, reserved, recovered, run_git):
         refs = set(run_git(repository, "for-each-ref", "--format=%(refname)", preserve_output=True).split("\n")) - {""}
         branches = {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs if ref.startswith(BRANCH_REF_PREFIX)}
+        # An unborn worktree HEAD claims a branch even though the ref does not exist yet.
+        worktrees = run_git(repository, "worktree", "list", "--porcelain", "-z", preserve_output=True)
+        worktree_prefix = "branch " + BRANCH_REF_PREFIX
+        checked_out = {field.removeprefix(worktree_prefix)
+                       for field in worktrees.split("\0") if field.startswith(worktree_prefix)}
         # Older Git looks up the short name before attaching a worktree. Loose
         # refs can match case-equivalent spellings on case-insensitive filesystems.
         ambiguous = {branch_key(ref) for ref in refs}
         ambiguous.update(branch_key(ref.removeprefix("refs/")) for ref in refs)
         ambiguous.update(branch_key(ref.removeprefix("refs/tags/"))
                          for ref in refs if ref.startswith("refs/tags/"))
-        occupied = (branches - {recovered}) | reserved
+        occupied = (branches - {recovered}) | checked_out | reserved
 
         def taken(name):
             parts = name.split("/")
@@ -148,7 +153,7 @@ class Workspace:
             return requested
         if recovered and branch_key(recovered) not in ambiguous and not taken(recovered):
             return recovered
-        return generated_task_branch(repository, title, branches | reserved, ambiguous=ambiguous)
+        return generated_task_branch(repository, title, branches | checked_out | reserved, ambiguous=ambiguous)
 
     def owns_task_branch(self, repository, branch, revision, marker, run_git):
         ref = BRANCH_REF_PREFIX + branch
