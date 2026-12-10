@@ -6,8 +6,10 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
-function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false, submitWarning,
-  overview = {connection: "local", remotes: [], branches: []}, mergeResult} = {}) {
+function mockWorkspace(repositories, tasks = [], {
+  deferRepositoryStatus = false, submitWarning, overview = {connection: "local", remotes: [], branches: []},
+  mergeResult, threads = new Map(), jobs = [],
+} = {}) {
   const elements = new Map();
   const views = [];
   const drafts = [];
@@ -93,16 +95,89 @@ function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false,
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
+    const detail = visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1);
     view.resolve(response({
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
-      config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, jobs: [], helper: [], repo,
-      detail: visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1),
+      config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, helper: [], repo, detail,
+      thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
+      jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
       counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
   return {element, views, drafts, overviews, repositoryStatuses, clickButton, renderView};
 }
+
+test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
+  const repository = "/checkouts/source";
+  const other = "/checkouts/other";
+  const message = (id, body) => ({id, body, speaker: "user", created: "2026-12-10 10:00:00"});
+  const messages = [message(2, "First message"), message(9, "Second message")];
+  const turn = (id, path) => ({id, repository: path, stage: "implement", status: "failed"});
+  const turns = [turn(12, repository), turn(18, repository)];
+  const issues = [4, 8].map(id => ({id, body: `Finding ${id}`, opener: "user", state: "open"}));
+  const task = {id: 1, title: "Sort task history", repository, state: "active", issues, turns};
+  const {element, views, clickButton, renderView} = mockWorkspace([repository, other], [task], {
+    threads: new Map([[task.id, messages]]), jobs: [...turns, turn(23, other)],
+  });
+  const content = element("#content");
+  function checkOrder(...entries) {
+    let previous = -1;
+    for (const entry of entries) {
+      const position = content.innerHTML.indexOf(entry);
+      assert.ok(position > previous, `Expected ${entry} in order ${entries.join(", ")}`);
+      previous = position;
+    }
+  }
+  function checkSort(kind, value, ...entries) {
+    assert.match(content.innerHTML, new RegExp(`<select data-sort-order="${kind}">.*?<option value="${value}" selected>`, "s"));
+    checkOrder(...entries);
+  }
+  function changeSort(kind, value) {
+    const requests = views.length;
+    content.listeners.get("change")({target: {dataset: {sortOrder: kind}, value}});
+    assert.equal(views.length, requests);
+  }
+
+  await renderView();
+  await clickButton({tab: "discussion"});
+  checkSort("discussion", "oldest", "First message", "Second message");
+  changeSort("discussion", "newest");
+  checkSort("discussion", "newest", "Second message", "First message");
+  assert.match(content.innerHTML, /data-action="reply"/);
+
+  await clickButton({tab: "issues"});
+  checkSort("issues", "oldest", "Issue #4", "Issue #8");
+  changeSort("issues", "newest");
+  checkSort("issues", "newest", "Issue #8", "Issue #4");
+  assert.match(content.innerHTML, /data-issue="8" data-decision="resolve"/);
+
+  await clickButton({tab: "turns"});
+  checkSort("turns", "newest", "Turn #18", "Turn #12");
+  changeSort("turns", "oldest");
+  checkSort("turns", "oldest", "Turn #12", "Turn #18");
+
+  await clickButton({tab: "overview"});
+  assert.doesNotMatch(content.innerHTML, /data-sort-order/);
+  checkOrder("Turn #18", "Turn #12");
+
+  await clickButton({tab: "discussion"});
+  messages.push(message(11, "Third message"));
+  await renderView();
+  checkSort("discussion", "newest", "Third message", "Second message", "First message");
+  changeSort("discussion", "oldest");
+  checkSort("discussion", "oldest", "First message", "Second message", "Third message");
+  await clickButton({tab: "issues"});
+  checkSort("issues", "newest", "Issue #8", "Issue #4");
+
+  await clickButton({page: "turns"});
+  await renderView();
+  checkSort("turns", "oldest", "Turn #12", "Turn #18", "Turn #23");
+  element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await renderView();
+  checkSort("turns", "oldest", "Turn #12", "Turn #18");
+  assert.doesNotMatch(content.innerHTML, /Turn #23/);
+});
 
 test("the task details show a deferred remote branch check after submission", async () => {
   const repository = "/checkouts/source";

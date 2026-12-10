@@ -108,6 +108,8 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .detail-head h2 { font-size: 1.64rem; overflow-wrap: anywhere; margin: 10px 0 4px }
 .detail-head .actions { margin-top: 13px }
 .actions { flex-wrap: wrap; justify-content: flex-start }
+.list-tools { margin-bottom: 14px }
+.sort-order { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; margin: 0 0 0 auto }
 .tabs { display: flex; padding: 0 16px; border-bottom: 1px solid var(--line); overflow-x: auto }
 .tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; white-space: nowrap; background: transparent; color: var(--muted); font-weight: 500 }
 .tabs button[aria-current="true"] { border-color: #446e4c; color: var(--ink); font-weight: 650 }
@@ -136,7 +138,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .repository-row > div { flex: 1 1 145px; min-width: 0 }
 .entry .actions { margin-top: 9px }
 .entry .actions button { padding: 4px 10px }
-.entry:first-child { padding-top: 0 }
+.entry:first-child, .list-tools + .entry { padding-top: 0 }
 .entry p { white-space: pre-wrap; margin-top: 5px }
 .entry details { margin-top: 7px }
 summary { cursor: pointer; color: var(--muted) }
