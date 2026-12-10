@@ -19,7 +19,7 @@ let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
 let tab = "overview";
 let selected = null;
-let repoFilter = "";
+let turnsRepository = "";
 let view = null;
 let watching = null;
 let submitEditor = null;
@@ -74,7 +74,7 @@ function disconnect(message = "") {
   repositoryPanel = null;
   buildHostsMarkup = null;
   repositoryMessages.clear();
-  repoFilter = "";
+  turnsRepository = "";
   $("#merged-filter").checked = false;
   page = "tasks";
   tab = "overview";
@@ -86,26 +86,41 @@ function disconnect(message = "") {
   $("#login").elements.token.focus();
 }
 
+function setViewPending(pending) {
+  $(".page-tools").inert = pending;
+  $("#repo-tools").inert = pending;
+  $("#content").inert = pending;
+}
+
 async function watch() {
   watching?.abort();
   const controller = new AbortController();
   watching = controller;
+  // The old controls stay visible until the response matches the new selection.
+  setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
     try {
-      const next = await api("view", {task: selected, repo: repoFilter || null, page, after,
-        include_merged: $("#merged-filter").checked}, controller.signal);
+      let repo = null;
+      if (page === "tasks") repo = selectedRepository || null;
+      if (page === "turns") repo = turnsRepository || null;
+      const next = await api("view", {task: selected, repo, page, after,
+        include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
       after = next.version;
       if (!next.config) continue;
       view = next;
-      repoFilter = next.repo || "";
-      if (page !== "build-hosts") selected = next.detail?.id ?? null;
+      if (page === "tasks") {
+        selectedRepository = next.repo || "";
+        selected = next.detail?.id ?? null;
+      }
+      if (page === "turns") turnsRepository = next.repo || "";
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
+      setViewPending(false);
       paint();
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -174,9 +189,8 @@ function repoOptions(selectedPath, emptyLabel) {
   return (emptyLabel ? `<option value="">${emptyLabel}</option>` : "") + options.join("");
 }
 
-function repoField(defaultPath = "") {
-  const current = page === "repositories" ? selectedRepository : repoFilter;
-  const choice = current || defaultPath || (view.repositories.length === 1 ? view.repositories[0] : "");
+function repoField(repository) {
+  const choice = view.repositories.includes(repository) ? repository : view.config.repository;
   return `<label>Repository<select name="repo" required>${repoOptions(choice, "Choose checkout")}</select></label>`;
 }
 
@@ -250,9 +264,9 @@ function turnList(turns) {
 
 function detail(task) {
   if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
+  if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
   if (!task) return `<section class="panel blank"><h2>Create a task</h2>
-    <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p>
-    <div>${action("new", "Create draft", true)}</div></section>`;
+    <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
   const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
@@ -275,7 +289,7 @@ function detail(task) {
 function taskBoard() {
   const tasks = [...view.tasks].reverse();
   const metrics = metric("Queued turns", view.counts.queued) +
-    metric(repoFilter ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
+    metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
   const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
@@ -300,8 +314,9 @@ function repositoriesPage(path) {
   }
   const {result, error} = repositoryPanel;
   const message = repositoryMessages.get(path);
-  const head = `<section class="panel repository-summary"><div class="panel-head"><div><h2>${escapeHTML(repoName(path))}</h2>
-    <span class="meta mono">${escapeHTML(path)}</span></div>${action("refresh-repository", "Refresh")}</div>
+  const head = `<section class="panel repository-summary"><div class="panel-head">
+    <span class="meta mono">${escapeHTML(path)}</span><div class="actions">
+    ${action("refresh-repository", "Refresh")}${action("remove-repo", "Remove repository")}</div></div>
     <div class="panel-pad">${message ? `<p class="repository-message" role="status">${escapeHTML(message)}</p>` : ""}`;
   if (error) return head + `<p class="error" role="alert">${escapeHTML(error)}</p></div></section>`;
   if (!result) return head + '<p class="meta" role="status">Loading repository…</p></div></section>';
@@ -440,13 +455,25 @@ function mergePull(number) {
       () => `Merged PR #${number} into ${base}.`));
 }
 
-function paintRepositorySidebar() {
-  const paths = view.repositories;
-  const visible = page === "repositories" && paths.length > 0;
-  $("#repository-sidebar").hidden = !visible;
-  $("#shell").classList.toggle("with-repository-sidebar", visible);
-  if (!visible) return;
+function selectTasks(repository, task = null, detailTab = "overview") {
+  // A dialog callback can change the selection before its caller restarts the poll.
+  watching?.abort();
+  page = "tasks";
+  selectedRepository = repository;
+  selected = task;
+  tab = detailTab;
+}
 
+function selectRepository(path) {
+  page = "repositories";
+  selectedRepository = path;
+  repositoryPanel = null;
+  selected = null;
+  tab = "overview";
+}
+
+function paintRepositorySidebar(activeRepository) {
+  const paths = view.repositories;
   const list = $("#repository-list");
   const existing = list.querySelectorAll("button");
   // Keep the focused checkout button when repository details finish loading.
@@ -455,7 +482,7 @@ function paintRepositorySidebar() {
       title="${escapeHTML(path)}">${escapeHTML(repoName(path))}</button></li>`).join("");
   }
   for (const button of list.querySelectorAll("button")) {
-    button.setAttribute("aria-pressed", String(button.dataset.repository === selectedRepository));
+    button.setAttribute("aria-pressed", String(button.dataset.repository === activeRepository));
   }
 }
 
@@ -503,32 +530,54 @@ function paintBuildHosts() {
 }
 
 function paint() {
-  $("#page-title").textContent = label(page);
-  const showFilter = (page === "tasks" || page === "turns") && view.repositories.length > 0;
-  $("#scope-label").hidden = !showFilter;
-  $("#merged-label").hidden = page !== "tasks";
-  if (showFilter) $("#repo-filter").innerHTML = repoOptions(repoFilter, "All repositories");
-  $('[data-action="remove-repo"]').hidden = !view.repositories.length;
-  $(".repo-tools").hidden = page === "build-hosts";
-  if (!view.repositories.includes(selectedRepository)) selectedRepository = view.repositories[0] || "";
-  paintRepositorySidebar();
+  if ($("#content").inert) return;
+  if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
+    selectRepository(view.repositories[0] || "");
+  }
+  const activeRepository = page === "repositories" || page === "tasks" ? selectedRepository : "";
+  const allTasks = page === "tasks" && !activeRepository;
+  let title = label(page);
+  if (activeRepository) title = repoName(activeRepository);
+  if (allTasks) title = "All tasks";
+  $("#page-title").textContent = title;
+  $("#repository-nav").hidden = !activeRepository;
+  const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
+  const showMergedFilter = page === "tasks";
+  $("#repo-tools").hidden = !showRepositoryFilter && !showMergedFilter;
+  $("#scope-label").hidden = !showRepositoryFilter;
+  $("#merged-label").hidden = !showMergedFilter;
+  if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
+  paintRepositorySidebar(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
-  for (const button of document.querySelectorAll("[data-page]")) {
-    if (button.dataset.page === page) button.setAttribute("aria-current", "page");
+  for (const button of document.querySelectorAll("[data-page], [data-repository-page], [data-action=all-tasks]")) {
+    if (button.dataset.page === page ||
+        (activeRepository && button.dataset.repositoryPage === page) ||
+        (allTasks && button.dataset.action === "all-tasks")) button.setAttribute("aria-current", "page");
     else button.removeAttribute("aria-current");
   }
-  const canCreateTask = view.repositories.length > 0 &&
-    (page === "repositories" || (page === "tasks" && view.tasks.length > 0));
-  const header = canCreateTask ? action("new", "+ New task", true)
-    : page === "helper" && view.repositories.length ? action("helper", "Ask helper", true) : "";
+  let headerAction;
+  let headerLabel;
+  if (activeRepository) {
+    headerAction = "new";
+    headerLabel = "+ New task";
+  } else if (page === "helper" && view.repositories.length) {
+    headerAction = "helper";
+    headerLabel = "Ask helper";
+  } else if (page === "build-hosts") {
+    headerAction = "add-build-host";
+    headerLabel = "Add build host";
+  }
+  const actions = $("#page-actions");
+  // Keep the focused action button when repository details finish loading.
+  if (actions.firstElementChild?.dataset.action !== headerAction) {
+    actions.innerHTML = headerAction ? action(headerAction, headerLabel, true) : "";
+  }
   if (page === "build-hosts") {
-    if (!$('[data-action="add-build-host"]')) $("#page-actions").innerHTML = action("add-build-host", "Add build host", true);
     paintBuildHosts();
     return;
   }
   buildHostsMarkup = null;
-  $("#page-actions").innerHTML = header;
   if (page === "tasks") $("#content").innerHTML = taskBoard();
   if (page === "repositories") $("#content").innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") $("#content").innerHTML = `<section class="panel panel-pad">${turnList(view.jobs)}</section>`;
@@ -557,8 +606,9 @@ function modal(title, fields, submitText, callback) {
 
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
+  const repository = selectedRepository;
   const fields = field("title", "Title", task.title, "text", true) +
-    (edit ? "" : repoField()) +
+    (edit ? "" : repoField(repository)) +
     field("description", "Description", task.description, "textarea") +
     field("criteria", "Acceptance criteria", task.criteria, "textarea") +
     `<div class="draft-settings">${field("priority", "Priority (optional)", task.priority, "number")}
@@ -581,13 +631,8 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
-    // Cancel any refresh for the previous task and repository filter before selecting the saved draft.
-    watching?.abort();
     submitError = null;
-    selected = result.id;
-    if (repoFilter) repoFilter = result.repository;
-    tab = "overview";
-    page = "tasks";
+    selectTasks(edit ? repository : result.repository, result.id);
   });
 }
 
@@ -616,16 +661,13 @@ function messageForm(kind, task) {
     reply: ["Message the task thread", "Message", "Send message"]};
   const [title, name, submit] = names[kind];
   const draftHelp = kind === "helper" && task && view.detail?.state === "draft";
-  const fields = (kind === "helper" && !task ? repoField(view.config.repository) : "") +
+  const repository = page === "turns" ? turnsRepository : selectedRepository;
+  const fields = (kind === "helper" && !task ? repoField(repository) : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
   modal(title, fields, submit, async form => {
     await api(kind, {task, ...Object.fromEntries(form)});
-    if (task) {
-      page = "tasks";
-      selected = task;
-      tab = kind === "issue" ? "issues" : "discussion";
-    }
+    if (task) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
   });
 }
 
@@ -672,6 +714,10 @@ function handleAction(id) {
   const task = view.detail?.id;
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
+  if (id === "all-tasks") {
+    selectTasks("");
+    return watch();
+  }
   if (id === "add-build-host") return buildHostForm();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
@@ -679,19 +725,20 @@ function handleAction(id) {
     return paint();
   }
   if (id === "remove-repo") {
-    return modal("Remove repository", repoField() +
+    const repository = selectedRepository;
+    return modal("Remove repository?", `<p class="mono">${escapeHTML(repository)}</p>` +
       '<p class="hint">Active turns finish. Queued work pauses until you add this checkout again. Task history stays available.</p>',
-      "Remove repository", form => api("remove-repo", {repo: form.get("repo")}));
+      "Remove repository", async () => {
+        await api("remove-repo", {repo: repository});
+        repositoryMessages.delete(repository);
+        repositoryPanel = null;
+      });
   }
   if (id === "add-repo") {
     return modal("Add repository", field("path", "Checkout path on the server", "", "text", true),
       "Add repository", async form => {
         const result = await api("add-repo", {path: form.get("path")});
-        if (page === "repositories") selectedRepository = result.repository;
-        else repoFilter = result.repository;
-        selected = null;
-        if (page !== "repositories") page = "tasks";
-        tab = "overview";
+        selectRepository(result.repository);
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
@@ -727,8 +774,17 @@ document.addEventListener("click", async event => {
   if (!button || !view) return;
   const data = button.dataset;
   try {
-    if (data.page) { page = data.page; repositoryPanel = null; watch(); }
-    else if (data.repository) { selectedRepository = data.repository; paint(); }
+    if (data.page) {
+      if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
+      if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
+      page = data.page;
+      watch();
+    } else if (data.repositoryPage) {
+      if (page !== data.repositoryPage) repositoryPanel = null;
+      page = data.repositoryPage;
+      watch();
+    }
+    else if (data.repository) { selectRepository(data.repository); watch(); }
     else if (data.integrate) integrateBranch(Number(data.integrate));
     else if (data.resolveConflicts) resolveConflicts(Number(data.resolveConflicts));
     else if (data.mergePr) mergePull(Number(data.mergePr));
@@ -774,9 +830,7 @@ document.addEventListener("click", async event => {
 });
 
 $("#repo-filter").addEventListener("change", event => {
-  repoFilter = event.target.value;
-  selected = null;
-  tab = "overview";
+  turnsRepository = event.target.value;
   watch();
 });
 

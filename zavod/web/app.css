@@ -12,6 +12,7 @@ button, input, textarea, select { font: inherit }
 button { cursor: pointer; border: 1px solid var(--line); border-radius: 7px; padding: 8px 13px; background: var(--paper); color: var(--ink); font-size: .88rem; font-weight: 600 }
 button:hover { background: var(--soft); border-color: #9fae9f }
 button:disabled { opacity: .55; cursor: wait }
+[inert] button, [inert] select { opacity: .55 }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible { outline: 3px solid #78a981; outline-offset: 2px }
 .primary { background: var(--pine); color: #fff; border-color: var(--pine) }
 .primary:hover { color: white; background: #355846 }
@@ -20,8 +21,7 @@ h1 { font-size: clamp(2.1rem, 3.5vw, 3rem); line-height: 1.05; letter-spacing: -
 h2 { font-size: 1.42rem; letter-spacing: -.035em; line-height: 1.28 }
 h3 { font-size: 1rem; letter-spacing: -.015em }
 code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywhere }
-.shell { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr auto }
-.shell.with-repository-sidebar { grid-template-columns: clamp(178px, 17vw, 244px) minmax(0, 1fr) }
+.shell { min-height: 100vh; display: grid; grid-template-columns: clamp(178px, 17vw, 244px) minmax(0, 1fr); grid-template-rows: auto 1fr auto }
 .topbar { grid-column: 1 / -1; display: flex; align-items: center; gap: clamp(16px, 2.4vw, 36px);
   background: #20342c; color: #f2f7ee; padding: 12px clamp(14px, 2.4vw, 36px) }
 .brand { display: flex; align-items: center; gap: 10px; font-size: 1.7rem; font-weight: 720; letter-spacing: -.055em }
@@ -40,13 +40,15 @@ code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywher
 .halted .status-dot { background: #ffc780 }
 .signout { padding: 5px 8px; font-size: .77rem; font-weight: 500 }
 .repository-sidebar { background: #edf1e8; border-right: 1px solid var(--line); padding: 24px 12px }
-.repository-sidebar h2 { margin: 0 10px 8px; color: var(--muted); font-size: .85rem; letter-spacing: 0 }
+.repository-sidebar h2 { margin: 18px 10px 8px; color: var(--muted); font-size: .85rem; letter-spacing: 0 }
 .repository-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px }
 .repository-list button { width: 100%; text-align: left; padding: 8px 10px; background: transparent;
   border-color: transparent; overflow-wrap: anywhere }
 .repository-list button:hover { background: #e2e9db }
-.repository-list button[aria-pressed="true"] { background: #dce8d5; border-color: #b7c9ae }
+.repository-list button[aria-pressed="true"], .repository-list button[aria-current="page"],
+.repository-nav button[aria-current="page"] { background: #dce8d5; border-color: #b7c9ae }
 .repository-list button:focus-visible { outline-offset: -2px }
+.add-repository { width: 100%; margin-bottom: 8px }
 .repo-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px }
 .repo-tools label { display: flex; align-items: center; margin: 0; gap: 8px; max-width: 100%; min-width: 0 }
 select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); color: var(--ink) }
@@ -60,7 +62,11 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .quota-window { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-variant-numeric: tabular-nums }
 .quota-window meter { width: 40px; height: 10px }
 .page-head, .panel-head, .dialog-head, .item-head, .dialog-foot, .actions { display: flex; align-items: center; justify-content: space-between; gap: 12px }
-.page-head { margin: 2px 0 26px; min-height: 48px }
+.page-head { margin: 2px 0 26px; min-height: 48px; flex-wrap: wrap }
+.page-head h1 { min-width: 0; overflow-wrap: anywhere }
+.page-tools, .repository-nav { display: flex; align-items: center; flex-wrap: wrap; gap: 8px }
+.page-tools { gap: 12px }
+#page-actions:empty { display: none }
 #notice { padding: 9px 14px; background: #fff1d2; border-radius: 6px; margin-bottom: 15px }
 .metrics { display: grid; grid-template-columns: repeat(4,1fr); margin: 0 0 25px; padding: 16px 0; border-block: 1px solid var(--line) }
 .metric { border-left: 1px solid var(--line); padding-left: 22px }
@@ -117,8 +123,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .pr-link { color: var(--pine); font-weight: 600; text-underline-offset: .18em }
 .pr-link:focus-visible { outline: 3px solid #78a981; outline-offset: 3px }
 .repository-summary { margin-bottom: 17px }
-.repository-summary h2 { overflow-wrap: anywhere }
-.repository-summary .panel-head > button { flex: none }
+.repository-summary .panel-head { flex-wrap: wrap }
 .repository-facts { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px }
 .repository-facts dt { color: var(--muted); font-size: .8rem; margin-bottom: 4px }
 .repository-facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere }
@@ -172,10 +177,14 @@ label.check { display: flex; align-items: center; gap: 9px }
   .scheduler-link { font-size: .77rem; gap: 5px; padding: 3px }
 }
 @media (max-width: 700px) {
-  .shell.with-repository-sidebar { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto 1fr auto }
-  .repository-sidebar { padding: 9px 12px; border-right: 0; border-bottom: 1px solid var(--line) }
-  .repository-sidebar h2 { margin: 0 0 5px }
+  .shell { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto 1fr auto }
+  .repository-sidebar { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+    gap: 4px 12px; padding: 9px 12px; border-right: 0; border-bottom: 1px solid var(--line) }
+  .repository-sidebar h2 { margin: 4px 0 0; grid-row: 2 }
+  .add-repository { grid-column: 2; grid-row: 1 / 3; width: auto; margin: 0 }
   .repository-list { display: flex; overflow-x: auto }
+  #repository-list { grid-column: 1 / -1 }
+  #repository-list:empty { display: none }
   .repository-list li { flex: 0 0 auto; max-width: min(230px, 76vw) }
   .repository-list button { padding: 6px 9px }
   .board { grid-template-columns: minmax(0,1fr) }

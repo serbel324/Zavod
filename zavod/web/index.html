@@ -25,7 +25,6 @@
       <div class="brand"><img src="/mark.svg" alt="" width="32" height="32"> Zavod</div>
       <nav class="workspace-nav" aria-label="Workspace">
         <button type="button" data-page="repositories"><span aria-hidden="true">⑂</span> Repositories</button>
-        <button type="button" data-page="tasks"><span aria-hidden="true">▤</span> Tasks</button>
         <button type="button" data-page="turns"><span aria-hidden="true">⇄</span> Turns</button>
         <button type="button" data-page="build-hosts"><span aria-hidden="true">▣</span> Build Hosts</button>
         <button type="button" data-page="helper"><span aria-hidden="true">◇</span> Helper</button>
@@ -35,17 +34,26 @@
         <button type="button" class="signout" data-action="disconnect">Disconnect</button>
       </div>
     </header>
-    <aside id="repository-sidebar" class="repository-sidebar" aria-labelledby="repository-list-title" hidden>
-      <h2 id="repository-list-title">Checkouts</h2>
+    <nav class="repository-sidebar" aria-labelledby="repository-list-title">
+      <div class="repository-list"><button type="button" data-action="all-tasks">All tasks</button></div>
+      <h2 id="repository-list-title">Repositories</h2>
+      <button type="button" class="add-repository" data-action="add-repo">Add repository</button>
       <ul id="repository-list" class="repository-list"></ul>
-    </aside>
+    </nav>
     <main class="workspace">
-      <header class="page-head"><h1 id="page-title">Tasks</h1><div id="page-actions"></div></header>
-      <div class="repo-tools">
-        <label id="scope-label">Repository <select id="repo-filter"></select></label>
+      <header class="page-head">
+        <h1 id="page-title">All tasks</h1>
+        <div class="page-tools">
+          <nav id="repository-nav" class="repository-nav" aria-label="Repository" hidden>
+            <button type="button" data-repository-page="repositories">Overview</button>
+            <button type="button" data-repository-page="tasks">Tasks</button>
+          </nav>
+          <div id="page-actions"></div>
+        </div>
+      </header>
+      <div id="repo-tools" class="repo-tools" hidden>
+        <label id="scope-label" hidden>Repository <select id="repo-filter"></select></label>
         <label id="merged-label" class="check" hidden><input type="checkbox" id="merged-filter"> Show merged</label>
-        <button type="button" data-action="add-repo">Add repository</button>
-        <button type="button" data-action="remove-repo" hidden>Remove repository</button>
       </div>
       <div id="notice" role="status" hidden></div>
       <div id="content"></div>

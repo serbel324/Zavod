@@ -51,15 +51,15 @@ The container runs as a non-root user with all capabilities dropped. Codex uses 
 
 ## Work across repositories
 
-Use **Add repository** or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
+Use **Add repository** in the left sidebar or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
 
-Use **Remove repository** or `python3 -m zavod remove-repo /path/to/checkout` to unregister a checkout. Active turns finish and queued work waits until you register the same path again. Task history, branches and worktrees are preserved. You can remove the last checkout.
+Use **Remove repository** on the checkout’s **Overview** or `python3 -m zavod remove-repo /path/to/checkout` to unregister it. Active turns finish and queued work waits until you register the same path again. Task history, branches and worktrees are preserved. You can remove the last checkout.
 
-Choose the checkout when creating a task. With one registered checkout, Zavod selects it automatically. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
+Select a checkout in the sidebar and use **New task** in its repository bar to create a draft there. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
 
-Use the **Repository** filter on **Tasks** and **Turns**, or run `python3 -m zavod list --repo api` and `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
+Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the sidebar includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
 
-Open **Repositories** and choose a checkout to see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
+Select a checkout in the sidebar to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
 
 For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.
 
@@ -79,7 +79,7 @@ Use **Delete task** in the task details or run `python3 -m zavod delete TASK_ID`
 
 Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default limit is one. Reducing the limit lets existing turns finish. Halt stops new starts and interrupts running agent processes. Resume retries interrupted turns with the partial worktree intact. Suspended tasks consume no agent slots. The browser updates when the server signals a state change.
 
-After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** in **Repositories**.
+After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** on the checkout’s **Overview**.
 
 Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helper** in **Scheduler**. The settings apply across repositories, persist after restart, and take effect when a turn starts. The author model covers design and implementation, and the reviewer model covers both kinds of review. A blank field uses the Codex default. In the CLI, run `python3 -m zavod config` to see the settings and use flags such as `--author-model MODEL` or `--author-model ''` to set or clear an override.
 
@@ -114,7 +114,7 @@ The scheduler wakes on submissions, replies, configuration changes and turn comp
 
 The author edits a dedicated worktree based on the commit pinned at submission. The server commits its changes. Reviewers inspect the pinned revision in read-only mode. Approval delivers the local branch and commit shown in the task overview. The branch and worktree remain available after integration.
 
-Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout in **Repositories** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. Use **Show merged** in **Tasks** or `python3 -m zavod list --include-merged` to see them again.
+Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout’s **Overview** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. Use **Show merged** in **Tasks** or **All tasks**, or run `python3 -m zavod list --include-merged` to see them again.
 
 With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
 
@@ -124,6 +124,7 @@ To disable scheduled experiments for a task, clear **Allow experiments** in the 
 
 ```sh
 python3 -m unittest discover -s tests -v
+node --test tests/test_repository_navigation.mjs
 ```
 
 The tests use temporary Git repositories, a deterministic substitute for the Codex executable, and a loopback HTTP server. They cover a restart at the review handoff, process death during an active turn, halt and resume, concurrency limits, issue ownership, design review, revision-bound experiments and client authentication.

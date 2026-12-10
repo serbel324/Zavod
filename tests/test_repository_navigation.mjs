@@ -1,0 +1,331 @@
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {setImmediate} from "node:timers/promises";
+import test from "node:test";
+import {runInNewContext} from "node:vm";
+
+const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
+
+function mockWorkspace(repositories, tasks = [], {deferRepositoryStatus = false} = {}) {
+  const elements = new Map();
+  const views = [];
+  const drafts = [];
+  const repositoryStatuses = [];
+  let click;
+  const element = selector => {
+    if (!elements.has(selector)) {
+      let html = "";
+      elements.set(selector, {
+        checked: false,
+        inert: false,
+        firstElementChild: null,
+        get innerHTML() { return html; },
+        set innerHTML(markup) {
+          html = markup;
+          if (selector === "#page-actions") {
+            const action = markup.match(/data-action="([^"]+)"/)?.[1];
+            this.firstElementChild = action ? {dataset: {action}} : null;
+          }
+        },
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        listeners: new Map(),
+        addEventListener(type, handler) { this.listeners.set(type, handler); },
+        classList: {toggle() {}},
+        showModal() { this.open = true; },
+        close() { this.open = false; },
+        focus() {},
+      });
+    }
+    return elements.get(selector);
+  };
+  const response = data => ({ok: true, json: async () => data});
+  runInNewContext(source, {
+    document: {
+      querySelector: element,
+      querySelectorAll: () => [],
+      addEventListener: (type, handler) => { if (type === "click") click = handler; },
+    },
+    sessionStorage: {getItem: () => "test-token", setItem() {}},
+    location: {hash: ""},
+    AbortController, URLSearchParams, performance,
+    FormData: function (form) { return form; },
+    fetch(path, {body, signal}) {
+      if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (path === "/api/repository-status") {
+        const status = response({connection: "local", remotes: [], branches: []});
+        if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
+        return Promise.resolve(status);
+      }
+      if (path === "/api/draft") {
+        return new Promise(resolve => drafts.push({request: JSON.parse(body), resolve: data => resolve(response(data))}));
+      }
+      if (path === "/api/add-repo") {
+        const {path: repository} = JSON.parse(body);
+        repositories.push(repository);
+        return Promise.resolve(response({repository}));
+      }
+      if (path === "/api/remove-repo") {
+        const {repo} = JSON.parse(body);
+        const index = repositories.indexOf(repo);
+        assert.notEqual(index, -1);
+        repositories.splice(index, 1);
+        return Promise.resolve(response({repository: repo}));
+      }
+      assert.equal(path, "/api/view");
+      return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal}));
+    },
+  });
+  const clickButton = dataset => click({target: {closest: () => ({dataset})}});
+  async function renderView(view = views.at(-1), registered = repositories) {
+    const repo = registered.includes(view.request.repo) ? view.request.repo : null;
+    const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
+      (view.request.include_merged || task.state !== "merged"));
+    view.resolve(response({
+      version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
+      config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, jobs: [], helper: [], repo,
+      detail: visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1),
+      counts: {queued: 0, waiting: 0}, active: 0,
+    }));
+    await setImmediate();
+  }
+  return {element, views, drafts, repositoryStatuses, clickButton, renderView};
+}
+
+test("repository actions wait for the latest checkout to render", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const {element, views, clickButton, renderView} = mockWorkspace([first, second]);
+  const selectCheckout = repository => clickButton({repository});
+  function checkOverview(name, pending) {
+    assert.equal(element("#page-title").textContent, name);
+    assert.equal(element(".page-tools").inert, pending);
+    assert.equal(element("#repo-tools").inert, pending);
+    assert.equal(element("#content").inert, pending);
+    assert.match(element("#page-actions").innerHTML, /data-action="new"/);
+    assert.match(element("#content").innerHTML, /data-action="remove-repo"/);
+  }
+
+  await renderView(views[0]);
+  await selectCheckout(first);
+  await renderView(views.at(-1));
+  checkOverview("first", false);
+
+  await selectCheckout(second);
+  const delayed = views.at(-1);
+  assert.equal(delayed.request.page, "repositories");
+  checkOverview("first", true);
+  await selectCheckout(first);
+  assert.equal(delayed.signal.aborted, true);
+  await renderView(delayed);
+  checkOverview("first", true);
+  await renderView(views.at(-1));
+  checkOverview("first", false);
+
+  await selectCheckout(second);
+  checkOverview("first", true);
+  await renderView(views.at(-1));
+  checkOverview("second", false);
+});
+
+test("repository status refresh preserves the New task button for a registered checkout", async () => {
+  const repositories = [];
+  const {element, repositoryStatuses, clickButton, renderView} = mockWorkspace(repositories, [], {
+    deferRepositoryStatus: true,
+  });
+  await renderView();
+  await clickButton({page: "repositories"});
+  await renderView();
+  const actions = element("#page-actions");
+  assert.equal(actions.firstElementChild, null);
+  assert.match(element("#content").innerHTML, /No repositories yet/);
+
+  repositories.push("/checkouts/first");
+  await renderView();
+  assert.match(element("#content").innerHTML, /Loading repository/);
+  const newTask = actions.firstElementChild;
+  assert.equal(newTask.dataset.action, "new");
+  repositoryStatuses[0]();
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /Local only/);
+  assert.equal(actions.firstElementChild, newTask);
+});
+
+test("standalone Helper preselects the checkout in context or the configured default", async () => {
+  const defaultRepository = "/checkouts/z-default";
+  const other = "/checkouts/a-other";
+  const remaining = "/checkouts/b-remaining";
+  const {element, views, clickButton, renderView} = mockWorkspace([defaultRepository, other, remaining]);
+  async function checkHelperCheckout(repository) {
+    await clickButton({action: "helper"});
+    assert.equal(element("#dialog").open, true);
+    const selected = element("#fields").innerHTML.match(/<option value="([^"]*)"[^>]* selected>/)?.[1];
+    assert.equal(selected, repository);
+    await clickButton({action: "close"});
+  }
+
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: other}});
+  assert.equal(views.at(-1).request.repo, other);
+  await renderView();
+  await clickButton({page: "helper"});
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  await checkHelperCheckout(other);
+
+  await clickButton({action: "all-tasks"});
+  await renderView();
+  await clickButton({page: "helper"});
+  await renderView();
+  await checkHelperCheckout(defaultRepository);
+
+  await clickButton({repository: other});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  await clickButton({page: "helper"});
+  await renderView();
+  await checkHelperCheckout(other);
+
+  await renderView(views.at(-1), [defaultRepository, remaining]);
+  await checkHelperCheckout(defaultRepository);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: defaultRepository}});
+  await renderView();
+  await clickButton({repository: other});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  await clickButton({page: "turns"});
+  assert.equal(views.at(-1).request.repo, other);
+  await renderView();
+  await clickButton({page: "helper"});
+  await renderView();
+  await checkHelperCheckout(other);
+});
+
+test("registering and removing a checkout from its Overview preserves its task history", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const history = {id: 1, title: "Saved checkout history", repository: second, state: "draft", turns: []};
+  const {element, clickButton, renderView} = mockWorkspace([first], [history]);
+  function submitDialog(fields) {
+    return element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map(fields)});
+  }
+
+  await renderView();
+  await clickButton({action: "add-repo"});
+  await submitDialog([["path", second]]);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "second");
+  assert.match(element("#repository-list").innerHTML, /data-repository="\/checkouts\/second"/);
+
+  await clickButton({action: "remove-repo"});
+  assert.equal(element("#dialog-title").textContent, "Remove repository?");
+  assert.match(element("#fields").innerHTML, /<p class="mono">\/checkouts\/second<\/p>/);
+  await submitDialog([]);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "first");
+  assert.match(element("#repository-list").innerHTML, /data-repository="\/checkouts\/first"/);
+  assert.doesNotMatch(element("#repository-list").innerHTML, /data-repository="\/checkouts\/second"/);
+
+  await clickButton({action: "all-tasks"});
+  await renderView();
+  assert.match(element("#content").innerHTML, /<h2>Saved checkout history<\/h2>/);
+});
+
+test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {
+  const first = "/checkouts/first";
+  const removed = "/checkouts/removed";
+  const tasks = [
+    {id: 1, repository: first, title: "First draft", state: "draft", turns: []},
+    {id: 2, repository: first, title: "First merged task", state: "merged", turns: []},
+    {id: 3, repository: removed, title: "Removed checkout history", state: "merged", turns: []},
+  ];
+  const {element, views, clickButton, renderView} = mockWorkspace([first], tasks);
+  const toggleMerged = checked => {
+    const checkbox = element("#merged-filter");
+    checkbox.checked = checked;
+    checkbox.listeners.get("change")();
+  };
+
+  assert.equal(views.at(-1).request.include_merged, false);
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, false);
+  assert.equal(element("#merged-label").hidden, false);
+  assert.equal(element("#scope-label").hidden, true);
+  assert.doesNotMatch(element("#content").innerHTML, /First merged task|Removed checkout history/);
+
+  toggleMerged(true);
+  assert.equal(views.at(-1).request.include_merged, true);
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  assert.match(element("#content").innerHTML, /Removed checkout history/);
+
+  await clickButton({repository: first});
+  assert.equal(views.at(-1).request.include_merged, false);
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, true);
+  await clickButton({repositoryPage: "tasks"});
+  assert.equal(views.at(-1).request.include_merged, true);
+  assert.equal(views.at(-1).request.repo, first);
+  await renderView();
+  assert.match(element("#content").innerHTML, /First merged task/);
+  assert.doesNotMatch(element("#content").innerHTML, /Removed checkout history/);
+
+  toggleMerged(false);
+  assert.equal(views.at(-1).request.include_merged, false);
+  assert.equal(views.at(-1).request.repo, first);
+  await renderView();
+  assert.match(element("#content").innerHTML, /First draft/);
+  assert.doesNotMatch(element("#content").innerHTML, /First merged task/);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.equal(element("#repo-tools").hidden, false);
+  assert.equal(element("#merged-label").hidden, true);
+  assert.equal(element("#scope-label").hidden, false);
+});
+
+test("saving a new draft opens its chosen checkout when the Overview poll resolves at the same time", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const otherDraft = {id: 1, title: "Other draft", repository: second, state: "draft", experiments: 1, turns: []};
+  const tasks = [otherDraft];
+  const {element, views, drafts, clickButton, renderView} = mockWorkspace([first, second], tasks);
+
+  await renderView();
+  await clickButton({repository: second});
+  await renderView();
+  const overviewPoll = views.at(-1);
+  assert.equal(overviewPoll.request.page, "repositories");
+  await clickButton({action: "new"});
+  assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
+  assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  // Choose another checkout and leave Allow experiments unchecked.
+  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: ""}));
+  const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
+  const {request, resolve} = drafts[0];
+  assert.equal(request.repo, first);
+  assert.equal(request.experiments, false);
+  const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
+    experiments: Number(request.experiments), turns: []};
+  tasks.push(newDraft);
+  resolve(newDraft);
+  // Let the save response start processing, then deliver the outgoing poll's response.
+  await Promise.resolve();
+  await renderView(overviewPoll);
+  await saved;
+
+  assert.equal(views.at(-1).request.page, "tasks");
+  assert.equal(views.at(-1).request.task, newDraft.id);
+  assert.equal(views.at(-1).request.repo, first);
+  await renderView();
+  assert.equal(element("#page-title").textContent, "first");
+  assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
+  assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
+});
