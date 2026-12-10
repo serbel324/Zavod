@@ -496,16 +496,19 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
   assert.match(element("#fields").innerHTML, /can land it on the new target branch/);
   assert.match(element("#fields").innerHTML, /name="branch"/);
+  assert.match(element("#fields").innerHTML, /<input name="title" type="text" value="">/);
   // Choose another checkout and leave Allow experiments unchecked.
-  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: "",
-    branch: " storage/disk/improve-trim-admission ", auto_merge: "on"}));
+  const form = new Map(Object.entries({title: "", description: "New draft\nDetails for the task", repo: first,
+    priority: "", revision: "", branch: " storage/disk/improve-trim-admission ", auto_merge: "on"}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
   const {request, resolve} = drafts[0];
   assert.equal(request.repo, first);
+  assert.equal(request.title, "");
+  assert.equal(request.description, "New draft\nDetails for the task");
   assert.equal(request.experiments, false);
   assert.equal(request.auto_merge, true);
   assert.equal(request.branch, "storage/disk/improve-trim-admission");
-  const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
+  const newDraft = {id: 2, title: "New draft", repository: request.repo, state: "draft",
     branch: request.branch, experiments: Number(request.experiments), auto_merge: Number(request.auto_merge), turns: []};
   tasks.push(newDraft);
   resolve(newDraft);

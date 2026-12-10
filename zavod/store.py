@@ -8,6 +8,23 @@ from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
+GENERATED_TITLE_CHARS = 80
+
+
+def title_from_description(description):
+    # A generated title is also passed to Git as part of the commit subject.
+    description = description.replace("\0", " ").strip()
+    if not description:
+        raise Invalid("Enter a title or a description.")
+    title = " ".join(description.splitlines()[0].split())
+    if len(title) > GENERATED_TITLE_CHARS:
+        boundary = title.rfind(" ", 0, GENERATED_TITLE_CHARS + 1)
+        if boundary == -1:
+            boundary = GENERATED_TITLE_CHARS
+        title = title[:boundary]
+    return title
+
+
 class Store:
     """One connection, serialized by the service condition. Each command/turn is atomic."""
 
@@ -279,7 +296,10 @@ class Store:
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
-        for key, value in draft_values(values).items():
+        values = draft_values(values)
+        if "title" in values and not values["title"].strip():
+            values["title"] = title_from_description(values.get("description", task["description"]))
+        for key, value in values.items():
             self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
 
     def job(self, job_id):
@@ -401,12 +421,16 @@ class Store:
                 query += " WHERE " + " AND ".join(conditions)
             return self.rows(query + " ORDER BY id", *args)
         if cmd == "draft":
-            title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
+            values = {"description": "", "criteria": "", "design": False, **draft_values(data)}
+            if not values.get("title", "").strip():
+                values["title"] = title_from_description(values["description"])
             task = self.next_id("tasks")
-            self.db.execute("INSERT INTO tasks(id,title,description,criteria,design,repository) VALUES(?,?,?,?,?,?)",
-                            (task, title, "", "", False, repository))
-            return self.command("edit", {**data, "task": task}, workspace)
+            columns = ",".join(values)
+            placeholders = ",".join("?" for _ in values)
+            self.db.execute(f"INSERT INTO tasks(id,repository,{columns}) VALUES(?,?,{placeholders})",
+                            (task, repository, *values.values()))
+            return self.task(task)
         if cmd in ("helper", "chat") and data.get("task") is None:
             if cmd == "chat":
                 return self.chat(None)

@@ -120,3 +120,16 @@ class CliTest(unittest.TestCase):
         code, stdout, stderr, bodies = self.run_cli("--json", "edit", "1", "--branch", "", responses=[cleared])
         self.assertEqual((code, stderr, bodies), (0, "", [{"task": 1, "branch": ""}]))
         self.assertEqual(json.loads(stdout), cleared)
+
+    def test_title_can_be_omitted_on_draft_and_cleared_on_edit(self):
+        created = {"id": 1, "title": "Handle empty input"}
+        description = "Handle empty input\nReturn an empty result."
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "draft", "--description", description, responses=[created])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"description": description}]))
+        self.assertEqual(json.loads(stdout), created)
+
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "edit", "1", "--title", "", responses=[created])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 1, "title": ""}]))
+        self.assertEqual(json.loads(stdout), created)

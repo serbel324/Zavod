@@ -645,7 +645,8 @@ function modal(title, fields, submitText, callback) {
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
   const repository = selectedRepository;
-  const fields = field("title", "Title", task.title, "text", true) +
+  const fields = field("title", "Title (optional)", task.title) +
+    '<p class="hint">Leave blank to use a short title from the description.</p>' +
     (edit ? "" : repoField(repository)) +
     field("description", "Description", task.description, "textarea") +
     field("criteria", "Acceptance criteria", task.criteria, "textarea") +
