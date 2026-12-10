@@ -1,4 +1,6 @@
 from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+import logging
 import threading
 import uuid
 
@@ -7,6 +9,7 @@ from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import Repository
 from .runner import Control, Interrupted
+from .workspace import git
 
 
 class ShuttingDown(Invalid):
@@ -19,6 +22,7 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.instance = store.config()["instance"]
         self.provider_quotas = ProviderQuotas(runner.codex)
         # A Build Hosts view reads scheduler and probe state under the same lock.
         lock = threading.RLock()
@@ -60,12 +64,19 @@ class Service:
                 self.build_hosts.refresh(host)
                 self.build_hosts_changed.notify_all()
                 return {"id": host}
+            deleted_jobs = []
+            if name == "delete":
+                deleted_jobs = self.store.rows("SELECT id,repository FROM jobs WHERE task=? AND merge_target IS NOT NULL",
+                                               integer(data.get("task"), "task"))
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name in ("halt", "delete"):
                 for job, control in self.active.values():
                     if name == "halt" or job["task"] == result["id"]:
                         control.cancel()
+            for job in deleted_jobs:
+                if job["id"] not in self.active:
+                    self.release_merge_target(job)
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
             return result
@@ -75,7 +86,7 @@ class Service:
             path = self.store.select_repository(nonempty(data.get("repo"), "repo"))
             lock = self.repository_locks[path]
         # Git and the hosting service can take time. Only serialize work on this checkout.
-        with lock:
+        with lock, ExitStack() as fetch_refs:
             with self.changed:
                 if self.closing:
                     raise ShuttingDown("Server is shutting down")
@@ -117,15 +128,16 @@ class Service:
                     origin_confirmation=data.get("origin_confirmation"))
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
-                target, pull = repository.conflict_target(task, base)
+                target, pull = repository.conflict_target(task, base, fetch_refs)
                 pin = repository.pull_pin(base, pull)
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
                     self.store.select_repository(path)
                     task = self.store.delivered_task(task["id"], path, task["revision"])
-                    with self.store.db:
-                        job = self.store.queue_conflict_resolution(task, base, target, pin)
+                    with self.conflict_transaction() as rollback:
+                        job = self.queue_conflict_resolution(task, base, target, pin, rollback)
+                        fetch_refs.close()
                     self.repository_version += 1
                     self.notify()
                     return job
@@ -162,14 +174,14 @@ class Service:
             try:
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
-                    result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"]))
+                    result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"], fetch_refs))
             finally:
                 with self.changed:
                     self.repository_version += 1
                     self.notify()
             return result
 
-    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision):
+    def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs):
         with self.changed:
             if not self.store.config()["auto_resolve_conflicts"]:
                 return {}
@@ -177,7 +189,7 @@ class Service:
         if not tasks:
             return {}
         try:
-            status = repository.conflicts_after_merge(tasks, base, merged_revision)
+            status = repository.conflicts_after_merge(tasks, base, merged_revision, fetch_refs)
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
@@ -186,22 +198,50 @@ class Service:
         if not status.conflicts:
             return result
 
-        with self.changed, self.store.db:
-            if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
-                return result
-            # Tasks can be deleted or change state while Git and GitHub are being queried.
-            delivered = {task["id"]: task for task in self.store.delivered_tasks(path)}
-            queued = []
-            for conflict in status.conflicts:
-                task = delivered.get(conflict["id"])
-                if task is None or task["revision"] != conflict["revision"]:
-                    continue
-                pin = repository.pull_pin(base, conflict.get("pull"))
-                self.store.queue_conflict_resolution(task, base, status.tip, pin, automatic=True)
-                queued.append(task["id"])
-            if queued:
-                result["conflict_resolution_tasks"] = queued
+        queued = []
+        try:
+            with self.changed, self.conflict_transaction() as rollback:
+                if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
+                    return result
+                # Tasks can be deleted or change state while Git and GitHub are being queried.
+                delivered = {task["id"]: task for task in self.store.delivered_tasks(path)}
+                for conflict in status.conflicts:
+                    task = delivered.get(conflict["id"])
+                    if task is None or task["revision"] != conflict["revision"]:
+                        continue
+                    pin = repository.pull_pin(base, conflict.get("pull"))
+                    self.queue_conflict_resolution(task, base, status.tip, pin, rollback, automatic=True)
+                    queued.append(task["id"])
+                fetch_refs.close()
+        except Invalid as error:
+            return {"conflict_check_error": str(error)}
+        if queued:
+            result["conflict_resolution_tasks"] = queued
         return result
+
+    @contextmanager
+    def conflict_transaction(self):
+        with ExitStack() as rollback:
+            with self.store.db:
+                yield rollback
+            rollback.pop_all()
+
+    def queue_conflict_resolution(self, task, base, target, pin, rollback, *, automatic=False):
+        job = self.store.queue_conflict_resolution(task, base, target, pin, automatic=automatic)
+        # Pin the commit before the fetch ref is released or the queued turn becomes visible.
+        git(job["repository"], "update-ref", "--no-deref", self.merge_target_ref(job), target)
+        rollback.callback(self.release_merge_target, job)
+        return job
+
+    def merge_target_ref(self, job):
+        return f"refs/zavod/merge-targets/{self.instance}/{job['id']}"
+
+    def release_merge_target(self, job):
+        try:
+            checkout = self.workspace.checkout(job["repository"])
+            git(checkout, "update-ref", "--no-deref", "-d", self.merge_target_ref(job))
+        except (Invalid, OSError) as error:
+            logging.getLogger(__name__).warning("Could not release merge target for turn %s: %s", job["id"], error)
 
     def notify(self):
         self.serial += 1
@@ -312,6 +352,9 @@ class Service:
                                        job["revision"], turn)
         finally:
             with self.changed:
+                if job["merge_target"] and not self.store.rows(
+                        "SELECT 1 FROM jobs WHERE id=? AND status!='done'", turn):
+                    self.release_merge_target(job)
                 del self.active[turn]
                 self.notify()
 

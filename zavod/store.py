@@ -215,8 +215,8 @@ class Store:
     def queue_conflict_resolution(self, task, base, target, pull_pin, *, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
-        self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
-                        (json.dumps(pull_pin) if pull_pin else None, task_id))
+        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
+        # Older deliveries may still rely on conflict_pull for another destination.
         self.remember_pull(task, pull_pin)
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
         if automatic:

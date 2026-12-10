@@ -65,7 +65,10 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec):
         "-c", f"remote.{remote}.url=", "-c", f"remote.{remote}.url={alias}",
         "-c", f"remote.{remote}.pushurl=", "-c", f"remote.{remote}.pushurl={alias}",
     ]
-    direction = ["--push"] if command == "push" else []
+    pushing = command == "push"
+    direction = ["--push"] if pushing else []
+    if pushing:
+        override.extend(("-c", f"remote.{remote}.mirror=false"))
     effective = git(checkout, *override, "remote", "get-url", *direction, "--all", "--", remote, preserve_output=True)
     if effective == alias + "\n":
         network_git(checkout, *override, command, *args, "--", remote, refspec, environment=environment)
@@ -95,7 +98,8 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec):
                 options.extend(("-c", alias_key))
 
     with ExitStack() as stack:
-        if command == "push":
+        if pushing:
+            options.extend(("-c", f"remote.{alias}.mirror=false"))
             hook = checkout / git(checkout, "rev-parse", "--git-path", "hooks/pre-push")
             if hook.is_file() and os.access(hook, os.X_OK):
                 # Git supplies the actual URL and update list. Replace only the
@@ -452,20 +456,25 @@ class Repository:
         return any(pr["revision"] == task["revision"] and self.is_delivery_pull(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def fetch_branch(self, branch):
+    @contextmanager
+    def branch_tip(self, branch):
+        if not self.project:
+            yield git(self.path, "rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}")
+            return
         remote, url = self.remote, self.remote_url
         if self.project != self.source_project:
             remote, url = self.fork.upstream.name, self.fork.upstream.url
         with self.fetch_tip(remote, url, branch) as tip:
-            return tip
+            yield tip
 
     @contextmanager
     def fetch_tip(self, remote, url, branch):
         # Keep the verified tip independent of concurrent updates to remote-tracking refs.
         ref = f"refs/zavod/fetch/{uuid4().hex}"
         try:
+            # A recursive fetch would inherit the URL override in each submodule.
             git_at_verified_url(self.path, remote, url, "fetch", "--no-tags", "--no-prune", "--no-write-fetch-head",
-                                "--refmap=", refspec=f"+refs/heads/{branch}:{ref}")
+                                "--no-recurse-submodules", "--refmap=", refspec=f"+refs/heads/{branch}:{ref}")
             yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
         finally:
             git(self.path, "update-ref", "-d", ref)
@@ -475,7 +484,7 @@ class Repository:
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
         ) is None
 
-    def branch_status(self, tasks, base, pulls, *, history_start=None, merged_revision=None):
+    def branch_status(self, tasks, base, pulls, fetch_refs, *, history_start=None, merged_revision=None):
         result = BranchStatus()
         if not tasks:
             return result
@@ -485,10 +494,7 @@ class Repository:
         for pr in pulls:
             if self.is_delivery_pull(pr):
                 published.setdefault(pr["head"], []).append(pr)
-        if self.project:
-            tip = self.fetch_branch(base)
-        else:
-            tip = git(self.path, "rev-parse", "--verify", f"refs/heads/{base}^{{commit}}")
+        tip = fetch_refs.enter_context(self.branch_tip(base))
         result.tip = tip
         conflicts_only = merged_revision is not None
         if conflicts_only and git(self.path, "merge-base", "--is-ancestor", merged_revision, tip, absent_status=1) is None:
@@ -613,8 +619,9 @@ class Repository:
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
-                result = self.branch_status(
-                    tasks, status["base"], status["pulls"], history_start=history_start)
+                with ExitStack() as fetch_refs:
+                    result = self.branch_status(
+                        tasks, status["base"], status["pulls"], fetch_refs, history_start=history_start)
                 status["branches"] = result.ready
                 status["conflicts"] = result.conflicts
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
@@ -635,35 +642,36 @@ class Repository:
         if self.connection == "network" and not self.project:
             raise Invalid("Remote integration requires a GitHub remote with an owner and repository name.")
 
-    def delivery_status(self, task, base):
+    def delivery_status(self, task, base, fetch_refs):
         self.check_destination()
         target = self.integration_target()
         if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        result = self.branch_status([task], base, pulls)
+        result = self.branch_status([task], base, pulls, fetch_refs)
         if result.history_error is not None:
             raise result.history_error
         return result
 
-    def conflict_target(self, task, base):
-        result = self.delivery_status(task, base)
+    def conflict_target(self, task, base, fetch_refs):
+        result = self.delivery_status(task, base, fetch_refs)
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
 
-    def conflicts_after_merge(self, tasks, base, merged_revision):
+    def conflicts_after_merge(self, tasks, base, merged_revision, fetch_refs):
         # Delivered branches integrate into the default target. Other PR bases are independent.
         target = self.integration_target()
         if target != base:
             return BranchStatus()
         pulls = self.open_pulls() if self.project else []
-        return self.branch_status(tasks, base, pulls, merged_revision=merged_revision)
+        return self.branch_status(tasks, base, pulls, fetch_refs, merged_revision=merged_revision)
 
     def integrate(self, command, task, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
-        ready = self.delivery_status(task, base).ready
+        with ExitStack() as fetch_refs:
+            ready = self.delivery_status(task, base, fetch_refs).ready
         if not ready:
             raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
         if command == "update-pr":

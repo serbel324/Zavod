@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import selectors
@@ -346,6 +346,10 @@ class Harness(unittest.TestCase):
         self.assertEqual(conflict["id"], competitor["id"])
         job = self.cmd("resolve-conflicts", **request, task=competitor["id"], revision=conflict["revision"])
         self.assertEqual(job["merge_target"], result["revision"])
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"),
+                         result["revision"])
+        self.cmd("delete", task=competitor["id"])
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
 
     def test_merge_after_checkout_switch_keeps_task_delivered(self):
         task = self.submit("merge when the checkout switches")
@@ -440,7 +444,8 @@ class Harness(unittest.TestCase):
             failures.append(next(arg for arg in args if arg.startswith("head=")))
             raise Invalid("Simulated history lookup failure")
 
-        with patch.object(Repository, "fetch_branch", return_value=tip), patch.object(Repository, "github", side_effect=github):
+        with patch.object(Repository, "branch_tip", return_value=nullcontext(tip)), \
+                patch.object(Repository, "github", side_effect=github):
             status = self.cmd("repository-status", repo="source")
         self.assertCountEqual(failures, [f"head=team:{task['branch']}" for task in (published, unresolved)])
         self.assertIn("branch_error", status)
@@ -492,7 +497,8 @@ class Harness(unittest.TestCase):
                     raise subprocess.TimeoutExpired(command, timeout)
             return subprocess.CompletedProcess(command, 0, stdout=output)
 
-        with patch.object(Repository, "fetch_branch", return_value=tip), patch("zavod.repositories.monotonic", side_effect=lambda: now), \
+        with patch.object(Repository, "branch_tip", return_value=nullcontext(tip)), \
+                patch("zavod.repositories.monotonic", side_effect=lambda: now), \
                 patch("zavod.repositories.subprocess.run", side_effect=run_gh):
             initial = self.cmd("repository-status", repo="source")
             self.assertEqual(self.cmd("show", task=ancestral["id"])["state"], "merged")
@@ -566,6 +572,7 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         failed = self.store.job(job["id"])
         self.assertEqual(failed["status"], "failed")
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"), target)
         self.assertIn("leftover conflict markers", failed["error"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
         self.assertEqual(git(worktree, "rev-parse", "MERGE_HEAD"), target)
@@ -588,6 +595,7 @@ class Harness(unittest.TestCase):
         self.cmd("retry", job=job["id"])
         self.wait_idle()
         self.assertEqual(self.store.job(job["id"])["status"], "waiting_input")
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"), target)
         self.assertEqual((worktree / "feature").read_text(), "partial resolution\n")
         self.cmd("reply", task=task["id"], message="keep both")
         self.wait_idle()
@@ -598,6 +606,7 @@ class Harness(unittest.TestCase):
         review = resolved["turns"][-1]
         self.assertEqual((review["stage"], review["revision"], review["outcome"]),
                          ("code_review", resolved["revision"], "approve"))
+        self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
         self.assertEqual(git(worktree, "rev-parse", "HEAD^1"), branch["revision"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD^2"), target)
         self.assertEqual((worktree / "feature").read_text(), "implemented\n" + incoming)
@@ -907,12 +916,14 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=compatible["id"])["state"], "delivered")
             job = self.cmd("show", task=task["id"])["turns"][-1]
             self.assertEqual((job["revision"], job["merge_target"], job["status"]), (approved, target, "queued"))
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"), target)
 
             self.cmd("resume")
             self.wait_idle()
             resolved = self.cmd("show", task=task["id"])
             self.assertEqual((resolved["state"], resolved["base"]), ("delivered", target))
             self.assertEqual(resolved["turns"][-1]["outcome"], "approve")
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
             status = self.cmd("repository-status", repo="source")
             self.assertEqual(status["conflicts"], [])
             branch, = [entry for entry in status["branches"] if entry["id"] == task["id"]]
@@ -1520,6 +1531,27 @@ signal.pause()
             self.assertEqual(git(substituted, "rev-parse", "stable"), revision)
             self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
+    def test_verified_fetch_does_not_change_submodule_tracking_refs(self):
+        module = self.make_repo("module")
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "dependency")
+        git(self.repo, "commit", "-qm", "Add dependency")
+        checkout = self.repo / "dependency"
+        tracked = git(checkout, "rev-parse", "refs/remotes/origin/main")
+        git(module, "commit", "--allow-empty", "-qm", "Advance dependency")
+
+        upstream = self.root / "upstream.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "main", str(upstream))
+        git(self.repo, "push", str(upstream), "main")
+        git(self.repo, "remote", "add", "origin", str(upstream))
+        git(self.repo, "config", "fetch.recurseSubmodules", "true")
+        git(self.repo, "config", "protocol.file.allow", "always")
+        repository = Repository(self.repo)
+        with repository.fetch_tip("origin", str(upstream), "main") as tip:
+            self.assertEqual(tip, git(upstream, "rev-parse", "main"))
+        self.assertEqual(git(checkout, "remote", "get-url", "origin"), str(module))
+        self.assertEqual(git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/origin"),
+                         f"refs/remotes/origin/HEAD {tracked}\nrefs/remotes/origin/main {tracked}")
+
     def test_upstream_conflict_review_keeps_both_prs_eligible_for_update(self):
         task = self.submit("Publish the same change to the fork and original")
         self.service.start()
@@ -1590,6 +1622,67 @@ signal.pause()
                 with self.assertRaises(Invalid):
                     self.cmd("update-pr", **update)
                 git(remotes["origin"], "update-ref", f"refs/heads/{head}", reviewed)
+
+    def test_queued_original_conflict_retains_its_target_and_a_legacy_fork_pin(self):
+        task = self.submit("Publish a change before upgrading")
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        approved = self.store.task(task["id"])["revision"]
+        branch = task["branch"]
+        remotes, details, _ = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        git(self.repo, "push", str(remotes["origin"]), branch)
+        legacy = dict(project=fork, base="fork-main", number=7, revision=approved)
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(legacy), task["id"]))
+        pull = dict(number=7, base="fork-main", head=branch, source_id=2, base_id=2)
+
+        upstream = self.root / "original-checkout"
+        git(self.repo, "clone", "--no-local", "-q", str(remotes["canonical"]), str(upstream))
+        (upstream / "feature").write_text("independent implementation\n")
+        git(upstream, "add", "feature")
+        git(upstream, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Original conflict")
+        target = git(upstream, "rev-parse", "HEAD")
+        git(upstream, "push", "origin", "stable")
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            if project == fork and endpoint.startswith("/pulls?"):
+                return json.dumps({**pull, "revision": git(remotes["origin"], "rev-parse", branch)})
+            return ""
+
+        self.assertIsNone(git(self.repo, "cat-file", "-e", target, absent_status=1))
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            request = dict(repo="source", source_project=fork, project=original, base="stable",
+                           task=task["id"], revision=approved)
+            with patch("zavod.service.git", side_effect=Invalid("Git could not pin the merge target")), self.assertRaises(Invalid):
+                self.cmd("resolve-conflicts", **request)
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            job = self.cmd("resolve-conflicts", **request)
+            self.assertEqual(job["merge_target"], target)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
+            self.close_store()
+            git(self.repo, "prune", "--expire=now")
+            self.assertEqual(git(self.repo, "rev-parse", "--verify", target + "^{commit}"), target)
+            self.open_store()
+            self.service.start()
+            self.cmd("resume")
+            self.wait_idle()
+            reviewed = self.store.task(task["id"])
+            self.assertEqual((reviewed["state"], reviewed["base"]), ("delivered", target))
+            self.assertEqual(git(self.repo, "rev-parse", reviewed["revision"] + "^2"), target)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
+
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=fork)
+            ready, = self.cmd("repository-status", repo="source")["branches"]
+            self.assertEqual(ready["pull"], {"number": 7, "revision": approved})
+            self.assertEqual(self.cmd("update-pr", repo="source", project=fork, base="fork-main", task=task["id"],
+                                      revision=reviewed["revision"], number=7, pull_revision=approved), {"number": 7})
+            self.assertEqual(git(remotes["origin"], "rev-parse", branch), reviewed["revision"])
 
     def test_multiple_possible_forks_require_an_explicit_origin(self):
         remotes, details, transport = self.configure_fork_remotes("fork")
@@ -1714,6 +1807,7 @@ signal.pause()
 
     def test_sync_fork_fast_forwards_only_the_remote_default_branch(self):
         remotes, details, transport = self.configure_fork_remotes("fork")
+        git(self.repo, "config", "remote.fork.mirror", "true")
         fork, original = "github.com/team/fork", "github.com/team/project"
         request = dict(repo="source", source_project=fork, upstream_project=original)
         base = git(self.repo, "rev-parse", "HEAD")
@@ -1771,6 +1865,8 @@ signal.pause()
             self.assertEqual(git(substituted, "rev-parse", "fork-main"), base)
             self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
             self.assertEqual(git(remotes["fork"], "rev-parse", "personal"), base)
+            self.assertEqual(git(remotes["fork"], "for-each-ref", "--format=%(refname)"),
+                             "refs/heads/fork-main\nrefs/heads/personal")
             self.assertEqual(git(self.repo, "rev-parse", "main"), base)
             self.assertEqual(git(self.repo, "branch", "--show-current"), "personal")
             self.assertEqual((self.repo / "notes").read_text(), "unfinished")
@@ -1817,7 +1913,8 @@ signal.pause()
             self.assertIn(f"head=new-team:{task['branch']}", args)
             return json.dumps(dict(source_id=1, base_id=1, revision=revision))
 
-        with patch.object(Repository, "fetch_branch", return_value=tip), patch.object(Repository, "github", side_effect=github):
+        with patch.object(Repository, "branch_tip", return_value=nullcontext(tip)), \
+                patch.object(Repository, "github", side_effect=github):
             status = self.cmd("repository-status", repo="source")
         self.assertEqual(status["project"], "github.com/old-team/project")
         self.assertEqual(git(self.repo, "remote", "get-url", "origin"), origin)
@@ -1835,6 +1932,7 @@ signal.pause()
         git(self.repo, "push", str(remote), "main:stable")
         origin_url = "https://github.com/team/old-project.git"
         git(self.repo, "remote", "add", "origin", origin_url)
+        git(self.repo, "config", "remote.origin.mirror", "true")
         proxy = "https://proxy.example.com:8443"
         git(self.repo, "config", "remote.origin.proxy", proxy)
         hooks = self.repo / "custom hooks"
@@ -1897,6 +1995,7 @@ signal.pause()
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
             with patch("zavod.repositories.git", side_effect=append_instead_of_reset):
                 self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), f"refs/heads/stable\n{ref}")
             check_hook(approved, "0" * len(approved))
             published = status()
             self.assertEqual(published["branches"], [])
