@@ -113,7 +113,8 @@ class Service:
             merged = []
             if name == "repository-status":
                 result, landed, next_history_start = repository.status(
-                    tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity)
+                    tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity,
+                    origin_confirmation=data.get("origin_confirmation"))
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base)

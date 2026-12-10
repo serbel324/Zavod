@@ -256,10 +256,17 @@ test("an unverified secondary remote keeps origin PRs visible and confirms origi
   const branch = {id: 1, title: "Reviewed branch", branch: "task-1", revision: "abc123"};
   const pull = {number: 7, title: "Open PR", base: "stable", head: "topic", revision: "def456"};
   const actions = [];
+  const confirmedRefreshes = [];
+  let mergeConfirmationRequired = false;
   const repositoryApi = (command, request) => {
     if (command === "repository-status") {
+      if (request.origin_confirmation) {
+        confirmedRefreshes.push(request);
+        mergeConfirmationRequired = false;
+      }
       return {connection: "network", remotes: ["origin", "stale"], remote: "origin", project,
         source_project: project, base: "stable", origin_confirmation: confirmation,
+        merge_confirmation_required: mergeConfirmationRequired,
         discovery_warning: "Could not verify these GitHub remotes (stale).", branches: [branch], pulls: [pull]};
     }
     actions.push({command, request});
@@ -286,6 +293,19 @@ test("an unverified secondary remote keeps origin PRs visible and confirms origi
     {command: "create-pr", request: {...destination, task: 1, revision: branch.revision}},
     {command: "merge-pr", request: {...destination, number: 7, revision: pull.revision}},
   ]);
+
+  await renderView();
+  mergeConfirmationRequired = true;
+  await clickButton({action: "refresh-repository"});
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /data-action="confirm-merged-tasks"/);
+  await clickButton({action: "confirm-merged-tasks"});
+  assert.match(element("#fields").innerHTML, /<code>github\.com\/team\/project<\/code>/);
+  assert.deepEqual(confirmedRefreshes, []);
+  await submit();
+  await renderView();
+  assert.deepEqual(confirmedRefreshes, [{repo, origin_confirmation: confirmation}]);
+  assert.doesNotMatch(element("#content").innerHTML, /data-action="confirm-merged-tasks"/);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {

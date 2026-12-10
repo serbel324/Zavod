@@ -340,7 +340,8 @@ function repositoriesPage(path) {
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
     </dl>${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
-    ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}</div></section>`;
+    ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}
+    ${result.merge_confirmation_required ? action("confirm-merged-tasks", "Confirm merged tasks") : ""}</div></section>`;
   if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
@@ -442,6 +443,19 @@ function repositoryDestination(result) {
     confirmation: origin_confirmation ?
       '<p class="hint">This action uses the verified <code>origin</code> while other remotes are unavailable.</p>' : "",
   };
+}
+
+function confirmMergedTasks() {
+  const panel = repositoryPanel;
+  const {path, result: {project, origin_confirmation}} = panel;
+  modal("Confirm merged tasks?", `<p>Use the verified <code>origin</code> (<code>${escapeHTML(project)}</code>)
+    to mark tasks whose approved revisions have already been merged.</p>`, "Confirm merged tasks", async () => {
+    const refreshed = await api("repository-status", {repo: path, origin_confirmation});
+    if (repositoryPanel === panel) {
+      panel.result = refreshed;
+      paint();
+    }
+  });
 }
 
 function integrateBranch(id) {
@@ -764,6 +778,7 @@ function handleAction(id) {
   if (id === "add-build-host") return buildHostForm();
   if (id === "reset-pr-target") return setPrTarget(repositoryPanel.result.source_project);
   if (id === "sync-fork") return syncFork();
+  if (id === "confirm-merged-tasks") return confirmMergedTasks();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;

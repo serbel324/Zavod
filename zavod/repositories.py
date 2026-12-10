@@ -140,9 +140,16 @@ class Repository:
         for project in projects.values():
             host = project.split("/", 1)[0]
             projects_by_host.setdefault(host, set()).add(project.casefold())
-        preferred_host = fork_identity.split("/", 1)[0] if fork_identity else None
-        eligible_hosts = {host for host, names in projects_by_host.items()
-                          if len(names) > 1 or host == preferred_host or (upstream_id is not None and not fork_identity)}
+        if fork_identity:
+            pinned_host = fork_identity.split("/", 1)[0]
+            eligible_hosts = projects_by_host.keys() & {pinned_host}
+        elif upstream_id is not None:
+            eligible_hosts = projects_by_host.keys()
+        else:
+            eligible_hosts = {host for host, names in projects_by_host.items() if len(names) > 1}
+            if eligible_hosts and self.project:
+                # Verify the configured fallback even if the candidates for a pair are on another host.
+                eligible_hosts.add(self.host)
         pending = sum(len(projects_by_host[host]) for host in eligible_hosts)
         deadline = monotonic() + GITHUB_TIMEOUT
         failures = {}
@@ -473,12 +480,14 @@ class Repository:
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
         return result
 
-    def status(self, tasks, *, history_start=None, upstream_id=None, fork_identity=None):
+    def status(self, tasks, *, history_start=None, upstream_id=None, fork_identity=None, origin_confirmation=None):
         destination_error = None
         try:
             self.configure_destination(upstream_id, fork_identity)
         except Invalid as error:
             destination_error = str(error)
+        if origin_confirmation is not None and (destination_error or origin_confirmation != self.origin_confirmation):
+            raise Invalid("The verified origin changed. Refresh before confirming merged tasks.")
         status = {
             "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
             "host": self.host, "project": self.project if destination_error is None else None,
@@ -520,10 +529,12 @@ class Repository:
                     tasks, status["base"], owner, status["pulls"], history_start=history_start)
                 status["branches"] = result.ready
                 status["conflicts"] = result.conflicts
-                # Status must not mark tasks merged against an unconfirmed destination.
-                if self.origin_confirmation is None:
+                if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
+                    # Keep this history window available for a confirmed refresh.
+                    status["merge_confirmation_required"] = True
+                else:
                     merged = result.merged
-                next_history_start = result.next_history_start
+                    next_history_start = result.next_history_start
                 if result.history_error is not None:
                     status["branch_error"] = str(result.history_error)
         except Invalid as error:
