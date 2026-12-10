@@ -7,6 +7,12 @@ from .build_hosts import host_values
 from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
 
 
+def load_pull_pins(task):
+    task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+    task["pull_pins"] = json.loads(task["pull_pins"] or "[]")
+    return task
+
+
 class Store:
     """One connection, serialized by the service condition. Each command/turn is atomic."""
 
@@ -39,7 +45,7 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
-                conflict_pull TEXT,
+                conflict_pull TEXT, pull_pins TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1
             );
@@ -76,12 +82,15 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN pr_upstream INTEGER")
             if "pr_fork" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN pr_fork TEXT")
-            if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+            task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "merge_target" not in {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
-            if "conflict_pull" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+            if "conflict_pull" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN conflict_pull TEXT")
+            if "pull_pins" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN pull_pins TEXT")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -185,25 +194,30 @@ class Store:
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def delivered_tasks(self, repository):
-        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull FROM tasks
+        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins FROM tasks
                              WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
-        for task in tasks:
-            task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
-        return tasks
+        return [load_pull_pins(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         if task["repository"] != repository or task["state"] != "delivered" or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
-        task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
-        return task
+        return load_pull_pins(task)
+
+    def remember_pull(self, task, pull_pin):
+        if pull_pin is None:
+            return
+        destination = (pull_pin["host"], pull_pin["repository_id"])
+        pins = [pin for pin in task["pull_pins"] if (pin["host"], pin["repository_id"]) != destination]
+        self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=?", (json.dumps([*pins, pull_pin]), task["id"]))
 
     def queue_conflict_resolution(self, task, base, target, pull_pin, *, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
         self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
                         (json.dumps(pull_pin) if pull_pin else None, task_id))
+        self.remember_pull(task, pull_pin)
         job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
         if automatic:
             self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",

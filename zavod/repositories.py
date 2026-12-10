@@ -1,6 +1,6 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
 import json
 import os
 from pathlib import Path
@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from time import monotonic
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from .protocol import Invalid
 from .workspace import git
@@ -41,11 +42,21 @@ def hosted_project(host, path):
     return None
 
 
-def network_git(checkout, *args):
+def network_git(checkout, *args, environment=None):
+    def run(command, *, env, **options):
+        return subprocess.run(command, env={**env, **(environment or {})}, timeout=60, **options)
+
     try:
-        return git(checkout, *args, run=partial(subprocess.run, timeout=60))
+        return git(checkout, *args, run=run)
     except subprocess.TimeoutExpired as error:
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
+
+
+def git_at_verified_url(checkout, url, *args, refspec):
+    # get-url has already applied the checkout's URL rewrites. Expand this request's alias just once.
+    alias = f"zavod-endpoint/{uuid4().hex}"
+    network_git(checkout, f"--config-env=url.{url}.insteadOf=ZAVOD_GIT_ENDPOINT", *args, "--", alias, refspec,
+                environment={"ZAVOD_GIT_ENDPOINT": alias})
 
 
 def same_repository(pull):
@@ -64,15 +75,9 @@ class BranchStatus:
 
 
 @dataclass(frozen=True)
-class Fork:
-    upstream_project: str
-    upstream_remote: str
-    upstream_details: dict
-
-
-@dataclass(frozen=True)
 class HostedRemote:
     name: str
+    url: str
     project: str
     details: dict
 
@@ -86,11 +91,18 @@ class HostedRemote:
         return f"{self.host}/{self.details['id']}"
 
 
+@dataclass(frozen=True)
+class Fork:
+    upstream_project: str
+    upstream: HostedRemote
+
+
 class Repository:
     def __init__(self, path):
         self.path = path
         self.remotes = git(path, "remote").splitlines()
         self.remote = None
+        self.remote_url = None
         self.project = None
         self.host = None
         self.connection = "local"
@@ -101,8 +113,8 @@ class Repository:
         elif self.remotes:
             self.connection = "multiple"
         if self.remote:
-            url = git(path, "remote", "get-url", "--", self.remote)
-            self.connection, self.host, project_path = remote_location(url)
+            self.remote_url = git(path, "remote", "get-url", "--", self.remote)
+            self.connection, self.host, project_path = remote_location(self.remote_url)
             self.project = hosted_project(self.host, project_path)
         self.source_project = self.project
         self.target_remote = self.remote
@@ -120,7 +132,7 @@ class Repository:
             "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
     def hosted_remotes(self):
-        projects = {self.remote: self.source_project} if self.source_project else {}
+        projects = {self.remote: (self.remote_url, self.source_project)} if self.source_project else {}
         for remote in self.remotes:
             if remote == self.remote:
                 continue
@@ -131,13 +143,13 @@ class Repository:
                 continue
             project = hosted_project(host, path)
             if project:
-                projects[remote] = project
+                projects[remote] = (url, project)
         return projects
 
     def discover_fork(self, upstream_id, fork_identity):
         projects = self.hosted_remotes()
         projects_by_host = {}
-        for project in projects.values():
+        for _, project in projects.values():
             host = project.split("/", 1)[0]
             projects_by_host.setdefault(host, set()).add(project.casefold())
         if fork_identity:
@@ -155,7 +167,7 @@ class Repository:
         failures = {}
         unavailable = []
         aliases = {}
-        for remote, project in projects.items():
+        for remote, (url, project) in projects.items():
             if project.split("/", 1)[0] not in eligible_hosts:
                 continue
             key = project.casefold()
@@ -177,7 +189,7 @@ class Repository:
             if key in failures:
                 unavailable.append(remote)
                 continue
-            entry = HostedRemote(remote, project, self.verified_details[key])
+            entry = HostedRemote(remote, url, project, self.verified_details[key])
             aliases.setdefault(entry.identity, []).append(entry)
             if remote == self.remote:
                 self.source_details = entry.details
@@ -201,7 +213,7 @@ class Repository:
             if originals:
                 # Redirected and current URLs for the same original count as one repository.
                 original = min(originals, key=lambda candidate: candidate.project.casefold() != upstream.casefold())
-                pairs[identity] = Fork(upstream, original.name, original.details)
+                pairs[identity] = Fork(upstream, original)
 
         primary = next((identity for identity, entries in aliases.items() if entries[0].name == self.remote), None)
         if fork_identity:
@@ -229,6 +241,7 @@ class Repository:
 
         entry = aliases[selected][0]
         self.remote = entry.name
+        self.remote_url = entry.url
         self.host = entry.host
         self.source_project = entry.project
         self.source_details = entry.details
@@ -240,14 +253,14 @@ class Repository:
 
     def select_upstream(self):
         self.project = self.fork.upstream_project
-        self.target_remote = self.fork.upstream_remote
+        self.target_remote = self.fork.upstream.name
 
     def configure_destination(self, upstream_id, fork_identity):
         self.fork = self.discover_fork(upstream_id, fork_identity)
         if fork_identity and self.fork_identity is None:
             raise Invalid("The saved fork is unavailable. Restore its remote and refresh.")
         if upstream_id is not None:
-            if not self.fork or self.fork.upstream_details["id"] != upstream_id:
+            if not self.fork or self.fork.upstream.details["id"] != upstream_id:
                 raise Invalid("The saved original repository is unavailable. Restore its remote and refresh.")
             self.select_upstream()
 
@@ -266,7 +279,7 @@ class Repository:
         if project == self.source_project:
             return None, self.fork_identity
         if project == self.fork.upstream_project:
-            return self.fork.upstream_details["id"], self.fork_identity
+            return self.fork.upstream.details["id"], self.fork_identity
         raise Invalid("The original repository changed. Refresh before choosing a pull request target.")
 
     def check_project(self, project, source_project, *, origin_confirmation):
@@ -278,30 +291,37 @@ class Repository:
     def is_delivery_pull(self, pull):
         if self.project == self.source_project:
             return same_repository(pull)
-        return pull["source_id"] == self.source_details["id"] and pull["base_id"] == self.fork.upstream_details["id"]
+        return pull["source_id"] == self.source_details["id"] and pull["base_id"] == self.fork.upstream.details["id"]
 
     def upstream_head_prefix(self):
         # Original PRs have their own fork refs. Reopening a fork PR cannot attach it to these pushes.
-        return f"zavod-upstream/{self.fork.upstream_details['id']}/"
+        return f"zavod-upstream/{self.fork.upstream.details['id']}/"
 
     def delivery_head(self, branch):
         if self.project != self.source_project:
             return self.upstream_head_prefix() + branch
         return branch
 
-    def conflict_pin(self, base, pull):
+    def pull_pin(self, base, pull):
         if pull is None:
             return None
-        details = self.source_details if self.project == self.source_project else self.fork.upstream_details
+        details = self.source_details if self.project == self.source_project else self.fork.upstream.details
         return {**pull, "base": base, "host": self.host, "repository_id": details["id"]}
 
-    def matches_conflict_pin(self, pin, pull, base, repository_id):
-        if not pin or any(pin.get(key) != value for key, value in {**pull, "base": base}.items()):
+    def matches_pull_pin(self, task, pull, base, repository_id):
+        expected = {**pull, "base": base}
+        # A newer publication supersedes any legacy pin for the same destination.
+        for pin in task["pull_pins"]:
+            if pin["host"] == self.host and pin["repository_id"] == repository_id:
+                return all(pin[key] == value for key, value in expected.items())
+
+        pin = task["conflict_pull"]
+        if not pin or any(pin[key] != value for key, value in expected.items()):
             return False
         if "repository_id" in pin:
             return pin["host"] == self.host and pin["repository_id"] == repository_id
 
-        # Older pins contain the repository URL. A redirect is sufficient only if its ID matches.
+        # Older pins contain a repository slug. Accept redirects only if they resolve to the same ID.
         project = pin.get("project")
         if project == self.project:
             return True
@@ -350,22 +370,21 @@ class Repository:
 
     def integration_target(self, *, use_discovery=False):
         if not self.project:
-            return "main", None
+            return "main"
         # A transferred repository can still be reached through an old remote URL.
         if self.project == self.source_project:
             if not use_discovery or self.source_details is None:
                 self.source_details = self.repository_details()
             repository = self.source_details
         else:
-            repository = self.fork.upstream_details if use_discovery else self.repository_details()
-            if repository["id"] != self.fork.upstream_details["id"]:
+            repository = self.fork.upstream.details if use_discovery else self.repository_details()
+            if repository["id"] != self.fork.upstream.details["id"]:
                 raise Invalid("The original repository changed. Refresh the repository and retry.")
-        return repository["base"], repository["owner"]
+        return repository["base"]
 
-    def previously_merged(self, task, base, owner, *, timeout):
+    def previously_merged(self, task, base, *, timeout):
         # Squash and rebase merges do not preserve the delivered SHA in the base history.
-        if self.project != self.source_project:
-            owner = self.source_details["owner"]
+        owner = self.source_details["owner"]
         head = self.delivery_head(task["branch"])
         rows = self.github("/pulls", "--method", "GET", "-f", "state=closed", "-f", f"base={base}",
                            "-f", f"head={owner}:{head}", "--paginate", "--jq",
@@ -376,17 +395,28 @@ class Repository:
                    for pr in map(json.loads, rows.splitlines()))
 
     def fetch_branch(self, remote, branch):
-        tracking_ref = f"refs/remotes/{remote}/{branch}"
+        ref = f"refs/remotes/{remote}/{branch}"
         network_git(self.path, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
-                    remote, f"+refs/heads/{branch}:{tracking_ref}")
-        return git(self.path, "rev-parse", "--verify", tracking_ref + "^{commit}")
+                    remote, f"+refs/heads/{branch}:{ref}")
+        return git(self.path, "rev-parse", "--verify", ref + "^{commit}")
+
+    @contextmanager
+    def fetch_sync_tip(self, url, branch):
+        # Keep the verified tip independent of concurrent updates to remote-tracking refs.
+        ref = f"refs/zavod/sync/{uuid4().hex}"
+        try:
+            git_at_verified_url(self.path, url, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=",
+                                refspec=f"+refs/heads/{branch}:{ref}")
+            yield git(self.path, "rev-parse", "--verify", ref + "^{commit}")
+        finally:
+            git(self.path, "update-ref", "-d", ref)
 
     def has_merge_conflicts(self, tip, revision, common):
         return common != tip and git(
             self.path, "merge-tree", "--write-tree", tip, revision, absent_status=1
         ) is None
 
-    def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None):
+    def branch_status(self, tasks, base, pulls, *, history_start=None, merged_revision=None):
         result = BranchStatus()
         if not tasks:
             return result
@@ -438,7 +468,7 @@ class Repository:
                             "GitHub pull request history timed out. Refresh the repository and retry.")
                     continue
                 try:
-                    if self.previously_merged(task, base, owner, timeout=remaining):
+                    if self.previously_merged(task, base, timeout=remaining):
                         result.merged.append(task)
                         continue
                 except Invalid as error:
@@ -459,8 +489,7 @@ class Repository:
                     continue
                 pull = {"number": pr["number"], "revision": pr["revision"]}
                 if pull["revision"] != revision:
-                    # A PR can still be at the head pinned when this task went back to the author.
-                    if not self.matches_conflict_pin(task.get("conflict_pull"), pull, base, pr["base_id"]):
+                    if not self.matches_pull_pin(task, pull, base, pr["base_id"]):
                         continue
                     if git(self.path, "merge-base", "--is-ancestor", pull["revision"], revision,
                            absent_status=1) is None:
@@ -521,12 +550,12 @@ class Repository:
         merged = []
         next_history_start = history_start
         try:
-            status["base"], owner = self.integration_target(use_discovery=True)
+            status["base"] = self.integration_target(use_discovery=True)
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
                 result = self.branch_status(
-                    tasks, status["base"], owner, status["pulls"], history_start=history_start)
+                    tasks, status["base"], status["pulls"], history_start=history_start)
                 status["branches"] = result.ready
                 status["conflicts"] = result.conflicts
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
@@ -549,11 +578,11 @@ class Repository:
 
     def delivery_status(self, task, base):
         self.check_destination()
-        target, owner = self.integration_target()
+        target = self.integration_target()
         if target != base:
             raise Invalid("The target branch changed. Refresh before continuing.")
         pulls = self.open_pulls() if self.project else []
-        result = self.branch_status([task], base, owner, pulls)
+        result = self.branch_status([task], base, pulls)
         if result.history_error is not None:
             raise result.history_error
         return result
@@ -566,11 +595,11 @@ class Repository:
 
     def conflicts_after_merge(self, tasks, base, merged_revision):
         # Delivered branches integrate into the default target. Other PR bases are independent.
-        target, owner = self.integration_target()
+        target = self.integration_target()
         if target != base:
             return BranchStatus()
         pulls = self.open_pulls() if self.project else []
-        return self.branch_status(tasks, base, owner, pulls, merged_revision=merged_revision)
+        return self.branch_status(tasks, base, pulls, merged_revision=merged_revision)
 
     def integrate(self, command, task, base, *, expected_pull=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
@@ -623,8 +652,7 @@ class Repository:
         if previous_revision:
             # Callers verify ancestry. The lease also rejects any concurrent change to the ref.
             options.append(f"--force-with-lease={ref}:{previous_revision}")
-        network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
-                    self.remote, f"{revision}:{ref}")
+        git_at_verified_url(self.path, push_urls[0], "push", *options, refspec=f"{revision}:{ref}")
 
     def sync_fork(self, project, upstream_project, upstream_id, fork_identity):
         self.configure_destination(upstream_id, fork_identity)
@@ -633,16 +661,19 @@ class Repository:
         if upstream_project != self.fork.upstream_project:
             raise Invalid("The original repository changed. Refresh before syncing the fork.")
         self.select_upstream()
-        upstream_base, _ = self.integration_target()
+        upstream_base = self.integration_target()
         base = self.source_details["base"]
-        source_tip = self.fetch_branch(self.target_remote, upstream_base)
-        fork_tip = self.fetch_branch(self.remote, base)
-        common = git(self.path, "merge-base", fork_tip, source_tip, absent_status=1)
-        if common == source_tip:
-            return {"base": base, "updated": False}
-        if common != fork_tip:
-            raise Invalid(f"The fork's {base} branch has diverged from {upstream_base}. Sync requires a fast-forward.")
-        self.push_revision(base, source_tip, previous_revision=fork_tip)
+        # Discovery verified the repositories behind these URLs. A remote name can be repointed at any time.
+        with (
+            self.fetch_sync_tip(self.fork.upstream.url, upstream_base) as source_tip,
+            self.fetch_sync_tip(self.remote_url, base) as fork_tip,
+        ):
+            common = git(self.path, "merge-base", fork_tip, source_tip, absent_status=1)
+            if common == source_tip:
+                return {"base": base, "updated": False}
+            if common != fork_tip:
+                raise Invalid(f"The fork's {base} branch has diverged from {upstream_base}. Sync requires a fast-forward.")
+            self.push_revision(base, source_tip, previous_revision=fork_tip)
         return {"base": base, "updated": True}
 
     def merge_pull(self, number, base, revision):

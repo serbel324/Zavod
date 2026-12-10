@@ -118,7 +118,7 @@ class Service:
                 merged = [(task["branch"], task["revision"]) for task in landed]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base)
-                pin = repository.conflict_pin(base, pull)
+                pin = repository.pull_pin(base, pull)
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")
@@ -148,6 +148,9 @@ class Service:
             with self.changed:
                 with self.store.db:
                     updated = sum(self.store.mark_merged(path, branch, revision) for branch, revision in merged)
+                    if name in ("create-pr", "update-pr"):
+                        pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
+                        self.store.remember_pull(task, pin)
                 if name == "repository-status":
                     if next_history_start is None:
                         self.repository_history_starts.pop(path, None)
@@ -187,12 +190,13 @@ class Service:
             if not self.store.config()["auto_resolve_conflicts"] or path not in self.store.repositories():
                 return result
             # Tasks can be deleted or change state while Git and GitHub are being queried.
-            delivered = {task["id"]: task["revision"] for task in self.store.delivered_tasks(path)}
+            delivered = {task["id"]: task for task in self.store.delivered_tasks(path)}
             queued = []
-            for task in status.conflicts:
-                if delivered.get(task["id"]) != task["revision"]:
+            for conflict in status.conflicts:
+                task = delivered.get(conflict["id"])
+                if task is None or task["revision"] != conflict["revision"]:
                     continue
-                pin = repository.conflict_pin(base, task.get("pull"))
+                pin = repository.pull_pin(base, conflict.get("pull"))
                 self.store.queue_conflict_resolution(task, base, status.tip, pin, automatic=True)
                 queued.append(task["id"])
             if queued:

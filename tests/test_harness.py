@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import Repository
+from zavod.repositories import Repository, hosted_project, network_git, remote_location
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -21,6 +21,19 @@ from zavod.workspace import Workspace, git
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
+
+
+def transport_endpoint(args):
+    if args[0].startswith("--config-env="):
+        return args[0].removeprefix("--config-env=url.").removesuffix(".insteadOf=ZAVOD_GIT_ENDPOINT")
+    return args[-2]
+
+
+def local_transport(checkout, args, remote, environment):
+    if args[0].startswith("--config-env="):
+        return network_git(checkout, f"--config-env=url.{remote}.insteadOf=ZAVOD_GIT_ENDPOINT", *args[1:],
+                           environment=environment)
+    return git(checkout, *args[:-2], str(remote), args[-1])
 
 
 class ReviewPrompt(unittest.TestCase):
@@ -710,7 +723,7 @@ signal.pause()
         for host in ("another.example.test", "git.example.test"):
             with self.subTest(host=host), patch.dict(os.environ, {**tokens, "GH_HOST": host}), \
                     patch("zavod.repositories.subprocess.run", return_value=response) as request:
-                self.assertEqual(repository.integration_target(), ("main", "team"))
+                self.assertEqual(repository.integration_target(), "main")
                 for key in tokens:
                     self.assertEqual(key in request.call_args.kwargs["env"], host == "git.example.test")
 
@@ -863,8 +876,9 @@ signal.pause()
         landed = False
         history_checks = []
 
-        def transport(checkout, *args):
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+        def transport(checkout, *args, environment=None):
+            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/project.git"))
+            return local_transport(checkout, args, remote, environment)
 
         def github(endpoint="", *args, timeout=None):
             nonlocal landed
@@ -926,14 +940,14 @@ signal.pause()
         merged = []
         posts = []
 
-        def transport(checkout, *args):
+        def transport(checkout, *args, environment=None):
             # Exercise real Git transport in a private bare repo in place of GitHub.
-            args = [str(remote) if arg == "origin" else arg for arg in args]
-            return git(checkout, *args)
+            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/old-project.git"))
+            return local_transport(checkout, args, remote, environment)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team"))
+                return json.dumps(dict(id=1, base="stable", owner="team"))
             if endpoint.startswith("/pulls?"):
                 return "\n".join(json.dumps(pr) for pr in pulls)
             if "state=closed" in args:
@@ -1029,9 +1043,9 @@ signal.pause()
             self.assertEqual(endpoint, "/pulls/8")
             return json.dumps(pull)
 
-        def transport(checkout, *args):
-            self.assertIn("origin", args)
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+        def transport(checkout, *args, environment=None):
+            self.assertIn(transport_endpoint(args), ("origin", f"https://{project}.git"))
+            return local_transport(checkout, args, remote, environment)
 
         request = dict(repo="source", project=project, base="stable", task=task["id"], revision=approved)
         with patch.object(Repository, "github", autospec=True, side_effect=github), \
@@ -1108,9 +1122,9 @@ signal.pause()
             self.assertEqual(git(remote, "rev-parse", task["branch"]), approved)
             return "8"
 
-        def transport(checkout, *args):
-            self.assertIn("origin", args)
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+        def transport(checkout, *args, environment=None):
+            self.assertIn(transport_endpoint(args), ("origin", f"https://{project_url}.git"))
+            return local_transport(checkout, args, remote, environment)
 
         request = dict(repo="source", project=project_url, base="stable", task=task["id"], revision=approved)
         with patch.object(Repository, "github", autospec=True, side_effect=github), \
@@ -1153,7 +1167,7 @@ signal.pause()
             self.assertNotIn("origin_confirmation", status)
 
     def configure_fork_remotes(self, fork_remote="origin", upstream_remote="canonical"):
-        remotes = {fork_remote: self.root / "fork.git", upstream_remote: self.root / "original.git"}
+        remotes = {fork_remote: self.root / "fork.git", upstream_remote: self.root / "upstream=original.git"}
         for remote, base in ((fork_remote, "fork-main"), (upstream_remote, "stable")):
             git(self.repo, "init", "--bare", "-q", "-b", base, str(remotes[remote]))
             git(self.repo, "push", str(remotes[remote]), f"main:{base}")
@@ -1165,8 +1179,15 @@ signal.pause()
             "github.com/team/project": dict(id=1, base="stable", name="project", owner="team"),
         }
 
-        def transport(checkout, *args):
-            return git(checkout, *(str(remotes[arg]) if arg in remotes else arg for arg in args))
+        def transport(checkout, *args, environment=None):
+            endpoint = transport_endpoint(args)
+            if endpoint in git(checkout, "remote").splitlines():
+                endpoint = git(checkout, "remote", "get-url", "--", endpoint)
+            connection, host, path = remote_location(endpoint)
+            if connection == "network":
+                project = hosted_project(host, path).casefold()
+                endpoint = {1: remotes[upstream_remote], 2: remotes[fork_remote]}[details[project]["id"]]
+            return local_transport(checkout, args, endpoint, environment)
 
         mock = patch("zavod.repositories.network_git", side_effect=transport)
         self.addCleanup(mock.stop)
@@ -1374,6 +1395,7 @@ signal.pause()
                 return "\n".join(json.dumps({**pull, "revision": git(remotes["origin"], "rev-parse", pull["head"])})
                                  for pull in pulls[project])
             if "state=closed" in args:
+                self.assertIn(f"head=team:{branch if project == fork else original_head}", args)
                 return ""
             if endpoint == "/pulls/2":
                 pull, = pulls[original]
@@ -1411,10 +1433,10 @@ signal.pause()
             fork_pull = pulls[fork].pop()
             git_transport = transport.side_effect
 
-            def reopen_at_push(checkout, *args):
+            def reopen_at_push(checkout, *args, environment=None):
                 if "push" in args and not pulls[fork]:
                     pulls[fork].append(fork_pull)
-                return git_transport(checkout, *args)
+                return git_transport(checkout, *args, environment=environment)
 
             transport.side_effect = reopen_at_push
             fail_create = True
@@ -1444,15 +1466,17 @@ signal.pause()
             pulls[transferred] = pulls[original]
             git(self.repo, "remote", "set-url", "canonical", f"https://{transferred}.git")
             # Existing slug-based pins still work while the old URL redirects to the same repository.
-            pin = self.store.delivered_task(task["id"], str(self.repo), updated["revision"])["conflict_pull"]
+            delivery = self.store.delivered_task(task["id"], str(self.repo), updated["revision"])
             legacy_pin = dict(project=original, base="stable", number=2, revision=resolved["revision"])
             with self.store.db:
-                self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(legacy_pin), task["id"]))
+                self.store.db.execute("UPDATE tasks SET conflict_pull=?,pull_pins=NULL WHERE id=?",
+                                      (json.dumps(legacy_pin), task["id"]))
             self.assertEqual([entry["id"] for entry in self.cmd("repository-status", repo="source")["branches"]], [task["id"]])
             details[original] = {**details[original], "id": 9}
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
             with self.store.db:
-                self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(pin), task["id"]))
+                self.store.db.execute("UPDATE tasks SET conflict_pull=?,pull_pins=? WHERE id=?",
+                                      (json.dumps(delivery["conflict_pull"]), json.dumps(delivery["pull_pins"]), task["id"]))
             status = self.cmd("repository-status", repo="source")
             self.assertEqual(status["project"], transferred)
             self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
@@ -1465,6 +1489,77 @@ signal.pause()
             self.cmd("merge-pr", repo="source", project=transferred, source_project=fork, base="stable",
                      number=2, revision=updated["revision"])
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
+
+    def test_upstream_conflict_review_keeps_both_prs_eligible_for_update(self):
+        task = self.submit("Publish the same change to the fork and original")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        remotes, details, _ = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        branch = task["branch"]
+        upstream_head = "zavod-upstream/1/" + branch
+        pulls = {}
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            if endpoint.startswith("/pulls?"):
+                pull = pulls.get(project)
+                if pull is None:
+                    return ""
+                head_revision = git(remotes["origin"], "rev-parse", pull["head"])
+                return json.dumps({**pull, "revision": head_revision})
+            if "state=closed" in args:
+                return ""
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("POST", args)
+            head = branch if project == fork else upstream_head
+            number = len(pulls) + 1
+            pulls[project] = dict(number=number, head=head, base=details[project]["base"],
+                                  source_id=2, base_id=details[project]["id"])
+            return str(number)
+
+        request = dict(repo="source", task=task["id"], revision=approved, source_project=fork)
+        fork_request = dict(request, project=fork, base="fork-main")
+        original_request = dict(request, project=original, base="stable")
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.assertEqual(self.cmd("create-pr", **fork_request), {"number": 1})
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            self.assertEqual(self.cmd("create-pr", **original_request), {"number": 2})
+
+            (self.repo / "feature").write_text("independent implementation\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Conflicting change on stable")
+            git(self.repo, "push", str(remotes["canonical"]), "main:stable")
+            self.cmd("sync-fork", repo="source", source_project=fork, upstream_project=original)
+            self.cmd("resolve-conflicts", **original_request)
+            self.wait_idle()
+            reviewed = self.store.task(task["id"])["revision"]
+            self.assertEqual(git(self.repo, "rev-parse", reviewed + "^1"), approved)
+
+            self.close_store()
+            self.open_store()
+            for destination, delivery, number, head, other_head in (
+                    (fork, fork_request, 1, branch, upstream_head),
+                    (original, original_request, 2, upstream_head, branch)):
+                self.cmd("set-pr-target", repo="source", source_project=fork, project=destination)
+                ready, = self.cmd("repository-status", repo="source")["branches"]
+                self.assertEqual((ready["revision"], ready["pull"]), (reviewed, {"number": number, "revision": approved}))
+                other_revision = git(remotes["origin"], "rev-parse", other_head)
+                update = dict(delivery, revision=reviewed, number=number, pull_revision=approved)
+                with self.assertRaises(Invalid):
+                    self.cmd("update-pr", **dict(update, pull_revision=reviewed))
+                self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
+                self.assertEqual(self.cmd("update-pr", **update), {"number": number})
+                self.assertEqual(git(remotes["origin"], "rev-parse", head), reviewed)
+                self.assertEqual(git(remotes["origin"], "rev-parse", other_head), other_revision)
+                git(remotes["origin"], "update-ref", f"refs/heads/{head}", approved)
+                self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
+                with self.assertRaises(Invalid):
+                    self.cmd("update-pr", **update)
+                git(remotes["origin"], "update-ref", f"refs/heads/{head}", reviewed)
 
     def test_multiple_possible_forks_require_an_explicit_origin(self):
         remotes, details, transport = self.configure_fork_remotes("fork")
@@ -1480,7 +1575,8 @@ signal.pause()
             status = self.cmd("repository-status", repo="source")
             self.assertEqual((status["project"], status["upstream_project"]), (fork, original))
             self.cmd("sync-fork", repo="source", source_project=fork, upstream_project=original)
-            self.assertEqual([call.args[-2] for call in transport.call_args_list], ["canonical", "fork"])
+            self.assertEqual([transport_endpoint(call.args[1:]) for call in transport.call_args_list],
+                             ["https://github.com/Team/Project.git", "git@github.com:team/fork.git"])
 
             git(self.repo, "remote", "add", "second-fork", "git@github.com:someone/fork.git")
             details["github.com/someone/fork"] = {**details[fork], "id": 3, "owner": "someone"}
@@ -1613,8 +1709,37 @@ signal.pause()
                 self.cmd("sync-fork", **request)
             self.assertEqual(transport.call_count, 0)
             git(self.repo, "remote", "set-url", "canonical", "https://github.com/team/project.git")
-            self.assertEqual(self.cmd("sync-fork", **request), {"base": "fork-main", "updated": True})
+
+            substituted = self.root / "substituted.git"
+            git(self.repo, "init", "--bare", "-q", "-b", "stable", str(substituted))
+            alternate_tip = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Unrelated upstream")
+            git(self.repo, "push", str(substituted), f"{alternate_tip}:refs/heads/stable",
+                f"{base}:refs/heads/fork-main")
+            fetch_rewrite = f"url.{substituted}.insteadOf"
+            push_rewrite = f"url.{substituted}.pushInsteadOf"
+            git(self.repo, "config", fetch_rewrite, str(remotes["canonical"]))
+            git(self.repo, "config", push_rewrite, str(remotes["fork"]))
+            run = transport.side_effect
+            repointed = False
+
+            def change_urls_during_sync(checkout, *args, environment=None):
+                nonlocal repointed
+                if "fetch" in args and not repointed:
+                    git(self.repo, "remote", "set-url", "canonical", str(substituted))
+                    repointed = True
+                if "push" in args:
+                    git(self.repo, "remote", "set-url", "--push", "fork", str(substituted))
+                return run(checkout, *args, environment=environment)
+
+            with patch("zavod.repositories.network_git", side_effect=change_urls_during_sync):
+                self.assertEqual(self.cmd("sync-fork", **request), {"base": "fork-main", "updated": True})
+            git(self.repo, "remote", "set-url", "canonical", "https://github.com/team/project.git")
+            git(self.repo, "config", "--unset", "remote.fork.pushurl")
+            git(self.repo, "config", "--unset", fetch_rewrite)
+            git(self.repo, "config", "--unset", push_rewrite)
             self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), tip)
+            self.assertEqual(git(substituted, "rev-parse", "fork-main"), base)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/sync"), "")
             self.assertEqual(git(remotes["fork"], "rev-parse", "personal"), base)
             self.assertEqual(git(self.repo, "rev-parse", "main"), base)
             self.assertEqual(git(self.repo, "branch", "--show-current"), "personal")
@@ -1630,16 +1755,15 @@ signal.pause()
             self.assertEqual(git(remotes["canonical"], "rev-parse", "stable"), tip)
 
             git(remotes["fork"], "update-ref", "refs/heads/fork-main", base)
-            run = transport.side_effect
-
-            def advance_fork_before_push(checkout, *args):
+            def advance_fork_before_push(checkout, *args, environment=None):
                 if "push" in args:
                     git(remotes["fork"], "update-ref", "refs/heads/fork-main", fork_tip)
-                return run(checkout, *args)
+                return run(checkout, *args, environment=environment)
 
-            with patch.object(transport, "side_effect", advance_fork_before_push), self.assertRaises(Invalid):
+            with patch("zavod.repositories.network_git", side_effect=advance_fork_before_push), self.assertRaises(Invalid):
                 self.cmd("sync-fork", **request)
             self.assertEqual(git(remotes["fork"], "rev-parse", "fork-main"), fork_tip)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/sync"), "")
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
@@ -1688,10 +1812,11 @@ signal.pause()
         closed = None
         rewind_before_push = False
 
-        def transport(checkout, *args):
+        def transport(checkout, *args, environment=None):
             if rewind_before_push and "push" in args:
                 git(remote, "update-ref", ref, task["base"])
-            return git(checkout, *(str(remote) if arg == "origin" else arg for arg in args))
+            self.assertIn(transport_endpoint(args), ("origin", "git@github.com:team/old-project.git"))
+            return local_transport(checkout, args, remote, environment)
 
         def github(endpoint="", *args, timeout=None, project=None):
             if project and project != request["project"]:
