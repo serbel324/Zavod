@@ -199,7 +199,7 @@ test("saving untouched local build settings preserves a concurrent change", asyn
   assert.equal(element("#dialog").open, false);
 });
 
-test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
+test("Discussion, Issues and Turns default to newest first and retain sort choices during live refreshes", async () => {
   const repository = "/checkouts/source";
   const other = "/checkouts/other";
   const message = (id, body) => ({id, body, speaker: "user", created: "2026-12-10 10:00:00"});
@@ -232,15 +232,15 @@ test("sorting Discussion, Issues and Turns updates the visible lists and survive
 
   await renderView();
   await clickButton({tab: "discussion"});
-  checkSort("discussion", "oldest", "First message", "Second message");
-  changeSort("discussion", "newest");
   checkSort("discussion", "newest", "Second message", "First message");
+  changeSort("discussion", "oldest");
+  checkSort("discussion", "oldest", "First message", "Second message");
   assert.match(content.innerHTML, /data-action="reply"/);
 
   await clickButton({tab: "issues"});
-  checkSort("issues", "oldest", "Issue #4", "Issue #8");
-  changeSort("issues", "newest");
   checkSort("issues", "newest", "Issue #8", "Issue #4");
+  changeSort("issues", "oldest");
+  checkSort("issues", "oldest", "Issue #4", "Issue #8");
   assert.match(content.innerHTML, /data-issue="8" data-decision="resolve"/);
 
   await clickButton({tab: "turns"});
@@ -255,11 +255,11 @@ test("sorting Discussion, Issues and Turns updates the visible lists and survive
   await clickButton({tab: "discussion"});
   messages.push(message(11, "Third message"));
   await renderView();
-  checkSort("discussion", "newest", "Third message", "Second message", "First message");
-  changeSort("discussion", "oldest");
   checkSort("discussion", "oldest", "First message", "Second message", "Third message");
+  changeSort("discussion", "newest");
+  checkSort("discussion", "newest", "Third message", "Second message", "First message");
   await clickButton({tab: "issues"});
-  checkSort("issues", "newest", "Issue #8", "Issue #4");
+  checkSort("issues", "oldest", "Issue #4", "Issue #8");
 
   await clickButton({page: "turns"});
   await renderView();
