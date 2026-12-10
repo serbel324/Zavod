@@ -275,6 +275,13 @@ class Store:
             raise Invalid("This task belongs to a different repository")
         return task
 
+    def delete_task(self, task_id):
+        self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
+        self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
+        self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
+        self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        return {"id": task_id}
+
     def command(self, cmd, data, workspace):
         if cmd == "repos":
             return self.repositories()
@@ -342,11 +349,7 @@ class Store:
         task = self.command_task(data)
         task_id = task["id"]
         if cmd == "delete":
-            self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
-            self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
-            self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
-            self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
-            return {"id": task_id}
+            return self.delete_task(task_id)
         if cmd == "show":
             return {**task, "issues": self.issues(task_id),
                     "turns": self.rows("SELECT * FROM jobs WHERE task=? ORDER BY id", task_id)}
@@ -403,29 +406,34 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=()):
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
         # Queued helpers in unregistered repositories yield their place to eligible requests.
-        row = self.db.execute("""
+        row = self.db.execute(f"""
+            WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
+              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
               AND (j.stage!='help' OR (? AND NOT EXISTS (
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
-                 WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id)))
+                 WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id
+                   AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=h.task))))
               AND (j.stage!='experiment' OR ?)
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
-        """, (time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
+        """, (*deleting, time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
         self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL WHERE id=?",
                         (row["id"],))
         return self.job(row["id"])
 
-    def next_retry_at(self):
-        return self.one("""SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
-                           WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0""")["retry_at"]
+    def next_retry_at(self, *, deleting=()):
+        return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
+                            SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
+                            WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0
+                              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)""", *deleting)["retry_at"]
 
     def context(self, job):
         task_id = job["task"]

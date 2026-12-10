@@ -230,15 +230,20 @@ class Repository:
         return any(pr["revision"] == task["revision"] and same_repository(pr)
                    for pr in map(json.loads, rows.splitlines()))
 
-    def has_merge_conflicts(self, tip, revision, common, run_git, *, source, isolate_driver):
+    def has_merge_driver(self, checkout, run_git):
+        return bool(run_git(checkout, "config", "--name-only", "--get-regexp",
+                            r"^merge\..*\.driver$", absent_status=1))
+
+    def has_merge_conflicts(self, tip, revision, common, run_git, *, base, source, isolate_driver):
         if common == tip:
             return False
-        probe = nullcontext(source)
-        if isolate_driver:
-            # A stopped external driver can leave Git's temporary merge files.
-            # Run the probe on the same committed tree used for merge preparation.
-            probe = self.temporary_worktree(tip, source=source, detached=True, run_git=run_git)
-        with probe as checkout:
+        target = self.temporary_worktree(base, run_git=run_git) if source is None else nullcontext(source)
+        with target as checkout:
+            if isolate_driver or (source is None and self.has_merge_driver(checkout, run_git)):
+                # External drivers can leave files behind when interrupted. Give
+                # them the same branch and effective config as merge preparation.
+                with isolated_merge_checkout(checkout, base, tip, run_git) as (_, scratch_git):
+                    return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
             return run_git(checkout, "merge-tree", "--write-tree", tip, revision, absent_status=1) is None
 
     def branch_status(self, tasks, base, owner, pulls, *, history_start=None, merged_revision=None,
@@ -270,11 +275,10 @@ class Repository:
             tasks = tasks[start_index:] + tasks[:start_index]
         # Bound remote history checks while still checking ancestry for every task.
         history_deadline = None
-        target = self.target_checkout(base) if automatic and not self.project else None
-        source = target or self.path
-        isolate_driver = automatic and bool(run_git(
-            source, "config", "--name-only", "--get-regexp", r"^merge\..*\.driver$", absent_status=1))
-        has_conflicts = partial(self.has_merge_conflicts, run_git=run_git, source=source, isolate_driver=isolate_driver)
+        source = self.target_checkout(base) if automatic and not self.project else self.path
+        isolate_driver = automatic and source is not None and self.has_merge_driver(source, run_git)
+        has_conflicts = partial(self.has_merge_conflicts, run_git=run_git, base=base, source=source,
+                                isolate_driver=isolate_driver)
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
             approved_head = heads.get(f"refs/heads/{branch}") == revision
@@ -467,18 +471,16 @@ class Repository:
         return self.merge_branch(task, base)
 
     @contextmanager
-    def temporary_worktree(self, ref, *, source=None, detached=False, run_git=git):
-        source = source or self.path
+    def temporary_worktree(self, ref, *, run_git=git):
         with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
             checkout = Path(directory) / "checkout"
-            options = ("--detach",) if detached else ()
             try:
                 # Automatic integration can stop while checkout hooks run during worktree creation.
-                run_git(source, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
+                run_git(self.path, "worktree", "add", "--quiet", "--", str(checkout), ref)
                 yield checkout
             finally:
                 if checkout.exists():
-                    git(source, "worktree", "remove", "--force", "--", str(checkout))
+                    git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
     def target_checkout(self, base):
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
@@ -559,11 +561,10 @@ class Repository:
             network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
                         self.remote, f"{task['revision']}:{ref}")
 
-    def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext):
+    def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext, automatic=False):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
-        automatic = expected_branch is not None
         # A linear method also works when classic branch protection requires linear history
         # and the GitHub token cannot read the protection settings.
         methods = ("squash", "rebase", "merge") if automatic else ("merge", "squash", "rebase")
@@ -580,7 +581,7 @@ class Repository:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
-        if automatic and (pull["head"] != expected_branch or not same_repository(pull)):
+        if (automatic or expected_branch is not None) and (pull["head"] != expected_branch or not same_repository(pull)):
             raise Invalid("The pull request does not match the approved task branch.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
@@ -628,9 +629,10 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def prepare_local_merge(checkout, base, head, revision, options, run_git):
-    # A linked worktree shares branch refs. A local mirror gives validation hooks
-    # the real branch name and candidate index while keeping ref writes isolated.
+@contextmanager
+def isolated_merge_checkout(checkout, base, head, run_git):
+    # A linked worktree shares branch refs. A local mirror gives drivers and
+    # validation hooks the real branch name without sharing writable refs.
     with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
         scratch = Path(directory) / "checkout"
         scratch.mkdir()
@@ -673,10 +675,15 @@ def prepare_local_merge(checkout, base, head, revision, options, run_git):
         config = run_git(checkout, "config", "--includes", "--null", "--list", preserve_output=True)
         with (metadata / "config").open("ab") as stream:
             stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred)))
-        hooks_option = ("-c", f"core.hooksPath={wrappers}")
-        scratch_git(scratch, *hooks_option, "read-tree", "--reset", "-u", "HEAD")
-        scratch_git(scratch, *hooks_option, "merge", *options, *MERGE_OPTIONS, "--", revision)
-        candidate, *parents = scratch_git(scratch, "rev-list", "--parents", "-1", "HEAD").split()
+        scratch_git = partial(scratch_git, scratch, "-c", f"core.hooksPath={wrappers}")
+        scratch_git("read-tree", "--reset", "-u", "HEAD")
+        yield scratch, scratch_git
+
+
+def prepare_local_merge(checkout, base, head, revision, options, run_git):
+    with isolated_merge_checkout(checkout, base, head, run_git) as (scratch, scratch_git):
+        scratch_git("merge", *options, *MERGE_OPTIONS, "--", revision)
+        candidate, *parents = scratch_git("rev-list", "--parents", "-1", "HEAD").split()
         if candidate != revision:
             if parents != [head, revision]:
                 raise Invalid("The prepared merge does not have the expected parents.")

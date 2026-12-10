@@ -629,6 +629,46 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), detail["revision"])
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
+    def test_auto_merge_probes_with_the_target_branch_merge_driver(self):
+        self.check_target_branch_merge_driver(checkout_target=True)
+
+    def test_auto_merge_probes_with_the_driver_for_an_unchecked_out_target(self):
+        self.check_target_branch_merge_driver(checkout_target=False)
+
+    def check_target_branch_merge_driver(self, *, checkout_target):
+        (self.repo / ".gitattributes").write_text("feature merge=main-only\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Select a target-specific merge driver")
+        driver = self.root / "merge-driver"
+        driver.write_text('#!/bin/sh\ntest "$(git symbolic-ref --short HEAD)" = main && cp "$1" "$2"\n')
+        driver.chmod(0o700)
+        config = self.root / "main.gitconfig"
+        git(self.repo, "config", "--file", str(config), "merge.main-only.driver", f"{shlex.quote(str(driver))} %B %A")
+        git(self.repo, "config", "includeIf.onbranch:main.path", str(config))
+
+        draft = self.cmd("draft", title="Merge with target driver", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
+        target = git(self.repo, "rev-parse", "refs/heads/main")
+        if not checkout_target:
+            git(self.repo, "switch", "-qc", "release")
+
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "merged", detail["turns"])
+        self.assertEqual([(turn["stage"], turn["outcome"]) for turn in detail["turns"][-2:]],
+                         [("code_review", "approve"), ("auto_merge", "merged")])
+        self.assertEqual(git(self.repo, "rev-list", "--parents", "-1", "main").split()[1:],
+                         [target, detail["revision"]])
+        self.assertEqual(git(self.repo, "show", "main:feature"), "implemented")
+        if not checkout_target:
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
+            self.assertEqual((self.repo / "feature").read_text(), "main's change\n")
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
     def test_auto_merge_signs_divergent_candidate_using_target_branch_options(self):
         if not shutil.which("ssh-keygen"):
             self.skipTest("SSH signing requires ssh-keygen")
@@ -1820,7 +1860,8 @@ signal.pause()
                     revision="1" * 40, mergeable=True)
         with patch.object(repository, "github", side_effect=[json.dumps(settings), json.dumps(pull)]) as github:
             with self.assertRaises(Invalid):
-                repository.merge_pull(8, repository.project, "stable", pull["revision"], expected_branch=pull["head"])
+                repository.merge_pull(8, repository.project, "stable", pull["revision"],
+                                      expected_branch=pull["head"], automatic=True)
             self.assertEqual([call.args[0] for call in github.call_args_list], ["", "/pulls/8"])
 
         destination = {"project": repository.project, "base": "stable", "number": 8}
@@ -1830,6 +1871,20 @@ signal.pause()
             with self.assertRaisesRegex(Invalid, "default target branch changed"):
                 repository.auto_merge_status({"branch": pull["head"], "revision": pull["revision"]}, destination)
             self.assertEqual([call.args[0] for call in github.call_args_list], ["/pulls/8", ""])
+
+    def test_validating_the_github_head_branch_does_not_change_manual_merge_mode(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        settings = {"base": "main", "squash": True, "merge": True}
+        pull = dict(state="open", draft=False, base="main", head="task-branch", source_id=1, base_id=1,
+                    revision="1" * 40, mergeable=True)
+        for automatic, method, error in ((False, "merge", GitHubError), (True, "squash", MergePending)):
+            responses = [json.dumps(settings), json.dumps(pull), GitHubError("Checks pending", status=405)]
+            with self.subTest(automatic=automatic), patch.object(repository, "github", side_effect=responses) as github:
+                with self.assertRaises(error):
+                    repository.merge_pull(8, repository.project, "main", pull["revision"],
+                                          expected_branch=pull["head"], automatic=automatic)
+                self.assertIn(f"merge_method={method}", github.call_args.args)
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
         task = self.submit("merged after the repository transfer")
@@ -2407,6 +2462,71 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
         self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+
+    def test_delete_does_not_reclaim_an_interrupted_local_publication(self):
+        (self.repo / "existing").write_text("keep this file\n")
+        git(self.repo, "add", "existing")
+        git(self.repo, "commit", "-qm", "Track a file on main")
+        target = git(self.repo, "rev-parse", "refs/heads/main")
+        index = git(self.repo, "ls-files", "--stage")
+        draft = self.cmd("draft", title="Delete during publication", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        publishing = threading.Event()
+        deleting_waits = threading.Event()
+        observed_claims = []
+        deleted = []
+        original_wait_for = self.service.changed.wait_for
+        original_claim = self.store.claim
+
+        @contextmanager
+        def pause_before_commit(checkout, ref, head, revision, message, check, lock_fd):
+            with prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
+                yield
+                publishing.set()
+                self.assertTrue(deleting_waits.wait(8), "Delete did not start waiting for publication")
+                check()
+
+        def wait_for(predicate, timeout=None):
+            if threading.current_thread() is not deleting:
+                return original_wait_for(predicate, timeout)
+            # Also leave a previously queued turn for the dispatcher to consider.
+            self.cmd("helper", task=task["id"], message="Stay queued during deletion")
+            deleting_waits.set()
+            self.assertTrue(original_wait_for(predicate, timeout=8), "Publication did not roll back")
+            self.assertTrue(original_wait_for(lambda: observed_claims, timeout=8), "Dispatcher did not attempt a claim")
+            return True
+
+        def observe_claim(*args, **kwargs):
+            observe = deleting_waits.is_set() and not self.service.active and not observed_claims
+            if observe:
+                merge = next(job for job in self.cmd("jobs") if job["stage"] == "auto_merge")
+            claimed = original_claim(*args, **kwargs)
+            if observe:
+                observed_claims.append((merge["status"], merge["attempts"], claimed))
+                self.service.changed.notify_all()
+            return claimed
+
+        deleting = threading.Thread(target=lambda: deleted.append(self.cmd("delete", task=task["id"])))
+        with (patch("zavod.repositories.prepare_ref_update", side_effect=pause_before_commit),
+              patch.object(self.service.changed, "wait_for", side_effect=wait_for),
+              patch.object(self.store, "claim", side_effect=observe_claim)):
+            self.service.start()
+            self.assertTrue(publishing.wait(8), "Publication did not reach the ref commit")
+            self.assertTrue((self.repo / "feature").exists(), "Git did not update the worktree")
+            self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), target)
+            deleting.start()
+            deleting.join(18)
+            self.assertFalse(deleting.is_alive(), "Delete did not complete after rollback")
+            self.wait_idle()
+
+        self.assertEqual(observed_claims, [("running", 1, None)])
+        self.assertEqual(deleted, [{"id": task["id"]}])
+        self.assertEqual(self.cmd("jobs"), [])
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/main"), target)
+        self.assertEqual(git(self.repo, "ls-files", "--stage"), index)
+        self.assertEqual((self.repo / "existing").read_text(), "keep this file\n")
+        self.assertFalse((self.repo / "feature").exists())
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_restart_recovers_local_merge_after_interrupting_post_merge_hook(self):
         draft = self.cmd("draft", title="Restart during final post-merge hook", auto_merge=True)

@@ -33,6 +33,7 @@ class Service:
         self.changed = threading.Condition(lock)
         self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
+        self.deleting = set()
         self.publishing_local = set()
         self.publishing_remote = set()
         self.repository_locks = defaultdict(threading.Lock)
@@ -70,16 +71,7 @@ class Service:
                 self.build_hosts_changed.notify_all()
                 return {"id": host}
             if name == "delete":
-                task_id = self.store.command_task(data)["id"]
-                if task_id in self.publishing_remote:
-                    raise Invalid("A GitHub write is in progress and may take effect. "
-                                  "Check the pull request after the request finishes before deleting the task.")
-                for job, control in self.active.values():
-                    if job["task"] == task_id:
-                        control.cancel()
-                # If publication already started, let Git finish updating the ref, index and
-                # worktree before removing the task. Preparation can be interrupted immediately.
-                self.changed.wait_for(lambda: task_id not in self.publishing_local)
+                return self.delete_task(self.store.command_task(data)["id"])
             with self.store.db:
                 result = self.store.command(name, data, self.workspace)
             if name == "halt":
@@ -88,6 +80,26 @@ class Service:
             if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                 self.notify()
             return result
+
+    def delete_task(self, task_id):
+        if task_id in self.deleting:
+            raise Invalid("This task is already being deleted.")
+        if task_id in self.publishing_remote:
+            raise Invalid("A GitHub write is in progress and may take effect. "
+                          "Check the pull request after the request finishes before deleting the task.")
+        # Keep deletion visible while the wait releases the scheduler lock. A
+        # canceled worker must never hand the task back to a fresh control.
+        self.deleting.add(task_id)
+        try:
+            for job, control in self.active.values():
+                if job["task"] == task_id:
+                    control.cancel()
+            self.changed.wait_for(lambda: task_id not in self.publishing_local)
+            with self.store.db:
+                return self.store.delete_task(task_id)
+        finally:
+            self.deleting.remove(task_id)
+            self.notify()
 
     def repository_command(self, name, data):
         with self.changed:
@@ -267,7 +279,7 @@ class Service:
                     # A deleted turn still owns its slots until its worker exits.
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
-                        job = self.store.claim(self.build_slots, active_stages)
+                        job = self.store.claim(self.build_slots, active_stages, deleting=self.deleting)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -276,7 +288,7 @@ class Service:
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
-                    retry_at = self.store.next_retry_at()
+                    retry_at = self.store.next_retry_at(deleting=self.deleting)
                     if retry_at is not None:
                         timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
                 self.changed.wait(timeout)
@@ -297,6 +309,8 @@ class Service:
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])
         except Exception as error:
             with self.changed, self.store.db:
+                if job["task"] in self.deleting:
+                    return
                 if isinstance(error, Interrupted) or control.stopped:
                     updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'",
                                                     (turn,))
@@ -325,6 +339,8 @@ class Service:
     @contextmanager
     def publish_local(self, task_id, control):
         with self.changed:
+            if task_id in self.deleting:
+                raise Interrupted()
             control.check()
             self.publishing_local.add(task_id)
         try:
@@ -337,6 +353,8 @@ class Service:
     @contextmanager
     def publish_remote(self, task_id, control):
         with self.changed:
+            if task_id in self.deleting:
+                raise Interrupted()
             control.check()
             self.publishing_remote.add(task_id)
         try:
@@ -406,7 +424,7 @@ class Service:
                     if pinned_number is None:
                         self.store.pin_auto_merge_destination(job, repository.project, base, number)
                 result, _ = repository.merge_pull(number, repository.project, base, revision,
-                                                  expected_branch=task["branch"], publish=publish)
+                                                  expected_branch=task["branch"], publish=publish, automatic=True)
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
