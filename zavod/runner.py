@@ -7,7 +7,7 @@ import subprocess
 import threading
 
 from .guard import guarded_command
-from .protocol import ROLES, Invalid, result_schema, validate_result
+from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
 
@@ -139,11 +139,15 @@ def prompt(context):
         )
     if ROLES[stage] == "reviewer":
         instructions += "\n\n" + REVIEW_DIRECTIONS
-    if stage not in ("help", "experiment"):
+    if "input" in ACTIONS[stage]:
         instructions += (
-            " Use input for a material question requiring the human. A resumed turn receives the answer in the thread. "
-            "After interruption, inspect any partial work before continuing."
+            " Use input for a material decision requiring the human. Explain the dilemma in message so the human "
+            "can decide from the task overview: state what needs deciding, why, and the tradeoffs between the choices. "
+            "Supply two or three distinct, self-contained suggested answers in input_options. Zavod provides a custom "
+            "answer automatically. For other actions, leave input_options empty. A resumed turn receives the answer "
+            "in the thread. After interruption, inspect any partial work before continuing."
         )
+    if "experiment" in ACTIONS[stage]:
         if task["experiments"]:
             if ROLES[stage] == "reviewer":
                 instructions += (

@@ -15,6 +15,7 @@ function mockWorkspace(repositories, tasks = [], {
   const views = [];
   const drafts = [];
   const submissions = [];
+  const replies = [];
   const overviews = [];
   const repositoryStatuses = [];
   let click;
@@ -23,6 +24,7 @@ function mockWorkspace(repositories, tasks = [], {
       let html = "";
       elements.set(selector, {
         checked: false,
+        disabled: false,
         inert: false,
         firstElementChild: null,
         get innerHTML() { return html; },
@@ -81,14 +83,23 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/submit") {
         const {task: id} = JSON.parse(body);
         submissions.push(id);
-        if (firstSubmitError && submissions.length === 1) {
-          return Promise.resolve(failure(firstSubmitError));
-        }
+        const error = submissions.length === 1 && firstSubmitError;
         return Promise.resolve(submissionGate).then(() => {
+          if (error) return failure(error);
           const task = tasks.find(candidate => candidate.id === id);
           task.state = "active";
           return response({...task, warning: submitWarning});
         });
+      }
+      if (path === "/api/reply") {
+        const request = JSON.parse(body);
+        replies.push(request);
+        const task = tasks.find(candidate => candidate.id === request.task);
+        const turn = task.turns.find(candidate => candidate.id === request.job);
+        turn.status = "queued";
+        turn.input_request = null;
+        task.waiting_input = false;
+        return Promise.resolve(response(task));
       }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
@@ -127,7 +138,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, views, drafts, submissions, overviews, repositoryStatuses, clickButton, submitForm, renderView};
+  return {element, views, drafts, submissions, replies, overviews, repositoryStatuses, clickButton, submitForm, renderView};
 }
 
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
@@ -211,6 +222,48 @@ test("the task details show a deferred remote branch check after submission", as
   await renderView();
   assert.ok(element("#content").innerHTML.includes(`<p class="hint" role="status">${warning}</p>`));
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
+});
+
+test("answer from the task overview or Turns with a suggestion or custom text", async () => {
+  const repository = "/checkouts/source";
+  const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
+    options: ["Keep <old>", "Adopt the new interface"]};
+  const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: []};
+  const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
+    input_request: question};
+  task.turns.push(turn);
+  const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
+  const content = element("#content");
+  await renderView();
+  assert.match(content.innerHTML, /data-task="4".*?badge waiting_input/s);
+  assert.match(content.innerHTML, /Needs attention.*?Keep the &lt;old&gt; interface\?.*?existing callers/s);
+  assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
+  assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
+  assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  const pendingView = views.at(-1);
+  await clickButton({answer: "7", choice: "1"});
+  assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
+  assert.equal(views.at(-1), pendingView);
+  assert.equal(content.inert, false);
+  await renderView(pendingView);
+  assert.doesNotMatch(content.innerHTML, /data-answer/);
+  assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
+
+  turn.status = "waiting_input";
+  turn.attempts = 3;
+  turn.input_request = question;
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.match(content.innerHTML, /Keep the &lt;old&gt; interface/);
+  await clickButton({answer: "7"});
+  assert.equal(element("#dialog-title").textContent, "Answer the agent");
+  assert.match(element("#fields").innerHTML, /Keep the &lt;old&gt; interface.*?<textarea name="message" required>/s);
+  assert.equal(replies.length, 1);
+  await element("#editor").listeners.get("submit")({preventDefault() {},
+    currentTarget: new Map([["message", "Keep both interfaces for one release"]])});
+  assert.deepEqual(replies.at(-1), {task: 4, job: 7, attempt: 3, message: "Keep both interfaces for one release"});
+  assert.equal(element("#dialog").open, false);
+  assert.equal(views.at(-1).request.page, "turns");
 });
 
 test("repository actions wait for the latest checkout to render", async () => {
@@ -509,7 +562,6 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   assert.equal(element("#submit-task").hidden, false);
   const dialog = element("#dialog");
   const close = element(".dialog-foot [data-action=close]");
-  dialog.querySelectorAll = () => [close];
 
   const fields = {title: "Submit immediately", repo: second, description: "Implement the change",
     criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on",
@@ -518,10 +570,9 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   assert.equal(element("#fields").inert, true);
   assert.equal(element("#save").disabled, true);
   assert.equal(element("#submit-task").disabled, true);
-  assert.equal(close.disabled, true);
-  let cancelPrevented = false;
-  dialog.listeners.get("cancel")({preventDefault() { cancelPrevented = true; }});
-  assert.equal(cancelPrevented, true);
+  assert.equal(close.disabled, false);
+  assert.equal(close.textContent, "Close");
+  assert.equal(element("#form-status").hidden, false);
   await submitForm(fields, element("#save"));
   assert.equal(drafts.length, 1);
   assert.deepEqual(submissions, []);
@@ -536,7 +587,8 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
 
   assert.equal(dialog.open, false);
   assert.equal(element("#fields").inert, false);
-  assert.equal(close.disabled, false);
+  assert.equal(close.textContent, "Cancel");
+  assert.equal(element("#form-status").hidden, true);
   assert.equal(views.at(-1).request.task, draft.id);
   assert.equal(views.at(-1).request.repo, second);
   await renderView();
@@ -599,4 +651,70 @@ test("a failed new task submission opens the saved draft and can be retried", as
   assert.equal(drafts.length, 1);
   assert.deepEqual(submissions, [draft.id, draft.id]);
   assert.match(element("#content").innerHTML, /class="badge active"/);
+});
+
+test("closing a pending draft save leaves the next editor usable", async () => {
+  const repository = "/checkouts/source";
+  const {element, views, drafts, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository]);
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({action: "new"});
+  const fields = {title: "Background draft", repo: repository, priority: "", revision: "", branch: ""};
+  const backgroundSave = submitForm(fields, element("#save"));
+  await clickButton({action: "close"});
+  assert.equal(element("#dialog").open, false);
+
+  await clickButton({action: "new"});
+  const nextSave = submitForm({...fields, title: "Next draft"}, element("#save"));
+  const overviewPoll = views.at(-1);
+  drafts[0].save();
+  await backgroundSave;
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#fields").inert, true);
+  assert.equal(element("#save").disabled, true);
+  assert.equal(views.at(-1), overviewPoll);
+  assert.deepEqual(submissions, []);
+
+  const nextDraft = drafts[1].save();
+  await nextSave;
+  assert.equal(views.at(-1).request.task, nextDraft.id);
+  await renderView();
+  assert.match(element("#content").innerHTML, /Background draft/);
+  assert.match(element("#content").innerHTML, /<h2>Next draft<\/h2>/);
+});
+
+test("closing a pending submission lets the user inspect and retry the saved draft", async () => {
+  const repository = "/checkouts/source";
+  const error = "Another submission is in progress in this checkout. Retry shortly.";
+  let finishSubmission;
+  const submissionGate = new Promise(resolve => { finishSubmission = resolve; });
+  const {element, drafts, submissions, clickButton, submitForm, renderView} =
+    mockWorkspace([repository], [], {firstSubmitError: error, submissionGate});
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({action: "new"});
+  const queued = submitForm({title: "Background submission", repo: repository, priority: "", revision: "", branch: ""},
+    element("#submit-task"));
+  const draft = drafts[0].save();
+  await setImmediate();
+  await clickButton({action: "close"});
+  assert.equal(element("#dialog").open, false);
+
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /<h2>Background submission<\/h2>/);
+  assert.match(content.innerHTML, /disabled>Submitting…<\/button>/);
+  await clickButton({action: "submit"});
+  assert.deepEqual(submissions, [draft.id]);
+
+  finishSubmission();
+  await queued;
+  assert.ok(content.innerHTML.includes(`<p class="error" role="alert">${error}</p>`));
+  await clickButton({action: "submit"});
+  await renderView();
+  assert.deepEqual(submissions, [draft.id, draft.id]);
+  assert.match(content.innerHTML, /class="badge active"/);
 });

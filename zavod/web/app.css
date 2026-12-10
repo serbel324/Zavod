@@ -138,6 +138,7 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .repository-row > div { flex: 1 1 145px; min-width: 0 }
 .entry .actions { margin-top: 9px }
 .entry .actions button { padding: 4px 10px }
+.input-answers button { max-width: 100%; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere }
 .entry:first-child, .list-tools + .entry { padding-top: 0 }
 .entry p { white-space: pre-wrap; margin-top: 5px }
 .entry details { margin-top: 7px }
