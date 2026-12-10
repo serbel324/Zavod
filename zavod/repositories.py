@@ -343,10 +343,9 @@ class Repository:
         if (hosted_project(host, path) or "").casefold() != self.project.casefold():
             raise Invalid("The fetch and push destinations must identify the same GitHub repository.")
         ref = f"refs/heads/{task['branch']}"
-        options = ["--no-follow-tags"]
-        if previous_revision:
-            # branch_status already verified ancestry. The lease also rejects a concurrent rewind.
-            options.append(f"--force-with-lease={ref}:{previous_revision}")
+        # A new PR can publish an unused name or retry an already up-to-date push.
+        # Updating a PR requires the exact remote tip previously checked for ancestry.
+        options = ["--no-follow-tags", f"--force-with-lease={ref}:{previous_revision or ''}"]
         network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
                     self.remote, f"{task['revision']}:{ref}")
 

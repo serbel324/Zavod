@@ -165,6 +165,82 @@ class Harness(unittest.TestCase):
         submitted = self.cmd("submit", task=task["id"])
         self.assertEqual(submitted["base"], git(self.repo, "rev-parse", "stable"))
 
+    def test_generated_branch_uses_title_and_avoids_ref_namespace_conflicts(self):
+        git(self.repo, "branch", "source")
+        git(self.repo, "branch", "source-2/tasks")
+        git(self.repo, "branch", "source-2/TASKS-2/other")
+        git(self.repo, "branch", "source-2/tasks-3/improve-trim-admission/child")
+
+        first = self.submit("Improve TRIM admission!")
+        second = self.submit("Improve TRIM admission!")
+        fallback = self.submit("🚧")
+
+        self.assertEqual(first["branch"], "source-2/tasks-3/improve-trim-admission-2")
+        self.assertEqual(second["branch"], "source-2/tasks-3/improve-trim-admission-3")
+        self.assertEqual(fallback["branch"], "source-2/tasks-3/task")
+        for task in (first, second, fallback):
+            self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{task['branch']}"), task["base"])
+
+    def test_invalid_or_taken_branch_keeps_task_as_draft(self):
+        branch = "storage/disk/improve-trim-admission"
+        with self.assertRaises(Invalid):
+            self.cmd("draft", title="TRIM", branch="storage/disk")
+        task = self.cmd("draft", title="TRIM", branch="storage/disk/bad..name")
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task["id"])
+
+        self.cmd("edit", task=task["id"], branch=branch)
+        git(self.repo, "branch", "Storage/Disk")
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task["id"])
+        git(self.repo, "branch", "-D", "Storage/Disk")
+        git(self.repo, "branch", "Storage/Disk/other")
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task["id"])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "draft")
+        self.assertEqual(self.cmd("jobs"), [])
+
+        git(self.repo, "branch", "-D", "Storage/Disk/other")
+        self.cmd("submit", task=task["id"])
+        git(self.repo, "branch", "-D", branch)
+        duplicate = self.cmd("draft", title="Duplicate", branch=branch)
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=duplicate["id"])
+        self.assertEqual(self.cmd("show", task=duplicate["id"])["state"], "draft")
+        self.assertEqual(len(self.cmd("jobs")), 1)
+
+    def test_branch_taken_during_submission_rolls_back_queued_turn(self):
+        branch = "storage/disk/improve-trim-admission"
+        task = self.cmd("draft", title="TRIM", branch=branch)
+        create = self.ws.create_task_branch
+
+        def claim_after_check(repository, name, revision):
+            git(repository, "branch", name, "main")
+            create(repository, name, revision)
+
+        with patch.object(self.ws, "create_task_branch", side_effect=claim_after_check):
+            with self.assertRaises(Invalid):
+                self.cmd("submit", task=task["id"])
+        self.assertEqual(self.store.task(task["id"]), task)
+        self.assertEqual(self.cmd("jobs"), [])
+        self.assertEqual(git(self.repo, "rev-parse", f"refs/heads/{branch}"), git(self.repo, "rev-parse", "main"))
+
+    def test_requested_branch_names_the_worktree_and_delivery(self):
+        branch = "storage/disk/improve-trim-admission"
+        task = self.cmd("draft", title="Improve TRIM admission")
+        self.assertEqual(self.cmd("edit", task=task["id"], branch=branch)["branch"], branch)
+        git(self.repo, "tag", branch)
+        self.assertEqual(self.cmd("submit", task=task["id"])["branch"], branch)
+
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.state / "worktrees" / str(task["id"])
+        ref = f"refs/heads/{branch}"
+        self.assertEqual(git(worktree, "symbolic-ref", "HEAD"), ref)
+        delivery, = self.cmd("repository-status", repo="source")["branches"]
+        self.assertEqual(delivery["branch"], branch)
+        self.assertEqual(delivery["revision"], git(self.repo, "rev-parse", ref))
+
     def test_helper_can_edit_saved_draft_or_give_advice(self):
         task = self.cmd("draft", title="Parser", criteria="Parse lists.", priority=9)
         self.service.start()
@@ -945,6 +1021,13 @@ signal.pause()
                 self.cmd("merge-branch", **request)
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **{**request, "base": "main"})
+            ref = f"refs/heads/{task['branch']}"
+            git(self.repo, "push", str(remote), f"{task['base']}:{ref}")
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(git(remote, "rev-parse", ref), task["base"])
+            self.assertEqual(posts, [])
+            git(remote, "update-ref", "-d", ref)
             with self.assertRaises(Invalid):
                 self.cmd("create-pr", **request)
             self.assertEqual(git(remote, "rev-parse", task["branch"]), request["revision"])

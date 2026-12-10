@@ -4,11 +4,13 @@ import os
 import re
 import subprocess
 from pathlib import Path, PurePosixPath
+from unicodedata import normalize
 
 from .protocol import Invalid
 
 
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
+BRANCH_REF_PREFIX = "refs/heads/"
 
 
 def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False):
@@ -22,6 +24,37 @@ def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_stat
     if preserve_output:
         return os.fsdecode(result.stdout)
     return result.stdout.strip()
+
+
+def branch_segment(value, fallback):
+    # Cap the UTF-8 length with room for a numeric suffix on loose Git refs.
+    slug = re.sub(r"[\W_]+", "-", normalize("NFKC", value).casefold()).strip("-")
+    return slug[:60].rstrip("-") or fallback
+
+
+def branch_key(segment):
+    return normalize("NFC", segment).casefold()
+
+
+def available_segment(preferred, paths, *, leaf=False):
+    # A Git ref cannot be both a branch and a directory. On case-insensitive
+    # filesystems, the spelling of an existing directory also affects new refs.
+    used = {branch_key(part) for part, *rest in paths if leaf or not rest or part != branch_key(part)}
+    candidate = preferred
+    suffix = 2
+    while branch_key(candidate) in used:
+        candidate = f"{preferred}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def branch_paths_conflict(requested, existing):
+    for wanted, present in zip(requested, existing):
+        if branch_key(wanted) != branch_key(present):
+            return False
+        if wanted != present:
+            return True
+    return True  # The paths are identical or one is a prefix of the other.
 
 
 class Workspace:
@@ -52,6 +85,34 @@ class Workspace:
                               "Create main with a commit, or set an existing revision in Edit draft.") from error
             raise Invalid(f"Could not resolve {revision!r} to a commit in {checkout}. "
                           "Check the branch, tag, or commit in Edit draft.") from error
+
+    def task_branch(self, repository, title, requested, reserved):
+        refs = git(repository, "for-each-ref", "--format=%(refname)", BRANCH_REF_PREFIX, preserve_output=True)
+        used = {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs.split("\n") if ref}
+        used.update(reserved)
+        paths = [branch.split("/") for branch in used]
+        if requested is not None:
+            git(repository, "check-ref-format", "--branch", requested)
+            parts = requested.split("/")
+            if any(branch_paths_conflict(parts, path) for path in paths):
+                raise Invalid(f"Branch name {requested!r} overlaps an existing Git branch or task. Choose another name.")
+            return requested
+
+        area = available_segment(branch_segment(Path(repository).name, "repo"), paths)
+        within_area = [rest for part, *rest in paths if part == area and rest]
+        component = available_segment("tasks", within_area)
+        within_component = [rest for part, *rest in within_area if part == component and rest]
+        feature = available_segment(branch_segment(title, "task"), within_component, leaf=True)
+        return f"{area}/{component}/{feature}"
+
+    def create_task_branch(self, repository, branch, revision):
+        # Claim the ref before the scheduler can attach a worktree. Git rejects
+        # a competing creation even if it happens after the availability check.
+        git(repository, "branch", "--no-track", "--", branch, revision)
+        ref = BRANCH_REF_PREFIX + branch
+        if git(repository, "for-each-ref", "--format=%(refname)", ref) != ref:
+            git(repository, "update-ref", "-d", ref, revision)
+            raise Invalid(f"Git could not store {branch!r} with that spelling. Choose another branch name.")
 
     def prepare(self, task, job, run_git):
         path = self.state / "worktrees" / str(task["id"])
@@ -132,7 +193,7 @@ class Workspace:
                 (path / name).unlink(missing_ok=True)
 
     def check(self, path, task, job, run_git):
-        if run_git(path, "symbolic-ref", "--short", "HEAD") != task["branch"]:
+        if run_git(path, "symbolic-ref", "HEAD") != BRANCH_REF_PREFIX + task["branch"]:
             raise Invalid("The task worktree is on a different branch")
         head = run_git(path, "rev-parse", "HEAD")
         if job["stage"] == "implement":

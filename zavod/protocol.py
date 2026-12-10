@@ -21,7 +21,8 @@ ACTIONS = {
 
 
 DRAFT_FIELDS = {"title": "string", "description": "string", "criteria": "string",
-                "design": "boolean", "priority": "integer", "revision": "string", "experiments": "boolean"}
+                "design": "boolean", "priority": "integer", "revision": "string", "experiments": "boolean",
+                "branch": "string"}
 
 
 def draft_values(data):
@@ -37,10 +38,16 @@ def draft_values(data):
         elif kind == "boolean":
             if type(value) is not bool:
                 raise Invalid(f"{key} must be a boolean")
-        elif key == "revision":
+        elif key in ("revision", "branch"):
             if value is not None and not isinstance(value, str):
-                raise Invalid("revision must be text")
+                raise Invalid(f"{key} must be text")
             value = (value or "").strip() or None
+            if key == "branch" and value is not None:
+                parts = value.split("/")
+                if len(parts) != 3 or not all(parts) or "\0" in value:
+                    raise Invalid("Enter a branch name in the form area/component/feature")
+                if any(len(part.encode()) > 255 for part in parts):
+                    raise Invalid("Branch name components must fit in 255 UTF-8 bytes")
         elif key == "title":
             nonempty(value, key)
         elif not isinstance(value, str):

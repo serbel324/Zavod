@@ -89,3 +89,16 @@ class CliTest(unittest.TestCase):
                     code, stdout, stderr, bodies = self.run_cli("--json", *args, flag, responses=[result])
                     self.assertEqual((code, stderr, bodies), (0, "", requested))
                     self.assertEqual(json.loads(stdout), result)
+
+    def test_branch_name_can_be_set_on_draft_and_cleared_on_edit(self):
+        branch = "storage/disk/improve-trim-admission"
+        created = {"id": 1, "title": "TRIM", "branch": branch}
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "draft", "TRIM", "--branch", branch, responses=[created])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"title": "TRIM", "branch": branch}]))
+        self.assertEqual(json.loads(stdout), created)
+
+        cleared = {**created, "branch": None}
+        code, stdout, stderr, bodies = self.run_cli("--json", "edit", "1", "--branch", "", responses=[cleared])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 1, "branch": ""}]))
+        self.assertEqual(json.loads(stdout), cleared)

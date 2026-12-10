@@ -349,10 +349,14 @@ class Store:
                 raise Invalid("Task is already submitted")
             options = draft_values({key: data.get(key, task[key]) for key in ("priority", "revision")})
             revision = workspace.resolve_revision(task["repository"], options["revision"])
-            branch = f"zavod/{self.config()['instance']}/{task_id}"
+            reserved = self.rows("""SELECT branch FROM tasks WHERE repository=? AND state!='draft'
+                                    AND branch IS NOT NULL""", task["repository"])
+            branch = workspace.task_branch(task["repository"], task["title"], task["branch"],
+                                           (row["branch"] for row in reserved))
             self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?
                                WHERE id=?""", (options["priority"], revision, revision, branch, task_id))
             self.enqueue(task_id, "design" if task["design"] else "implement", revision)
+            workspace.create_task_branch(task["repository"], branch, revision)
         elif cmd == "helper":
             return self.queue_helper(task_id, data)
         elif cmd == "reply":

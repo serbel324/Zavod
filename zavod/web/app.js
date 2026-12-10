@@ -614,15 +614,19 @@ function taskForm(edit) {
     `<div class="draft-settings">${field("priority", "Priority (optional)", task.priority, "number")}
       ${field("revision", "Starting revision (optional)", task.revision)}</div>` +
     '<p class="hint">Defaults to priority 0 and the latest local main commit at submission.</p>' +
+    field("branch", "Branch name (optional)", task.branch) +
+    '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
       experiments: form.has("experiments"),
-      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null};
+      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
+      branch: form.get("branch").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
-      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments)};
+      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
+        branch: task.branch ?? null};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }

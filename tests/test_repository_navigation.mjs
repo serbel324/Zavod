@@ -306,14 +306,17 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   await clickButton({action: "new"});
   assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
+  assert.match(element("#fields").innerHTML, /name="branch"/);
   // Choose another checkout and leave Allow experiments unchecked.
-  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: ""}));
+  const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: "",
+    branch: " storage/disk/improve-trim-admission "}));
   const saved = element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: form});
   const {request, resolve} = drafts[0];
   assert.equal(request.repo, first);
   assert.equal(request.experiments, false);
+  assert.equal(request.branch, "storage/disk/improve-trim-admission");
   const newDraft = {id: 2, title: request.title, repository: request.repo, state: "draft",
-    experiments: Number(request.experiments), turns: []};
+    branch: request.branch, experiments: Number(request.experiments), turns: []};
   tasks.push(newDraft);
   resolve(newDraft);
   // Let the save response start processing, then deliver the outgoing poll's response.
@@ -328,4 +331,5 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.equal(element("#page-title").textContent, "first");
   assert.match(element("#content").innerHTML, /<h2>New draft<\/h2>/);
   assert.match(element("#content").innerHTML, /<dt>Experiments<\/dt><dd class="mono">Disabled<\/dd>/);
+  assert.match(element("#content").innerHTML, /<dt>Branch<\/dt><dd class="mono">storage\/disk\/improve-trim-admission<\/dd>/);
 });
