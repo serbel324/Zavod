@@ -326,6 +326,7 @@ function repositoriesPage(path) {
   const {project, source_project: source, upstream_project: upstream} = result;
   const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
   const destinationError = result.destination_error;
+  const resetTarget = result.can_reset_to_fork ? action("reset-pr-target", "Use fork for pull requests") : "";
   const forkActions = upstream ? `<div class="actions fork-actions">
     <label for="pr-target">Pull request target</label>
     <select id="pr-target">
@@ -338,7 +339,7 @@ function repositoriesPage(path) {
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl>${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>` : forkActions}</div></section>`;
+    </dl>${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}</div></section>`;
   if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
@@ -412,6 +413,16 @@ function integrationAction(result, branch) {
   if (branch.pull) return {command: "update-pr", label: "Update PR"};
   if (result.project) return {command: "create-pr", label: "Create PR"};
   return {command: "merge-branch", label: "Merge"};
+}
+
+async function setPrTarget(project) {
+  const {path, result} = repositoryPanel;
+  try {
+    await repositoryAction(path, "set-pr-target", {project, source_project: result.source_project},
+      () => `Pull request target set to ${project}.`);
+  } catch (error) {
+    notice(error.message);
+  }
 }
 
 function syncFork() {
@@ -738,6 +749,7 @@ function handleAction(id) {
     return watch();
   }
   if (id === "add-build-host") return buildHostForm();
+  if (id === "reset-pr-target") return setPrTarget(repositoryPanel.result.source_project);
   if (id === "sync-fork") return syncFork();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
@@ -856,15 +868,8 @@ $("#repo-filter").addEventListener("change", event => {
 
 $("#content").addEventListener("change", async event => {
   if (event.target.id !== "pr-target") return;
-  const {path, result} = repositoryPanel;
-  const project = event.target.value;
   event.target.disabled = true;
-  try {
-    await repositoryAction(path, "set-pr-target", {project, source_project: result.source_project},
-      () => `Pull request target set to ${project}.`);
-  } catch (error) {
-    notice(error.message);
-  }
+  await setPrTarget(event.target.value);
 });
 
 $("#merged-filter").addEventListener("change", () => {

@@ -90,7 +90,7 @@ class Service:
             project = data.get("project")
             source_project = data.get("source_project")
             if name == "set-pr-target":
-                upstream_id = repository.pr_preference(project, source_project)
+                upstream_id = repository.pr_preference(project, source_project, upstream_id)
                 with self.changed, self.store.db:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down")

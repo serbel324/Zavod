@@ -204,25 +204,47 @@ test("fork controls change the PR target and sync the fork independently", async
   ]);
 });
 
-test("an unavailable saved PR target leaves checkout details and refresh visible", async () => {
+test("an unavailable saved PR target keeps checkout details and allows a verified fork reset", async () => {
   const repo = "/checkouts/fork";
-  const repositoryApi = command => {
+  const fork = "github.com/team/fork";
+  const actions = [];
+  let canReset = false;
+  let unavailable = true;
+  const repositoryApi = (command, request) => {
+    if (command === "set-pr-target") {
+      actions.push(request);
+      unavailable = false;
+      return {project: fork};
+    }
     assert.equal(command, "repository-status");
-    return {connection: "network", remotes: ["fork", "upstream"], remote: "fork",
-      source_project: "github.com/team/fork", project: null, base: null, checkout_branch: "personal",
-      dirty: true, destination_error: "GitHub unavailable", branches: [], pulls: []};
+    return {connection: "network", remotes: ["fork"], remote: "fork", source_project: fork,
+      project: unavailable ? null : fork, base: unavailable ? null : "fork-main", checkout_branch: "personal",
+      dirty: true, destination_error: unavailable ? "Original unavailable" : null,
+      can_reset_to_fork: canReset, branches: [], pulls: []};
   };
   const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
   await renderView();
   await clickButton({repository: repo});
   await renderView();
-  const {innerHTML} = element("#content");
+  const content = element("#content");
+  const {innerHTML} = content;
   assert.match(innerHTML, /Network remote/);
   assert.match(innerHTML, /personal/);
   assert.match(innerHTML, /Uncommitted changes/);
-  assert.match(innerHTML, /GitHub unavailable/);
+  assert.match(innerHTML, /Original unavailable/);
   assert.match(innerHTML, /data-action="refresh-repository"/);
-  assert.doesNotMatch(innerHTML, /id="pr-target"|data-action="sync-fork"|data-integrate|data-merge-pr/);
+  assert.doesNotMatch(innerHTML, /id="pr-target"|data-action="(sync-fork|reset-pr-target)"|data-integrate|data-merge-pr/);
+
+  canReset = true;
+  await clickButton({action: "refresh-repository"});
+  await setImmediate();
+  assert.match(content.innerHTML, /data-action="reset-pr-target"/);
+  assert.doesNotMatch(content.innerHTML, /data-action="sync-fork"|data-integrate|data-merge-pr/);
+  await clickButton({action: "reset-pr-target"});
+  await setImmediate();
+  assert.deepEqual(actions, [{repo, project: fork, source_project: fork}]);
+  assert.match(content.innerHTML, /fork-main/);
+  assert.doesNotMatch(content.innerHTML, /Original unavailable|data-action="reset-pr-target"/);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {
