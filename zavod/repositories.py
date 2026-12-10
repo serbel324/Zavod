@@ -175,18 +175,6 @@ def same_repository(pull):
     return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
 
 
-@dataclass
-class BranchStatus:
-    ready: list[dict] = field(default_factory=list)
-    conflicts: list[dict] = field(default_factory=list)
-    merged: list[dict] = field(default_factory=list)
-    published_heads: list[tuple[dict, dict]] = field(default_factory=list)
-    legacy_original_updates: set[int] = field(default_factory=set)
-    tip: str | None = None
-    check_error: Invalid | None = None
-    next_history_start: int | None = None
-
-
 @dataclass(frozen=True)
 class HostedRemote:
     name: str
@@ -208,6 +196,23 @@ class HostedRemote:
 class Fork:
     upstream_project: str
     upstream: HostedRemote
+
+
+@dataclass(frozen=True)
+class ReadyBranch:
+    entry: dict
+    push_destination: HostedRemote | None = None
+
+
+@dataclass
+class BranchStatus:
+    ready: list[ReadyBranch] = field(default_factory=list)
+    conflicts: list[dict] = field(default_factory=list)
+    merged: list[dict] = field(default_factory=list)
+    published_heads: list[tuple[dict, dict]] = field(default_factory=list)
+    tip: str | None = None
+    check_error: Invalid | None = None
+    next_history_start: int | None = None
 
 
 class Repository:
@@ -417,11 +422,14 @@ class Repository:
             return same_repository(pull)
         return pull["source_id"] == self.source_details["id"] and pull["base_id"] == self.fork.upstream.details["id"]
 
+    def is_legacy_original_pull(self, pull):
+        return (self.project != self.source_project
+                and pull["base_id"] == self.fork.upstream.details["id"] == pull.get("source_id"))
+
     def matches_legacy_original_pull(self, pull, pin, base):
         # A PR's head repository and ref are fixed. Its destination-scoped pin
         # identifies the older PR even if the task now uses a different fork ref.
-        return (self.project != self.source_project and pull.get("number") == pin["number"]
-                and pull["base_id"] == self.fork.upstream.details["id"] == pull.get("source_id")
+        return (self.is_legacy_original_pull(pull) and pull.get("number") == pin["number"]
                 and pull.get("base") == base == pin["base"])
 
     def upstream_head_prefix(self):
@@ -586,12 +594,15 @@ class Repository:
         refs = git(self.path, "for-each-ref", "--format=%(refname) %(objectname)", BRANCH_REF_PREFIX, preserve_output=True)
         heads = dict(line.split(" ", 1) for line in refs.split("\n") if line)
         published = {}
+        legacy_original_pulls = {}
         repository_id = self.destination_details()["id"] if self.project else None
         original_target = self.project != self.source_project
         open_pulls = {pr["number"]: pr for pr in pulls}
         for pr in pulls:
             if self.is_delivery_pull(pr) and pr["base_id"] == repository_id:
                 published.setdefault(pr["head"], []).append(pr)
+            elif self.is_legacy_original_pull(pr) and pr["base"] == base:
+                legacy_original_pulls[(pr["head"], pr["revision"])] = pr
         tip = fetch_refs.enter_context(self.branch_tip(base))
         result.tip = tip
         conflicts_only = merged_revision is not None
@@ -662,7 +673,7 @@ class Repository:
                 continue
             source = self.delivery_head(task) if self.project else branch
             candidates = published.get(source, ())
-            legacy_original = False
+            push_destination = None
             if pinned:
                 pr = open_pulls[pinned["number"]]
                 if pr["base"] != base:
@@ -670,8 +681,7 @@ class Repository:
                 if pr not in candidates:
                     if not self.matches_legacy_original_pull(pr, pinned, base):
                         continue
-                    legacy_original = True
-                    source = pr["head"]
+                    push_destination = self.fork.upstream
                 if pr["revision"] != revision:
                     if pinned["base"] != base or pr["revision"] != pinned["revision"]:
                         continue
@@ -680,8 +690,16 @@ class Repository:
             else:
                 matching = [candidate for candidate in candidates if candidate["revision"] == revision]
                 pr = next((candidate for candidate in matching if candidate["base"] == base), None)
+                if pr is None and legacy_original_pulls:
+                    # Before fork targets, same-repository PRs used the ordinary publication branch.
+                    legacy_branch = task["publication_branches"]["fork"] or branch
+                    pr = legacy_original_pulls.get((legacy_branch, revision))
+                    if pr is not None:
+                        push_destination = self.fork.upstream
                 if pr is None and matching:
                     continue
+            if push_destination is not None:
+                source = pr["head"]
             pull = {"number": pr["number"], "revision": pr["revision"]} if pr else None
             if pull and pull["revision"] == revision:
                 # Git can publish a head before Zavod commits the corresponding pin.
@@ -709,11 +727,9 @@ class Repository:
             if has_conflicts:
                 result.conflicts.append(entry)
             else:
-                result.ready.append(entry)
-                if legacy_original:
-                    result.legacy_original_updates.add(pr["number"])
+                result.ready.append(ReadyBranch(entry, push_destination))
         if start_index:
-            result.ready.sort(key=lambda task: task["id"], reverse=True)
+            result.ready.sort(key=lambda ready: ready.entry["id"], reverse=True)
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
         return result
 
@@ -764,7 +780,7 @@ class Repository:
                 with ExitStack() as fetch_refs:
                     result = self.branch_status(
                         tasks, status["base"], status["pulls"], fetch_refs, history_start=history_start)
-                status["branches"] = result.ready
+                status["branches"] = [ready.entry for ready in result.ready]
                 status["conflicts"] = result.conflicts
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
                     # Keep this history window available for a confirmed refresh.
@@ -816,18 +832,16 @@ class Repository:
             if not status.ready:
                 raise Invalid("This branch is no longer ready. Refresh to see the current branches and PRs.")
             ready = status.ready[0]
-            pull = ready.get("pull")
+            pull = ready.entry.get("pull")
             fork_tip = status.tip if self.project == self.source_project else None
             if command == "update-pr":
                 if not pull or pull != expected_pull:
                     raise Invalid("The pull request changed. Refresh before updating it.")
-                destination = None
                 published_tip = fork_tip
-                if pull["number"] in status.legacy_original_updates:
-                    destination = self.fork.upstream
+                if ready.push_destination is not None:
                     published_tip = status.tip
-                self.push_revision(ready["branch"], task["revision"], previous_revision=pull["revision"],
-                                   published_tip=published_tip, destination=destination)
+                self.push_revision(ready.entry["branch"], task["revision"], previous_revision=pull["revision"],
+                                   published_tip=published_tip, destination=ready.push_destination)
                 return {"number": pull["number"]}
             if self.project:
                 if pull:

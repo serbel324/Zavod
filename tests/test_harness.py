@@ -1833,6 +1833,12 @@ signal.pause()
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
     def test_original_target_updates_a_pinned_pr_opened_directly_before_upgrade(self):
+        self.update_pr_opened_directly_before_upgrade(already_pinned=True)
+
+    def test_original_target_pins_a_pre_upgrade_pr_during_its_first_conflict(self):
+        self.update_pr_opened_directly_before_upgrade(already_pinned=False)
+
+    def update_pr_opened_directly_before_upgrade(self, *, already_pinned):
         task = self.submit("Update an existing same-repository PR")
         self.service.start()
         self.wait_idle()
@@ -1850,19 +1856,16 @@ signal.pause()
         git(self.repo, "push", str(remotes["origin"]), "main:stable")
         target = git(self.repo, "rev-parse", "main")
         pull = dict(number=7, head=legacy_head, base="stable", source_id=1, base_id=1)
-        legacy_pin = dict(project=original, base="stable", number=7, revision=approved)
         with self.store.db:
             self.store.set_publication_branch(task, legacy_head, target="fork", head=legacy_head)
-            job_id = self.store.next_id("jobs")
-            git(self.repo, "update-ref", self.service.merge_target_ref({"id": job_id}), target)
-            self.store.queue_conflict_resolution(task, "stable", target, None, job_id=job_id)
-            self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(legacy_pin), task["id"]))
-        self.cmd("resume")
-        self.wait_idle()
-        reviewed = self.store.task(task["id"])
-        revision = reviewed["revision"]
-        self.assertEqual((reviewed["state"], git(self.repo, "rev-parse", revision + "^1")), ("delivered", approved))
+            if already_pinned:
+                legacy_pin = dict(project=original, base="stable", number=7, revision=approved)
+                job_id = self.store.next_id("jobs")
+                git(self.repo, "update-ref", self.service.merge_target_ref({"id": job_id}), target)
+                self.store.queue_conflict_resolution(task, "stable", target, None, job_id=job_id)
+                self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(legacy_pin), task["id"]))
         merged = False
+        other_pulls = []
 
         def github(repository, endpoint="", *args, timeout=None, project=None):
             project = (project or repository.project).casefold()
@@ -1870,6 +1873,8 @@ signal.pause()
                 return json.dumps(details[project])
             if endpoint.startswith("/pulls?"):
                 if project == original and not merged:
+                    if other_pulls:
+                        return "\n".join(map(json.dumps, other_pulls))
                     return json.dumps({**pull, "revision": git(remotes["origin"], "rev-parse", legacy_head)})
                 return ""
             if endpoint == "/pulls" and "state=closed" in args:
@@ -1878,12 +1883,36 @@ signal.pause()
                 return json.dumps({**pull, "state": "closed", "merged": True, "revision": revision})
             self.fail(f"Unexpected GitHub request: {project} {endpoint} {args}")
 
-        request = dict(repo="source", source_project=fork, project=original, base="stable",
-                       task=task["id"], revision=revision)
         with patch.object(Repository, "github", autospec=True, side_effect=github):
             self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            request = dict(repo="source", source_project=fork, project=original, base="stable",
+                           task=task["id"], revision=approved)
+            if not already_pinned:
+                mismatches = (dict(head=branch), dict(base="next"), dict(revision=target), dict(source_id=99),
+                              dict(base_id=99), dict(source_id=99, base_id=99))
+                other_pulls = [{**pull, "number": number, "revision": approved, **mismatch}
+                               for number, mismatch in enumerate(mismatches, start=10)]
+                conflict, = self.cmd("repository-status", repo="source")["conflicts"]
+                self.assertNotIn("pull", conflict)
+                other_pulls = []
+                delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
+                self.assertEqual((delivery["conflict_pull"], delivery["pull_pins"]), (None, []))
+                # Queue directly so a preceding status refresh cannot supply the pin.
+                job = self.cmd("resolve-conflicts", **request)
+                self.assertEqual(job["merge_target"], target)
+                row = self.store.one("SELECT pull_pins FROM tasks WHERE id=?", task["id"])
+                pin = dict(number=7, revision=approved, base="stable", host="github.com", repository_id=1)
+                self.assertEqual(json.loads(row["pull_pins"] or "[]"), [pin])
+            self.cmd("resume")
+            self.wait_idle()
+            reviewed = self.store.task(task["id"])
+            revision = reviewed["revision"]
+            self.assertEqual((reviewed["state"], git(self.repo, "rev-parse", revision + "^1")), ("delivered", approved))
+            request["revision"] = revision
             ready, = self.cmd("repository-status", repo="source")["branches"]
             self.assertEqual((ready["branch"], ready["pull"]), (legacy_head, {"number": 7, "revision": approved}))
+            with self.assertRaisesRegex(Invalid, "already has an open pull request"):
+                self.cmd("create-pr", **request)
             pull["source_id"] = 99
             with self.assertRaises(Invalid):
                 self.cmd("update-pr", **request, number=7, pull_revision=approved)
