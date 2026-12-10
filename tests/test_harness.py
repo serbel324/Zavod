@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
-from zavod.repositories import GitHubError, Repository
+from zavod.repositories import GitHubError, Repository, prepare_ref_update
 from zavod.runner import Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
@@ -320,6 +320,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(landed["state"], "merged")
         self.assertEqual(landed["turns"][-1]["outcome"], "merged")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "ORIG_HEAD"), task["base"])
 
     def test_auto_merge_returns_conflicting_delivery_for_review(self):
         draft = self.cmd("draft", title="Conflicting change", auto_merge=True)
@@ -372,6 +373,52 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD^1", "HEAD^2").splitlines(), [target, detail["revision"]])
         self.assertEqual(feature.read_bytes(), b"implemented\n")
         self.assertEqual(backup.read_bytes(), original)
+
+    def test_auto_merge_rejects_checkout_switch_before_publication(self):
+        draft = self.cmd("draft", title="Switch checkout during automatic merge", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "branch", "release")
+        publish = self.service.publish_local
+
+        def switch_and_publish(*args):
+            git(self.repo, "switch", "-q", "release")
+            return publish(*args)
+
+        with patch.object(self.service, "publish_local", side_effect=switch_and_publish):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+        self.assertEqual(git(self.repo, "symbolic-ref", "HEAD"), "refs/heads/release")
+        self.assertEqual(git(self.repo, "rev-parse", "main", "release").splitlines(), [target, target])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertFalse((self.repo / "feature").exists())
+
+    def test_auto_merge_restores_checkout_if_ref_update_aborts(self):
+        draft = self.cmd("draft", title="Abort local ref update", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+
+        @contextmanager
+        def abort_transaction(*args):
+            with prepare_ref_update(*args):
+                yield
+                self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+                with self.assertRaises(Invalid):
+                    git(self.repo, "symbolic-ref", "HEAD", "refs/heads/another-branch")
+                raise Invalid("Aborted before committing the branch update")
+
+        with patch("zavod.repositories.prepare_ref_update", side_effect=abort_transaction):
+            self.service.start()
+            self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+        self.assertIn("Aborted before committing", detail["turns"][-1]["error"])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertFalse((self.repo / "feature").exists())
 
     def test_remove_repository_does_not_stop_a_claimed_auto_merge(self):
         draft = self.cmd("draft", title="Merge during unregister", auto_merge=True)
@@ -878,7 +925,7 @@ signal.pause()
         request = dict(repo="source", number=number, project="github.com/team/project", base="stable", revision=revision)
         pull = dict(state="open", draft=False, base="stable", revision=revision, mergeable=True,
                     head=task["branch"], source_id=1, base_id=1)
-        settings = {"base": "stable", "method": "squash"}
+        settings = {"base": "stable", "squash": True}
         outcome = {"merged": True, "sha": merge_revision}
         confirmation = {"merged": True, "base": "stable", "revision": revision}
         pending_confirmation = False
@@ -945,7 +992,7 @@ signal.pause()
             self.wait_idle()
             rebase_head = self.store.task(rebased["id"])["revision"]
             number = 8
-            settings["method"] = "rebase"
+            settings.update(squash=False, rebase=True)
             pull.update(head=rebased["branch"], revision=rebase_head)
             confirmation["revision"] = rebase_head
             self.assertEqual(self.cmd("merge-pr", **{**request, "number": number, "revision": rebase_head}),
@@ -984,7 +1031,7 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             nonlocal landed
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", method="squash"))
+                return json.dumps(dict(base="stable", owner="team", squash=True))
             if endpoint == "/pulls/7":
                 return json.dumps(dict(state="open", draft=False, base="stable", revision=incoming_revision,
                                        mergeable=True, head=incoming["branch"], source_id=1, base_id=1, merged=landed))
@@ -1111,6 +1158,8 @@ signal.pause()
                     state="open", mergeable=True, source_id=1, base_id=1)
         posts = []
         merges = []
+        request_in_flight = threading.Event()
+        release_request = threading.Event()
         checks_passed = threading.Event()
         merged_revision = None
 
@@ -1120,7 +1169,8 @@ signal.pause()
         def github(endpoint="", *args, timeout=None):
             nonlocal merged_revision
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", method="squash"))
+                # GitHub can enable merge commits for the repository even when the target requires linear history.
+                return json.dumps(dict(base="stable", owner="team", squash=True, merge=True))
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if posts and not merged_revision else ""
             if endpoint == "/pulls" and "state=closed" in args:
@@ -1136,9 +1186,12 @@ signal.pause()
                     raise Invalid("Connection was lost before confirmation")
                 return json.dumps(pull)
             self.assertEqual(endpoint, "/pulls/8/merge")
+            self.assertIn("merge_method=squash", args)
             merges.append(args)
             self.assertIsNone(merged_revision)
             if not checks_passed.is_set():
+                request_in_flight.set()
+                self.assertTrue(release_request.wait(8))
                 raise GitHubError("Required checks are pending", status=405)
             git(self.repo, "merge", "--squash", pull["revision"])
             git(self.repo, "commit", "-qm", "Squash from GitHub")
@@ -1150,6 +1203,13 @@ signal.pause()
               patch("zavod.repositories.network_git", side_effect=transport),
               patch.object(Repository, "github", side_effect=github)):
             self.service.start()
+            try:
+                self.assertTrue(request_in_flight.wait(8))
+                with self.assertRaisesRegex(Invalid, "GitHub write is in progress"):
+                    self.cmd("delete", task=task["id"])
+                self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+            finally:
+                release_request.set()
             self.wait(lambda: self.store.rows("SELECT id FROM jobs WHERE stage='auto_merge' AND retry_at>0"))
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
             checks_passed.set()
@@ -1164,10 +1224,48 @@ signal.pause()
                                       "-f", "merge_method=squash")] * (merge["attempts"] - 1))
             self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
 
+    def test_delete_before_remote_write_admission_prevents_github_merge(self):
+        draft = self.cmd("draft", title="Delete before GitHub merge", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        git(self.repo, "update-ref", "refs/remotes/origin/stable", task["base"])
+        ready = threading.Event()
+        release = threading.Event()
+        publish = self.service.publish_remote
+
+        def wait_before_publish(*args):
+            ready.set()
+            self.assertTrue(release.wait(8))
+            return publish(*args)
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", squash=True))
+            if endpoint == "/pulls" and "state=closed" in args:
+                return ""
+            pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
+                        source_id=1, base_id=1, revision=git(self.repo, "rev-parse", task["branch"]))
+            self.assertIn(endpoint, ("/pulls?state=open&per_page=100", "/pulls/8"))
+            return json.dumps(pull)
+
+        with (patch.object(self.service, "publish_remote", side_effect=wait_before_publish),
+              patch("zavod.repositories.network_git"),
+              patch.object(Repository, "github", side_effect=github) as provider):
+            self.service.start()
+            try:
+                self.assertTrue(ready.wait(8))
+                self.assertEqual(self.cmd("delete", task=task["id"]), {"id": task["id"]})
+            finally:
+                release.set()
+            self.wait_idle()
+            self.assertEqual(provider.call_args_list[-1].args[0], "/pulls/8")
+            self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
+            self.assertEqual(self.cmd("jobs"), [])
+
     def test_auto_merge_rechecks_the_pinned_github_target_before_writing(self):
         git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
         repository = Repository(self.repo)
-        settings = {"base": "stable", "method": "squash"}
+        settings = {"base": "stable", "squash": True}
         pull = dict(state="open", draft=False, base="release", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
         with patch.object(repository, "github", side_effect=[json.dumps(settings), json.dumps(pull)]) as github:
@@ -1735,6 +1833,41 @@ with open({str(release)!r}, "rb") as gate:
         entries = git(self.repo, "worktree", "list", "--porcelain")
         self.assertEqual(entries.count("worktree "), worktrees.count("worktree ") + 1)
         self.assertEqual(self.cmd("jobs"), [])
+
+    def test_delete_finishes_while_local_post_merge_hook_is_blocked(self):
+        draft = self.cmd("draft", title="Delete during final post-merge hook", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        deleted = []
+        with self.blocked_commit_hooks(hook_name="post-merge") as wait_for_hook:
+            self.service.start()
+            wait_for_hook()
+            approved = self.cmd("show", task=task["id"])["revision"]
+            deleting = threading.Thread(target=lambda: deleted.append(self.cmd("delete", task=task["id"])))
+            deleting.start()
+            deleting.join(8)
+            self.assertFalse(deleting.is_alive(), "Deletion waited on the post-merge hook")
+            self.wait_idle()
+        self.assertEqual(deleted, [{"id": task["id"]}])
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
+
+    def test_restart_recovers_local_merge_after_interrupting_post_merge_hook(self):
+        draft = self.cmd("draft", title="Restart during final post-merge hook", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        with self.blocked_commit_hooks(hook_name="post-merge") as wait_for_hook:
+            self.service.start()
+            wait_for_hook()
+            self.stop_service_during_hook()
+        self.close_store()
+        self.open_store()
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("merged", 2))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), detail["revision"])
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
 
     def stop_service_during_hook(self):
         closing = threading.Thread(target=self.service.close)

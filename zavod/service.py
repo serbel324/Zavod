@@ -9,7 +9,7 @@ import uuid
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import MergePending, Repository
+from .repositories import LOCAL_GIT_TIMEOUT, MergePending, Repository
 from .runner import Control, Interrupted
 from .workspace import git
 
@@ -34,6 +34,7 @@ class Service:
         self.build_hosts_changed = threading.Condition(lock)
         self.active = {}
         self.publishing_local = set()
+        self.publishing_remote = set()
         self.repository_locks = defaultdict(threading.Lock)
         self.repository_history_starts = {}
         self.repository_version = 0
@@ -70,6 +71,9 @@ class Service:
                 return {"id": host}
             if name == "delete":
                 task_id = self.store.command_task(data)["id"]
+                if task_id in self.publishing_remote:
+                    raise Invalid("A GitHub write is in progress and may take effect. "
+                                  "Check the pull request after the request finishes before deleting the task.")
                 for job, control in self.active.values():
                     if job["task"] == task_id:
                         control.cancel()
@@ -320,11 +324,22 @@ class Service:
             control.check()
             self.publishing_local.add(task_id)
         try:
-            yield
+            yield control.check
         finally:
             with self.changed:
                 self.publishing_local.remove(task_id)
                 self.changed.notify_all()
+
+    @contextmanager
+    def publish_remote(self, task_id, control):
+        with self.changed:
+            control.check()
+            self.publishing_remote.add(task_id)
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.publishing_remote.remove(task_id)
 
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
@@ -362,6 +377,7 @@ class Service:
             elif not status.ready:
                 raise Invalid("The approved branch or its pull request changed. Check the repository before merging.")
             elif repository.project:
+                publish = partial(self.publish_remote, task_id, control)
                 pull = status.ready[0].get("pull")
                 pinned_number = destination["number"] if destination else None
                 if pinned_number is not None and (not pull or pull["number"] != pinned_number):
@@ -369,22 +385,25 @@ class Service:
                 if pull:
                     number = pull["number"]
                     if pull["revision"] != revision:
-                        repository.push_branch(task, previous_revision=pull["revision"])
+                        repository.push_branch(task, previous_revision=pull["revision"], publish=publish)
                 else:
-                    number = repository.create_pr(task, base, before_post=control.check)["number"]
+                    number = repository.create_pr(task, base, publish=publish)["number"]
                 with self.changed, self.store.db:
                     control.check()
                     if pinned_number is None:
                         self.store.pin_auto_merge_destination(job, repository.project, base, number)
                 result, _ = repository.merge_pull(number, repository.project, base, revision,
-                                                  expected_branch=task["branch"], before_merge=control.check)
+                                                  expected_branch=task["branch"], publish=publish)
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
-                run_git = partial(git, run=partial(control.run, "git"))
+                run_git = partial(git, run=partial(control.run, "git", timeout=LOCAL_GIT_TIMEOUT))
                 publish = partial(self.publish_local, task_id, control)
-                merged_revision = repository.merge_branch(task, base, run_git=run_git, publish=publish)["revision"]
+                result = repository.merge_branch(task, base, run_git=run_git, publish=publish)
+                merged_revision = result["revision"]
                 message = f"Automatically merged the approved revision into local {base}."
+                if "hook_error" in result:
+                    message += f" The post-merge hook reported an error. {result['hook_error']}"
 
             with self.changed, self.store.db:
                 self.store.mark_merged(path, task["branch"], revision)

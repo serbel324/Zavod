@@ -7,16 +7,21 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
+import shutil
+import signal
 import subprocess
 import tempfile
 from time import monotonic
 from urllib.parse import urlsplit
 
 from .protocol import Invalid
+from .runner import Control
 from .workspace import check_merge_overwrites, git, untracked_paths
 
 
 GITHUB_TIMEOUT = 60
+LOCAL_GIT_TIMEOUT = 60
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash", "--commit")
 
 
@@ -359,35 +364,39 @@ class Repository:
         return self.merge_branch(task, base)
 
     @contextmanager
-    def temporary_worktree(self, ref, *, detached=False):
+    def temporary_worktree(self, ref, *, detached=False, run_git=git):
         with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
             checkout = Path(directory) / "checkout"
             options = ("--detach",) if detached else ()
-            git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
             try:
+                # Automatic integration can stop while checkout hooks run during worktree creation.
+                run_git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), ref)
                 yield checkout
             finally:
-                git(self.path, "worktree", "remove", "--force", "--", str(checkout))
+                if checkout.exists():
+                    git(self.path, "worktree", "remove", "--force", "--", str(checkout))
 
     def merge_branch(self, task, base, *, run_git=None, publish=nullcontext):
         checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
         if checkout:
             return self.merge_in_checkout(Path(checkout), task, base, run_git=run_git, publish=publish)
         # Acquire main in its own worktree so another checked-out branch and its edits stay intact.
-        with self.temporary_worktree(base) as checkout:
+        with self.temporary_worktree(base, run_git=run_git or git) as checkout:
             return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish)
 
     def merge_in_checkout(self, checkout, task, base, *, run_git, publish):
         revision = task["revision"]
-        head = check_merge_checkout(checkout, base, revision)
-        options = ("--ff", "-m", f"Merge {task['branch']}")
+        head, _ = check_merge_checkout(checkout, base, revision, run_git=run_git or git)
+        message = f"Merge {task['branch']}"
+        options = ("--ff", "-m", message)
+        hook_error = None
         if run_git is None:
             git(checkout, "merge", *options, *MERGE_OPTIONS, "--", revision)
         else:
             divergent = git(checkout, "merge-base", "--is-ancestor", head, revision, absent_status=1) is None
             # Git can change the index and files before its pre-merge hook. Cancellation
             # during that phase must leave only a disposable checkout to clean up.
-            preparation = self.temporary_worktree(head, detached=True) if divergent else nullcontext()
+            preparation = self.temporary_worktree(head, detached=True, run_git=run_git) if divergent else nullcontext()
             with preparation as scratch:
                 if scratch is not None:
                     run_git(scratch, "merge", *options, *MERGE_OPTIONS, "--", revision)
@@ -395,24 +404,27 @@ class Repository:
                     if parents != [head, revision]:
                         raise Invalid("The prepared merge does not have the expected parents.")
                     revision = candidate
-                    if check_merge_checkout(checkout, base, revision) != head:
-                        raise Invalid(f"The local {base} tip changed while preparing the merge.")
-                with publish():
-                    git(checkout, "merge", "--ff-only", *MERGE_OPTIONS, "--", revision)
+                with publish() as check:
+                    publish_checkout(checkout, base, head, revision, message, check, run_git)
+                # Notification runs after the ref, index and worktree agree. A stopped
+                # notification leaves a landed revision that the next turn can confirm.
+                try:
+                    run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0")
+                except Invalid as error:
+                    hook_error = str(error)
         tip = git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{base}^{{commit}}", absent_status=1)
         if not tip or git(checkout, "merge-base", "--is-ancestor", task["revision"], tip, absent_status=1) is None:
             raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
-        return {"revision": tip}
+        return {"revision": tip, "hook_error": hook_error} if hook_error else {"revision": tip}
 
-    def create_pr(self, task, base, *, before_post=None):
-        self.push_branch(task)
-        if before_post:
-            before_post()
-        number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
-                             "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
+    def create_pr(self, task, base, *, publish=nullcontext):
+        self.push_branch(task, publish=publish)
+        with publish():
+            number = self.github("/pulls", "--method", "POST", "-f", f"base={base}", "-f", f"head={task['branch']}",
+                                 "-f", f"title={task['title']}", "-f", f"body={task['description']}", "--jq", ".number")
         return {"number": int(number)}
 
-    def push_branch(self, task, *, previous_revision=None):
+    def push_branch(self, task, *, previous_revision=None, publish=nullcontext):
         push_urls = git(self.path, "remote", "get-url", "--push", "--all", "--", self.remote).splitlines()
         if len(push_urls) != 1:
             raise Invalid("Configure one push destination for this remote.")
@@ -424,18 +436,20 @@ class Repository:
         if previous_revision:
             # branch_status already verified ancestry. The lease also rejects a concurrent rewind.
             options.append(f"--force-with-lease={ref}:{previous_revision}")
-        network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
-                    self.remote, f"{task['revision']}:{ref}")
+        with publish():
+            network_git(self.path, "-c", f"remote.{self.remote}.mirror=false", "push", *options, "--",
+                        self.remote, f"{task['revision']}:{ref}")
 
-    def merge_pull(self, number, project, base, revision, *, expected_branch=None, before_merge=None):
+    def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
-        settings = json.loads(self.github("", "--jq", '{base:.default_branch, '
-                                         'method:(if .allow_merge_commit then "merge" '
-                                         'elif .allow_squash_merge then "squash" '
-                                         'elif .allow_rebase_merge then "rebase" else null end)}'))
         automatic = expected_branch is not None
+        # A linear method also works when classic branch protection requires linear history
+        # and the GitHub token cannot read the protection settings.
+        methods = ("squash", "rebase", "merge") if automatic else ("merge", "squash", "rebase")
+        settings = json.loads(self.github("", "--jq", "{base:.default_branch, merge:.allow_merge_commit, "
+                                         "squash:.allow_squash_merge, rebase:.allow_rebase_merge}"))
         if automatic and settings["base"] != base:
             raise Invalid("The default branch changed since automatic merge started.")
         pull = json.loads(self.github(endpoint, "--jq",
@@ -451,17 +465,16 @@ class Repository:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:
             raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
-        method = settings["method"]
-        if method not in ("merge", "squash", "rebase"):
+        method = next((name for name in methods if settings.get(name) is True), None)
+        if method is None:
             raise Invalid("GitHub did not report an enabled merge method for this repository.")
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
-        if before_merge:
-            before_merge()
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
         options = ("--include",) if automatic else ()
         try:
-            result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
-                                           "-f", f"sha={revision}", "-f", f"merge_method={method}"))
+            with publish():
+                result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
+                                               "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         except GitHubError as error:
             if automatic and error.status == HTTPStatus.METHOD_NOT_ALLOWED:
                 raise MergePending(f"GitHub is blocking the merge of PR #{number}. {error}") from error
@@ -493,18 +506,122 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def check_merge_checkout(checkout, base, revision):
+def check_merge_checkout(checkout, base, revision, *, run_git=git):
     base_ref = f"refs/heads/{base}"
-    if git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
+    if run_git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
-    git_dir = Path(git(checkout, "rev-parse", "--absolute-git-dir"))
+    git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir"))
     if any((git_dir / name).exists() for name in
            ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-apply", "rebase-merge")):
         raise Invalid(f"Finish the Git operation in {checkout} before merging.")
-    if git(checkout, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"):
+    if run_git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
+               "--ignore-submodules=none"):
         raise Invalid(f"Commit or stash changes in {checkout} before merging.")
-    head = git(checkout, "rev-parse", "HEAD")
-    untracked = untracked_paths(checkout, git)
+    head = run_git(checkout, "rev-parse", "HEAD")
+    untracked = untracked_paths(checkout, run_git)
     if untracked:
-        check_merge_overwrites(checkout, head, revision, untracked, git)
-    return head
+        check_merge_overwrites(checkout, head, revision, untracked, run_git)
+    return head, untracked
+
+
+@contextmanager
+def prepare_ref_update(checkout, ref, head, revision, message, check):
+    # Keep Git's ref locks through the checkout update. Updating the current
+    # branch also locks HEAD for its reflog, so recheck its identity after prepare.
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+        ["git", "-C", str(checkout), "update-ref", "-m", message, "--stdin"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, start_new_session=True,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    ) as process:
+        try:
+            updates = f"option no-deref\nupdate {ref} {revision} {head}\noption no-deref\nupdate ORIG_HEAD {head}\n"
+            process.stdin.write((updates + "prepare\n").encode())
+            process.stdin.flush()
+            wait_for_ref_update(process, errors, ref, "prepare", check)
+            yield
+            process.stdin.write(b"commit\n")
+            process.stdin.close()
+            wait_for_ref_update(process, errors, ref, "commit", check)
+        finally:
+            if process.poll() is None:
+                # EOF normally aborts the transaction and releases the ref locks.
+                process.stdin.close()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                        process.wait(timeout=2)
+                    except (ProcessLookupError, subprocess.TimeoutExpired):
+                        pass
+                    finally:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+
+
+def wait_for_ref_update(process, errors, ref, phase, check):
+    deadline = monotonic() + LOCAL_GIT_TIMEOUT
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        while True:
+            if check:
+                check()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise Invalid(f"Timed out waiting for Git to {phase} the update of {ref}.")
+            if selector.select(min(0.1, remaining)):
+                break
+    if process.stdout.readline() != f"{phase}: ok\n".encode():
+        errors.seek(0)
+        raise Invalid(os.fsdecode(errors.read(4096)).strip() or f"Git could not {phase} the update of {ref}.")
+
+
+def publish_checkout(checkout, base, head, revision, message, check, run_git):
+    index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    lock = index.with_name(index.name + ".lock")
+    ref = f"refs/heads/{base}"
+    try:
+        lock.touch(exist_ok=False)
+    except FileExistsError as error:
+        raise Invalid(f"Another Git operation is using the index in {checkout}.") from error
+    try:
+        with tempfile.TemporaryDirectory(prefix="zavod-index-", dir=index.parent) as directory:
+            staged_index = Path(directory) / "index"
+            if index.exists():
+                shutil.copyfile(index, staged_index)
+            index_env = {"GIT_INDEX_FILE": str(staged_index)}
+            previous_untracked = None
+            try:
+                with prepare_ref_update(checkout, ref, head, revision, message, check):
+                    current, untracked = check_merge_checkout(checkout, base, revision, run_git=run_git)
+                    if current != head:
+                        raise Invalid(f"The local {base} tip changed while preparing the merge.")
+                    if check:
+                        check()
+                    previous_untracked = untracked
+                    run_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules", head, revision, env=index_env)
+                    if check:
+                        check()
+            except Exception:
+                if previous_untracked is None:
+                    raise
+                # Delete waits for reconciliation. Use an independent deadline
+                # so the stopped turn can still repair the checkout.
+                repair_git = partial(git, run=partial(Control().run, "git", timeout=LOCAL_GIT_TIMEOUT))
+                if repair_git(checkout, "rev-parse", "--verify", ref) != revision:
+                    # A failed checkout can leave added files before it writes the
+                    # staged index. Remove only incoming paths absent before publication.
+                    staged_index.with_suffix(".lock").unlink(missing_ok=True)
+                    checkout_git = partial(repair_git, env=index_env)
+                    checkout_git(checkout, "read-tree", "--reset", "-u", "--no-recurse-submodules", head)
+                    added = repair_git(checkout, "diff", "--name-only", "--diff-filter=A", "--no-renames", "-z",
+                                       head, revision, "--", preserve_output=True).split("\0")
+                    for name in (untracked_paths(checkout, checkout_git) - previous_untracked).intersection(added):
+                        (checkout / name).unlink()
+                    raise
+                # Git can commit the ref before the final acknowledgement arrives.
+            staged_index.replace(index)
+    finally:
+        lock.unlink()

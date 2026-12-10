@@ -84,16 +84,27 @@ class Control:
         if self.stopped:
             raise Interrupted()
 
-    def run(self, kind, args, *, pass_fds, **kwargs):
+    def run(self, kind, args, *, pass_fds, timeout=None, **kwargs):
         with guarded_command(kind, args, pass_fds=pass_fds) as (command, guard_fds, writer):
             with self.lock:
                 self.check()
                 self.cancel_pipe = writer
+            timer = None
             try:
-                return subprocess.run(command, pass_fds=guard_fds, start_new_session=True, **kwargs)
+                if timeout is not None:
+                    timer = threading.Timer(timeout, writer.close)
+                    timer.start()
+                result = subprocess.run(command, pass_fds=guard_fds, start_new_session=True, **kwargs)
             finally:
+                if timer is not None:
+                    timer.cancel()
+                    timer.join()
                 with self.lock:
                     self.cancel_pipe = None
+            if timer is not None and writer.closed:
+                self.check()
+                raise Invalid(f"{kind} timed out after {timeout} seconds.")
+            return result
 
 
 def prompt(context):

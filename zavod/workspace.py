@@ -11,10 +11,11 @@ from .protocol import Invalid
 MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False):
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
+        env=None):
     result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
                  capture_output=True, text=not preserve_output, pass_fds=pass_fds,
-                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})})
     if result.returncode == absent_status:
         return None
     if result.returncode not in ok_status:
