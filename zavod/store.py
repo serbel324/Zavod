@@ -49,7 +49,8 @@ class Store:
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
-                merge_target TEXT, auto_merge_destination TEXT, retry_at REAL NOT NULL DEFAULT 0,
+                merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
+                retry_at REAL NOT NULL DEFAULT 0,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -81,6 +82,8 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
             if "auto_merge_destination" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_destination TEXT")
+            if "auto_merge_scan_revision" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_scan_revision TEXT")
             if "retry_at" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
@@ -484,16 +487,24 @@ class Store:
         return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
                 "thread": history, "issues": self.issues(task_id)}
 
-    def finish_auto_merge(self, job, outcome, message):
-        updated = self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?
+    def finish_auto_merge(self, job, outcome, message=None):
+        updated = self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,
+                                     auto_merge_scan_revision=NULL
                                      WHERE id=?""", (outcome, job["revision"], job["id"]))
-        if updated.rowcount:
+        if updated.rowcount and message is not None:
             self.message(job["task"], "scheduler", message, job["revision"], job["id"])
 
-    def pin_auto_merge_destination(self, job, project, base, number=None):
-        destination = {"project": project, "base": base, "number": number}
+    def record_auto_merge(self, job, branch, merged_revision, message):
+        updated = self.db.execute("UPDATE jobs SET auto_merge_scan_revision=? WHERE id=?", (merged_revision, job["id"]))
+        if not updated.rowcount:
+            return
+        self.mark_merged(job["repository"], branch, job["revision"])
+        self.message(job["task"], "scheduler", message, job["revision"], job["id"])
+
+    def pin_auto_merge_destination(self, job, destination):
         self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
-        if project and not job["auto_merge_destination"] and number is None:
+        if destination["project"] and destination["number"] is None:
+            base = destination["base"]
             self.message(job["task"], "scheduler", f"Automatic merge targets {base}. GitHub enforces the approved head SHA. "
                          "Zavod checks the target before and after the request. The merge API cannot guard against "
                          "someone retargeting the PR during the request.",

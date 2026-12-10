@@ -625,7 +625,8 @@ function taskForm(edit) {
     '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
-    <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>`;
+    <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
+    <p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async form => {
     const values = {...Object.fromEntries(form), design: form.has("design"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),

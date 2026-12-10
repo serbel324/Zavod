@@ -345,6 +345,7 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/second"[^>]* selected>/);
   assert.match(element("#fields").innerHTML, /name="experiments" checked>/);
   assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
+  assert.match(element("#fields").innerHTML, /can land it on the new target branch/);
   assert.match(element("#fields").innerHTML, /name="branch"/);
   // Choose another checkout and leave Allow experiments unchecked.
   const form = new Map(Object.entries({title: "New draft", repo: first, priority: "", revision: "",

@@ -2190,6 +2190,59 @@ signal.pause()
         self.assertEqual(transport_calls, ["read", "push", "read", "read"])
         self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
 
+    def test_auto_merge_does_not_publish_to_a_replacement_repository_after_restart(self):
+        draft = self.cmd("draft", title="Publish to the original repository", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        original = self.root / "original.git"
+        replacement = self.root / "replacement.git"
+        for remote in (original, replacement):
+            git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+            git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        now = int(time())
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", id=1))
+            if endpoint.startswith("/pulls?") or "state=closed" in args:
+                return ""
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("POST", args)
+            raise GitHubError("Rate limit", status=429, headers={"retry-after": "120"})
+
+        def deferred():
+            return self.store.rows("SELECT * FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, original)),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait(deferred)
+            pending = deferred()[0]
+            self.assertEqual(json.loads(pending["auto_merge_destination"]),
+                             {"project": "github.com/team/project", "repository_id": 1, "base": "stable", "number": None})
+            self.assertEqual(git(original, "rev-parse", task["branch"]), pending["revision"])
+
+        self.close_store()
+        self.open_store()
+        now = pending["retry_at"]
+        with (patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, replacement)) as transport,
+              patch.object(Repository, "github", return_value=json.dumps(dict(base="stable", owner="team", id=2))) as provider):
+            self.service.start()
+            self.wait_idle()
+            transport.assert_not_called()
+            self.assertEqual([call.args[0] for call in provider.call_args_list], [""])
+
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual((detail["state"], turn["status"], turn["attempts"]), ("delivered", "failed", 2))
+        self.assertIn("GitHub repository ID changed", turn["error"])
+        self.assertEqual(git(replacement, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+        self.assertEqual(git(replacement, "rev-parse", "stable"), task["base"])
+
     def test_auto_merge_reconciles_and_schedules_conflicts_after_overview_marks_it_merged(self):
         conflicting = self.submit("Other delivery")
         draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
@@ -2465,13 +2518,38 @@ signal.pause()
             self.assertEqual([call.args[0] for call in github.call_args_list],
                              ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
 
-        destination = {"project": repository.project, "base": "stable", "number": 8}
+        destination = {"project": repository.project, "repository_id": 1, "base": "stable", "number": 8}
         pinned = dict(pull, number=8, merged=False, base="stable")
         changed_target = {"base": "release", "owner": "team", "id": 1}
-        with patch.object(repository, "github", side_effect=[json.dumps(pinned), json.dumps(changed_target)]) as github:
+        with patch.object(repository, "github", side_effect=[json.dumps(changed_target), json.dumps(pinned)]) as github:
             with self.assertRaisesRegex(Invalid, "default target branch changed"):
                 repository.auto_merge_status({"branch": pull["head"], "revision": pull["revision"]}, destination)
-            self.assertEqual([call.args[0] for call in github.call_args_list], ["/pulls/8", ""])
+            self.assertEqual([call.args[0] for call in github.call_args_list], ["", "/pulls/8"])
+
+    def test_auto_merge_checks_repository_identity_before_reconciling_a_pinned_pr(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        repository = Repository(self.repo)
+        destination = {"project": repository.project, "repository_id": 1, "base": "stable", "number": 8}
+        task = {"branch": "task-branch", "revision": "1" * 40}
+        replacement = {"base": "stable", "owner": "team", "id": 2}
+        with patch.object(repository, "github", return_value=json.dumps(replacement)) as github:
+            with self.assertRaisesRegex(Invalid, "GitHub repository ID changed"):
+                repository.auto_merge_status(task, destination)
+            self.assertEqual([call.args[0] for call in github.call_args_list], [""])
+
+        original = {**replacement, "id": 1}
+        foreign_pull = dict(number=8, merged=True, base="stable", head=task["branch"], revision=task["revision"],
+                            source_id=2, base_id=2)
+        with patch.object(repository, "github", side_effect=[json.dumps(original), json.dumps(foreign_pull)]) as github:
+            with self.assertRaisesRegex(Invalid, "different head or target"):
+                repository.auto_merge_status(task, destination)
+            self.assertEqual([call.args[0] for call in github.call_args_list], ["", "/pulls/8"])
+
+        legacy = {key: value for key, value in destination.items() if key != "repository_id"}
+        with patch.object(repository, "github") as github:
+            with self.assertRaisesRegex(Invalid, "queued without a GitHub repository ID"):
+                repository.auto_merge_status(task, legacy)
+            github.assert_not_called()
 
     def test_auto_merge_defers_a_rate_limited_branch_rule_lookup(self):
         git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
@@ -3545,10 +3623,24 @@ with open({str(release)!r}, "rb") as gate:
         self.close_store()
         self.open_store()
         detail = self.cmd("show", task=task["id"])
-        self.assertEqual((detail["state"], detail["turns"][-1]["outcome"]), ("merged", "merged"))
+        merge = detail["turns"][-1]
+        self.assertEqual((detail["state"], merge["stage"], merge["status"]), ("merged", "auto_merge", "queued"))
         self.assertEqual(self.cmd("show", task=conflicting["id"])["state"], "delivered")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), detail["revision"])
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+        git(self.repo, "config", "merge.blocking.driver", "false")
+        with patch.object(Repository, "auto_merge_status", side_effect=AssertionError("Merge ran again")) as integration:
+            self.service.start()
+            self.wait_idle()
+            integration.assert_not_called()
+
+        finished = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((finished["id"], finished["outcome"], finished["attempts"]), (merge["id"], "merged", 2))
+        resolution, review = self.cmd("show", task=conflicting["id"])["turns"][-2:]
+        self.assertEqual((resolution["stage"], resolution["merge_target"]), ("implement", detail["revision"]))
+        self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), detail["revision"])
 
     def configure_blocking_merge_driver(self):
         (self.repo / ".gitattributes").write_text("feature merge=blocking\n")

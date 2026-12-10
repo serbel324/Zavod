@@ -251,12 +251,13 @@ class Repository:
                 self.github("", "--include", "--jq", ".id", project=project, timeout=timeout))
         return legacy_repository_ids[project] == repository_id
 
-    def pinned_pull(self, task, base, number):
+    def pinned_pull(self, task, base, number, repository_id):
         pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
                                      "{number,state,merged,merge_revision:.merge_commit_sha,base:.base.ref,"
                                      "head:.head.ref,revision:.head.sha,source_id:.head.repo.id,base_id:.base.repo.id}"))
         if (pull["number"] != number or pull["base"] != base or pull["head"] != publication_branch(task)
-                or pull["revision"] != task["revision"] or not same_repository(pull)):
+                or pull["revision"] != task["revision"] or not same_repository(pull)
+                or pull["base_id"] != repository_id):
             if pull["merged"]:
                 raise Invalid(f"GitHub merged PR #{number} with a different head or target than the approved delivery.")
             raise Invalid(f"PR #{number} changed since automatic merge started.")
@@ -540,21 +541,39 @@ class Repository:
             raise Invalid("The target branch changed. Refresh before continuing.")
         return self.check_delivery(task, base, owner, repository_id)
 
-    def auto_merge_status(self, task, destination, *, run_git=git, check=None):
+    def auto_merge_target(self, destination):
         self.check_destination()
         if destination and destination["project"] != self.project:
             raise Invalid("The repository destination changed since automatic merge started.")
+        if self.project and destination and destination.get("repository_id") is None:
+            raise Invalid("This automatic merge was queued without a GitHub repository ID. "
+                          "Verify the destination in Repository Overview before continuing manually.")
+        base, owner, repository_id = self.integration_target()
+        if self.project:
+            if type(repository_id) is not int or repository_id <= 0:
+                raise Invalid("GitHub did not report a valid repository ID.")
+            if destination and destination["repository_id"] != repository_id:
+                raise Invalid("The GitHub repository ID changed since automatic merge started.")
+        return base, owner, repository_id
+
+    def check_auto_merge_write(self, destination):
         with retry_github_reads():
+            base, _, _ = self.auto_merge_target(destination)
+            if base != destination["base"]:
+                raise Invalid("The default target branch changed since automatic merge started.")
+
+    def auto_merge_status(self, task, destination, *, run_git=git, check=None):
+        with retry_github_reads():
+            base, owner, repository_id = self.auto_merge_target(destination)
             pinned = None
             if destination and destination["number"] is not None:
                 # The PUT may already have landed. Confirm it without a listing or a Git fetch.
-                base = destination["base"]
-                pinned = self.pinned_pull(task, base, destination["number"])
+                pinned = self.pinned_pull(task, destination["base"], destination["number"], repository_id)
                 if pinned["merged"]:
                     if not pinned["merge_revision"]:
                         raise MergePending(f"GitHub has not reported the merge commit for PR #{pinned['number']}.")
-                    return base, BranchStatus(merged=[task], tip=pinned["merge_revision"])
-            base, owner, repository_id = self.integration_target()
+                    return destination["base"], BranchStatus(merged=[task], tip=pinned["merge_revision"],
+                                                             repository_id=repository_id)
             if destination and destination["base"] != base:
                 raise Invalid("The default target branch changed since automatic merge started.")
             return base, self.check_delivery(
@@ -579,9 +598,13 @@ class Repository:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull"), result.repository_id
 
-    def conflicts_after_merge(self, tasks, base, merged_revision, *, run_git=git, automatic=False, check=None):
+    def conflicts_after_merge(self, tasks, base, merged_revision, *, run_git=git, automatic=False, check=None,
+                              destination=None):
         # Delivered branches integrate into the default target. Other PR bases are independent.
-        target, owner, repository_id = self.integration_target()
+        if destination is None:
+            target, owner, repository_id = self.integration_target()
+        else:
+            target, owner, repository_id = self.auto_merge_target(destination)
         if target != base:
             return BranchStatus()
         pulls = self.open_pulls() if self.project else []
@@ -777,7 +800,8 @@ class Repository:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
         return result["canBeRebased"]
 
-    def merge_pull(self, number, project, base, revision, *, expected_branch=None, publish=nullcontext, automatic=False):
+    def merge_pull(self, number, project, base, revision, *, expected_branch=None, repository_id=None,
+                   publish=nullcontext, automatic=False):
         if not self.project or self.project != project:
             raise Invalid("The repository destination changed. Refresh before continuing.")
         endpoint = f"/pulls/{number}"
@@ -806,6 +830,8 @@ class Repository:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
         if (automatic or expected_branch is not None) and (pull["head"] != expected_branch or not same_repository(pull)):
             raise Invalid("The pull request does not match the approved task branch.")
+        if repository_id is not None and pull["base_id"] != repository_id:
+            raise Invalid("The pull request belongs to a different GitHub repository.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:
@@ -841,13 +867,15 @@ class Repository:
             raise error_type(result.get("message") or "GitHub did not merge the pull request.")
 
         try:
-            landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,revision:.head.sha}"))
+            landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,base_id:.base.repo.id,revision:.head.sha}"))
         except (Invalid, json.JSONDecodeError) as error:
             if automatic:
                 raise MergePending(unverified) from error
             raise Invalid(unverified) from error
         if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
             raise Invalid(unverified)
+        if repository_id is not None and landed.get("base_id") != repository_id:
+            raise Invalid(f"GitHub reported merging PR #{number} in a different repository.")
         if landed["base"] != base:
             raise Invalid(f"GitHub merged PR #{number} into {landed['base']}. The requested target was {base}.")
 
