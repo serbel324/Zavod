@@ -398,6 +398,9 @@ class Service:
             return f"{version}-build-hosts-{self.build_hosts_serial}"
         return version
 
+    def effective_build_slots(self, config):
+        return self.build_slots if config["allow_local_builds"] else 0
+
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
         page = data.get("page", "tasks")
@@ -458,12 +461,12 @@ class Service:
                     # A deleted turn still owns its slots until its worker exits.
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
-                        job = self.store.claim(self.build_slots, active_stages, deleting=self.deleting)
+                        job = self.store.claim(self.effective_build_slots(config), active_stages,
+                                               deleting=self.deleting)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
-                        model = config["models"][ROLES[job["stage"]]] if job["stage"] != "auto_merge" else None
-                        threading.Thread(target=self.work, args=(job, control, model),
+                        threading.Thread(target=self.work, args=(job, control, config),
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
@@ -472,7 +475,7 @@ class Service:
                         timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
                 self.changed.wait(timeout)
 
-    def work(self, job, control, model):
+    def work(self, job, control, config):
         turn = job["id"]
         try:
             if job["stage"] == "auto_merge":
@@ -481,7 +484,9 @@ class Service:
             with self.changed:
                 control.check()
                 context = self.store.context(job)
-                context["build_slots"] = self.build_slots
+                context["build_slots"] = self.effective_build_slots(config)
+                context["allow_local_builds"] = config["allow_local_builds"]
+            model = config["models"][ROLES[job["stage"]]]
             result, revision = self.runner.run(context, control, model=model)
             with self.changed, self.store.db:
                 control.check()

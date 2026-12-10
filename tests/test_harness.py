@@ -81,6 +81,16 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertNotIn("pass_condition", instructions)
                 self.assertNotIn("followup_scenario", instructions)
 
+    def test_local_build_policy_reaches_author_and_helper_prompts(self):
+        instruction = "Do not build or run tests on the Zavod server."
+        for stage in ("implement", "design", "help"):
+            for allowed in (False, True):
+                with self.subTest(stage=stage, allowed=allowed):
+                    context = {"task": {"experiments": True} if stage != "help" else None,
+                               "turn": {"stage": stage}, "allow_local_builds": allowed}
+                    instructions, _ = prompt(context).rsplit("\n", 1)
+                    self.assertEqual(instruction in instructions, not allowed)
+
 
 class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
@@ -3606,6 +3616,7 @@ signal.pause()
             self.assertEqual(store.config()["parallelism"], 3)
             self.assertEqual(store.config()["halted"], 1)
             self.assertIs(store.config()["auto_resolve_conflicts"], True)
+            self.assertIs(store.config()["allow_local_builds"], True)
             self.assertEqual(store.config()["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
@@ -3736,6 +3747,56 @@ signal.pause()
                          ("experiment", "pass", state["revision"]))
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
+
+    def test_local_build_setting_pauses_experiments_and_lets_active_work_finish(self):
+        self.cmd("config", allow_local_builds=False)
+        task = self.submit("cycle")["id"]
+        experiment_started = threading.Event()
+        release_experiment = threading.Event()
+        run = self.runner.run
+
+        def wait_during_experiment(context, control, *, model):
+            if context["turn"]["stage"] == "implement":
+                self.assertIs(context["allow_local_builds"], False)
+                self.assertEqual(context["build_slots"], 0)
+            if context["turn"]["resume_stage"] == "code_review":
+                self.assertIs(context["allow_local_builds"], True)
+                self.assertEqual(context["build_slots"], 1)
+                experiment_started.set()
+                self.assertTrue(release_experiment.wait(15))
+            return run(context, control, model=model)
+
+        def task_state():
+            return self.cmd("show", task=task)
+
+        def build_hosts():
+            return self.service.view({"page": "build-hosts"})
+
+        with patch.object(self.runner, "run", side_effect=wait_during_experiment):
+            self.service.start()
+            try:
+                self.wait(lambda: task_state()["turns"][-1]["stage"] == "experiment")
+                blocking = task_state()["turns"][-1]
+                helper = self.cmd("helper", message="Work can continue while local builds are disabled")
+                self.wait(lambda: self.store.job(helper["id"])["status"] == "done")
+                self.assertEqual(self.store.job(blocking["id"])["attempts"], 0)
+                paused = build_hosts()
+                self.assertEqual((paused["build_slots"], paused["queued_experiments"]), (1, 1))
+
+                self.cmd("config", allow_local_builds=True)
+                self.assertTrue(experiment_started.wait(15), task_state()["turns"])
+                self.cmd("config", allow_local_builds=False)
+                self.assertEqual(build_hosts()["active_experiments"], 1)
+            finally:
+                release_experiment.set()
+            self.wait(lambda: task_state()["state"] == "delivered")
+            self.assertEqual(self.store.job(blocking["id"])["outcome"], "pass")
+            followup = task_state()["turns"][-1]
+            self.assertEqual((followup["stage"], followup["status"]), ("experiment", "queued"))
+
+            self.cmd("config", allow_local_builds=True)
+            self.wait_idle()
+            self.assertEqual(self.store.job(followup["id"])["outcome"], "pass")
 
     def test_disabling_experiments_allows_delivery_without_a_build_slot(self):
         task_id = self.cmd("draft", title="cycle", design=True)["id"]

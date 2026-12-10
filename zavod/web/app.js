@@ -267,8 +267,13 @@ function turnList(turns) {
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
       html += '<p class="hint">Paused until the repository is added again.</p>';
-    else if (turn.stage === "experiment" && turn.status === "queued" && !view.build_slots)
-      html += '<p class="hint">Waiting for a build slot. Start the server with --build-slots to enable experiments.</p>';
+    else if (turn.stage === "experiment" && turn.status === "queued" &&
+             (view.config.allow_local_builds === false || !view.build_slots)) {
+      const instruction = view.config.allow_local_builds === false
+        ? "Allow local builds and tests in Build Hosts."
+        : "Start the server with --build-slots to enable experiments.";
+      html += `<p class="hint">Waiting for a build slot. ${instruction}</p>`;
+    }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
     if (turn.status === "waiting_input") {
@@ -543,9 +548,13 @@ function buildHostCard(host) {
 
 function paintBuildHosts() {
   const hosts = view.build_hosts ?? [];
+  const allowed = view.config.allow_local_builds;
+  const slots = view.build_slots;
   const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
-    <p>${view.active_experiments ?? 0} / ${view.build_slots} in use · ${view.queued_experiments ?? 0} queued</p>
-    ${view.build_slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to run experiments locally.</p>'}
+    <p>${view.active_experiments ?? 0} active · ${view.queued_experiments ?? 0} queued · ${slots} configured slots</p>
+    ${typeof allowed === "boolean" ? `<p>Local builds and tests ${allowed ? "allowed" : "disabled"}.</p>
+      <div class="actions">${action("local-build-settings", "Local build settings")}</div>` : ""}
+    ${slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to configure experiment slots.</p>'}
     </section>
     <section class="host-section"><h2>SSH connections</h2>
     ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
@@ -553,11 +562,13 @@ function paintBuildHosts() {
     </section>`;
   if (html === buildHostsMarkup) return;
   const content = $("#content");
-  const {host, hostAction} = document.activeElement?.dataset ?? {};
+  const {host, hostAction, action: focusedAction} = document.activeElement?.dataset ?? {};
   content.innerHTML = html;
   buildHostsMarkup = html;
   if (host && hostAction) {
     content.querySelector(`[data-host="${host}"][data-host-action="${hostAction}"]`)?.focus({preventScroll: true});
+  } else if (focusedAction === "local-build-settings") {
+    content.querySelector('[data-action="local-build-settings"]')?.focus({preventScroll: true});
   }
 }
 
@@ -784,6 +795,14 @@ function handleAction(id) {
     return watch();
   }
   if (id === "add-build-host") return buildHostForm();
+  if (id === "local-build-settings") {
+    return modal("Local build settings", `<label class="check">
+      <input type="checkbox" name="allow_local_builds" ${view.config.allow_local_builds ? "checked" : ""}>
+      Allow local builds and tests</label>
+      <p class="hint">When disabled, queued experiments wait and new agent turns are instructed to skip local builds
+      and tests. Running turns can finish.</p>`, "Save settings",
+      form => api("config", {allow_local_builds: form.has("allow_local_builds")}));
+  }
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;

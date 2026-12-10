@@ -139,6 +139,8 @@ def prompt(context):
         )
     if ROLES[stage] == "reviewer":
         instructions += "\n\n" + REVIEW_DIRECTIONS
+    if context.get("allow_local_builds") is False and ROLES[stage] in ("author", "helper"):
+        instructions += " Local builds and tests are disabled. Do not build or run tests on the Zavod server."
     if "input" in ACTIONS[stage]:
         instructions += (
             " Use input for a material decision requiring the human. Explain the dilemma in message so the human "

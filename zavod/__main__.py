@@ -74,10 +74,12 @@ def parser():
     experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
     experiment.add_argument("scenario")
     experiment.add_argument("--pass-condition", required=True)
-    config = command("config", "View or update the shared scheduler and agent model settings")
+    config = command("config", "View or update shared scheduler, build and agent model settings")
     config.add_argument("--limit", type=int)
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically schedule conflict resolution after merges")
+    config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
+                        help="Allow builds and tests on the Zavod server")
     for role in AGENT_ROLES:
         config.add_argument(f"--{role}-model", metavar="MODEL",
                             help=f"Codex model for the {role} (empty uses the Codex default)")
@@ -109,6 +111,8 @@ def display(command, result):
         if command == "config":
             if "auto_resolve_conflicts" in result:
                 print(f"Automatic conflict resolution after merges {'enabled' if result['auto_resolve_conflicts'] else 'disabled'}")
+            if "allow_local_builds" in result:
+                print(f"Local builds and tests {'allowed' if result['allow_local_builds'] else 'disabled'}")
             for role, model in result.get("models", {}).items():
                 print(f"{role.capitalize()} model: {model or 'Codex default'}")
     else:
@@ -149,6 +153,8 @@ def main(argv=None):
                 config_fields["models"] = "agent model settings"
             if "auto_resolve_conflicts" in body:
                 config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
+            if "allow_local_builds" in body:
+                config_fields["allow_local_builds"] = "local build settings"
             if config_fields and len(body) > 1:
                 # Older servers ignore unknown settings and would apply only part of the update.
                 require_config_fields(request_json(url, command, token, {}), config_fields)

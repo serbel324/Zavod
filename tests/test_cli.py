@@ -63,6 +63,14 @@ class CliTest(unittest.TestCase):
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
                 self.assertIn(f"Automatic conflict resolution after merges {'enabled' if enabled else 'disabled'}", stdout)
 
+    def test_cli_sends_and_displays_local_build_setting(self):
+        for enabled, flag in ((True, "--allow-local-builds"), (False, "--no-allow-local-builds")):
+            with self.subTest(enabled=enabled):
+                settings = {"allow_local_builds": enabled}
+                code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
+                self.assertEqual((code, stderr, bodies), (0, "", [settings]))
+                self.assertIn(f"Local builds and tests {'allowed' if enabled else 'disabled'}", stdout)
+
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
         for args, body in ((["draft", "Task"], {"title": "Task"}), (["edit", "1"], {"task": 1})):

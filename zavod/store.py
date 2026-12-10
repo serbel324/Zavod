@@ -23,7 +23,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL,
-                auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1
+                auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1,
+                allow_local_builds INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS agent_models (
                 role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
@@ -69,8 +70,10 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
-            if "auto_resolve_conflicts" not in {row["name"] for row in self.rows("PRAGMA table_info(settings)")}:
-                self.db.execute("ALTER TABLE settings ADD COLUMN auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1")
+            setting_columns = {row["name"] for row in self.rows("PRAGMA table_info(settings)")}
+            for name in ("auto_resolve_conflicts", "allow_local_builds"):
+                if name not in setting_columns:
+                    self.db.execute(f"ALTER TABLE settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
             if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
             if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
@@ -130,12 +133,13 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,
+        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,allow_local_builds,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
         models = dict(self.db.execute("SELECT role,model FROM agent_models"))
         config["models"] = {role: models.get(role) for role in AGENT_ROLES}
         config["auto_resolve_conflicts"] = bool(config["auto_resolve_conflicts"])
+        config["allow_local_builds"] = bool(config["allow_local_builds"])
         return config
 
     def update_models(self, models):
@@ -372,11 +376,12 @@ class Store:
                 self.db.execute("UPDATE settings SET parallelism=?", (limit,))
             if "models" in data:
                 self.update_models(data["models"])
-            if "auto_resolve_conflicts" in data:
-                enabled = data["auto_resolve_conflicts"]
-                if type(enabled) is not bool:
-                    raise Invalid("auto_resolve_conflicts must be a boolean")
-                self.db.execute("UPDATE settings SET auto_resolve_conflicts=?", (enabled,))
+            for name in ("auto_resolve_conflicts", "allow_local_builds"):
+                if name in data:
+                    enabled = data[name]
+                    if type(enabled) is not bool:
+                        raise Invalid(f"{name} must be a boolean")
+                    self.db.execute(f"UPDATE settings SET {name}=?", (enabled,))
             return self.config()
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))

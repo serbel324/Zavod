@@ -14,6 +14,7 @@ function mockWorkspace(repositories, tasks = [], {
   const views = [];
   const drafts = [];
   const replies = [];
+  const configWrites = [];
   const overviews = [];
   const repositoryStatuses = [];
   let click;
@@ -57,6 +58,11 @@ function mockWorkspace(repositories, tasks = [], {
     FormData: function (form) { return form; },
     fetch(path, {body, signal}) {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (path === "/api/config") {
+        const request = JSON.parse(body);
+        configWrites.push(request);
+        return Promise.resolve(response(request));
+      }
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
         const status = response(overview);
@@ -116,8 +122,37 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, views, drafts, replies, overviews, repositoryStatuses, clickButton, renderView};
+  return {element, views, drafts, replies, configWrites, overviews, repositoryStatuses, clickButton, renderView};
 }
+
+test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
+  const repository = "/checkouts/source";
+  const jobs = [{id: 3, repository, stage: "experiment", status: "queued"}];
+  const {element, configWrites, clickButton, renderView} = mockWorkspace([repository], [], {jobs});
+  const renderPolicy = (allowed, slots = 2) => renderView(undefined, [repository], {
+    config: {allow_local_builds: allowed}, build_slots: slots,
+    active_experiments: 0, queued_experiments: 1,
+  });
+  const content = element("#content");
+  await renderView();
+  await clickButton({page: "build-hosts"});
+  await renderPolicy(true);
+  assert.match(content.innerHTML, /Local builds and tests allowed/);
+  await clickButton({action: "local-build-settings"});
+  assert.match(element("#fields").innerHTML, /name="allow_local_builds" checked/);
+  const submit = element("#editor").listeners.get("submit");
+  await submit({preventDefault() {}, currentTarget: new Map()});
+  await renderPolicy(false);
+  assert.deepEqual(configWrites, [{allow_local_builds: false}]);
+  assert.match(content.innerHTML, /1 queued · 2 configured slots/);
+  assert.match(content.innerHTML, /Local builds and tests disabled/);
+
+  await clickButton({page: "turns"});
+  await renderPolicy(false);
+  assert.match(content.innerHTML, /Allow local builds and tests in Build Hosts/);
+  await renderPolicy(true, 0);
+  assert.match(content.innerHTML, /Start the server with --build-slots/);
+});
 
 test("sorting Discussion, Issues and Turns updates the visible lists and survives live refreshes", async () => {
   const repository = "/checkouts/source";
