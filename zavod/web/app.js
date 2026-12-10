@@ -30,6 +30,7 @@ let repositoryPanel = null;
 let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
+const sortOrders = {discussion: "oldest", issues: "oldest", turns: "newest"};
 const repositoryMessages = new Map();
 const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
@@ -213,8 +214,18 @@ function overview(task) {
     if (hasApprovedRevision(task) && task.experiments) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
-  if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending)}</section>`;
+  if (pending.length) html += `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>`;
   return html + "</div>";
+}
+
+function orderedList(kind, entries, render, buttons = "") {
+  const newestFirst = sortOrders[kind] === "newest";
+  // The server returns entries in ascending ID order.
+  return `<div class="actions list-tools">${buttons}<label class="sort-order">Sort order
+    <select data-sort-order="${kind}">
+      <option value="oldest"${newestFirst ? "" : " selected"}>Oldest first</option>
+      <option value="newest"${newestFirst ? " selected" : ""}>Newest first</option>
+    </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
 function thread(messages) {
@@ -228,10 +239,10 @@ function thread(messages) {
   }).join("");
 }
 
-function issues(task) {
-  let html = hasApprovedRevision(task) ? "" : action("issue", "Open issue");
-  if (!task.issues.length) return html + '<p class="hint">No issues recorded.</p>';
-  for (const issue of task.issues) {
+function issues(entries) {
+  if (!entries.length) return '<p class="hint">No issues recorded.</p>';
+  let html = "";
+  for (const issue of entries) {
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
       <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
     if (issue.state === "open") {
@@ -246,7 +257,7 @@ function issues(task) {
 
 function turnList(turns) {
   if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
-  return [...turns].reverse().map(turn => {
+  return turns.map(turn => {
     const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
       repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
     let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
@@ -276,9 +287,14 @@ function detail(task) {
     `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
-  if (tab === "issues") body = issues(task);
-  if (tab === "turns") body = turnList(task.turns);
-  if (tab === "discussion") body = `<div class="actions">${action("reply", "Add message")}${registered ? action("task-helper", "Ask helper") : ""}</div>${thread(view.thread)}`;
+  if (tab === "issues") {
+    body = orderedList("issues", task.issues, issues, hasApprovedRevision(task) ? "" : action("issue", "Open issue"));
+  }
+  if (tab === "turns") body = orderedList("turns", task.turns, turnList);
+  if (tab === "discussion") {
+    body = orderedList("discussion", view.thread, thread,
+      action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
+  }
   return `<section class="panel"><div class="detail-head"><div class="item-head">
     <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
@@ -583,11 +599,17 @@ function paint() {
     return;
   }
   buildHostsMarkup = null;
-  if (page === "tasks") $("#content").innerHTML = taskBoard();
-  if (page === "repositories") $("#content").innerHTML = repositoriesPage(selectedRepository);
-  if (page === "turns") $("#content").innerHTML = `<section class="panel panel-pad">${turnList(view.jobs)}</section>`;
-  if (page === "helper") $("#content").innerHTML = `<section class="panel"><div class="panel-head">
+  const content = $("#content");
+  const focusedSort = document.activeElement?.dataset?.sortOrder;
+  if (page === "tasks") content.innerHTML = taskBoard();
+  if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
+  if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
+  if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
+  if (focusedSort) {
+    const sort = content.querySelector("[data-sort-order]");
+    if (sort?.dataset.sortOrder === focusedSort) sort.focus({preventScroll: true});
+  }
 }
 
 function field(name, title, value = "", type = "text", required = false) {
@@ -842,6 +864,13 @@ document.addEventListener("click", async event => {
 $("#repo-filter").addEventListener("change", event => {
   turnsRepository = event.target.value;
   watch();
+});
+
+$("#content").addEventListener("change", event => {
+  const sortOrder = event.target.dataset?.sortOrder;
+  if (!sortOrder) return;
+  sortOrders[sortOrder] = event.target.value;
+  paint();
 });
 
 $("#merged-filter").addEventListener("change", () => {
