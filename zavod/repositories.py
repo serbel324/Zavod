@@ -61,8 +61,25 @@ def network_git(checkout, *args, environment=None, **options):
         raise Invalid("The Git remote timed out. Refresh the repository and retry.") from error
 
 
+@contextmanager
+def submodule_check_refs(checkout, remote, alias):
+    # Git excludes --remotes=<push remote> when finding new gitlinks. Give the
+    # temporary remote the same exclusion tips as the configured remote.
+    tracking_tips = git(checkout, "for-each-ref", "--format=%(objectname)", f"refs/remotes/{remote}/")
+    tips = sorted(set(tracking_tips.splitlines()))
+    if not tips:
+        yield
+        return
+    refs = {f"refs/remotes/{alias}/{tip}": tip for tip in tips}
+    git(checkout, "update-ref", "--stdin", input_text="".join(f"create {ref} {tip}\n" for ref, tip in refs.items()))
+    try:
+        yield
+    finally:
+        git(checkout, "update-ref", "--stdin", input_text="".join(f"delete {ref} {tip}\n" for ref, tip in refs.items()))
+
+
 def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **kwargs):
-    alias = f"zavod-endpoint/{uuid4().hex}"
+    alias = f"zavod-endpoint-{uuid4().hex}"
     # get-url has already applied rewrites, so expand the alias only once.
     config_count = int(os.environ.get("GIT_CONFIG_COUNT") or "0")
     environment = {
@@ -149,6 +166,8 @@ def git_at_verified_url(checkout, remote, url, command, *args, refspec=None, **k
                 f"GIT_CONFIG_KEY_{config_count + 1}": f"includeIf.gitdir:{pattern}.path",
                 f"GIT_CONFIG_VALUE_{config_count + 1}": str(config),
             })
+        if pushing and "--recurse-submodules=check" in args:
+            stack.enter_context(submodule_check_refs(checkout, remote, alias))
         refs = (refspec,) if refspec is not None else ()
         return network_git(checkout, *options, command, *args, "--", alias, *refs, environment=environment, **kwargs)
 

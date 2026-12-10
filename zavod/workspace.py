@@ -13,10 +13,13 @@ MERGE_SETUP_LOCKS = ("index.lock", "ORIG_HEAD.lock", "AUTO_MERGE.lock")
 BRANCH_REF_PREFIX = "refs/heads/"
 
 
-def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False):
-    result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                 capture_output=True, text=not preserve_output, pass_fds=pass_fds,
-                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
+        input_text=None):
+    stdin_options = {"stdin": subprocess.DEVNULL}
+    if input_text is not None:
+        stdin_options = {"input": os.fsencode(input_text) if preserve_output else input_text}
+    result = run(["git", "-C", str(cwd), *args], capture_output=True, text=not preserve_output, pass_fds=pass_fds,
+                 env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, **stdin_options)
     if result.returncode == absent_status:
         return None
     if result.returncode not in ok_status:

@@ -123,11 +123,13 @@ class Service:
                 remote = repository.submission_heads(upstream_id, fork_identity, run_git=probe_git)
             except (Invalid, subprocess.TimeoutExpired):
                 control.check()
-                remote = None
-            if remote is None:
                 remote = {}
                 warning = ("Remote branch availability could not be checked. "
                            "Zavod will check it again when you create a pull request.")
+            if remote is None:
+                remote = {}
+                warning = ("Zavod will verify the publishing remote and check branch availability "
+                           "when you create a pull request.")
             # Revalidate the editable draft after checking the remote.
             with self.changed:
                 control.check()

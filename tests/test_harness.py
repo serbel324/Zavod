@@ -45,6 +45,16 @@ def git_with_bare_remote(remote, checkout, *args, environment=None, **options):
     return local_transport(checkout, args, remote, environment, **options)
 
 
+def git_with_legacy_push_url(checkout, *args, **options):
+    if "get-url" in args and "--push" in args:
+        # Older Git appends URL settings instead of honoring the empty reset.
+        key = f"remote.{args[-1]}.pushurl="
+        values = [arg.removeprefix(key) for arg in args if arg.startswith(key)]
+        if values:
+            return "\n".join(values) + "\n"
+    return git(checkout, *args, **options)
+
+
 class ReviewPrompt(unittest.TestCase):
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
@@ -1805,7 +1815,7 @@ signal.pause()
         git(remotes["origin"], "update-ref", f"refs/heads/{branch}", git(self.repo, "rev-parse", "main"))
         draft = self.cmd("draft", title="Improve trim", branch=branch)
         task = self.cmd("submit", task=draft["id"])
-        self.assertIn("Remote branch availability could not be checked", task["warning"])
+        self.assertIn("will verify the publishing remote", task["warning"])
         self.assertEqual(task["branch"], branch)
         self.service.start()
         self.wait_idle()
@@ -2348,6 +2358,7 @@ signal.pause()
         git(self.repo, "commit", "-qm", "Add dependency")
         remotes, details, _ = self.configure_fork_remotes()
         base = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "update-ref", "refs/remotes/origin/fork-main", base)
         checkout = self.repo / "dependency"
         git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
             "commit", "--allow-empty", "-qm", "Unpublished dependency")
@@ -2362,14 +2373,78 @@ signal.pause()
             return json.dumps(details[(project or repository.project).casefold()])
 
         request = dict(repo="source", source_project="github.com/team/fork", upstream_project="github.com/team/project")
-        with patch.object(Repository, "github", autospec=True, side_effect=github):
+        with patch("zavod.repositories.git", side_effect=git_with_legacy_push_url), \
+                patch.object(Repository, "github", autospec=True, side_effect=github):
             with self.assertRaisesRegex(Invalid, "submodule"):
                 self.cmd("sync-fork", **request)
             self.assertEqual(git(remotes["origin"], "rev-parse", "fork-main"), base)
+            self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/remotes"),
+                             "refs/remotes/origin/fork-main")
             self.assertEqual(git(module, "for-each-ref", "--format=%(refname)", "refs/heads"), "refs/heads/main")
             git(checkout, "push", "origin", "HEAD:published")
             self.assertEqual(self.cmd("sync-fork", **request), {"base": "fork-main", "updated": True})
             self.assertEqual(git(remotes["origin"], "rev-parse", "fork-main"), tip)
+
+    def test_create_pr_with_legacy_git_checks_only_unpublished_submodule_history(self):
+        module = self.make_repo("module")
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", str(module), "dependency")
+        checkout = self.repo / "dependency"
+        current = git(checkout, "rev-parse", "HEAD")
+        obsolete = git(checkout, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                       "commit-tree", "HEAD^{tree}", "-m", "Obsolete dependency")
+        git(checkout, "update-ref", "refs/heads/obsolete", obsolete)
+        git(self.repo, "update-index", "--cacheinfo", f"160000,{obsolete},dependency")
+        git(self.repo, "commit", "-qm", "Use obsolete dependency")
+        git(self.repo, "add", "dependency")
+        git(self.repo, "commit", "-qm", "Replace obsolete dependency")
+        base = git(self.repo, "rev-parse", "main")
+        task = self.submit("Publish a change that leaves the dependency untouched")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        self.assertEqual(git(self.repo, "rev-parse", f"{revision}:dependency"), current)
+        self.assertEqual(git(checkout, "rev-list", obsolete, "--not", "--remotes"), obsolete)
+
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "main", str(remote))
+        git(self.repo, "push", str(remote), "main")
+        git(self.repo, "remote", "add", "origin", str(remote))
+        git(self.repo, "fetch", "--no-recurse-submodules", "origin")
+        tracking_refs = set(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines())
+        git(self.repo, "config", "push.recurseSubmodules", "check")
+        ref = f"refs/heads/{task['branch']}"
+        git(self.repo, "push", "--dry-run", "origin", f"{revision}:{ref}")
+        project = "github.com/team/project"
+        url = f"https://{project}.git"
+        git(self.repo, "remote", "set-url", "origin", url)
+        module_refs = git(module, "for-each-ref", "--format=%(refname) %(objectname)")
+        substitute = self.root / "substitute.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "main", str(substitute))
+
+        def transport(checkout, *args, environment=None, **options):
+            self.assertEqual(transport_endpoint(environment), url)
+            if "push" in args:
+                self.assertNotEqual(args[-2], "origin")
+                git(checkout, "remote", "set-url", "--push", "origin", str(substitute))
+            return local_transport(checkout, args, remote, environment, **options)
+
+        def github(endpoint="", *args, timeout=None, project=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="main", name="project", owner="team"))
+            return "1" if "POST" in args else ""
+
+        with patch("zavod.repositories.git", side_effect=git_with_legacy_push_url), \
+                patch("zavod.repositories.network_git", side_effect=transport), \
+                patch.object(Repository, "github", side_effect=github):
+            self.assertEqual(self.cmd("create-pr", repo="source", task=task["id"], project=project,
+                                      base="main", revision=revision), {"number": 1})
+
+        self.assertEqual(git(remote, "rev-parse", ref), revision)
+        self.assertEqual(git(remote, "rev-parse", "main"), base)
+        self.assertEqual(git(substitute, "for-each-ref", "--format=%(refname)"), "")
+        self.assertEqual(git(module, "for-each-ref", "--format=%(refname) %(objectname)"), module_refs)
+        self.assertEqual(set(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/remotes").splitlines()),
+                         tracking_refs | {f"refs/remotes/origin/{task['branch']}"})
 
     def test_create_pr_recovers_from_competing_pull_and_keeps_reviewed_revision(self):
         branch = "storage/disk/" + "x" * 250
@@ -2618,15 +2693,6 @@ signal.pause()
             self.assertEqual((name, url, hooks_path), ("origin", str(remote), hooks.name))
             self.assertEqual(update.split()[1:], [new_revision, ref, old_revision])
 
-        def append_instead_of_reset(checkout, *args, **options):
-            if "get-url" in args and "--push" in args:
-                # Git versions that append URL settings keep the empty push URL as well.
-                key = "remote.origin.pushurl="
-                values = [arg.removeprefix(key) for arg in args if arg.startswith(key)]
-                if values:
-                    return "\n".join(values) + "\n"
-            return git(checkout, *args, **options)
-
         def github(endpoint="", *args, timeout=None, project=None):
             if project and project != request["project"]:
                 raise Invalid("Original repository access denied")
@@ -2652,7 +2718,7 @@ signal.pause()
 
         with patch("zavod.repositories.network_git", side_effect=transport), patch.object(Repository, "github", side_effect=github):
             git(self.repo, "config", "push.recurseSubmodules", "only")
-            with patch("zavod.repositories.git", side_effect=append_instead_of_reset):
+            with patch("zavod.repositories.git", side_effect=git_with_legacy_push_url):
                 self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
             git(self.repo, "config", "--unset", "push.recurseSubmodules")
             self.assertCountEqual(git(remote, "for-each-ref", "--format=%(refname)").splitlines(),
