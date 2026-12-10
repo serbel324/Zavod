@@ -324,6 +324,8 @@ class Service:
         try:
             status = repository.conflicts_after_merge(tasks, base, merged_revision, run_git=run_git, automatic=automatic,
                                                       check=check, destination=destination)
+        except MergePending:
+            raise
         except Invalid as error:
             return {"conflict_check_error": str(error)}
         result = {}
