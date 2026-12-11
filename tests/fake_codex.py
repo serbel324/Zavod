@@ -57,9 +57,14 @@ def main():
         if stage == "implement" and attempt == 3:
             # The quoted config line is larger than the runner's stderr tail.
             print("Error loading config.toml:",
-                  "/test/codex/config.toml:23:7: invalid type: integer, expected a string",
+                  "/test/codex/config.toml:23:7: invalid type: integer, expected a string at " + "parent." * 70 + "model",
                   "   |", "23 | model=123 # private config source " + "x" * 70_000, "   |       ^^^",
                   prompt, sep="\n", file=sys.stderr)
+            return 1
+        if stage == "implement" and attempt == 4:
+            print("Error loading rules:",
+                  "failed to read rules file /test/codex/rules/default.rules: Permission denied (os error 13)",
+                  "private command transcript", prompt, sep="\n", file=sys.stderr)
             return 1
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
     if model_log:

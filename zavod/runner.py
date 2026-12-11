@@ -78,6 +78,10 @@ class AgentExit(Invalid):
 
 LOG_TAIL_BYTES = 64 * 1024
 DIAGNOSTIC_LIMIT = 400
+STARTUP_DIAGNOSTICS = {
+    b"Error loading config.toml:": rb".+:\d+:\d+: .+",
+    b"Error loading rules:": rb"(?:.+\.rules(?::\d+)?|failed to read rules files from .+): .+",
+}
 
 
 def log_tail_lines(stream):
@@ -99,11 +103,12 @@ def diagnostic_line(message):
     return ""
 
 
-def config_diagnostic(lines):
-    # Codex prints path:line:column: cause after this heading, then quotes the TOML source.
-    for heading, location in pairwise(lines):
-        if heading == b"Error loading config.toml:" and re.fullmatch(rb".+:\d+:\d+: .+", location):
-            if detail := diagnostic_line(location.decode(errors="replace")):
+def startup_diagnostic(lines):
+    # Only the path and cause following a recognized heading belong in Error details.
+    for heading, cause in pairwise(lines):
+        pattern = STARTUP_DIAGNOSTICS.get(heading)
+        if pattern and re.fullmatch(pattern, cause):
+            if detail := diagnostic_line(cause.decode(errors="replace")):
                 return detail
     return ""
 
@@ -128,12 +133,12 @@ def agent_diagnostic(events, stderr):
     # Startup failures can reach stderr before Codex emits any events.
     lines = log_tail_lines(stderr)
     size = stderr.tell()
-    if detail := config_diagnostic(lines):
+    if detail := startup_diagnostic(lines):
         return detail
     if size > LOG_TAIL_BYTES:
         # A long source excerpt can push the location and cause out of the tail.
         stderr.seek(0)
-        if detail := config_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
+        if detail := startup_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
             return detail
 
     lines = [line for line in map(bytes.strip, lines) if line]
