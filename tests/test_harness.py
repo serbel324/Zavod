@@ -61,6 +61,16 @@ def git_with_legacy_push_url(checkout, *args, **options):
 
 
 class ReviewPrompt(unittest.TestCase):
+    def assert_full_code_review(self, instructions):
+        self.assertIn("On every code review, inspect the entire committed change", instructions)
+        self.assertIn("`git diff <base> <revision>`", instructions)
+        self.assertIn("task.base and turn.revision", instructions)
+        self.assertIn("1. Code quality and dependencies", instructions)
+        self.assertIn("2. Algorithms, protocols, and data structures", instructions)
+        self.assertIn("3. Correctness", instructions)
+        self.assertIn("4. Tests", instructions)
+        self.assertIn("Reassess existing open findings using their IDs", instructions)
+
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
             "task": {"base": "base-commit", "experiments": True},
@@ -69,14 +79,36 @@ class ReviewPrompt(unittest.TestCase):
         }
         instructions, serialized = prompt(context).rsplit("\n", 1)
         self.assertEqual(json.loads(serialized), context)
-        self.assertIn("`git diff <base> <revision>`", instructions)
-        self.assertIn("task.base and turn.revision", instructions)
-        self.assertIn("1. Code quality and dependencies", instructions)
-        self.assertIn("2. Algorithms, protocols, and data structures", instructions)
-        self.assertIn("3. Correctness", instructions)
-        self.assertIn("4. Tests", instructions)
+        self.assert_full_code_review(instructions)
+        self.assertIn("Make the first code review self-contained", instructions)
         self.assertIn("nonblocking follow-up experiment", instructions)
         self.assertIn("followup_scenario and pass_condition together", instructions)
+
+    def test_re_review_reports_fixes_and_reconsiders_prior_observations(self):
+        prior_review = {"job": 129, "speaker": "reviewer", "revision": "preview-v1",
+                        "body": "Issue #7: preview lowercases the branch. A stale cached target affects preview only."}
+        for revision, update in (
+            ("preview-v2", "Preserved branch spelling in preview."),
+            ("publish-v3", "Preserved branch spelling and used the cached target for publication too."),
+        ):
+            with self.subTest(revision=revision):
+                context = {
+                    "task": {"base": "base-commit", "experiments": False},
+                    "turn": {"stage": "code_review", "revision": revision},
+                    "thread": [prior_review, {"speaker": "author", "revision": revision, "body": update}],
+                    "issues": [{"id": 7, "state": "open", "body": "Preview lowercases the branch"}],
+                }
+                instructions, serialized = prompt(context).rsplit("\n", 1)
+                self.assertEqual(json.loads(serialized), context)
+                self.assert_full_code_review(instructions)
+                self.assertIn("compare each pass with prior code reviews in the thread", instructions)
+                self.assertIn("evidence and consequences for new findings, regressions, and changes in impact",
+                              instructions)
+                self.assertIn("For verified fixes, cite the code or assertions", instructions)
+                self.assertIn("For unchanged nonblocking observations, give only a brief reference to the prior "
+                              "turn or revision", instructions)
+                self.assertIn("new evidence establishes a blocker for a previously settled concern", instructions)
+                self.assertIn("open an issue unless one is already open for it", instructions)
 
     def test_both_review_stages_route_findings_and_evidence_through_harness(self):
         for stage in ("design_review", "code_review"):
@@ -93,6 +125,7 @@ class ReviewPrompt(unittest.TestCase):
         design = prompt({"task": {"experiments": True}, "turn": {"stage": "design_review"}})
         self.assertIn("latest design proposal", design)
         self.assertNotIn("git diff", design)
+        self.assertNotIn("compare each pass with prior code reviews", design)
         self.assertNotIn("followup_scenario", design)
 
     def test_review_prompt_omits_experiment_instructions_when_disabled(self):
