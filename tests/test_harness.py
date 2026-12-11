@@ -60,6 +60,28 @@ def git_with_legacy_push_url(checkout, *args, **options):
     return git(checkout, *args, **options)
 
 
+class ImplementationPrompt(unittest.TestCase):
+    def test_delayed_write_check_in_assembled_instructions(self):
+        for allowed in (True, False):
+            with self.subTest(allow_local_builds=allowed):
+                context = {"turn": {"stage": "implement"}, "task": {"experiments": False},
+                           "allow_local_builds": allowed}
+                instructions, _ = prompt(context).rsplit("\n", 1)
+                self.assertIn("If your change involves a delayed or concurrent write", instructions)
+                self.assertIn("resource, revision, or value the user acted on", instructions)
+                self.assertIn("through to the write and its recorded result", instructions)
+                self.assertIn("one plausible intervening change", instructions)
+                self.assertIn("focused regression check when warranted", instructions)
+                self.assertIn("which outcome remains unverified and why", instructions)
+
+    def test_other_stages_omit_implementation_check(self):
+        for stage in ("design", "design_review", "code_review", "experiment", "help"):
+            with self.subTest(stage=stage):
+                context = {"turn": {"stage": stage}, "task": {"state": "active", "experiments": True}}
+                instructions, _ = prompt(context).rsplit("\n", 1)
+                self.assertNotIn("delayed or concurrent write", instructions)
+
+
 class ReviewPrompt(unittest.TestCase):
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
