@@ -740,22 +740,27 @@ function paintBuildHosts() {
 function discussionAnchor(discussion) {
   const insideHistory = discussion.getBoundingClientRect().top <= 0;
   const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
+  const focused = document.activeElement;
+  let focusedSummary;
   let firstMessage;
   let firstSummary;
   for (const row of rows) {
     const {top, bottom} = row.getBoundingClientRect();
     if (top >= window.innerHeight) break;
     if (bottom <= 0) continue;
-    // New activity can move the focused turn past another visible row.
-    if (row === document.activeElement) return {id: row.id, top};
+    const anchor = {id: row.id, top};
     if (row.hasAttribute("data-discussion-message")) {
-      firstMessage ??= {id: row.id, top};
+      // An expanded turn can gain a reply between the focused summary and the visible message.
+      if (row === focused || (focusedSummary && focused.parentElement.contains(row))) return anchor;
+      firstMessage ??= anchor;
+    } else if (row === focused) {
+      focusedSummary = anchor;
     } else if (insideHistory) {
-      firstSummary ??= {id: row.id, top};
+      firstSummary ??= anchor;
     }
   }
   // An incoming reply can move the passage being read past a collapsed summary.
-  return firstMessage ?? firstSummary;
+  return focusedSummary ?? firstMessage ?? firstSummary;
 }
 
 function discussionFocusSelector(content, sameTask) {

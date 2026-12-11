@@ -4,7 +4,7 @@
 <title>Discussion refresh regression</title>
 <h1>Discussion refresh regression</h1>
 <p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/discussion_refresh.html</code>.</p>
-<p>To exercise native keyboard activation, <a href="?keyboard">run the keyboard check</a> and press Enter when prompted at each width.</p>
+<p>To exercise native keyboard activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts at each width.</p>
 <pre id="result">Running…</pre>
 <script>
 const keyboardCheck = new URLSearchParams(location.search).has("keyboard");
@@ -20,6 +20,25 @@ async function exercise(width, markup) {
   document.body.append(frame);
   const win = frame.contentWindow;
   const doc = win.document;
+  async function pressKey(key, prompt) {
+    result.textContent = `${width} px: ${prompt}`;
+    result.scrollIntoView();
+    win.focus();
+    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
+      if (event.key !== key || !event.isTrusted) return;
+      doc.removeEventListener("keyup", onKey);
+      resolve();
+    }));
+    // Let the browser finish the key's default action before checking its effects.
+    await new Promise(resolve => win.setTimeout(resolve, 0));
+  }
+  async function openSummary(summary, key, prompt) {
+    summary.focus();
+    if (keyboardCheck) await pressKey(key, prompt);
+    else summary.click();
+    check(summary.parentElement.open, "Summary did not open");
+    check(doc.activeElement === summary, "Summary lost focus on opening");
+  }
   doc.open();
   Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
   let poll = Promise.withResolvers();
@@ -79,13 +98,14 @@ async function exercise(width, markup) {
   const originalId = thread.find(msg => msg.job === review.id && msg.speaker === "reviewer").id;
   const original = () => doc.getElementById(`message-${originalId}`);
   async function checkPosition(element, offset, update) {
+    const open = summary().parentElement.open;
     element().scrollIntoView();
     win.scrollBy(0, -offset);
     const top = () => element().getBoundingClientRect().top;
     check(Math.abs(top() - offset) <= 1, `Could not position reader at ${offset}`);
     update();
     await refresh();
-    check(summary().parentElement.open, "Turn closed on refresh");
+    check(summary().parentElement.open === open, "Turn expansion changed on refresh");
     check(doc.activeElement === summary(), "Focused summary lost on refresh");
     check(Math.abs(top() - offset) <= 1, `Reader moved from ${offset} to ${top()}`);
   }
@@ -117,9 +137,35 @@ async function exercise(width, markup) {
   const updatedTop = request().getBoundingClientRect().top;
   check(Math.abs(updatedTop - requestTop) <= 1, `Helper request moved from ${requestTop} to ${updatedTop}`);
 
+  const secondHelper = {id: 42, stage: "help", status: "running"};
+  turns.push(secondHelper);
+  add(secondHelper.id, "scheduler", "Queued helper turn.");
+  const secondRequestId = add(secondHelper.id, "user", "Please explain the remaining findings.");
+  await refresh();
+  const secondSummary = () => doc.getElementById(`discussion-turn-${secondHelper.id}`);
+  const secondRequest = () => doc.getElementById(`message-${secondRequestId}`);
+  await openSummary(secondSummary(), "Enter", "Press Enter to open the running helper turn.");
+  secondSummary().scrollIntoView();
+  win.scrollBy(0, -40);
+  const secondSummaryRect = secondSummary().getBoundingClientRect();
+  const secondRequestTop = secondRequest().getBoundingClientRect().top;
+  check(secondSummaryRect.top >= 0 && secondSummaryRect.bottom < secondRequestTop &&
+    secondRequestTop < win.innerHeight, "Focused summary and original request should both be visible");
+  secondHelper.status = "done";
+  secondHelper.outcome = "reply";
+  const replyId = add(secondHelper.id, "helper", "[reply] Here are the details.\n" + "A line of original text.\n".repeat(75));
+  await refresh();
+  const reply = doc.getElementById(`message-${replyId}`);
+  check(reply.nextElementSibling === secondRequest() && reply.getBoundingClientRect().height > win.innerHeight,
+    "A reply taller than the viewport should appear ahead of the original request");
+  check(secondSummary().parentElement.open, "Helper turn closed on refresh");
+  check(doc.activeElement === secondSummary(), "Helper summary lost focus on refresh");
+  const secondUpdatedTop = secondRequest().getBoundingClientRect().top;
+  check(Math.abs(secondUpdatedTop - secondRequestTop) <= 1,
+    `Request below the focused summary moved from ${secondRequestTop} to ${secondUpdatedTop}`);
+
   summary().focus();
-  summary().click();
-  // Answering the waiting review moves it ahead of the visible summaries above it.
+  // Answering the waiting review moves its collapsed summary ahead of the visible summaries above it.
   await checkPosition(summary, 160, () => {
     add(review.id, "user", "Use the captured trace.");
     review.status = "queued";
@@ -127,8 +173,9 @@ async function exercise(width, markup) {
   });
   review.status = "running";
   await refresh();
+  await openSummary(summary(), " ", "Press Space to open the resumed review.");
   // The resumed review adds a result ahead of the partly visible original question.
-  const nextTurn = {id: 42, stage: "implement", status: "queued"};
+  const nextTurn = {id: 43, stage: "implement", status: "queued"};
   let reviewMessage;
   await checkPosition(original, -170, () => {
     review.status = "done";
@@ -193,13 +240,7 @@ async function exercise(width, markup) {
   check(replacementSubmit && !replacementSubmit.disabled, "Draft B should have an enabled Submit button");
   const focusedAfterDeletion = doc.activeElement;
   if (keyboardCheck) {
-    result.textContent = `${width} px: Draft A was removed. Press Enter now.`;
-    result.scrollIntoView();
-    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
-      if (event.key !== "Enter" || !event.isTrusted) return;
-      doc.removeEventListener("keyup", onKey);
-      resolve();
-    }));
+    await pressKey("Enter", "Draft A was removed. Press Enter now.");
   }
   check(submittedTask === undefined, `Unexpected submission of task #${submittedTask}`);
   check(focusedAfterDeletion !== replacementSubmit, "Submit focus moved to draft B");
