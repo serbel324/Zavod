@@ -934,9 +934,12 @@ class Repository:
 
 
 @contextmanager
-def verified_delivery_conflict(checkout, revision, run_git, *, reconciliations=(), check=None):
-    """Keep local main stable through delivery or the handoff of a conflicting commit."""
+def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconciliations=(), check=None):
+    """Keep the reviewed branch and local main stable through the approval handoff."""
     main = "refs/heads/main"
+    task_ref = BRANCH_REF_PREFIX + branch
+    branch_moved_message = (f"Task branch {branch!r} no longer points to the reviewed revision {revision}. "
+                            "Restore the reviewed tip before retrying approval.")
 
     def target_ref():
         # A branch such as main/topic also prevents main from existing. In that
@@ -950,7 +953,7 @@ def verified_delivery_conflict(checkout, revision, run_git, *, reconciliations=(
         candidates.sort(key=lambda entry: not entry[0].startswith(main))
         for ref, tip in candidates:
             lookup = main + ref[len(main):]
-            if run_git(checkout, "rev-parse", "--verify", "--quiet", lookup, absent_status=1) == tip:
+            if run_git(checkout, "show-ref", "--verify", "--hash", lookup, absent_status=128) == tip:
                 return ref, tip
         return main, ""
 
@@ -959,6 +962,15 @@ def verified_delivery_conflict(checkout, revision, run_git, *, reconciliations=(
         while True:
             ref, tip = target_ref()
             lookup = main + ref[len(main):]
+            updates = ""
+            if task_ref not in (ref, lookup):
+                # Lock an absent main first. Locking a packed Main/topic can
+                # create its directory on a case-insensitive filesystem.
+                updates = f"verify {lookup} {tip}\n"
+            elif tip != revision:
+                # The task ref itself guards main. Git accepts just one verify.
+                raise Invalid(branch_moved_message)
+            updates += f"verify {task_ref} {revision}\n"
             conflict = None
             try:
                 divergent = (lookup == main and tip and
@@ -976,13 +988,19 @@ def verified_delivery_conflict(checkout, revision, run_git, *, reconciliations=(
                 command = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
                            "update-ref")
                 verified.enter_context(prepared_ref_transaction(
-                    checkout, lookup, command, f"verify {lookup} {tip}\n", check, lock_fd, commit=False))
-            except Invalid:
+                    checkout, task_ref, command, updates, check, lock_fd, commit=False))
+            except Invalid as error:
+                if run_git(checkout, "show-ref", "--verify", "--hash", task_ref, absent_status=128) != revision:
+                    raise Invalid(branch_moved_message) from error
                 if target_ref() != (ref, tip):
                     continue
                 raise
             break
         yield conflict
+
+
+class UnrelatedOctopusParents(Exception):
+    """Git's octopus strategy needs a common base with the parents merged so far."""
 
 
 def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, reconciliations=()):
@@ -1042,11 +1060,39 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, 
 
         try:
             replay(revision, reconciliations)
+        except UnrelatedOctopusParents:
+            return True
         except Invalid as error:
-            if scratch_git("ls-files", "--unmerged"):
+            if stopped_rebase_conflicts(scratch, scratch_git):
                 return True
             raise Invalid(f"Could not rebase the reviewed revision on local main. {error}") from error
     return False
+
+
+def stopped_rebase_conflicts(scratch, scratch_git):
+    if scratch_git("ls-files", "--unmerged"):
+        return True
+    metadata = scratch / ".git"
+    stopped = metadata / "rebase-merge" / "stopped-sha"
+    if not stopped.is_file():
+        return False
+    # A stopped step with no unmerged entries can also mean a Git error. Check the
+    # three-way merge of the actual rebased parents, or of the patch being picked.
+    merge_head = metadata / "MERGE_HEAD"
+    if merge_head.is_file():
+        heads = merge_head.read_text().splitlines()
+        if len(heads) != 1:
+            return False
+        current = "HEAD"
+        incoming, = heads
+    else:
+        incoming, *parents = scratch_git("rev-list", "--parents", "-1", stopped.read_text().strip()).split()
+        if len(parents) != 1:
+            return False
+        # A pick uses the original parent as its base regardless of HEAD's actual ancestry.
+        current = scratch_git("commit-tree", "HEAD^{tree}", "-p", parents[0], "-m", "Rebase position")
+    return scratch_git("merge-tree", "--write-tree", "--allow-unrelated-histories", current, incoming,
+                       absent_status=1) is None
 
 
 # Insert the original edits after Git recreates each merge, before any later
@@ -1102,6 +1148,11 @@ def natural_merge_tree(scratch_git, first_parent, other_parents):
                          first_parent, *other_parents, absent_status=1)
     if result is None:
         if not scratch_git("ls-files", "--unmerged"):
+            # The strategy also exits 1 without index stages when a parent
+            # shares no history with any earlier parent (e.g. an ours merge).
+            for index, parent in enumerate(other_parents):
+                if scratch_git("merge-base", parent, first_parent, *other_parents[:index], absent_status=1) is None:
+                    raise UnrelatedOctopusParents
             raise Invalid("Git could not reconstruct the reviewed octopus merge.")
         # A conflict on the last parent can be replayed if main already
         # includes its resolution. Preserve the full first-parent delta.
@@ -1240,7 +1291,9 @@ def worktree_merge_conflicts(scratch_git, revision, *options):
                          *options, "--", revision, absent_status=1)
     if result is not None:
         return False
-    if scratch_git("ls-files", "--unmerged"):
+    # A split directory rename can stop the merge with every index entry at stage zero.
+    merge_head = Path(scratch_git("rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"))
+    if merge_head.is_file() and merge_head.read_text().splitlines() == [revision]:
         return True
     raise Invalid("Git could not check for conflicts with the configured merge strategy.")
 

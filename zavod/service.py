@@ -485,7 +485,7 @@ class Service:
                 context["build_slots"] = self.build_slots
             result, revision = self.runner.run(context, control, model=model)
             if job["stage"] == "code_review" and result["action"] == "approve":
-                self.finish_code_approval(job, result, revision, control)
+                self.finish_code_approval(job, result, revision, context["task"]["branch"], control)
             else:
                 with self.changed, self.store.db:
                     control.check()
@@ -516,30 +516,28 @@ class Service:
                 del self.active[turn]
                 self.notify()
 
-    def finish_code_approval(self, job, result, revision, control):
+    def finish_code_approval(self, job, result, revision, branch, control):
         task, path = job["task"], job["repository"]
         with self.changed:
+            control.check()
+            if self.store.has_open_issues(task, after_review=result):
+                with self.store.db:
+                    self.store.finish(job, result, revision)
+                return
+            reconciliations = self.store.completed_reconciliations(task)
             lock = self.repository_locks[path]
         # A manual merge can hold the checkout lock while a user hook is running.
         with ExitStack() as locks:
             while not lock.acquire(timeout=0.1):
                 control.check()
             locks.callback(lock.release)
-            with self.changed:
-                control.check()
-                if self.store.has_open_issues(task, after_review=result):
-                    with self.store.db:
-                        self.store.finish(job, result, revision)
-                    return
-                reconciliations = self.store.completed_reconciliations(task)
-
             conflict_target = None
             probe_error = None
             try:
                 run_git = guarded_local_git(control)
                 checkout = self.workspace.checkout(path, run_git)
                 conflict_target = locks.enter_context(repositories.verified_delivery_conflict(
-                    checkout, revision, run_git, check=control.check, reconciliations=reconciliations))
+                    checkout, branch, revision, run_git, check=control.check, reconciliations=reconciliations))
             except (Invalid, OSError) as error:
                 probe_error = error
 
