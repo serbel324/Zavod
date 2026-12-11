@@ -859,7 +859,12 @@ async function answerTurn(button) {
 }
 
 function schedulerForm() {
-  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts, server_started_at, server_revision} = view.config;
+  const serverInfo = server_started_at ? `<dl class="refs">
+    <dt>Server started</dt><dd><time datetime="${escapeHTML(server_started_at)}">${escapeHTML(
+      new Date(server_started_at).toLocaleString(undefined, {timeZoneName: "short"}))}</time></dd>
+    <dt>Server revision</dt><dd class="mono">${escapeHTML(server_revision || "Unavailable")}</dd></dl>`
+    : '<p class="hint">This server does not report its start time or revision.</p>';
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
@@ -869,7 +874,7 @@ function schedulerForm() {
     <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
     <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
-  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+  modal("Scheduler", serverInfo + field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
     ${conflictSetting}
     ${modelSettings}

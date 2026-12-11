@@ -25,9 +25,11 @@ The server listens on loopback. For a remote server, run `ssh -L 8765:127.0.0.1:
 From the Zavod source directory, build and start the service, then display the token to paste into [the local workspace](http://127.0.0.1:8765/).
 
 ```sh
-docker compose up -d --build --wait
+ZAVOD_BUILD_REVISION="$(git --git-dir=.git rev-parse --verify HEAD)" docker compose up -d --build --wait
 docker compose exec zavod cat /home/node/.local/state/zavod/token
 ```
+
+The optional `ZAVOD_BUILD_REVISION` build argument records the full source commit in the image. From a source archive without Git metadata, omit the assignment to build with the revision unavailable.
 
 Compose publishes the service on host loopback and enables one experiment slot. Set `ZAVOD_PORT` before starting Compose to use another host port. To run CLI commands against this instance, use `docker compose exec zavod python3 -m zavod` followed by the command.
 
@@ -88,6 +90,8 @@ Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default 
 After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** on the checkout’s **Overview**.
 
 Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helper** in **Scheduler**. The settings apply across repositories, persist after restart, and take effect when a turn starts. The author model covers design and implementation, and the reviewer model covers both kinds of review. A blank field uses the Codex default. In the CLI, run `python3 -m zavod config` to see the settings and use flags such as `--author-model MODEL` or `--author-model ''` to set or clear an override.
+
+Before restarting, open **Scheduler** or run `python3 -m zavod config` to read the serving process's start time and source revision. A native server records its checkout's HEAD at startup, and a container reports the revision recorded in its image. The revision identifies the base commit even if the build includes uncommitted edits. For scripts, `python3 -m zavod --json config` returns `server_started_at` in UTC and `server_revision` as a full commit ID or `null` when unavailable. Older servers omit both fields.
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 

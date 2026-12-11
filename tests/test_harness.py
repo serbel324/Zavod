@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime, timezone
 from functools import partial
 import json
 import os
@@ -5673,6 +5674,55 @@ signal.pause()
         self.assertEqual(dict(actual), expected)
         self.assertTrue(all(turn["status"] == "done" for turn in self.cmd("jobs")))
 
+    def test_server_reports_the_revision_of_its_checkout_at_startup(self):
+        source = self.make_repo("server")
+        checkout = self.root / "server-worktree"
+        git(source, "worktree", "add", "--detach", str(checkout))
+        startup_head = git(checkout, "rev-parse", "HEAD")
+        package = checkout / "zavod"
+        package.mkdir()
+        with patch("zavod.server_info.__file__", str(package / "server_info.py")):
+            self.close_store()
+            before = datetime.now(timezone.utc)
+            with patch.dict(os.environ, {"GIT_DIR": str(self.repo / ".git")}):
+                self.open_store()
+            self.service.start()
+            snapshot = self.service.view({})
+            config = snapshot["config"]
+            started = datetime.fromisoformat(config["server_started_at"])
+            self.assertEqual(started.tzinfo, timezone.utc)
+            self.assertLessEqual(before, started)
+            self.assertLessEqual(started, datetime.now(timezone.utc))
+            self.assertEqual(config["server_revision"], startup_head)
+
+            git(checkout, "commit", "--allow-empty", "-qm", "advance the server checkout")
+            next_head = git(checkout, "rev-parse", "HEAD")
+            self.assertNotEqual(next_head, startup_head)
+            self.assertEqual(self.cmd("config"), config)
+            self.assertEqual(self.service.view({}), snapshot)
+
+            self.close_store()
+            self.open_store()
+            restarted = self.cmd("config")
+            self.assertEqual(restarted["server_revision"], next_head)
+            self.assertNotEqual(restarted["server_started_at"], config["server_started_at"])
+
+    def test_server_starts_with_and_without_packaged_revision_metadata(self):
+        # An unpacked copy inside a managed repository has no revision of its own.
+        package = self.repo / "unpacked" / "zavod"
+        package.mkdir(parents=True)
+        stamp = package / "_build_revision"
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with patch("zavod.server_info.__file__", str(package / "server_info.py")):
+            for contents, expected in ((None, None), ("", None), ("invalid", None), (revision, revision)):
+                with self.subTest(contents=contents):
+                    if contents is not None:
+                        stamp.write_text(contents + "\n")
+                    self.close_store()
+                    self.open_store()
+                    self.service.start()
+                    self.assertEqual(self.cmd("config")["server_revision"], expected)
+
     def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
         configured = self.cmd("config")
@@ -5687,7 +5737,8 @@ signal.pause()
 
         self.close_store()
         self.open_store()
-        self.assertEqual(self.cmd("config"), configured)
+        restarted = self.cmd("config")
+        self.assertEqual(restarted, {**configured, "server_started_at": restarted["server_started_at"]})
         models = self.cmd("config", models={"author": None, "helper": "helper-test"})["models"]
         self.assertEqual(models, {**configured["models"], "author": None, "helper": "helper-test"})
 

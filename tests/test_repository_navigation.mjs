@@ -160,6 +160,27 @@ function mockWorkspace(repositories, tasks = [], {
     clickButton, submitForm, renderView};
 }
 
+test("Opening Scheduler reports server identity without updating settings", async () => {
+  const {element, clickButton, configWrites, renderView} = mockWorkspace([]);
+  await renderView();
+  await clickButton({action: "config"});
+  const fields = element("#fields");
+  assert.match(fields.innerHTML, /This server does not report its start time or revision/);
+  await clickButton({action: "close"});
+
+  const started = "2026-03-10T09:30:45.123456+00:00";
+  const revision = "1234567890abcdef1234567890abcdef12345678";
+  for (const value of [revision, null]) {
+    await renderView(undefined, [], {config: {parallelism: 1, server_started_at: started, server_revision: value}});
+    await clickButton({action: "config"});
+    assert.ok(fields.innerHTML.includes(`<time datetime="${started}">`));
+    assert.match(fields.innerHTML, /Server revision/);
+    assert.ok(fields.innerHTML.includes(value ?? "Unavailable"));
+    await clickButton({action: "close"});
+  }
+  assert.deepEqual(configWrites, []);
+});
+
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
   const repository = "/checkouts/source";
   const jobs = [{id: 3, repository, stage: "experiment", status: "queued"}];

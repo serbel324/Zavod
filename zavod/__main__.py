@@ -74,7 +74,7 @@ def parser():
     experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
     experiment.add_argument("scenario")
     experiment.add_argument("--pass-condition", required=True)
-    config = command("config", "View or update shared scheduler, build and agent model settings")
+    config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically schedule conflict resolution after merges")
@@ -109,6 +109,11 @@ def display(command, result):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
+            if "server_started_at" in result:
+                print(f"Server started: {result['server_started_at']}")
+                print(f"Server revision: {result.get('server_revision') or 'Unavailable'}")
+            else:
+                print("This server does not report its start time or revision.")
             if "auto_resolve_conflicts" in result:
                 print(f"Automatic conflict resolution after merges {'enabled' if result['auto_resolve_conflicts'] else 'disabled'}")
             if "allow_local_builds" in result:

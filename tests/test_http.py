@@ -181,7 +181,9 @@ class HttpClientTest(unittest.TestCase):
                                                 "experimenter": "build-test", "helper": "helper-test"})
         self.assertEqual(self.view(after=before["version"])["config"], configured)
         self.restart_from_client()
-        self.assertEqual(self.view()["config"], configured)
+        restarted = self.view()["config"]
+        self.assertNotEqual(restarted["server_started_at"], configured["server_started_at"])
+        self.assertEqual(restarted, {**configured, "server_started_at": restarted["server_started_at"]})
         browser = self.api("config", models={"author": "new-author"})
         self.assertEqual(browser["models"], {**configured["models"], "author": "new-author"})
         self.cli("config", "--reviewer-model", "")
@@ -194,12 +196,13 @@ class HttpClientTest(unittest.TestCase):
         self.assertIs(configured["auto_resolve_conflicts"], False)
         self.assertEqual(self.view(after=before["version"])["config"], configured)
         self.restart_from_client()
-        self.assertEqual(self.view()["config"], configured)
+        restarted = self.view()["config"]
+        self.assertEqual(restarted, {**configured, "server_started_at": restarted["server_started_at"]})
         with self.assertRaises(HTTPError) as rejected:
             self.api("config", limit=2, auto_resolve_conflicts="true")
         self.assertEqual(rejected.exception.code, 400)
         rejected.exception.close()
-        self.assertEqual(self.view()["config"], configured)
+        self.assertEqual(self.view()["config"], restarted)
         self.assertIs(self.api("config", auto_resolve_conflicts=True)["auto_resolve_conflicts"], True)
         self.assertIs(self.cli("config")["auto_resolve_conflicts"], True)
 
