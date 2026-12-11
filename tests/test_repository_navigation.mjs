@@ -9,7 +9,7 @@ const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "ut
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [],
+  mergeResult, threads = new Map(), jobs = [], retryApi,
 } = {}) {
   const elements = new Map();
   const views = [];
@@ -119,6 +119,7 @@ function mockWorkspace(repositories, tasks = [], {
         task.waiting_input = false;
         return Promise.resolve(response(task));
       }
+      if (path === "/api/retry") return Promise.resolve(retryApi(JSON.parse(body))).then(response);
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -282,6 +283,103 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   await renderView();
   checkSort("turns", "oldest", "Turn #12", "Turn #18");
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
+});
+
+test("Turns retries the selected attempts once and reports each result after live changes", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const jobs = [1, 2, 3, 4, 5, 6, 7].map(id => ({
+    id, attempts: 1, repository: id === 7 ? second : first, stage: "implement", status: id === 6 ? "done" : "failed",
+  }));
+  const requests = [];
+  let finish;
+  const {element, clickButton, renderView} = mockWorkspace([first, second], [], {jobs, retryApi(request) {
+    requests.push(request);
+    return new Promise(resolve => { finish = resolve; });
+  }});
+  const content = element("#content");
+  const select = (id, checked = true) => content.listeners.get("change")({
+    target: {dataset: {selectTurn: String(id)}, checked},
+  });
+  const retry = () => clickButton({action: "retry-selected"});
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.match(content.innerHTML, /data-action="retry-selected" disabled/);
+  assert.doesNotMatch(content.innerHTML, /data-select-turn="6"/);
+  await select(7);
+  element("#repo-filter").listeners.get("change")({target: {value: first}});
+  await retry();
+  await renderView();
+  assert.doesNotMatch(content.innerHTML, /data-select-turn="7"/);
+  assert.match(content.innerHTML, /Retry selected \(0\)/);
+  await retry();
+  assert.deepEqual(requests, []);
+
+  for (const id of [1, 2, 3, 4, 5]) await select(id);
+  await select(5, false);
+  jobs[1].status = "queued";
+  jobs[2].attempts = 2;
+  jobs.splice(3, 1);
+  await renderView();
+  assert.match(content.innerHTML, /Turn #4 is no longer listed/);
+  assert.match(content.innerHTML, /data-retry="3" data-attempt="2"/);
+  assert.match(content.innerHTML, /Retry selected \(4\)/);
+  const submitted = retry();
+  await retry();
+  await select(5);
+  assert.match(content.innerHTML, /data-action="retry-selected" disabled/);
+  assert.deepEqual(requests, [{jobs: [1, 2, 3, 4].map(id => ({id, attempt: 1})), repo: first}]);
+  const outcomes = ["queued", "not_failed", "turn_changed", "not_found"];
+  finish({results: outcomes.map((outcome, index) => ({id: index + 1, outcome}))});
+  await submitted;
+  await retry();
+  assert.equal(requests.length, 1);
+  await renderView();
+  assert.match(content.innerHTML, /Retry selected \(0\)/);
+  assert.match(content.innerHTML, /Turn #1 · Queued<\/li>/);
+  assert.match(content.innerHTML, /Turn #2 · Skipped · no longer failed<\/li>/);
+  assert.match(content.innerHTML, /Turn #3 · Skipped · turn changed since selection<\/li>/);
+  assert.match(content.innerHTML, /Turn #4 · Skipped · turn no longer exists<\/li>/);
+  assert.doesNotMatch(content.innerHTML, /Turn #4 is no longer listed/);
+  await select(3);
+  const retryCurrentAttempt = retry();
+  assert.deepEqual(requests[1], {jobs: [{id: 3, attempt: 2}], repo: first});
+  finish({results: [{id: 3, outcome: "queued"}]});
+  await retryCurrentAttempt;
+  const singleRetry = clickButton({retry: "5", attempt: "1"});
+  assert.deepEqual(requests[2], {job: 5, attempt: 1});
+  finish({id: 5, status: "queued"});
+  await singleRetry;
+});
+
+test("a failed retry request keeps its selection and a late response stays in its own scope", async () => {
+  const repository = "/checkouts/source";
+  const jobs = [{id: 3, attempts: 4, repository, stage: "implement", status: "failed"}];
+  const requests = [];
+  let finish;
+  const {element, clickButton, renderView} = mockWorkspace([repository], [], {jobs, retryApi(request) {
+    requests.push(request);
+    if (requests.length === 1) return Promise.reject(new Error("Connection interrupted"));
+    return new Promise(resolve => { finish = resolve; });
+  }});
+  const content = element("#content");
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  await content.listeners.get("change")({target: {dataset: {selectTurn: "3"}, checked: true}});
+  await clickButton({action: "retry-selected"});
+  assert.match(content.innerHTML, /role="alert">Connection interrupted/);
+  assert.match(content.innerHTML, /Retry selected \(1\)/);
+  const retried = clickButton({action: "retry-selected"});
+  element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await renderView();
+  finish({results: [{id: 3, outcome: "queued"}]});
+  await retried;
+  const expected = {jobs: [{id: 3, attempt: 4}], repo: null};
+  assert.deepEqual(requests, [expected, expected]);
+  assert.match(content.innerHTML, /Retry selected \(0\)/);
+  assert.doesNotMatch(content.innerHTML, /Connection interrupted|Retry results/);
 });
 
 test("the task details show a deferred remote branch check after submission", async () => {

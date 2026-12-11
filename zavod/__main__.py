@@ -86,7 +86,8 @@ def parser():
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
-    command("retry", "Retry a failed turn").add_argument("job", type=int)
+    command("retry", "Retry selected failed turns").add_argument(
+        "jobs", metavar="TURN_ID", type=int, nargs="+", help="One or more turn IDs")
     return cli
 
 
@@ -99,6 +100,9 @@ def display(command, result):
         print(f"Deleted task #{result['id']}.")
     elif command == "restart":
         print("Server is restarting.")
+    elif command == "retry" and "results" in result:
+        for row in result["results"]:
+            print(f"#{row['id']}  {row['outcome'].replace('_', ' ')}")
     elif command == "repos":
         for path in result:
             print(path)
@@ -150,6 +154,15 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "retry":
+            jobs = body["jobs"]
+            if len(jobs) == 1:
+                body = {"job": jobs[0]}
+            else:
+                ids = list(dict.fromkeys(jobs))
+                turns = request_json(url, "jobs", token, {"ids": ids})
+                attempts = {turn["id"]: turn["attempts"] for turn in turns if turn["status"] == "failed"}
+                body = {"jobs": [{"id": job_id, "attempt": attempts.get(job_id)} for job_id in ids]}
         config_fields = {}
         if command == "config":
             models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
@@ -196,6 +209,8 @@ def main(argv=None):
         print(json.dumps(result, ensure_ascii=False))
     else:
         display(command, result)
+    if command == "retry" and "results" in result:
+        return int(any(row["outcome"] != "queued" for row in result["results"]))
     return 0
 
 

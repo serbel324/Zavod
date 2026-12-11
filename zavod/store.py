@@ -351,14 +351,56 @@ class Store:
     def job(self, job_id):
         return self.one("SELECT * FROM jobs WHERE id=?", job_id)
 
-    def turns(self, *, task=None, repository=None):
-        turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?)
-                             AND (? IS NULL OR repository=?) ORDER BY id""",
-                          task, task, repository, repository)
+    def turns(self, *, task=None, repository=None, ids=None):
+        query = "SELECT * FROM jobs WHERE (? IS NULL OR task=?) AND (? IS NULL OR repository=?)"
+        scope = (task, task, repository, repository)
+        if ids is None:
+            turns = self.rows(query + " ORDER BY id", *scope)
+        else:
+            turns = []
+            for job_id in sorted(set(ids)):
+                turns.extend(self.rows(query + " AND id=?", *scope, job_id))
         for turn in turns:
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
+
+    def retry_turn(self, job, attempt, repository=None):
+        if job is None:
+            return "not_found"
+        if repository is not None and job["repository"] != repository:
+            return "outside_repository"
+        if job["status"] != "failed":
+            return "not_failed"
+        # A retry keeps its turn ID. Only retry the failure observed at selection.
+        # A null attempt means the client saw no failed turn with that ID.
+        if job["attempts"] != attempt:
+            return "turn_changed"
+        self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
+        self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
+        return "queued"
+
+    def retry_selected(self, data):
+        if "job" in data or not isinstance(data["jobs"], list) or not data["jobs"]:
+            raise Invalid("Provide a nonempty selection of turns in jobs")
+        repository = data.get("repo")
+        if repository is not None:
+            # Keep the exact filter path, even if the checkout was unregistered in the meantime.
+            repository = nonempty(repository, "repo")
+        attempts = {}
+        for item in data["jobs"]:
+            if not isinstance(item, dict) or "attempt" not in item:
+                raise Invalid("Each selected turn needs an id and attempt")
+            job_id = integer(item.get("id"), "job")
+            attempt = item["attempt"]
+            if attempt is not None:
+                attempt = integer(attempt, "attempt")
+            attempts.setdefault(job_id, attempt)
+        results = []
+        for job_id, attempt in attempts.items():
+            job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            results.append({"id": job_id, "outcome": self.retry_turn(job, attempt, repository)})
+        return {"results": results}
 
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
@@ -451,7 +493,12 @@ class Store:
             return self.config()
         if cmd == "jobs":
             repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
-            return self.turns(repository=repository)
+            ids = None
+            if "ids" in data:
+                if not isinstance(data["ids"], list):
+                    raise Invalid("ids must be a list of turn IDs")
+                ids = [integer(job_id, "job") for job_id in data["ids"]]
+            return self.turns(repository=repository, ids=ids)
         if cmd == "list":
             query = """SELECT id,title,state,priority,branch,revision,repository,
                         id IN (SELECT task FROM jobs WHERE status='waiting_input') AS waiting_input FROM tasks"""
@@ -484,11 +531,15 @@ class Store:
                 return self.chat(None)
             return self.queue_helper(None, data)
         if cmd == "retry":
+            if "jobs" in data:
+                return self.retry_selected(data)
             job = self.job(integer(data.get("job"), "job"))
-            if job["status"] != "failed":
+            attempt = integer(data.get("attempt", job["attempts"]), "attempt")
+            outcome = self.retry_turn(job, attempt)
+            if outcome == "turn_changed":
+                raise Invalid("The selected turn has since run again")
+            if outcome != "queued":
                 raise Invalid("Only a failed turn can be retried")
-            self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
-            self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
             return self.job(job["id"])
         task = self.command_task(data)
         task_id = task["id"]

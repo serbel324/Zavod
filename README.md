@@ -59,6 +59,8 @@ Select a checkout in the sidebar and use **New task** in its repository bar to c
 
 Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the sidebar includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
 
+In **Turns**, check the failed turns you want to retry and choose **Retry selected**. Changing the repository filter clears the selection. From the CLI, run `python3 -m zavod retry 12 18 23` with your turn IDs. Each distinct ID gets a result. Zavod requeues a turn only if the selected attempt is still failed. The multi-ID command exits with status 1 if it skips any turn. To retry one turn, use `python3 -m zavod retry 12`.
+
 Select a checkout in the sidebar to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
 
 For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.

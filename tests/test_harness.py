@@ -5740,6 +5740,86 @@ signal.pause()
         reply, = [message for message in self.cmd("chat", task=question) if message["speaker"] == "user"]
         self.assertEqual((reply["job"], reply["body"]), (turn["id"], "use blue"))
 
+    def test_batch_retry_only_requeues_selected_failures_in_the_repository(self):
+        other_repo = self.make_repo("other")
+        self.cmd("add-repo", path=str(other_repo))
+        first = self.cmd("helper", message="First failure")["id"]
+        second = self.cmd("helper", message="Second failure")["id"]
+        unselected = self.cmd("helper", message="Unselected failure")["id"]
+        outside = self.cmd("helper", repo=str(other_repo), message="Failure in another checkout")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")):
+            self.service.start()
+            self.wait_idle()
+        self.cmd("halt")
+        pending = self.cmd("helper", message="Still queued")["id"]
+        missing = pending + 1
+        before = {turn["id"]: turn for turn in self.cmd("jobs")}
+        self.assertEqual(before[unselected]["status"], "failed")
+        history = self.cmd("chat")
+        request = [dict(id=second, attempt=1), dict(id=outside, attempt=1), dict(id=pending, attempt=None),
+                   dict(id=missing, attempt=None), dict(id=second, attempt=1), dict(id=first, attempt=1)]
+        rows = self.cmd("jobs", ids=[item["id"] for item in request], repo=str(self.repo))
+        self.assertCountEqual([row["id"] for row in rows], [first, second, pending])
+
+        result = self.cmd("retry", jobs=request, repo=str(self.repo))
+        self.assertEqual(result["results"], [
+            {"id": second, "outcome": "queued"}, {"id": outside, "outcome": "outside_repository"},
+            {"id": pending, "outcome": "not_failed"}, {"id": missing, "outcome": "not_found"},
+            {"id": first, "outcome": "queued"},
+        ])
+        expected = {**before, first: dict(before[first], status="queued", error=None),
+                    second: dict(before[second], status="queued", error=None)}
+        self.assertEqual({turn["id"]: turn for turn in self.cmd("jobs")}, expected)
+        messages = self.cmd("chat")[len(history):]
+        self.assertCountEqual([(message["job"], message["speaker"]) for message in messages],
+                              [(first, "user"), (second, "user")])
+
+    def test_batch_retry_cannot_repeat_an_execution_or_retry_a_newer_failure(self):
+        failed = self.cmd("helper", message="Retry this failure")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")) as run:
+            self.service.start()
+            self.wait_idle()
+            self.cmd("halt")
+            pending = self.cmd("helper", message="Queued at selection")["id"]
+            snapshot = self.cmd("jobs", ids=[failed, pending])
+            self.assertEqual([(turn["status"], turn["attempts"]) for turn in snapshot],
+                             [("failed", 1), ("queued", 0)])
+            selection = [dict(id=failed, attempt=1), dict(id=pending, attempt=None)]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                requests = [pool.submit(self.cmd, "retry", jobs=selection) for _ in range(2)]
+                outcomes = [request.result(timeout=3)["results"] for request in requests]
+            self.assertCountEqual([result[0] for result in outcomes],
+                                  [dict(id=failed, outcome="queued"), dict(id=failed, outcome="not_failed")])
+            self.assertTrue(all(result[1] == dict(id=pending, outcome="not_failed") for result in outcomes))
+            self.cmd("resume")
+            self.wait_idle()
+            history = self.cmd("chat")
+            self.assertEqual(self.cmd("retry", jobs=selection, repo=None)["results"],
+                             [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed")])
+            with self.assertRaises(Invalid):
+                self.cmd("retry", job=failed, attempt=1)
+            self.wait_idle()
+        self.assertEqual(self.cmd("chat"), history)
+        self.assertEqual([(turn["id"], turn["attempts"], turn["status"]) for turn in self.cmd("jobs")],
+                         [(failed, 2, "failed"), (pending, 1, "failed")])
+        self.assertEqual(run.call_count, 3)
+
+    def test_malformed_batch_retry_leaves_all_turns_and_messages_untouched(self):
+        turn = self.cmd("helper", message="Failed selection")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")):
+            self.service.start()
+            self.wait_idle()
+        self.cmd("halt")
+        before = self.cmd("jobs")
+        history = self.cmd("chat")
+        selection = {"id": turn, "attempt": before[0]["attempts"]}
+        for invalid in (None, {}, {"id": turn}, {"id": turn + 1, "attempt": True},
+                        {"id": "invalid", "attempt": None}):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.cmd("retry", jobs=[selection, invalid])
+            self.assertEqual(self.cmd("jobs"), before)
+            self.assertEqual(self.cmd("chat"), history)
+
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")
         other = self.cmd("draft", title="Unrelated")
