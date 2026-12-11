@@ -975,8 +975,55 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
+def delivery_rebase_conflict(checkout, revision, run_git):
+    """Return the local main commit if replaying the reviewed changes conflicts."""
+    main_tip = partial(run_git, checkout, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}",
+                       absent_status=1)
+    target = main_tip()
+    # An explicit starting revision can be used in a checkout without local main.
+    while target is not None:
+        conflicts = False
+        if run_git(checkout, "merge-base", "--is-ancestor", target, revision, absent_status=1) is None:
+            conflicts = has_delivery_rebase_conflicts(checkout, revision, target, run_git)
+        current = main_tip()
+        if current == target:
+            return target if conflicts else None
+        # A Git command outside Zavod can advance main while the rebase runs.
+        target = current
+    return None
+
+
+def has_delivery_rebase_conflicts(checkout, revision, target, run_git):
+    # Replay the commits without changing the branch or the revision that was reviewed.
+    with isolated_merge_checkout(checkout, "main", revision, run_git, run_hooks=False) as (_, scratch_git):
+        # The probe creates disposable commits even when the checkout has no committer configured.
+        scratch_git = partial(scratch_git, "-c", "user.name=Zavod", "-c", "user.email=zavod@localhost",
+                              "-c", "commit.gpgSign=false")
+        rebase = partial(scratch_git, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false",
+                         "rebase", "--merge", "--no-fork-point", "--no-autostash", "--no-autosquash",
+                         "--no-gpg-sign", "--no-rebase-merges")
+        merged = scratch_git("rev-list", "--first-parent", "--max-count=1", "--merges", f"{target}..{revision}")
+        try:
+            if merged:
+                # Preserve earlier merge resolutions as one change, then replay later commits individually.
+                base = scratch_git("merge-base", target, merged, absent_status=1)
+                parents = ("-p", base) if base is not None else ()
+                source = scratch_git("commit-tree", f"{merged}^{{tree}}", *parents, "-m", "Merged task changes")
+                rebase(target, source)
+                if merged != revision:
+                    rebased = scratch_git("rev-parse", "HEAD")
+                    rebase("--onto", rebased, merged, revision)
+            else:
+                rebase(target, revision)
+        except Invalid as error:
+            if scratch_git("ls-files", "--unmerged"):
+                return True
+            raise Invalid(f"Could not rebase the reviewed revision on local main. {error}") from error
+    return False
+
+
 @contextmanager
-def isolated_merge_checkout(checkout, base, head, run_git):
+def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True):
     # A linked worktree shares branch refs. A local mirror gives drivers and
     # validation hooks the real branch name without sharing writable refs.
     with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
@@ -1008,14 +1055,14 @@ def isolated_merge_checkout(checkout, base, head, run_git):
                 (metadata / name).parent.mkdir(exist_ok=True)
                 shutil.copyfile(source, metadata / name)
 
-        # Ref validation and notification belong to the live publication. Keep the
-        # merge and message hooks in Git's normal order while making the candidate.
+        # Ref validation and notification belong to the live publication. An
+        # integration candidate can still use the merge and message hooks.
         deferred = {"post-merge", "reference-transaction"}
         hooks = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
         wrappers = Path(directory) / "hooks"
         wrappers.mkdir()
         # Dispatch via the real path so hooks can locate sibling files relative to $0.
-        if hooks.is_dir():
+        if run_hooks and hooks.is_dir():
             for hook in hooks.iterdir():
                 if hook.name not in deferred and hook.is_file() and os.access(hook, os.X_OK):
                     wrapper = wrappers / hook.name
@@ -1026,7 +1073,7 @@ def isolated_merge_checkout(checkout, base, head, run_git):
         # directory and branch are visible, before applying that policy to the mirror.
         config = run_git(checkout, "config", "--includes", "--null", "--list", preserve_output=True)
         with (metadata / "config").open("ab") as stream:
-            stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred)))
+            stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred, run_hooks=run_hooks)))
         scratch_git = partial(scratch_git, scratch, "-c", f"core.hooksPath={wrappers}")
         scratch_git("read-tree", "--reset", "-u", "HEAD")
         mirror_submodules(checkout, scratch, run_git, scratch_git, partial(clone, *clone_args),
@@ -1106,7 +1153,7 @@ def prepare_local_merge(checkout, base, head, revision, options, run_git):
         return candidate
 
 
-def scratch_merge_config(config, checkout, deferred_hooks):
+def scratch_merge_config(config, checkout, deferred_hooks, *, run_hooks):
     # The mirror owns the storage settings. Keep the target's effective config
     # order, repeated values and implicit booleans for merge and hook policy.
     paths = ("core.attributesfile", "gpg.ssh.allowedsignersfile", "gpg.ssh.revocationfile")
@@ -1119,7 +1166,7 @@ def scratch_merge_config(config, checkout, deferred_hooks):
             continue
         if section == "submodule" and key.endswith(".gitdir"):
             continue
-        if section == "hook" and key.endswith(".event") and value in deferred_hooks:
+        if section == "hook" and (not run_hooks or (key.endswith(".event") and value in deferred_hooks)):
             continue
         if key in paths and value and not value.startswith(("~", "%(prefix)/")):
             value = str(checkout / value)

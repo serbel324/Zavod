@@ -17,6 +17,7 @@ from time import time
 import unittest
 from unittest.mock import patch
 
+from zavod import repositories
 from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
 from zavod.repositories import (GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending, Repository, check_merge_checkout,
                                 isolated_merge_checkout, prepare_ref_update, retry_github_reads)
@@ -205,6 +206,9 @@ class Harness(unittest.TestCase):
         self.cmd("edit", task=task["id"], revision=" stable ")
         submitted = self.cmd("submit", task=task["id"])
         self.assertEqual(submitted["base"], git(self.repo, "rev-parse", "stable"))
+        self.service.start()
+        self.wait_idle()
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
 
     def test_generated_branch_uses_title_and_avoids_ref_namespace_conflicts(self):
         git(self.repo, "branch", "source")
@@ -747,19 +751,73 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved["revision"])
         self.assertEqual(git(self.repo, "rev-parse", "ORIG_HEAD"), task["base"])
 
-    def test_auto_merge_returns_conflicting_delivery_for_review(self):
+    @contextmanager
+    def advance_main_on_auto_merge(self, target):
+        previous = git(self.repo, "rev-parse", "refs/heads/main")
+        auto_merge = self.service.auto_merge
+
+        def advance_then_merge(job, control):
+            if git(self.repo, "rev-parse", "refs/heads/main") == previous:
+                if git(self.repo, "symbolic-ref", "HEAD") == "refs/heads/main":
+                    git(self.repo, "merge", "--ff-only", target)
+                else:
+                    git(self.repo, "update-ref", "refs/heads/main", target, previous)
+            auto_merge(job, control)
+
+        with patch.object(self.service, "auto_merge", advance_then_merge):
+            yield
+
+    def test_delivery_checks_current_main_and_resolves_conflicts_before_auto_merge(self):
         draft = self.cmd("draft", title="Conflicting change", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
+        # The post-merge scheduling setting does not bypass the delivery check.
+        self.cmd("config", auto_resolve_conflicts=False)
+        invoke = self.runner.invoke
+
+        def advance_main_after_review(path, temp, context, control, lock_fd, *, model):
+            result = invoke(path, temp, context, control, lock_fd, model=model)
+            if context["turn"]["stage"] == "code_review":
+                if context["task"]["base"] == task["base"]:
+                    (self.repo / "feature").write_text("new main content\n")
+                    git(self.repo, "add", "feature")
+                    git(self.repo, "commit", "-qm", "Advance main during review")
+                else:
+                    git(self.repo, "commit", "--allow-empty", "-qm", "Advance main after resolution")
+            return result
+
+        with patch.object(self.runner, "invoke", advance_main_after_review):
+            self.service.start()
+            self.wait_idle()
+
+        landed = self.cmd("show", task=task["id"])
+        self.assertEqual(landed["state"], "merged", landed["turns"])
+        _, original, resolution, review, merge = landed["turns"]
+        self.assertEqual((original["stage"], original["outcome"]), ("code_review", "approve"))
+        self.assertEqual(resolution["merge_target"], git(self.repo, "rev-parse", "main^1^"))
+        self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
+        self.assertEqual((merge["stage"], merge["outcome"]), ("auto_merge", "merged"))
+        self.assertEqual(merge["revision"], review["revision"])
+        self.assertNotEqual(merge["revision"], original["revision"])
+        self.assertEqual([msg["job"] for msg in self.cmd("chat", task=task["id"])
+                          if msg["body"] == "Delivered reviewed revision on the local task branch."], [review["id"]])
+        self.assertEqual((self.repo / "feature").read_text(), "implemented\nnew main content\n")
+
+    def test_auto_merge_returns_conflicting_delivery_for_review_when_main_advances(self):
+        draft = self.cmd("draft", title="Conflicting change", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "switch", "-qc", "next-main")
         (self.repo / "feature").write_text("new main content\n")
         git(self.repo, "add", "feature")
         git(self.repo, "commit", "-qm", "Advance main")
-        git(self.repo, "config", "branch.main.mergeOptions", "-s ort")
         target = git(self.repo, "rev-parse", "HEAD")
-        self.service.start()
-        self.wait_idle()
+        git(self.repo, "switch", "main")
+        git(self.repo, "config", "branch.main.mergeOptions", "-s ort")
+        with self.advance_main_on_auto_merge(target):
+            self.service.start()
+            self.wait_idle()
 
         landed = self.cmd("show", task=task["id"])
-        self.assertEqual(landed["state"], "merged")
+        self.assertEqual(landed["state"], "merged", landed["turns"])
         original, resolution, review, merge = landed["turns"][2:]
         self.assertEqual((original["stage"], original["outcome"]), ("auto_merge", "conflicts"))
         self.assertEqual(resolution["merge_target"], target)
@@ -768,6 +826,128 @@ class Harness(unittest.TestCase):
         self.assertEqual(merge["revision"], review["revision"])
         self.assertNotEqual(merge["revision"], original["revision"])
         self.assertEqual((self.repo / "feature").read_text(), "implemented\nnew main content\n")
+
+    def test_clean_delivery_rebase_preserves_the_approved_revision_and_checkout(self):
+        task = self.submit("Check a clean rebase")
+        (self.repo / "main-only").write_text("new main content\n")
+        git(self.repo, "add", "main-only")
+        git(self.repo, "commit", "-qm", "Advance main independently")
+        target = git(self.repo, "rev-parse", "main")
+        hook = self.repo / ".git" / "hooks" / "pre-rebase"
+        hook.write_text("#!/bin/sh\nexit 2\n")
+        hook.chmod(0o700)
+        (self.repo / "main-only").write_text("local edit\n")
+        self.service.start()
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        author, review = detail["turns"]
+        self.assertEqual(detail["revision"], review["revision"])
+        self.assertEqual(detail["revision"], author["result_revision"])
+        worktree = self.ws.state / "worktrees" / str(task["id"])
+        self.assertEqual(git(worktree, "symbolic-ref", "--short", "HEAD"), task["branch"])
+        self.assertEqual(git(worktree, "rev-parse", "HEAD", "HEAD^").splitlines(), [detail["revision"], task["base"]])
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), target)
+        self.assertEqual((self.repo / "main-only").read_text(), "local edit\n")
+
+    def test_delivery_rebase_checks_intermediate_commits_even_when_the_final_merge_is_clean(self):
+        self.check_delivery_rebase_intermediate_commits(merge_history=False)
+
+    def test_delivery_rebase_checks_intermediate_commits_after_a_merge(self):
+        self.check_delivery_rebase_intermediate_commits(merge_history=True)
+
+    def check_delivery_rebase_intermediate_commits(self, *, merge_history):
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Common feature")
+        task = self.submit("Check each commit in the delivery rebase")
+        if merge_history:
+            git(self.repo, "switch", "-qc", "topic")
+            (self.repo / "topic-only").write_text("merged task change\n")
+            git(self.repo, "add", "topic-only")
+            git(self.repo, "commit", "-qm", "Independent topic change")
+            git(self.repo, "switch", "main")
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
+        target = git(self.repo, "rev-parse", "main")
+        invoke = self.runner.invoke
+
+        def commit_intermediate_edit(path, temp, context, control, lock_fd, *, model):
+            turn = context["turn"]
+            original_implementation = turn["stage"] == "implement" and not turn["merge_target"]
+            if original_implementation and merge_history:
+                git(path, "merge", "--no-ff", "-m", "Merge topic changes", "topic")
+            result = invoke(path, temp, context, control, lock_fd, model=model)
+            if original_implementation:
+                git(path, "commit", "-qam", "Temporary task edit")
+                (path / "feature").write_text("original\n")
+                (path / "incoming-only").write_text("final task change\n")
+            return result
+
+        with patch.object(self.runner, "invoke", commit_intermediate_edit):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        _, original, resolution, review = detail["turns"]
+        self.assertEqual(resolution["merge_target"], target)
+        self.assertEqual(resolution["revision"], original["revision"])
+        self.assertEqual(review["revision"], detail["revision"])
+        self.assertEqual(git(self.repo, "show", f"{detail['revision']}:feature"), "main's change")
+        self.assertEqual(git(self.repo, "show", f"{detail['revision']}:incoming-only"), "final task change")
+        if merge_history:
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:topic-only"), "merged task change")
+
+    def test_delivery_rechecks_main_if_it_changes_during_the_probe(self):
+        task = self.submit("Main advances during delivery")
+        git(self.repo, "commit", "--allow-empty", "-qm", "First advance")
+        initial = git(self.repo, "rev-parse", "main")
+        checked = []
+        check = repositories.has_delivery_rebase_conflicts
+
+        def advance_after_check(path, revision, target, run_git):
+            conflicts = check(path, revision, target, run_git)
+            checked.append((target, conflicts))
+            if target == initial:
+                (self.repo / "feature").write_text("new main content\n")
+                git(self.repo, "add", "feature")
+                git(self.repo, "commit", "-qm", "Second advance conflicts")
+            return conflicts
+
+        with patch.object(repositories, "has_delivery_rebase_conflicts", advance_after_check):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        target = git(self.repo, "rev-parse", "main")
+        self.assertEqual(checked, [(initial, False), (target, True)])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        _, original, resolution, review = detail["turns"]
+        self.assertEqual(resolution["merge_target"], target)
+        self.assertEqual(resolution["revision"], original["revision"])
+        self.assertEqual(review["revision"], detail["revision"])
+
+    def test_delivery_rebase_failure_blocks_delivery_and_can_be_retried(self):
+        task = self.submit("Retry a failed rebase check")
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        git(self.repo, "config", "rebase.abbreviateCommands", "invalid boolean")
+        self.service.start()
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "active")
+        author, review = detail["turns"]
+        self.assertEqual((review["stage"], review["status"]), ("code_review", "failed"))
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), author["result_revision"])
+        git(self.repo, "config", "--unset", "rebase.abbreviateCommands")
+        self.cmd("retry", job=review["id"])
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["revision"]), ("delivered", author["result_revision"]))
 
     def test_auto_merge_resolves_divergent_submodule_updates(self):
         self.check_divergent_submodule_merge(embedded=False)
@@ -1142,16 +1322,19 @@ class Harness(unittest.TestCase):
         draft = self.cmd("draft", title="Merge with the target strategy options", revision="topic", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         git(self.repo, "switch", "main")
+        previous = git(self.repo, "rev-parse", "HEAD")
         feature.write_text("main's change\n")
         git(self.repo, "commit", "-qam", "Edit feature on main")
         target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "reset", "--hard", previous)
         config = self.root / "main.gitconfig"
         git(self.repo, "config", "--file", str(config), "branch.main.mergeOptions", '"-Xours"')
         git(self.repo, "config", "includeIf.onbranch:main.path", str(config))
         git(self.repo, "switch", "-qc", "release")
 
-        self.service.start()
-        self.wait_idle()
+        with self.advance_main_on_auto_merge(target):
+            self.service.start()
+            self.wait_idle()
         detail = self.cmd("show", task=task["id"])
         self.assertEqual(detail["state"], "merged", detail["turns"])
         self.assertEqual([(turn["stage"], turn["outcome"]) for turn in detail["turns"]],
@@ -1214,10 +1397,10 @@ class Harness(unittest.TestCase):
         git(self.repo, "commit", "-qm", "Select a custom merge driver")
         first = self.submit("First delivery")
         second = self.submit("Second delivery")
-        (self.repo / "feature").write_text("main's change\n")
-        git(self.repo, "commit", "-qam", "Edit feature on main")
         self.service.start()
         self.wait_idle()
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "commit", "-qam", "Edit feature on main")
 
         driver = self.root / "merge-driver"
         driver.write_text('#!/bin/sh\ntest ! -e probe-marker || exit 1\ntouch probe-marker\ncp "$1" "$2"\n')
@@ -1357,11 +1540,13 @@ service.command('merge-branch', {'repo': 'source', 'task': int(sys.argv[3]), 'ba
         (self.repo / "feature").write_text("main's change\n")
         git(self.repo, "commit", "-qam", "Edit feature on main")
         target = git(self.repo, "rev-parse", "refs/heads/main")
+        git(self.repo, "reset", "--hard", task["base"])
         if not checkout_target:
-            git(self.repo, "switch", "-qc", "release")
+            git(self.repo, "switch", "-qc", "release", target)
 
-        self.service.start()
-        self.wait_idle()
+        with self.advance_main_on_auto_merge(target):
+            self.service.start()
+            self.wait_idle()
         detail = self.cmd("show", task=task["id"])
         self.assertEqual(detail["state"], "merged", detail["turns"])
         self.assertEqual([(turn["stage"], turn["outcome"]) for turn in detail["turns"][-2:]],
@@ -2789,14 +2974,18 @@ signal.pause()
             git(self.repo, "commit", "-qm", "Add shared file")
         draft = self.cmd("draft", title="Publish and merge", branch="storage/disk/publish-and-merge")
         task = self.cmd("submit", task=draft["id"], auto_merge=True)
+        github_base = "main"
         if check_rebase:
+            github_base = "stable"
+            git(self.repo, "switch", "-qc", github_base)
             (self.repo / "overlap").write_text("target change\n")
             git(self.repo, "commit", "-qam", "Edit shared file on target")
+            git(self.repo, "switch", "main")
         other = self.make_repo("other")
         self.cmd("add-repo", path=str(other))
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
-        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "push", str(remote), f"{github_base}:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         branch = task["branch"]
         competing = []
@@ -2877,13 +3066,15 @@ signal.pause()
                 request_in_flight.set()
                 self.assertTrue(release_request.wait(8))
                 raise GitHubError("Required checks are pending", status=405)
+            if check_rebase:
+                git(self.repo, "switch", github_base)
             if method == "merge":
                 git(self.repo, "merge", "--no-ff", "-m", "Merge from GitHub", pull["revision"])
             else:
                 git(self.repo, "merge", "--squash", pull["revision"])
                 git(self.repo, "commit", "-qm", "Squash from GitHub")
             merged_revision = git(self.repo, "rev-parse", "HEAD")
-            git(self.repo, "push", str(remote), "main:stable")
+            git(self.repo, "push", str(remote), f"{github_base}:stable")
             if lose_put_response:
                 raise GitHubError("Connection closed without HTTP headers")
             return json.dumps(dict(merged=True, sha=merged_revision))
@@ -4116,11 +4307,14 @@ with open({str(release)!r}, "rb") as gate:
         self.configure_blocking_merge_driver()
         draft = self.cmd("draft", title="Blocked merge driver", auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "switch", "-qc", "next-main")
         (self.repo / "feature").write_text("changed on main\n")
         git(self.repo, "commit", "-qam", "Advance target")
         target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "main")
 
-        with self.blocked_commit_hooks(hook_name="merge-driver") as wait_for_driver:
+        with (self.advance_main_on_auto_merge(target),
+              self.blocked_commit_hooks(hook_name="merge-driver") as wait_for_driver):
             self.service.start()
             wait_for_driver()
             self.stop_service_during_hook()
@@ -4130,6 +4324,30 @@ with open({str(release)!r}, "rb") as gate:
         self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "queued"))
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
         self.assertEqual(git(self.repo, "status", "--porcelain"), "")
+
+    def test_shutdown_interrupts_delivery_rebase_and_rechecks_after_restart(self):
+        self.configure_blocking_merge_driver()
+        task = self.submit("Blocked delivery rebase")
+        (self.repo / "feature").write_text("changed on main\n")
+        git(self.repo, "commit", "-qam", "Advance main")
+
+        with self.blocked_commit_hooks(hook_name="merge-driver") as wait_for_driver:
+            self.service.start()
+            wait_for_driver()
+            self.stop_service_during_hook()
+        self.close_store()
+        self.open_store()
+        detail = self.cmd("show", task=task["id"])
+        author, review = detail["turns"]
+        self.assertEqual((detail["state"], review["stage"], review["status"]), ("active", "code_review", "queued"))
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), author["result_revision"])
+
+        git(self.repo, "config", "merge.blocking.driver", "true")
+        self.service.start()
+        self.wait_idle()
+        delivered = self.cmd("show", task=task["id"])
+        self.assertEqual((delivered["state"], delivered["revision"]), ("delivered", author["result_revision"]))
+        self.assertEqual(delivered["turns"][-1]["attempts"], 2)
 
     def test_shutdown_interrupts_conflict_scan_after_auto_merge(self):
         self.configure_blocking_merge_driver()

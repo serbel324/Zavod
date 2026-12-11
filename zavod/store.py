@@ -545,7 +545,7 @@ class Store:
         self.db.execute("UPDATE jobs SET status='queued',retry_at=?,error=? WHERE id=? AND status='running'",
                         (retry_at, reason, job["id"]))
 
-    def finish(self, job, result, revision, *, draft_snapshot=None):
+    def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None):
         task = job["task"]
         turn = job["id"]
         stage = job["stage"]
@@ -605,6 +605,11 @@ class Store:
                 self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
             elif stage == "design_review":
                 self.enqueue(task, "implement", revision)
+            elif delivery_conflict_target is not None:
+                message = f"The delivery rebase found conflicts with local main at commit {delivery_conflict_target}."
+                self.message(task, "scheduler", message, revision, turn)
+                self.enqueue(task, "implement", revision, f"{message} Integrate this commit and verify the result.",
+                             merge_target=delivery_conflict_target)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)

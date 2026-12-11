@@ -124,7 +124,7 @@ def prompt(context):
         instructions += (
             " This author turn was requested to resolve merge conflicts. See turn.request for the target. "
             "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
-            "Inspect the conflicts, reconcile both sides, and run relevant checks. List every path still "
+            "Inspect the merge result, reconcile any remaining conflicts, and run relevant checks. List every path still "
             "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "
             "Use exact paths relative to the worktree root, including paths whose current contents you chose "
             "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "

@@ -77,9 +77,11 @@ def main():
             result["resolved_conflicts"] = []
             target = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).strip()
             assert target == job["merge_target"]
-            assert subprocess.check_output(["git", "ls-files", "--unmerged"])
+            unmerged = subprocess.check_output(["git", "ls-files", "--unmerged"])
             keep_both = any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"])
-            if title == "conflict" and job["attempts"] == 1:
+            if not unmerged:
+                action, message = "submit", "Verified the clean merge result"
+            elif title == "conflict" and job["attempts"] == 1:
                 result["resolved_conflicts"] = ["feature"]
                 action, message = "submit", "Forgot to resolve the conflict"
             elif title == "conflict" and not keep_both:
