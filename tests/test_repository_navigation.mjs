@@ -14,6 +14,7 @@ function mockWorkspace(repositories, tasks = [], {
   const elements = new Map();
   const views = [];
   const drafts = [];
+  const edits = [];
   const submissions = [];
   const replies = [];
   const configWrites = [];
@@ -78,13 +79,21 @@ function mockWorkspace(repositories, tasks = [], {
       }
       if (path === "/api/draft") {
         const request = JSON.parse(body);
-        return new Promise(resolve => drafts.push({request, save() {
-          const draft = {...request, id: (tasks.at(-1)?.id ?? 0) + 1, repository: request.repo,
+        return new Promise(resolve => drafts.push({request, save(title = request.title) {
+          const draft = {...request, title, id: (tasks.at(-1)?.id ?? 0) + 1, repository: request.repo,
             state: "draft", turns: []};
           tasks.push(draft);
           resolve(response(draft));
           return draft;
         }, reject(error) { resolve(failure(error)); }}));
+      }
+      if (path === "/api/edit") {
+        const request = JSON.parse(body);
+        return new Promise(resolve => edits.push({request, save(title) {
+          const draft = tasks.find(candidate => candidate.id === request.task);
+          draft.title = title;
+          resolve(response(draft));
+        }}));
       }
       if (path === "/api/submit") {
         const {task: id} = JSON.parse(body);
@@ -144,7 +153,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, views, drafts, submissions, replies, configWrites, overviews, repositoryStatuses,
+  return {element, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
     clickButton, submitForm, renderView};
 }
 
@@ -167,7 +176,9 @@ test("Build Hosts changes local build permission and Turns shows how to resume e
   await renderPolicy(false);
   assert.deepEqual(configWrites, [{allow_local_builds: false}]);
   assert.match(content.innerHTML, /1 queued · 2 configured slots/);
-  assert.match(content.innerHTML, /Local builds and tests disabled/);
+  assert.match(content.innerHTML, /Local experiment scheduling paused/);
+  assert.match(content.innerHTML, /New author and helper turns are instructed to skip local builds and tests/);
+  assert.match(content.innerHTML, /Git hooks can still run local checks/);
 
   await clickButton({page: "turns"});
   await renderPolicy(false);
@@ -191,7 +202,7 @@ test("saving untouched local build settings preserves a concurrent change", asyn
   assert.match(element("#fields").innerHTML, /name="allow_local_builds" checked/);
 
   await renderPolicy(false);
-  assert.match(element("#content").innerHTML, /Local builds and tests disabled/);
+  assert.match(element("#content").innerHTML, /Local experiment scheduling paused/);
   assert.match(element("#fields").innerHTML, /name="allow_local_builds" checked/);
 
   await submitForm({allow_local_builds: "on"}, element("#save"));
@@ -576,15 +587,18 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge"\s*>/);
   assert.match(element("#fields").innerHTML, /can land it on the new target branch/);
   assert.match(element("#fields").innerHTML, /name="branch"/);
+  assert.match(element("#fields").innerHTML, /<input name="title" type="text" value="">/);
   // Choose another checkout and leave Allow experiments unchecked.
-  const saved = submitForm({title: "New draft", repo: first, priority: "", revision: "",
+  const saved = submitForm({title: "", description: "New draft\nDetails for the task", repo: first, priority: "", revision: "",
     branch: " storage/disk/improve-trim-admission ", auto_merge: "on"}, element("#save"));
   const {request, save} = drafts[0];
   assert.equal(request.repo, first);
+  assert.equal(request.title, "");
+  assert.equal(request.description, "New draft\nDetails for the task");
   assert.equal(request.experiments, false);
   assert.equal(request.auto_merge, true);
   assert.equal(request.branch, "storage/disk/improve-trim-admission");
-  const newDraft = save();
+  const newDraft = save("New draft");
   // Let the save response start processing, then deliver the outgoing poll's response.
   await Promise.resolve();
   await renderView(overviewPoll);
@@ -604,7 +618,27 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
 
-test("submitting a new task saves its fields and queues it in the chosen checkout", async () => {
+test("clearing a saved draft title sends the empty title and displays the generated one", async () => {
+  const repository = "/checkouts/source";
+  const draft = {id: 1, repository, title: "Original title", description: "Generated title\nMore details",
+    state: "draft", priority: 0, revision: null, branch: null, criteria: "", experiments: 1, turns: []};
+  const {element, edits, clickButton, submitForm, renderView} = mockWorkspace([repository], [draft]);
+
+  await renderView();
+  await clickButton({action: "edit"});
+  assert.match(element("#fields").innerHTML, /<input name="title" type="text" value="Original title">/);
+  const saved = submitForm({title: "", description: draft.description, priority: "0", revision: "", branch: "",
+    criteria: "", experiments: "on"}, element("#save"));
+
+  assert.equal(edits.length, 1);
+  assert.deepEqual(edits[0].request, {task: draft.id, title: ""});
+  edits[0].save("Generated title");
+  await saved;
+  await renderView();
+  assert.match(element("#content").innerHTML, /<h2>Generated title<\/h2>/);
+});
+
+test("submitting a new task with a generated title queues it in the chosen checkout", async () => {
   const first = "/checkouts/first";
   const second = "/checkouts/second";
   const warning = "Remote branch availability could not be checked.";
@@ -621,7 +655,7 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   const dialog = element("#dialog");
   const close = element(".dialog-foot [data-action=close]");
 
-  const fields = {title: "Submit immediately", repo: second, description: "Implement the change",
+  const fields = {title: "", repo: second, description: "Submit immediately\nImplement the change",
     criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on",
     auto_merge: "on"};
   const queued = submitForm(fields, element("#submit-task"));
@@ -636,7 +670,7 @@ test("submitting a new task saves its fields and queues it in the chosen checkou
   assert.deepEqual(submissions, []);
   assert.deepEqual(drafts[0].request, {...fields, priority: 7, revision: "main", branch: null,
     design: true, experiments: true, auto_merge: true});
-  const draft = drafts[0].save();
+  const draft = drafts[0].save("Submit immediately");
   await setImmediate();
   assert.deepEqual(submissions, [draft.id]);
   assert.equal(element("#fields").inert, true);

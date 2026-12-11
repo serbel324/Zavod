@@ -169,6 +169,52 @@ class Harness(unittest.TestCase):
         self.wait(lambda: not self.service.active and not self.store.rows(
             "SELECT id FROM jobs WHERE status IN ('queued','running')"))
 
+    def test_draft_title_is_generated_and_used_for_submission(self):
+        description = "\n  Handle   empty input\nReturn an empty result."
+        task = self.cmd("draft", description=description)
+        task_id = task["id"]
+        self.assertEqual(task["title"], "Handle empty input")
+        self.assertEqual(self.cmd("show", task=task_id)["description"], description)
+
+        task = self.cmd("edit", task=task_id, description="Handle missing input")
+        self.assertEqual(task["title"], "Handle empty input")
+        task = self.cmd("edit", task=task_id, title="")
+        self.assertEqual(task["title"], "Handle missing input")
+        task = self.cmd("edit", task=task_id, title=" ", description="Handle malformed input")
+        self.assertEqual(task["title"], "Handle malformed input")
+        self.assertEqual(self.cmd("submit", task=task_id)["branch"], "source/tasks/handle-malformed-input")
+
+        manual = self.cmd("draft", title="Manual title", description=description)
+        self.assertEqual(manual["title"], "Manual title")
+
+    def test_generated_draft_title_shortens_long_lines(self):
+        summary = "Improve" + " snapshot" * 8
+        for description, expected in (
+            (summary + " synchronization", summary),
+            ("日" * 100, "日" * 80),
+            ("Fix https://example.invalid/" + "x" * 80, "Fix https://example.invalid/" + "x" * 52),
+            ("\n\tFix\0  login\r\nExplain the failure", "Fix login"),
+            ("\0\b\x1b\x9b\nFix\b login\x1b\r\nExplain the failure", "Fix login"),
+        ):
+            with self.subTest(description=description):
+                task = self.cmd("draft", title=" \t", description=description)
+                self.assertEqual(task["title"], expected)
+                self.assertEqual(task["description"], description)
+
+    def test_invalid_title_or_description_does_not_save_a_draft_change(self):
+        for fields in ({}, {"title": "  ", "description": "\n\t"}, {"description": "\0\x1b\b"},
+                       {"title": 42, "description": "A description"}, {"description": False}):
+            with self.subTest(fields=fields), self.assertRaises(Invalid):
+                self.cmd("draft", **fields)
+        self.assertEqual(self.cmd("list"), [])
+
+        task = self.cmd("draft", title="A title", description="A description")
+        with self.assertRaises(Invalid):
+            self.cmd("edit", task=task["id"], title="", description="", priority=5)
+        saved = self.cmd("show", task=task["id"])
+        self.assertEqual((saved["title"], saved["description"], saved["priority"]),
+                         (task["title"], task["description"], task["priority"]))
+
     def test_submit_uses_saved_priority_and_main_at_submission(self):
         task = self.cmd("draft", title="late binding", revision="   ", priority="")
         self.assertEqual(task["priority"], 0)

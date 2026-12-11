@@ -557,9 +557,12 @@ function paintBuildHosts() {
   const hosts = view.build_hosts ?? [];
   const allowed = view.config.allow_local_builds;
   const slots = view.build_slots;
+  const localBuildStatus = allowed ? "Local builds and tests allowed."
+    : "Local experiment scheduling paused. New author and helper turns are instructed to skip local builds and tests. " +
+      "Git hooks can still run local checks.";
   const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
     <p>${view.active_experiments ?? 0} active · ${view.queued_experiments ?? 0} queued · ${slots} configured slots</p>
-    ${typeof allowed === "boolean" ? `<p>Local builds and tests ${allowed ? "allowed" : "disabled"}.</p>
+    ${typeof allowed === "boolean" ? `<p>${localBuildStatus}</p>
       <div class="actions">${action("local-build-settings", "Local build settings")}</div>` : ""}
     ${slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to configure experiment slots.</p>'}
     </section>
@@ -698,7 +701,8 @@ async function submitTask(task) {
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
   const repository = selectedRepository;
-  const fields = field("title", "Title", task.title, "text", true) +
+  const fields = field("title", "Title (optional)", task.title) +
+    '<p class="hint">Leave blank to use a short title from the description.</p>' +
     (edit ? "" : repoField(repository)) +
     field("description", "Description", task.description, "textarea") +
     field("criteria", "Acceptance criteria", task.criteria, "textarea") +

@@ -54,8 +54,6 @@ def draft_values(data):
                     raise Invalid(f"Branch area and component must fit in {BRANCH_SEGMENT_BYTES} UTF-8 bytes each")
                 if len(parts[-1].encode()) > BRANCH_FEATURE_BYTES:
                     raise Invalid(f"Branch feature must fit in {BRANCH_FEATURE_BYTES} UTF-8 bytes")
-        elif key == "title":
-            nonempty(value, key)
         elif not isinstance(value, str):
             raise Invalid(f"{key} must be text")
         values[key] = value

@@ -34,10 +34,10 @@ def parser():
     for name in ("draft", "edit"):
         sub = command(name, "Create a draft" if name == "draft" else "Update a draft", name == "edit")
         if name == "draft":
-            sub.add_argument("title")
+            sub.add_argument("title", nargs="?", help="Derived from the description if omitted or blank")
             sub.add_argument("--repo", help=repo_help)
         else:
-            sub.add_argument("--title")
+            sub.add_argument("--title", help="Set a title or pass an empty string to derive it from the description")
         sub.add_argument("--description")
         sub.add_argument("--criteria", help="Acceptance criteria")
         sub.add_argument("--priority", type=int, help="Higher priorities run first (default 0)")
