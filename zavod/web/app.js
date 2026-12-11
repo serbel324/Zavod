@@ -233,21 +233,32 @@ function thread(messages) {
     const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    return `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+    const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
+    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
 function issues(entries) {
   if (!entries.length) return '<p class="hint">No issues recorded.</p>';
+  const messages = new Map(view.thread.map(message => [message.id, message]));
   let html = "";
   for (const issue of entries) {
+    const decision = messages.get(issue.decision_message);
+    let attribution = `Opened by ${escapeHTML(issue.opener)}`;
+    if (decision) attribution += ` · ${escapeHTML(label(issue.state))} by ${escapeHTML(decision.speaker)}`;
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
-      <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
+      <p>${escapeHTML(issue.body)}</p><span class="meta">${attribution}</span>`;
     if (issue.state === "open") {
       html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
       if (issue.opener === "user") html += `<button data-issue="${issue.id}" data-decision="dismiss">Dismiss</button>`;
       html += "</div>";
+    } else if (decision) {
+      if (decision.speaker === "user") html += `<p>${escapeHTML(decision.body)}</p>`;
+      const link = decision.job ? `View review from turn #${escapeHTML(decision.job)}` : "View decision in Discussion";
+      html += `<div class="actions"><button data-tab="discussion" data-message="${escapeHTML(decision.id)}">${link}</button></div>`;
+    } else {
+      html += '<div class="actions"><button data-tab="discussion">View discussion</button></div>';
     }
     html += "</article>";
   }
@@ -1002,7 +1013,15 @@ document.addEventListener("click", async event => {
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
     else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
-    else if (data.tab) { tab = data.tab; paint(); }
+    else if (data.tab) {
+      tab = data.tab;
+      paint();
+      if (data.message) {
+        const message = $(`#message-${Number(data.message)}`);
+        message?.focus({preventScroll: true});
+        message?.scrollIntoView({block: "start"});
+      }
+    }
     else if (data.action === "submit") {
       const task = view.detail.id;
       button.disabled = true;

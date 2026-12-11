@@ -83,6 +83,7 @@ class Store:
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
                 retry_at REAL NOT NULL DEFAULT 0, input_request TEXT,
+                request_message INTEGER REFERENCES messages(id) ON DELETE SET NULL,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
@@ -95,7 +96,8 @@ class Store:
             CREATE INDEX IF NOT EXISTS job_messages ON messages(job);
             CREATE TABLE IF NOT EXISTS issues (
                 id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks,
-                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open'
+                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open',
+                decision_message INTEGER REFERENCES messages(id)
             );
         """)
         with self.db:
@@ -112,6 +114,10 @@ class Store:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN pr_upstream INTEGER")
             if "pr_fork" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN pr_fork TEXT")
+            if "decision_message" not in {row["name"] for row in self.rows("PRAGMA table_info(issues)")}:
+                self.db.execute("ALTER TABLE issues ADD COLUMN decision_message INTEGER REFERENCES messages(id)")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
+                               WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
@@ -126,6 +132,11 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_scan_revision TEXT")
             if "retry_at" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            if "request_message" not in job_columns:
+                self.db.execute("""ALTER TABLE jobs ADD COLUMN request_message INTEGER
+                                   REFERENCES messages(id) ON DELETE SET NULL""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS job_requests ON jobs(request_message)
+                               WHERE request_message IS NOT NULL""")
             if "input_request" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN input_request TEXT")
                 # Older turns kept the question only in their [input] thread message.
@@ -368,15 +379,15 @@ class Store:
                             WHERE m.task IS ? ORDER BY m.id""", task_id)
 
     def message(self, task_id, speaker, body, revision=None, job=None):
-        self.db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(?,?,?,?,?)",
-                        (task_id, job, speaker, body, revision))
+        return self.db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(?,?,?,?,?)",
+                               (task_id, job, speaker, body, revision)).lastrowid
 
     def next_id(self, name):
         self.db.execute("UPDATE id_sequences SET last_id=last_id+1 WHERE name=?", (name,))
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None):
+                repository=None, merge_target=None, job_id=None, request_message=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
@@ -385,8 +396,9 @@ class Store:
         if job_id is None:
             job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
-                                            merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))
+                                            merge_target,request_message) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
+                         request_message))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
@@ -397,14 +409,15 @@ class Store:
         self.message(task, opener, f"Opened issue #{issue}: {body}", job=job)
         return issue
 
-    def close_issue(self, task, issue, speaker, state, reason, job=None):
+    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
         row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
         if row["state"] != "open":
             raise Invalid(f"Issue #{issue} is already {row['state']}")
         if state == "dismissed" and row["opener"] != speaker:
             raise Invalid(f"Only the {row['opener']} who opened issue #{issue} can dismiss it")
-        self.db.execute("UPDATE issues SET state=? WHERE id=?", (state, issue))
-        self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
+        closure = self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
+        self.db.execute("UPDATE issues SET state=?,decision_message=? WHERE id=?",
+                        (state, decision_message if decision_message is not None else closure, issue))
 
     def command_task(self, data):
         task = self.task(data.get("task"))
@@ -413,8 +426,8 @@ class Store:
         return task
 
     def delete_task(self, task_id):
-        self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
+        self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
         return {"id": task_id}
@@ -526,7 +539,8 @@ class Store:
                 raise Invalid("Open a new task for findings after delivery")
             self.new_issue(task_id, "user", data.get("message"))
         elif cmd in ("dismiss", "resolve"):
-            reason = nonempty(data.get("reason"), "reason")
+            reason = data.get("reason")
+            nonempty(reason, "reason")
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
         elif cmd == "experiment":
@@ -581,6 +595,9 @@ class Store:
     def context(self, job):
         task_id = job["task"]
         history = self.chat(task_id)
+        if job["request_message"] is not None:
+            # A blocking experiment's scenario is already in its requesting turn's message.
+            job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}
         if job["stage"] == "help":
             # Share the helper's earlier conversation across requests, including draft consultations.
             history = self.rows("""
@@ -642,7 +659,7 @@ class Store:
             options = [option.strip() for option in result["input_options"]]
             request = json.dumps({"question": message, "options": options})
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
-        self.message(task, role, f"[{action}] {thread_message}", revision, turn)
+        message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
         self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
                         (action, revision, turn))
         if stage == "help":
@@ -659,12 +676,14 @@ class Store:
             self.new_issue(task, role, body, turn)
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
-                self.close_issue(task, issue, role, state, message, turn)
+                self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
+                                 turn, decision_message=message_id)
         if action == "input":
             self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
                             (revision, request, turn))
         elif action == "experiment":
-            self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage)
+            self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage,
+                         request_message=message_id)
         elif action == "submit":
             self.enqueue(task, "design_review" if stage == "design" else "code_review", revision)
         elif action == "propose_design":

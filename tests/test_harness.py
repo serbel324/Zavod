@@ -5407,6 +5407,8 @@ signal.pause()
             CREATE TABLE messages(id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, job INTEGER REFERENCES jobs,
                                   speaker TEXT NOT NULL, body TEXT NOT NULL, revision TEXT,
                                   created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE issues(id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks,
+                                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open');
         """)
         revision = git(self.repo, "rev-parse", "HEAD")
         with db:
@@ -5420,6 +5422,9 @@ signal.pause()
                        (revision, revision))
             db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(9,14,'author',?,?)",
                        ("[input] Which interface should we keep?", revision))
+            db.execute("INSERT INTO issues VALUES(5,9,'reviewer','Check both interfaces','resolved')")
+            db.execute("INSERT INTO messages(task,job,speaker,body) VALUES(9,12,'reviewer',?)",
+                       ("Issue #5 resolved: Verified both interfaces.",))
         db.close()
         store = Store(legacy)
         try:
@@ -5442,6 +5447,10 @@ signal.pause()
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             self.assertTrue(store.task(9)["experiments"])
             self.assertFalse(store.task(9)["auto_merge"])
+            issue, = store.issues(9)
+            self.assertEqual((issue["body"], issue["state"], issue["decision_message"]),
+                             ("Check both interfaces", "resolved", None))
+            self.assertIn("Issue #5 resolved: Verified both interfaces.", [entry["body"] for entry in store.chat(9)])
             for turn in (12, 13):
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
@@ -5690,6 +5699,96 @@ signal.pause()
         self.assertEqual(self.cmd("config"), configured)
         models = self.cmd("config", models={"author": None, "helper": "helper-test"})["models"]
         self.assertEqual(models, {**configured["models"], "author": None, "helper": "helper-test"})
+
+    def test_mixed_issue_decisions_share_the_exact_review_message_across_resume(self):
+        task = self.submit("Review the interfaces")["id"]
+        self.cmd("issue", task=task, message="Check the old interface")
+        user_issue, = self.store.issues(task)
+        with self.store.db:
+            reviewer_issue = self.store.new_issue(task, "reviewer", "Check the proposed interface")
+            author = self.store.claim(1)
+            self.store.finish(author, {"action": "submit", "message": "Ready for review"}, author["revision"])
+            review = self.store.claim(1)
+            feedback = "Verified both interface contracts. Which interface should be the default?"
+            self.store.finish(review, {"action": "input", "message": feedback, "input_options": ["Old", "New"],
+                                       "resolve_issues": [user_issue["id"]], "dismiss_issues": [reviewer_issue]},
+                              review["revision"])
+
+        self.close_store()
+        self.open_store()
+        snapshot = self.service.view({"task": task})
+        resolved, dismissed = snapshot["detail"]["issues"]
+        self.assertEqual((resolved["id"], resolved["state"]), (user_issue["id"], "resolved"))
+        self.assertEqual((dismissed["id"], dismissed["state"]), (reviewer_issue, "dismissed"))
+        messages = {entry["id"]: entry for entry in snapshot["thread"]}
+        shared = messages[resolved["decision_message"]]
+        self.assertEqual(dismissed["decision_message"], shared["id"])
+        self.assertEqual((shared["job"], shared["speaker"]), (review["id"], "reviewer"))
+        self.assertIn(feedback, shared["body"])
+        self.assertEqual(sum(entry["body"].count(feedback) for entry in messages.values()), 1)
+        for issue in (resolved, dismissed):
+            transition = f"Issue #{issue['id']} {issue['state']}"
+            event, = (entry for entry in messages.values() if transition in entry["body"])
+            self.assertEqual((event["speaker"], event["job"]), ("reviewer", review["id"]))
+            self.assertIn(f"message #{shared['id']}", event["body"])
+
+        self.cmd("reply", task=task, job=review["id"], attempt=review["attempts"], message="New")
+        self.cmd("issue", task=task, message="Verify the new default")
+        last_issue = self.store.issues(task)[-1]["id"]
+        with self.store.db:
+            resumed = self.store.claim(1)
+            self.assertEqual(resumed["id"], review["id"])
+            self.assertEqual(prompt(self.store.context(resumed)).count(feedback), 1)
+            approval = "Verified the new default."
+            self.store.finish(resumed, {"action": "approve", "message": approval, "resolve_issues": [last_issue]},
+                              resumed["revision"])
+        final = self.service.view({"task": task})
+        self.assertEqual(final["detail"]["state"], "delivered")
+        first, second, last = final["detail"]["issues"]
+        self.assertEqual((first["decision_message"], second["decision_message"]), (shared["id"], shared["id"]))
+        last_message, = (entry for entry in final["thread"] if entry["id"] == last["decision_message"])
+        self.assertNotEqual(last_message["id"], shared["id"])
+        self.assertEqual((last_message["body"], last_message["job"]), (f"[approve] {approval}", resumed["id"]))
+
+    def test_experiment_context_refers_to_the_review_that_requested_it(self):
+        task = self.submit("Verify the remaining boundary case")["id"]
+        scenario = "Both fixes look correct. Exercise empty input before approval."
+        with self.store.db:
+            issues = [self.store.new_issue(task, "user", body) for body in ("Check encoding", "Check parsing")]
+            author = self.store.claim(1)
+            self.store.finish(author, {"action": "submit", "message": "Ready for review"}, author["revision"])
+            review = self.store.claim(1)
+            self.store.finish(review, {"action": "experiment", "message": scenario, "resolve_issues": issues,
+                                       "pass_condition": "Empty input is accepted"}, review["revision"])
+            experiment = self.store.claim(1)
+
+        context = self.store.context(experiment)
+        decision, = {issue["decision_message"] for issue in context["issues"]}
+        self.assertEqual(context["turn"]["request_message"], decision)
+        self.assertEqual(prompt(context).count(scenario), 1)
+        self.assertEqual(self.cmd("jobs")[-1]["request"], scenario)
+        self.cmd("delete", task=task)
+
+    def test_human_issue_decisions_keep_each_reason_verbatim(self):
+        task = self.cmd("draft", title="Operator decisions")["id"]
+        self.cmd("issue", task=task, message="First finding")
+        self.cmd("issue", task=task, message="Second finding")
+        first, second = self.store.issues(task)
+        with self.assertRaises(Invalid):
+            self.cmd("resolve", task=task, issue=first["id"], reason=" \n ")
+        decisions = [(first["id"], "resolve", "resolved", "  Rechecked both cases.\n  All passed.\n"),
+                     (second["id"], "dismiss", "dismissed", "\nRequirement withdrawn: see #12.  ")]
+        for issue, command, _, reason in decisions:
+            self.cmd(command, task=task, issue=issue, reason=reason)
+        snapshot = self.service.view({"task": task})
+        messages = {entry["id"]: entry for entry in snapshot["thread"]}
+        for issue, (issue_id, _, state, reason) in zip(snapshot["detail"]["issues"], decisions, strict=True):
+            event = messages[issue["decision_message"]]
+            self.assertEqual((issue["id"], issue["state"]), (issue_id, state))
+            self.assertEqual((event["speaker"], event["job"]), ("user", None))
+            self.assertEqual(event["body"], f"Issue #{issue_id} {state}: {reason}")
+        self.assertEqual(self.cmd("delete", task=task), {"id": task})
+        self.assertEqual(self.store.chat(task), [])
 
     def test_issue_dismissal_belongs_to_opener_and_approval_race(self):
         draft = self.cmd("draft", title="issue", auto_merge=True)
