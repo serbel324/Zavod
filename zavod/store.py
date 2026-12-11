@@ -391,18 +391,25 @@ class Store:
     def job(self, job_id):
         return self.one("SELECT * FROM jobs WHERE id=?", job_id)
 
-    def turns(self, *, task=None, repository=None, ids=None):
-        query = "SELECT * FROM jobs WHERE (? IS NULL OR task=?) AND (? IS NULL OR repository=?)"
-        scope = (task, task, repository, repository)
-        if ids is None:
-            turns = self.rows(query + " ORDER BY id", *scope)
-        else:
-            turns = []
-            for job_id in sorted(set(ids)):
-                turns.extend(self.rows(query + " AND id=?", *scope, job_id))
+    def turns(self, *, task=None, repository=None):
+        turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?) AND (? IS NULL OR repository=?)
+                             ORDER BY id""", task, task, repository, repository)
         for turn in turns:
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
+        return turns
+
+    def turn_attempts(self, ids, repository):
+        ids = sorted(set(ids))
+        turns = []
+        # Leave room for the scope parameters under SQLite's older 999-variable default.
+        batch_size = 997
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset:offset + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            turns.extend(self.rows(f"""SELECT id, status, attempts FROM jobs
+                                       WHERE id IN ({placeholders}) AND (? IS NULL OR repository=?)
+                                       ORDER BY id""", *batch, repository, repository))
         return turns
 
     def retry_turn(self, job, attempt, repository=None):
@@ -535,12 +542,12 @@ class Store:
             return self.config()
         if cmd == "jobs":
             repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
-            ids = None
             if "ids" in data:
                 if not isinstance(data["ids"], list):
                     raise Invalid("ids must be a list of turn IDs")
                 ids = [integer(job_id, "job") for job_id in data["ids"]]
-            return self.turns(repository=repository, ids=ids)
+                return self.turn_attempts(ids, repository)
+            return self.turns(repository=repository)
         if cmd == "list":
             return self.list_tasks(data.get("repo"), data.get("include_merged", False))
         if cmd == "draft":
@@ -629,34 +636,39 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=()):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=()):
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         row = self.db.execute(f"""
-            WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
+            WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
+                 active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
+              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)
               AND (j.stage!='help' OR (? AND NOT EXISTS (
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
                  WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id
                    AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=h.task))))
               AND (j.stage!='experiment' OR ?)
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
-        """, (*deleting, time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
+        """, (*deleting, *active_ids, time(), "help" not in active_stages,
+              active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
         self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL WHERE id=?",
                         (row["id"],))
         return self.job(row["id"])
 
-    def next_retry_at(self, *, deleting=()):
-        return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
+    def next_retry_at(self, *, deleting=(), active_ids=()):
+        return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
+                                 active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
                             SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
                             WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0
-                              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)""", *deleting)["retry_at"]
+                              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
+                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids)["retry_at"]
 
     def context(self, job):
         task_id = job["task"]

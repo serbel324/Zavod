@@ -599,11 +599,11 @@ class Service:
                 config = self.store.config()
                 timeout = None
                 if not config["halted"] and len(self.active) < config["parallelism"]:
-                    # A deleted turn still owns its slots until its worker exits.
+                    # A turn can be requeued before its worker releases its control and slots.
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
-                                               deleting=self.deleting)
+                                               deleting=self.deleting, active_ids=self.active)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -611,7 +611,7 @@ class Service:
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
-                    retry_at = self.store.next_retry_at(deleting=self.deleting)
+                    retry_at = self.store.next_retry_at(deleting=self.deleting, active_ids=self.active)
                     if retry_at is not None:
                         timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
                 self.changed.wait(timeout)

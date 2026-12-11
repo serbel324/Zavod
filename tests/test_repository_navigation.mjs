@@ -27,8 +27,18 @@ function mockWorkspace(repositories, tasks = [], {
   const configWrites = [];
   const overviews = [];
   const repositoryStatuses = [];
+  const body = {};
+  let activeElement = body;
+  const retryButtonSelector = '[data-action="retry-selected"]';
+  const retryFeedbackSelector = "[data-retry-feedback]";
+  const retryControls = new Map();
+  const focusable = (dataset, {textContent = "", disabled = false} = {}) => ({
+    dataset, disabled, textContent,
+    focus() { if (!this.disabled) activeElement = this; },
+  });
   let click;
   const element = selector => {
+    if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
     if (!elements.has(selector)) {
       let html = "";
       elements.set(selector, {
@@ -43,8 +53,17 @@ function mockWorkspace(repositories, tasks = [], {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
+          if (selector === "#content") {
+            if ([...retryControls.values()].includes(activeElement)) activeElement = body;
+            retryControls.clear();
+            const button = markup.match(/<button[^>]*data-action="retry-selected"([^>]*)>\s*([^<]+)/);
+            if (button) retryControls.set(retryButtonSelector, focusable({action: "retry-selected"}, {
+              disabled: /(?:^|\s)disabled(?:\s|$)/.test(button[1]), textContent: button[2],
+            }));
+            if (markup.includes("data-retry-feedback")) retryControls.set(retryFeedbackSelector, focusable({retryFeedback: ""}));
+          }
         },
-        querySelector: () => null,
+        querySelector: child => selector === "#content" ? retryControls.get(child) ?? null : null,
         querySelectorAll: () => [],
         listeners: new Map(),
         addEventListener(type, handler) { this.listeners.set(type, handler); },
@@ -60,6 +79,8 @@ function mockWorkspace(repositories, tasks = [], {
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
   runInNewContext(source, {
     document: {
+      body,
+      get activeElement() { return activeElement; },
       querySelector: element,
       querySelectorAll: () => [],
       addEventListener: (type, handler) => { if (type === "click") click = handler; },
@@ -167,7 +188,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
-    clickButton, submitForm, renderView};
+    clickButton, submitForm, renderView, focused: () => activeElement};
 }
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
@@ -302,14 +323,15 @@ test("Turns retries the selected attempts once and reports each result after liv
   }));
   const requests = [];
   let finish;
-  const {element, clickButton, renderView} = mockWorkspace([first, second], [], {jobs, retryApi(request) {
+  const {element, clickButton, renderView, focused} = mockWorkspace([first, second], [], {jobs, retryApi(request) {
     requests.push(request);
     return new Promise(resolve => { finish = resolve; });
   }});
   const content = element("#content");
   const select = (id, checked = true) => content.listeners.get("change")({
-    target: {dataset: {selectTurn: String(id)}, checked},
+    target: {dataset: {selectTurn: String(id)}, checked, closest: () => null},
   });
+  const retryButton = () => element('[data-action="retry-selected"]');
   const retry = () => clickButton({action: "retry-selected"});
   await renderView();
   await clickButton({page: "turns"});
@@ -325,8 +347,14 @@ test("Turns retries the selected attempts once and reports each result after liv
   await retry();
   assert.deepEqual(requests, []);
 
+  const unchangedMarkup = content.innerHTML;
+  const button = retryButton();
   for (const id of [1, 2, 3, 4, 5]) await select(id);
   await select(5, false);
+  assert.equal(content.innerHTML, unchangedMarkup);
+  assert.equal(retryButton(), button);
+  assert.equal(button.textContent, "Retry selected (4)");
+  assert.equal(button.disabled, false);
   jobs[1].status = "queued";
   jobs[2].attempts = 2;
   jobs.splice(3, 1);
@@ -334,17 +362,23 @@ test("Turns retries the selected attempts once and reports each result after liv
   assert.match(content.innerHTML, /Turn #4 is no longer listed/);
   assert.match(content.innerHTML, /data-retry="3" data-attempt="2"/);
   assert.match(content.innerHTML, /Retry selected \(4\)/);
+  retryButton().focus();
   const submitted = retry();
+  assert.equal(focused(), retryButton());
+  await renderView();
+  assert.equal(focused(), retryButton());
   await retry();
   await select(5);
-  assert.match(content.innerHTML, /data-action="retry-selected" disabled/);
+  assert.match(content.innerHTML, /data-action="retry-selected" aria-disabled="true"/);
   assert.deepEqual(requests, [{jobs: [1, 2, 3, 4].map(id => ({id, attempt: 1})), repo: first}]);
   const outcomes = ["queued", "not_failed", "turn_changed", "not_found"];
   finish({results: outcomes.map((outcome, index) => ({id: index + 1, outcome}))});
   await submitted;
+  assert.equal(focused(), element("[data-retry-feedback]"));
   await retry();
   assert.equal(requests.length, 1);
   await renderView();
+  assert.equal(focused(), element("[data-retry-feedback]"));
   assert.match(content.innerHTML, /Retry selected \(0\)/);
   assert.match(content.innerHTML, /Turn #1 · Queued<\/li>/);
   assert.match(content.innerHTML, /Turn #2 · Skipped · no longer failed<\/li>/);
@@ -367,7 +401,7 @@ test("a failed retry request keeps its selection and a late response stays in it
   const jobs = [{id: 3, attempts: 4, repository, stage: "implement", status: "failed"}];
   const requests = [];
   let finish;
-  const {element, clickButton, renderView} = mockWorkspace([repository], [], {jobs, retryApi(request) {
+  const {element, clickButton, renderView, focused} = mockWorkspace([repository], [], {jobs, retryApi(request) {
     requests.push(request);
     if (requests.length === 1) return Promise.reject(new Error("Connection interrupted"));
     return new Promise(resolve => { finish = resolve; });
@@ -377,9 +411,11 @@ test("a failed retry request keeps its selection and a late response stays in it
   await clickButton({page: "turns"});
   await renderView();
   await content.listeners.get("change")({target: {dataset: {selectTurn: "3"}, checked: true}});
+  element('[data-action="retry-selected"]').focus();
   await clickButton({action: "retry-selected"});
   assert.match(content.innerHTML, /role="alert">Connection interrupted/);
   assert.match(content.innerHTML, /Retry selected \(1\)/);
+  assert.equal(focused(), element("[data-retry-feedback]"));
   const retried = clickButton({action: "retry-selected"});
   element("#repo-filter").listeners.get("change")({target: {value: repository}});
   await renderView();

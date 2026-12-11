@@ -5999,7 +5999,12 @@ signal.pause()
         request = [dict(id=second, attempt=1), dict(id=outside, attempt=1), dict(id=pending, attempt=None),
                    dict(id=missing, attempt=None), dict(id=second, attempt=1), dict(id=first, attempt=1)]
         rows = self.cmd("jobs", ids=[item["id"] for item in request], repo=str(self.repo))
-        self.assertCountEqual([row["id"] for row in rows], [first, second, pending])
+        self.assertEqual(rows, [dict(id=first, status="failed", attempts=1), dict(id=second, status="failed", attempts=1),
+                                dict(id=pending, status="queued", attempts=0)])
+        self.assertEqual(self.cmd("jobs", ids=[]), [])
+        # Exercise a projection that spans multiple batches, with hits on both sides.
+        self.assertEqual(self.cmd("jobs", ids=[*range(-996, 0), *reversed(list(before)), first]),
+                         [{key: turn[key] for key in ("id", "status", "attempts")} for turn in before.values()])
 
         result = self.cmd("retry", jobs=request, repo=str(self.repo))
         self.assertEqual(result["results"], [
@@ -6031,18 +6036,80 @@ signal.pause()
             self.assertCountEqual([result[0] for result in outcomes],
                                   [dict(id=failed, outcome="queued"), dict(id=failed, outcome="not_failed")])
             self.assertTrue(all(result[1] == dict(id=pending, outcome="not_failed") for result in outcomes))
+            eligible = self.cmd("helper", message="Another failure")["id"]
             self.cmd("resume")
             self.wait_idle()
+            self.cmd("halt")
             history = self.cmd("chat")
-            self.assertEqual(self.cmd("retry", jobs=selection, repo=None)["results"],
-                             [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed")])
+            self.assertEqual(self.cmd("retry", jobs=[*selection, dict(id=eligible, attempt=1)])["results"],
+                             [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed"),
+                              dict(id=eligible, outcome="queued")])
             with self.assertRaises(Invalid):
                 self.cmd("retry", job=failed, attempt=1)
-            self.wait_idle()
-        self.assertEqual(self.cmd("chat"), history)
+        retry_message, = self.cmd("chat")[len(history):]
+        self.assertEqual((retry_message["job"], retry_message["speaker"]), (eligible, "user"))
         self.assertEqual([(turn["id"], turn["attempts"], turn["status"]) for turn in self.cmd("jobs")],
-                         [(failed, 2, "failed"), (pending, 1, "failed")])
-        self.assertEqual(run.call_count, 3)
+                         [(failed, 2, "failed"), (pending, 1, "failed"), (eligible, 1, "queued")])
+        self.assertEqual(run.call_count, 4)
+
+    def test_batch_retry_waits_for_failed_implementation_worker_to_release_its_control(self):
+        task = self.submit("Implementation to retry")
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        turn_id = turn["id"]
+        self.cmd("config", limit=2)
+        failure_committed = threading.Event()
+        release_failed_worker = threading.Event()
+        retry_started = threading.Event()
+        release_retry = threading.Event()
+        first_worker = None
+        retry_control = None
+        exit_condition = threading.Condition.__exit__
+
+        def pause_after_failure(condition, *exc):
+            handoff = (condition is self.service.changed and threading.current_thread() is first_worker
+                       and not failure_committed.is_set() and self.store.job(turn_id)["status"] == "failed")
+            result = exit_condition(condition, *exc)
+            if handoff:
+                # The failure transaction is committed and dispatch can take the lock.
+                failure_committed.set()
+                release_failed_worker.wait(15)
+            return result
+
+        def run(context, control, *, model):
+            nonlocal first_worker, retry_control
+            job = context["turn"]
+            if job["id"] == turn_id:
+                if job["attempts"] == 1:
+                    first_worker = threading.current_thread()
+                    raise RuntimeError("Implementation failed")
+                retry_control = control
+                retry_started.set()
+                release_retry.wait(15)
+                control.check()
+            return {"action": "input", "message": "Continue?", "input_options": ["Yes", "Later"]}, job["revision"]
+
+        with (patch.object(threading.Condition, "__exit__", pause_after_failure),
+              patch.object(self.runner, "run", side_effect=run)):
+            self.service.start()
+            try:
+                self.assertTrue(failure_committed.wait(5))
+                self.assertEqual(self.cmd("retry", jobs=[dict(id=turn_id, attempt=1)])["results"],
+                                 [dict(id=turn_id, outcome="queued")])
+                other = self.submit("Use the spare slot")
+                other_turn, = self.cmd("show", task=other["id"])["turns"]
+                self.wait(lambda: self.store.job(other_turn["id"])["status"] == "waiting_input")
+                self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="queued", attempts=1)])
+                self.assertFalse(retry_started.is_set())
+                release_failed_worker.set()
+                self.assertTrue(retry_started.wait(5))
+                self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="running", attempts=2)])
+                self.cmd("halt")
+                self.assertTrue(retry_control.stopped)
+            finally:
+                release_failed_worker.set()
+                release_retry.set()
+                self.wait(lambda: not self.service.active)
+        self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="queued", attempts=2)])
 
     def test_malformed_batch_retry_leaves_all_turns_and_messages_untouched(self):
         turn = self.cmd("helper", message="Failed selection")["id"]
