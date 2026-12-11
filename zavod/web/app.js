@@ -10,7 +10,7 @@ const labels = {
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
-const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
+const badge = (state, text = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(text)}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
@@ -97,7 +97,8 @@ async function watch() {
   watching?.abort();
   const controller = new AbortController();
   watching = controller;
-  // The old controls stay visible until the response matches the new selection.
+  // Making the previous view inert can blur the task button that started this request.
+  let pendingTaskFocus = document.activeElement?.dataset?.task;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -122,7 +123,8 @@ async function watch() {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint();
+      paint(document.activeElement === document.body ? pendingTaskFocus : null);
+      pendingTaskFocus = null;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -335,18 +337,32 @@ function detail(task) {
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
 
+const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
+
+function taskRow(task) {
+  const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
+    queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
+  const work = groups.map(({stage, status, count}) => {
+    const quantity = count > 1 ? ` ×${count}` : "";
+    return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
+  });
+  if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
+  return `<button type="button" data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
+    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
+    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong>
+    ${work.length ? `<span class="task-work">${work.join(" ")}</span>` : ""}</button>`;
+}
+
 function taskBoard() {
   const tasks = [...view.tasks].reverse();
   const metrics = metric("Queued turns", view.counts.queued) +
     metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
-  const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
-    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.waiting_input ? "waiting_input" : task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
+  const rows = tasks.map(taskRow).join("");
   return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
     <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -650,7 +666,7 @@ function paintBuildHosts() {
   }
 }
 
-function paint() {
+function paint(pendingTaskFocus) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -701,7 +717,14 @@ function paint() {
   buildHostsMarkup = null;
   const content = $("#content");
   const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") content.innerHTML = taskBoard();
+  if (page === "tasks") {
+    const queue = content.querySelector(".queue");
+    const scrollTop = queue?.dataset.scope === selectedRepository ? queue.scrollTop : 0;
+    const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+    content.innerHTML = taskBoard();
+    if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
+    if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+  }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
