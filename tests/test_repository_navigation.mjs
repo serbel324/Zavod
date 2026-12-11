@@ -382,6 +382,56 @@ test("a failed retry request keeps its selection and a late response stays in it
   assert.doesNotMatch(content.innerHTML, /Connection interrupted|Retry results/);
 });
 
+test("Issues shows each decision maker and opens the exact review or human reason in Discussion", async () => {
+  const repository = "/checkouts/source";
+  const issues = [
+    {id: 1, body: "First finding", opener: "user", state: "resolved", decision_message: 12},
+    {id: 2, body: "Second finding", opener: "reviewer", state: "dismissed", decision_message: 12},
+    {id: 3, body: "Third finding", opener: "user", state: "dismissed", decision_message: 15},
+    {id: 4, body: "Old finding", opener: "reviewer", state: "resolved", decision_message: null},
+  ];
+  const task = {id: 1, title: "Verify decisions", repository, state: "delivered", issues, turns: []};
+  const created = "2026-12-10 10:00:00";
+  const messages = [
+    {id: 8, job: 6, speaker: "reviewer", body: "Issue #4 resolved: Historical reason", created},
+    {id: 11, job: 9, speaker: "reviewer", body: "[input] Earlier question", created},
+    {id: 12, job: 9, speaker: "reviewer", body: "[approve] Both findings verified", created},
+    {id: 15, speaker: "user", body: "Issue #3 dismissed:   Keep <old> & new.\n  Signed.  ", created},
+  ];
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  const content = element("#content");
+  await renderView();
+  await clickButton({tab: "issues"});
+  const cards = new Map([...content.innerHTML.matchAll(/<article class="entry"><div class="item-head"><strong>Issue #(\d+)<\/strong>([\s\S]*?)<\/article>/g)]
+    .map(([, id, body]) => [id, body]));
+  assert.match(cards.get("1"), /Opened by user · Resolved by reviewer/);
+  assert.match(cards.get("2"), /Opened by reviewer · Dismissed by reviewer/);
+  for (const id of ["1", "2"]) {
+    assert.match(cards.get(id), /data-tab="discussion" data-message="12">View review from turn #9</);
+  }
+  assert.match(cards.get("3"), /Dismissed by user/);
+  assert.ok(cards.get("3").includes("<p>Issue #3 dismissed:   Keep &lt;old&gt; &amp; new.\n  Signed.  </p>"));
+  assert.match(cards.get("3"), /data-tab="discussion" data-message="15"/);
+  assert.doesNotMatch(cards.get("4"), /Resolved by|data-message/);
+  assert.doesNotMatch(content.innerHTML, /Both findings verified/);
+
+  for (const id of [12, 15]) {
+    let focused = false;
+    let scrolled = false;
+    const target = element(`#message-${id}`);
+    target.focus = () => { focused = true; };
+    target.scrollIntoView = () => { scrolled = true; };
+    await clickButton({tab: "discussion", message: String(id)});
+    assert.match(content.innerHTML, /data-tab="discussion" aria-current="true"/);
+    assert.ok(content.innerHTML.includes(`id="message-${id}" tabindex="-1"`));
+    assert.ok(content.innerHTML.includes(`Message #${id} ·`));
+    assert.ok(content.innerHTML.includes("Issue #4 resolved: Historical reason"));
+    assert.equal(focused, true);
+    assert.equal(scrolled, true);
+    await clickButton({tab: "issues"});
+  }
+});
+
 test("the task details show a deferred remote branch check after submission", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "TRIM", repository, state: "draft", turns: []};
