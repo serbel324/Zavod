@@ -14,9 +14,16 @@ from .workspace import git
 DIRECTIONS = {
     "help": "Assist the human with the current request in turn.request.",
     "design": "Write the design proposal or revision directly in your message for the reviewer.",
-    "implement": "Implement the task and address feedback in this private worktree. Run relevant checks. "
-                 "If the work warrants a design review first, choose propose_design with the proposal "
-                 "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.",
+    "implement": (
+        "Implement the task and address feedback in this private worktree. Run relevant checks. "
+        "If the work warrants a design review first, choose propose_design with the proposal "
+        "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
+        "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
+        "the user acted on through to the write and its recorded result. Before handoff, walk through "
+        "one plausible intervening change. Check that the write respects the user's intent and the "
+        "record reflects what happened. Add a focused regression check when warranted. If local checks "
+        "are unavailable, state which outcome remains unverified and why."
+    ),
     "design_review": (
         "Review the author's latest design proposal in the task thread against the task and acceptance "
         "criteria. Inspect relevant repository interfaces and constraints to assess feasibility, scope, "
