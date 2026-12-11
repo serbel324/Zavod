@@ -38,6 +38,7 @@ async function exercise(width, markup) {
   const thread = [];
   function add(job, speaker, body) {
     thread.push({id: thread.length + 1, job, speaker, body, created: "2026-12-10 10:00:00"});
+    return thread.length;
   }
   for (let id = 1; id <= 40; id++) {
     const [stage, speaker, outcome] = stages[(id - 1) % stages.length];
@@ -46,6 +47,11 @@ async function exercise(width, markup) {
     add(id, speaker, `[${outcome}] Turn ${id}\n` + "A line of original text.\n".repeat(75));
     if (id % 4 === 0) add(null, "user", `Standalone note after turn ${id}.`);
   }
+  const helper = {id: 41, stage: "help", status: "running"};
+  turns.push(helper);
+  add(helper.id, "scheduler", "Queued helper turn.");
+  const requestId = add(helper.id, "user", "Please review these details.\n" + "A line of original text.\n".repeat(75));
+  const noteId = add(null, "user", "Another note while the helper is working.");
   const task = {id: 1, title: "Long discussion", repository: "/repo", state: "active", turns};
   async function refresh() {
     await poll.promise;
@@ -74,7 +80,30 @@ async function exercise(width, markup) {
 
   await refresh();
   check(win.innerWidth === width, `Expected viewport width ${width}, got ${win.innerWidth}`);
-  doc.querySelector('[data-tab="discussion"]').click();
+  const discussionTab = () => doc.querySelector('[data-tab="discussion"]');
+  discussionTab().click();
+
+  const helperSummary = () => doc.getElementById(`discussion-turn-${helper.id}`);
+  const note = () => doc.getElementById(`discussion-standalone-${noteId}`);
+  const request = () => doc.getElementById(`discussion-message-${requestId}`);
+  helperSummary().click();
+  discussionTab().focus();
+  note().scrollIntoView();
+  win.scrollBy(0, 8);
+  const noteRect = note().getBoundingClientRect();
+  const requestTop = request().getBoundingClientRect().top;
+  check(!note().parentElement.open && noteRect.top < 0 && noteRect.bottom > 0, "Collapsed note should cross the top edge");
+  check(requestTop > noteRect.bottom && requestTop < win.innerHeight, "Original helper request should be visible below the note");
+  helper.status = "done";
+  helper.outcome = "reply";
+  add(helper.id, "helper", "[reply] Here is the review.\nFirst finding.\nSecond finding.\nThird finding.");
+  await refresh();
+  check(helperSummary().parentElement.nextElementSibling === note().parentElement, "Helper reply should move the turn above the note");
+  check(helperSummary().parentElement.open && !note().parentElement.open, "Helper or note expansion changed");
+  check(doc.activeElement === discussionTab(), "Discussion tab lost focus on refresh");
+  const updatedTop = request().getBoundingClientRect().top;
+  check(Math.abs(updatedTop - requestTop) <= 1, `Helper request moved from ${requestTop} to ${updatedTop}`);
+
   summary().focus();
   summary().click();
   // A reply moves this entire turn ahead of the visible summaries above it.

@@ -345,6 +345,23 @@ test("Discussion groups interleaved turns and preserves each original message in
   checkRows([[11, 4, 2], [10], [9], [8], [7], [6, 5, 3], [1]]);
 });
 
+test("a failed discussion turn shows its current error and keeps the answered question on expansion", async () => {
+  const repository = "/checkouts/source";
+  const turn = {id: 12, repository, stage: "implement", outcome: "input", status: "failed", error: "Worker timed out"};
+  const task = {id: 4, title: "Resume after input", repository, state: "active", turns: [turn]};
+  const messages = [
+    {speaker: "author", body: "[input] Which branch?"},
+    {speaker: "user", body: "Use main"},
+    {speaker: "scheduler", body: "Turn #12 failed: Worker timed out"},
+  ].map((message, index) => ({...message, id: index + 1, job: turn.id, created: "2026-12-10 10:00:00"}));
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  await renderView();
+  await clickButton({tab: "discussion"});
+  const markup = element("#content").innerHTML;
+  assert.match(markup, /<span class="discussion-excerpt">Worker timed out<\/span>/);
+  for (const {body} of messages) assert.ok(markup.includes(`<p>${body}</p>`));
+});
+
 test("the task details show a deferred remote branch check after submission", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "TRIM", repository, state: "draft", turns: []};

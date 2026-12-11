@@ -268,7 +268,9 @@ function discussionTurn(messages, turn) {
   let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
   if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
   if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
-  const body = result ? result.body.slice(prefix.length) : representative.body;
+  // A resumed turn can fail while its outcome still describes the answered input request.
+  let body = result ? result.body.slice(prefix.length) : representative.body;
+  if (turn?.status === "failed") body = turn.error || newestFirst[0].body;
   return discussionDisclosure("turn", job, heading, body, messages);
 }
 
@@ -695,18 +697,22 @@ function paintBuildHosts() {
 function discussionAnchor(discussion) {
   const insideHistory = discussion.getBoundingClientRect().top <= 0;
   const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
-  let firstVisible;
+  let firstMessage;
+  let firstSummary;
   for (const row of rows) {
     const {top, bottom} = row.getBoundingClientRect();
     if (top >= window.innerHeight) break;
     if (bottom <= 0) continue;
     // New activity can move the focused turn past another visible row.
     if (row === document.activeElement) return {id: row.id, top};
-    if (!firstVisible && (insideHistory || row.hasAttribute("data-discussion-message"))) {
-      firstVisible = {id: row.id, top};
+    if (row.hasAttribute("data-discussion-message")) {
+      firstMessage ??= {id: row.id, top};
+    } else if (insideHistory) {
+      firstSummary ??= {id: row.id, top};
     }
   }
-  return firstVisible;
+  // An incoming reply can move the passage being read past a collapsed summary.
+  return firstMessage ?? firstSummary;
 }
 
 function boardFocusSelector(content) {
