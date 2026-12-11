@@ -144,6 +144,24 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .entry p { white-space: pre-wrap; margin-top: 5px }
 .entry details { margin-top: 7px }
 summary { cursor: pointer; color: var(--muted) }
+.discussion-entry { border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+.discussion-entry:first-of-type { border-top: 1px solid var(--line) }
+.discussion-entry > summary { display: grid; grid-template-columns: 10px minmax(0, 1fr);
+  gap: 2px 10px; align-items: baseline; padding: 9px 5px; color: var(--ink); list-style: none }
+.discussion-entry > summary::-webkit-details-marker { display: none }
+.discussion-entry > summary::before { content: ""; width: 7px; height: 7px; align-self: start;
+  margin-top: 6px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg) }
+.discussion-entry[open] > summary::before { transform: rotate(45deg) }
+.discussion-entry > summary:hover, .discussion-entry[open] > summary { background: var(--soft) }
+.discussion-entry > summary:focus-visible { outline: 3px solid #78a981; outline-offset: -3px }
+.discussion-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0 }
+.discussion-heading .meta { font-size: .77rem }
+.discussion-heading .badge.approve, .discussion-heading .badge.pass { background: #d8efd1; color: #2a5b35 }
+.discussion-heading .badge.changes, .discussion-heading .badge.input { background: #f4e9cf; color: #785825 }
+.discussion-heading .badge.fail { background: #f7ded8; color: #873e34 }
+.discussion-excerpt { grid-column: 2; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--muted); font-size: .86rem }
+.discussion-messages { margin: 8px 0 10px 8px; padding-left: 15px; border-left: 2px solid var(--line) }
 .error { color: #963726; margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere }
 .error:empty { display: none }
 dialog, .login-card { background: var(--paper); color: var(--ink); border: 1px solid var(--line); border-radius: 14px; padding: clamp(20px,4vw,32px); width: min(520px,calc(100% - 28px)) }

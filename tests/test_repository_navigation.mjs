@@ -284,6 +284,67 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
 });
 
+test("Discussion groups interleaved turns and preserves each original message in either order", async () => {
+  const repository = "/checkouts/source";
+  const turn = (id, stage, outcome) => ({id, stage, outcome, status: "done"});
+  const task = {id: 4, title: "Mixed history", repository, state: "active",
+    turns: [turn(12, "implement", "submit"), turn(17, "code_review", "changes"),
+      turn(19, "code_review", "approve"), turn(21, "experiment", "pass")]};
+  const messages = [];
+  function add(job, speaker, body) {
+    messages.push({id: messages.length + 1, job, speaker, body, created: "2026-12-10 10:00:00",
+      revision: "abcdef0123456789"});
+  }
+  add(null, "user", "First standalone");
+  add(12, "scheduler", "Queued implementation");
+  add(17, "scheduler", "Queued review");
+  add(12, "author", "[submit] Implemented <change>\n\n" + "Details. ".repeat(100) + "Original ending");
+  add(17, "reviewer", "[changes] Fix the boundary case");
+  add(17, "reviewer", "Opened issue #7 after requesting changes");
+  add(19, "reviewer", "[approve] Boundary case covered");
+  add(21, "experimenter", "[pass] Regression passed");
+  add(26, "helper", "[reply] Historical turn without metadata");
+  add(null, "scheduler", "Second standalone");
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  const content = element("#content");
+  function checkRows(expected) {
+    const disclosures = /<details\b([^>]*)>\s*<summary\b[^>]*>(.*?)<\/summary>(.*?)<\/details>/gs;
+    const groups = [];
+    const summaries = new Map();
+    for (const [, attributes, summary, contents] of content.innerHTML.matchAll(disclosures)) {
+      assert.doesNotMatch(attributes, /\bopen\b/);
+      assert.doesNotMatch(summary, /Original ending|Opened issue #7/);
+      const turnId = attributes.match(/data-discussion-turn="(\d+)"/)?.[1];
+      if (turnId) summaries.set(turnId, summary);
+      const ids = [];
+      for (const [, messageId, article] of contents.matchAll(/data-discussion-message="(\d+)"[^>]*>(.*?)<\/article>/gs)) {
+        const {id, body, speaker} = messages[Number(messageId) - 1];
+        assert.ok(article.includes(`<p>${body.replace("<change>", "&lt;change&gt;")}</p>`));
+        assert.ok(article.includes(`<strong>${speaker[0].toUpperCase() + speaker.slice(1)}</strong>`));
+        assert.ok(article.includes("abcdef0123"));
+        ids.push(id);
+      }
+      groups.push(ids);
+    }
+    assert.deepEqual(groups, expected);
+    assert.match(summaries.get("12"), /Turn #12.*?Implementation.*?Submitted.*?Implemented &lt;change&gt;/s);
+    assert.match(summaries.get("17"), /Turn #17.*?Code review.*?Changes requested.*?Fix the boundary case/s);
+    assert.match(summaries.get("19"), /Turn #19.*?Code review.*?Approved.*?Boundary case covered/s);
+    assert.match(summaries.get("26"), /Turn #26.*?Helper.*?Historical turn without metadata/s);
+  }
+
+  await renderView();
+  await clickButton({tab: "discussion"});
+  checkRows([[10], [9], [8], [7], [6, 5, 3], [4, 2], [1]]);
+  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "oldest"}});
+  checkRows([[1], [2, 4], [3, 5, 6], [7], [8], [9], [10]]);
+  add(12, "user", "Follow-up in the earlier turn");
+  await renderView();
+  checkRows([[1], [2, 4, 11], [3, 5, 6], [7], [8], [9], [10]]);
+  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "newest"}});
+  checkRows([[11, 4, 2], [10], [9], [8], [7], [6, 5, 3], [1]]);
+});
+
 test("the task details show a deferred remote branch check after submission", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "TRIM", repository, state: "draft", turns: []};

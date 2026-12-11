@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Discussion refresh regression</title>
+<h1>Discussion refresh regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/discussion_refresh.html</code>.</p>
+<pre id="result">Running…</pre>
+<script>
+async function exercise(width, markup) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 640;
+  frame.title = `Task board at ${width} px`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  let poll = Promise.withResolvers();
+  let respond;
+  win.fetch = path => {
+    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    check(path === "/api/view", `Unexpected request ${path}`);
+    const response = Promise.withResolvers();
+    respond = response.resolve;
+    poll.resolve();
+    return response.promise;
+  };
+  doc.write(markup);
+  doc.close();
+
+  const stages = [["implement", "author", "submit"], ["code_review", "reviewer", "changes"],
+    ["code_review", "reviewer", "approve"], ["help", "helper", "reply"], ["experiment", "experimenter", "pass"]];
+  const turns = [];
+  const thread = [];
+  function add(job, speaker, body) {
+    thread.push({id: thread.length + 1, job, speaker, body, created: "2026-12-10 10:00:00"});
+  }
+  for (let id = 1; id <= 40; id++) {
+    const [stage, speaker, outcome] = stages[(id - 1) % stages.length];
+    turns.push({id, stage, status: "done", outcome});
+    add(id, "scheduler", `Queued turn ${id}.`);
+    add(id, speaker, `[${outcome}] Turn ${id}\n` + "A line of original text.\n".repeat(75));
+    if (id % 4 === 0) add(null, "user", `Standalone note after turn ${id}.`);
+  }
+  const task = {id: 1, title: "Long discussion", repository: "/repo", state: "active", turns};
+  async function refresh() {
+    await poll.promise;
+    poll = Promise.withResolvers();
+    respond({ok: true, json: () => ({version: String(thread.length), tasks: [task], detail: task, thread,
+      repositories: [task.repository], active: 0, counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})});
+    await poll.promise;
+  }
+  function incoming() {
+    add(17, "user", "A new reply on this turn.");
+    return refresh();
+  }
+  const summary = () => doc.getElementById("discussion-turn-17");
+  const originalId = thread.find(msg => msg.job === 17 && msg.speaker === "reviewer").id;
+  const original = () => doc.getElementById(`discussion-message-${originalId}`);
+  async function checkPosition(element, offset) {
+    element().scrollIntoView();
+    win.scrollBy(0, -offset);
+    const top = () => element().getBoundingClientRect().top;
+    check(Math.abs(top() - offset) <= 1, `Could not position reader at ${offset}`);
+    await incoming();
+    check(summary().parentElement.open, "Turn closed on refresh");
+    check(doc.activeElement === summary(), "Focused summary lost on refresh");
+    check(Math.abs(top() - offset) <= 1, `Reader moved from ${offset} to ${top()}`);
+  }
+
+  await refresh();
+  check(win.innerWidth === width, `Expected viewport width ${width}, got ${win.innerWidth}`);
+  doc.querySelector('[data-tab="discussion"]').click();
+  summary().focus();
+  summary().click();
+  // A reply moves this entire turn ahead of the visible summaries above it.
+  await checkPosition(summary, 160);
+  // A reply inside the expanded turn can also shift a partly visible original.
+  await checkPosition(original, -170);
+  const sort = doc.querySelector('[data-sort-order="discussion"]');
+  sort.focus();
+  sort.value = "oldest";
+  sort.dispatchEvent(new win.Event("change", {bubbles: true}));
+  check(doc.activeElement.dataset.sortOrder === "discussion", "Lost sort focus");
+  summary().focus();
+  await checkPosition(original, -170);
+  check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
+}
+
+async function run() {
+  const board = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", board));
+  if (!response.ok) throw Error(`Could not load the board (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${board.href}`);
+  const reports = [];
+  for (const width of [360, 1280]) {
+    result.textContent = [...reports, `Running at ${width} px…`].join("\n");
+    await exercise(width, markup);
+    reports.push(`PASS at ${width} px`);
+  }
+  result.textContent = reports.join("\n");
+}
+const result = document.getElementById("result");
+let timer;
+const timeout = new Promise((_, reject) => {
+  timer = setTimeout(() => reject(Error("Timed out waiting for the board")), 15000);
+});
+Promise.race([run(), timeout]).catch(error => { result.textContent += `\nFAIL ${error.message}`; })
+  .finally(() => clearTimeout(timer));
+</script>
+</html>

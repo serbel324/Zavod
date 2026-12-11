@@ -10,7 +10,7 @@ const labels = {
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
-const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
+const badge = (state, caption = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(caption)}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
@@ -122,7 +122,7 @@ async function watch() {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint();
+      paint({liveUpdate: true});
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -227,14 +227,66 @@ function orderedList(kind, entries, render, buttons = "") {
     </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
-function thread(messages) {
+function messageTime(msg) {
+  return new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
+}
+
+function thread(messages, anchorMessages = false) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
-    const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
+    const anchor = anchorMessages ? ` id="discussion-message-${escapeHTML(msg.id)}" data-discussion-message="${escapeHTML(msg.id)}"` : "";
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    return `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+    return `<article class="entry"${anchor}><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${escapeHTML(messageTime(msg))}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+  }).join("");
+}
+
+function discussionDisclosure(kind, id, heading, body, messages) {
+  const excerpt = body.trim().replace(/\s+/g, " ").replace(/^(.{140}).+$/u, "$1…");
+  return `<details class="discussion-entry" data-discussion-${kind}="${escapeHTML(id)}">
+    <summary id="discussion-${kind}-${escapeHTML(id)}"><span class="discussion-heading">${heading}</span>
+      <span class="discussion-excerpt">${escapeHTML(excerpt)}</span></summary>
+    <div class="discussion-messages">${thread(messages, true)}</div></details>`;
+}
+
+const outcomeLabels = {
+  submit: "Submitted", changes: "Changes requested", approve: "Approved", propose_design: "Design proposed",
+  input: "Input requested", experiment: "Experiment requested", pass: "Passed", fail: "Failed",
+  edit_draft: "Draft edited", reply: "Replied",
+};
+
+function discussionTurn(messages, turn) {
+  const job = messages[0].job;
+  const newestFirst = sortOrders.discussion === "newest" ? messages : [...messages].reverse();
+  const agentMessages = newestFirst.filter(msg => msg.speaker !== "scheduler" && msg.speaker !== "user");
+  // A turn may have several replies across attempts and issue events after its final reply.
+  const prefix = turn?.outcome && `[${turn.outcome}] `;
+  const result = prefix && agentMessages.find(msg => msg.body.startsWith(prefix));
+  const representative = result || agentMessages[0] || newestFirst[0];
+  const stage = label(turn?.stage || representative.speaker);
+  let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
+  if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
+  if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
+  const body = result ? result.body.slice(prefix.length) : representative.body;
+  return discussionDisclosure("turn", job, heading, body, messages);
+}
+
+function discussion(messages, turns) {
+  if (!messages.length) return '<p class="hint">No messages yet.</p>';
+  const groups = new Map();
+  // The first encounter positions a turn by its newest or oldest message in the chosen order.
+  for (const msg of messages) {
+    const key = msg.job == null ? `message-${msg.id}` : `turn-${msg.job}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(msg);
+  }
+  const jobs = new Map(turns.map(turn => [turn.id, turn]));
+  return [...groups.values()].map(group => {
+    const msg = group[0];
+    if (msg.job != null) return discussionTurn(group, jobs.get(msg.job));
+    const heading = `<strong>${escapeHTML(label(msg.speaker))}</strong><span class="meta">${escapeHTML(messageTime(msg))}</span>`;
+    return discussionDisclosure("standalone", msg.id, heading, msg.body, group);
   }).join("");
 }
 
@@ -311,8 +363,9 @@ function detail(task) {
   }
   if (tab === "turns") body = orderedList("turns", task.turns, turnList);
   if (tab === "discussion") {
-    body = orderedList("discussion", view.thread, thread,
+    const list = orderedList("discussion", view.thread, messages => discussion(messages, task.turns),
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
+    body = `<div data-discussion-task="${escapeHTML(task.id)}">${list}</div>`;
   }
   return `<section class="panel"><div class="detail-head"><div class="item-head">
     <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
@@ -639,7 +692,50 @@ function paintBuildHosts() {
   }
 }
 
-function paint() {
+function discussionAnchor(discussion) {
+  const insideHistory = discussion.getBoundingClientRect().top <= 0;
+  const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
+  let firstVisible;
+  for (const row of rows) {
+    const {top, bottom} = row.getBoundingClientRect();
+    if (top >= window.innerHeight) break;
+    if (bottom <= 0) continue;
+    // New activity can move the focused turn past another visible row.
+    if (row === document.activeElement) return {id: row.id, top};
+    if (!firstVisible && (insideHistory || row.hasAttribute("data-discussion-message"))) {
+      firstVisible = {id: row.id, top};
+    }
+  }
+  return firstVisible;
+}
+
+function boardFocusSelector(content) {
+  const focused = document.activeElement;
+  if (!focused || !content.contains(focused)) return;
+  if (focused.id) return `#${CSS.escape(focused.id)}`;
+  for (const attribute of ["data-tab", "data-task", "data-action"]) {
+    if (focused.hasAttribute(attribute)) {
+      return `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
+    }
+  }
+}
+
+function paintDiscussionBoard(content, taskId, liveUpdate) {
+  const discussion = content.querySelector(`[data-discussion-task="${taskId}"]`);
+  const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
+  const focusSelector = boardFocusSelector(content);
+  const anchor = liveUpdate && discussion && discussionAnchor(discussion);
+  content.innerHTML = taskBoard();
+  for (const id of opened) {
+    const summary = document.getElementById(id);
+    if (summary) summary.parentElement.open = true;
+  }
+  if (focusSelector) content.querySelector(focusSelector)?.focus({preventScroll: true});
+  const row = anchor && document.getElementById(anchor.id);
+  if (row) window.scrollBy(0, row.getBoundingClientRect().top - anchor.top);
+}
+
+function paint({liveUpdate = false} = {}) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -690,7 +786,10 @@ function paint() {
   buildHostsMarkup = null;
   const content = $("#content");
   const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") content.innerHTML = taskBoard();
+  if (page === "tasks") {
+    if (tab === "discussion" && view.detail) paintDiscussionBoard(content, view.detail.id, liveUpdate);
+    else content.innerHTML = taskBoard();
+  }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
