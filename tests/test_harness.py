@@ -5980,6 +5980,63 @@ signal.pause()
         reply, = [message for message in self.cmd("chat", task=question) if message["speaker"] == "user"]
         self.assertEqual((reply["job"], reply["body"]), (turn["id"], "use blue"))
 
+    def test_codex_failure_keeps_echoed_prompts_out_of_discussion_and_retries(self):
+        criterion = "Preserve the unique task-context marker"
+        diagnostic = "Model temporarily unavailable"
+        config_location = "/test/codex/config.toml:23:7"
+        parse_error = "invalid type: integer, expected a string"
+        rules_path = "/test/codex/rules/default.rules"
+        rules_error = "Permission denied (os error 13)"
+        private_details = (diagnostic, "Error loading config.toml:", config_location, parse_error,
+                           "private config source", "Error loading rules:", rules_path, rules_error)
+        task = self.cmd("draft", title="echoing Codex", criteria=criterion)["id"]
+        self.cmd("submit", task=task)
+        prompts = self.root / "prompts"
+        prompts.mkdir()
+        with patch.dict(os.environ, {"ZAVOD_TEST_PROMPT_DIR": str(prompts)}):
+            self.service.start()
+            for attempt, exit_code in enumerate((23, 29, 1, 1), start=1):
+                self.wait_idle()
+                snapshot = self.service.view({"task": task})
+                turn, = snapshot["detail"]["turns"]
+                self.assertEqual((turn["status"], turn["attempts"]), ("failed", attempt))
+                summary = f"Agent exited with code {exit_code}."
+                self.assertTrue(turn["error"].startswith(summary), turn["error"])
+                if attempt == 1:
+                    self.assertIn(diagnostic, turn["error"])
+                elif attempt == 2:
+                    self.assertEqual(turn["error"], summary)
+                elif attempt == 3:
+                    self.assertIn(config_location, turn["error"])
+                    self.assertIn(parse_error, turn["error"])
+                    self.assertLessEqual(len(turn["error"].removeprefix(summary + " ")), 400)
+                    self.assertNotIn("private config source", turn["error"])
+                else:
+                    self.assertIn(rules_path, turn["error"])
+                    self.assertIn(rules_error, turn["error"])
+                event = snapshot["thread"][-1]
+                self.assertEqual((event["speaker"], event["job"]), ("scheduler", turn["id"]))
+                self.assertIn("fail", event["body"].lower())
+                self.assertIn(summary, event["body"])
+                for detail in private_details:
+                    self.assertNotIn(detail, event["body"])
+                for text in (turn["error"], event["body"]):
+                    self.assertEqual(len(text.splitlines()), 1)
+                    self.assertNotIn(criterion, text)
+                    self.assertNotIn("private command transcript", text)
+                    self.assertNotIn("Use the supplied response schema", text)
+                self.cmd("retry", job=turn["id"])
+            self.wait_idle()
+
+        self.assertEqual(self.cmd("show", task=task)["state"], "delivered")
+        for name in ("implement-2", "implement-3", "implement-4", "implement-5", "code_review-1"):
+            with self.subTest(invocation=name):
+                request = (prompts / name).read_text()
+                self.assertEqual(request.count(criterion), 1)
+                self.assertNotIn("private command transcript", request)
+                for detail in private_details:
+                    self.assertNotIn(detail, request)
+
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")
         other = self.cmd("draft", title="Unrelated")

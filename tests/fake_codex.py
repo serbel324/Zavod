@@ -32,11 +32,40 @@ def app_server():
 def main():
     if sys.argv[1] == "app-server":
         return app_server()
-    context = json.loads(sys.stdin.read().rsplit("\n", 1)[-1])
+    prompt = sys.stdin.read()
+    context = json.loads(prompt.rsplit("\n", 1)[-1])
     job = context["turn"]
     task = context["task"] or {}
     title = task.get("title", "")
     stage = job["stage"]
+    if title == "echoing Codex":
+        assert "--json" in sys.argv
+        attempt = job["attempts"]
+        (Path(os.environ["ZAVOD_TEST_PROMPT_DIR"]) / f"{stage}-{attempt}").write_text(prompt)
+        if stage == "implement" and attempt <= 2:
+            if attempt == 2:
+                print("Error loading config.toml:", file=sys.stderr)
+            print(prompt, file=sys.stderr)
+            print(json.dumps({"type": "item.completed", "item": {
+                "type": "command_execution", "aggregated_output": "private command transcript",
+            }}))
+            if attempt == 1:
+                message = "Model temporarily unavailable\nprivate command transcript"
+                print(json.dumps({"type": "turn.failed", "error": {"message": message}}))
+                return 23
+            return 29
+        if stage == "implement" and attempt == 3:
+            # The quoted config line is larger than the runner's stderr tail.
+            print("Error loading config.toml:",
+                  "/test/codex/config.toml:23:7: invalid type: integer, expected a string at " + "parent." * 70 + "model",
+                  "   |", "23 | model=123 # private config source " + "x" * 70_000, "   |       ^^^",
+                  prompt, sep="\n", file=sys.stderr)
+            return 1
+        if stage == "implement" and attempt == 4:
+            print("Error loading rules:",
+                  "failed to read rules file /test/codex/rules/default.rules: Permission denied (os error 13)",
+                  "private command transcript", prompt, sep="\n", file=sys.stderr)
+            return 1
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
     if model_log:
         options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
