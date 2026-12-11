@@ -6,12 +6,19 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
+function taskRow(html, id) {
+  const row = html.match(new RegExp(`<button\\b[^>]*\\bdata-task="${id}"[^>]*>.*?</button>`, "s"));
+  assert.ok(row, `Missing task button #${id}`);
+  return row[0];
+}
+
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
   mergeResult, threads = new Map(), jobs = [], retryApi,
 } = {}) {
   const elements = new Map();
+  const requests = [];
   const views = [];
   const drafts = [];
   const edits = [];
@@ -65,6 +72,7 @@ function mockWorkspace(repositories, tasks = [], {
       return form;
     },
     fetch(path, {body, signal}) {
+      requests.push(path);
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/config") {
         const request = JSON.parse(body);
@@ -150,14 +158,15 @@ function mockWorkspace(repositories, tasks = [], {
     const detail = visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1);
     view.resolve(response({
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
-      config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, helper: [], repo, detail,
+      config: {parallelism: 1, repository: registered[0]}, helper: [], repo, detail,
+      tasks: visibleTasks.map(({turns, ...task}) => ({turn_summary: [], ...task})),
       thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
       jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
       counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
-  return {element, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
+  return {element, requests, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
     clickButton, submitForm, renderView};
 }
 
@@ -448,14 +457,15 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   const repository = "/checkouts/source";
   const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
     options: ["Keep <old>", "Adopt the new interface"]};
-  const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: []};
+  const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: [],
+    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}]};
   const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
     input_request: question};
   task.turns.push(turn);
   const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
   const content = element("#content");
   await renderView();
-  assert.match(content.innerHTML, /data-task="4".*?badge waiting_input/s);
+  assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
   assert.match(content.innerHTML, /Needs attention.*?Keep the &lt;old&gt; interface\?.*?existing callers/s);
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
@@ -465,7 +475,9 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
   assert.equal(views.at(-1), pendingView);
   assert.equal(content.inert, false);
+  task.turn_summary = [{stage: "implement", status: "queued", count: 1}];
   await renderView(pendingView);
+  assert.match(taskRow(content.innerHTML, task.id), /Implementation · Queued/);
   assert.doesNotMatch(content.innerHTML, /data-answer/);
   assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
 
@@ -819,6 +831,83 @@ test("registering and removing a checkout from its Overview preserves its task h
   await clickButton({action: "all-tasks"});
   await renderView();
   assert.match(element("#content").innerHTML, /<h2>Saved checkout history<\/h2>/);
+});
+
+test("All tasks and repository Tasks show current work and concurrent problems on the corresponding rows", async () => {
+  const repository = "/checkouts/first";
+  const other = "/checkouts/second";
+  const mixed = {id: 1, title: "Improve error reporting", repository, state: "active", turns: [],
+    turn_summary: [{stage: "design_review", status: "waiting_input", count: 1},
+      {stage: "help", status: "failed", count: 1}, {stage: "help", status: "running", count: 1}]};
+  const queued = {id: 2, title: "Update logging", repository, state: "active", turns: [],
+    turn_summary: [{stage: "implement", status: "queued", count: 1}]};
+  const delivered = {id: 3, title: "Fix timestamps", repository: other, state: "delivered", turns: [],
+    turn_summary: [{stage: "auto_merge", status: "queued", count: 1}, {stage: "experiment", status: "queued", count: 2}]};
+  const {element, requests, views, renderView, clickButton} = mockWorkspace([repository, other],
+    [mixed, queued, delivered]);
+  const content = element("#content");
+  function checkMixed() {
+    const row = taskRow(content.innerHTML, mixed.id);
+    assert.match(row, />Active</);
+    assert.match(row, /Design review · Waiting for input/);
+    assert.match(row, /Helper · Failed/);
+    assert.match(row, /Helper · Running/);
+    assert.doesNotMatch(row, /Automatic merge|Implementation/);
+  }
+
+  await renderView();
+  checkMixed();
+  assert.match(taskRow(content.innerHTML, queued.id), /Implementation · Queued/);
+  const deliveredRow = taskRow(content.innerHTML, delivered.id);
+  assert.match(deliveredRow, />Delivered</);
+  assert.match(deliveredRow, /Automatic merge · Queued/);
+  assert.match(deliveredRow, /Experiment · Queued ×2/);
+  // The initial view and its long poll serve every row.
+  assert.deepEqual(requests.filter(path => path !== "/api/provider-quotas"), ["/api/view", "/api/view"]);
+
+  await clickButton({repository});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  checkMixed();
+  assert.doesNotMatch(content.innerHTML, /Fix timestamps|Automatic merge · Queued/);
+  assert.match(taskRow(content.innerHTML, mixed.id), /aria-pressed="false"/);
+  await clickButton({task: String(mixed.id)});
+  assert.equal(views.at(-1).request.task, mixed.id);
+  await renderView();
+  assert.match(content.innerHTML, /<h2>Improve error reporting<\/h2>/);
+  assert.match(taskRow(content.innerHTML, mixed.id), /aria-pressed="true"/);
+
+  queued.turn_summary[0].status = "running";
+  const requestCount = requests.length;
+  await renderView();
+  const refreshed = taskRow(content.innerHTML, queued.id);
+  assert.match(refreshed, /Implementation · Running/);
+  assert.doesNotMatch(refreshed, /Queued/);
+  assert.match(taskRow(content.innerHTML, mixed.id), /aria-pressed="true"/);
+  assert.deepEqual(requests.slice(requestCount), ["/api/view"]);
+});
+
+test("empty task queues keep their scope-specific guidance", async () => {
+  const repository = "/checkouts/empty";
+  const {element, clickButton, renderView} = mockWorkspace([repository], [
+    {id: 1, title: "Already merged", repository, state: "merged", turns: []},
+  ]);
+  const content = element("#content");
+  function checkEmpty() {
+    assert.match(content.innerHTML, /No tasks in this view\./);
+    assert.doesNotMatch(content.innerHTML, /data-task=|Already merged/);
+  }
+
+  await renderView();
+  checkEmpty();
+  assert.match(content.innerHTML, /Select a repository to draft a task/);
+  await clickButton({repository});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+  checkEmpty();
+  assert.match(content.innerHTML, /Create a task/);
 });
 
 test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {

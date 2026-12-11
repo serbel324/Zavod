@@ -60,7 +60,39 @@ def git_with_legacy_push_url(checkout, *args, **options):
     return git(checkout, *args, **options)
 
 
+class ImplementationPrompt(unittest.TestCase):
+    def test_delayed_write_check_in_assembled_instructions(self):
+        for allowed in (True, False):
+            with self.subTest(allow_local_builds=allowed):
+                context = {"turn": {"stage": "implement"}, "task": {"experiments": False},
+                           "allow_local_builds": allowed}
+                instructions, _ = prompt(context).rsplit("\n", 1)
+                self.assertIn("If your change involves a delayed or concurrent write", instructions)
+                self.assertIn("resource, revision, or value the user acted on", instructions)
+                self.assertIn("through to the write and its recorded result", instructions)
+                self.assertIn("one plausible intervening change", instructions)
+                self.assertIn("focused regression check when warranted", instructions)
+                self.assertIn("which outcome remains unverified and why", instructions)
+
+    def test_other_stages_omit_implementation_check(self):
+        for stage in ("design", "design_review", "code_review", "experiment", "help"):
+            with self.subTest(stage=stage):
+                context = {"turn": {"stage": stage}, "task": {"state": "active", "experiments": True}}
+                instructions, _ = prompt(context).rsplit("\n", 1)
+                self.assertNotIn("delayed or concurrent write", instructions)
+
+
 class ReviewPrompt(unittest.TestCase):
+    def assert_full_code_review(self, instructions):
+        self.assertIn("On every code review, inspect the entire committed change", instructions)
+        self.assertIn("`git diff <base> <revision>`", instructions)
+        self.assertIn("task.base and turn.revision", instructions)
+        self.assertIn("1. Code quality and dependencies", instructions)
+        self.assertIn("2. Algorithms, protocols, and data structures", instructions)
+        self.assertIn("3. Correctness", instructions)
+        self.assertIn("4. Tests", instructions)
+        self.assertIn("Reassess existing open findings using their IDs", instructions)
+
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
             "task": {"base": "base-commit", "experiments": True},
@@ -69,14 +101,37 @@ class ReviewPrompt(unittest.TestCase):
         }
         instructions, serialized = prompt(context).rsplit("\n", 1)
         self.assertEqual(json.loads(serialized), context)
-        self.assertIn("`git diff <base> <revision>`", instructions)
-        self.assertIn("task.base and turn.revision", instructions)
-        self.assertIn("1. Code quality and dependencies", instructions)
-        self.assertIn("2. Algorithms, protocols, and data structures", instructions)
-        self.assertIn("3. Correctness", instructions)
-        self.assertIn("4. Tests", instructions)
+        self.assert_full_code_review(instructions)
+        self.assertIn("Make the first code review self-contained", instructions)
         self.assertIn("nonblocking follow-up experiment", instructions)
+        self.assertIn("Justify the follow-up against prior results and host capabilities", instructions)
         self.assertIn("followup_scenario and pass_condition together", instructions)
+
+    def test_re_review_reports_fixes_and_reconsiders_prior_observations(self):
+        prior_review = {"job": 129, "speaker": "reviewer", "revision": "preview-v1",
+                        "body": "Issue #7: preview lowercases the branch. A stale cached target affects preview only."}
+        for revision, update in (
+            ("preview-v2", "Preserved branch spelling in preview."),
+            ("publish-v3", "Preserved branch spelling and used the cached target for publication too."),
+        ):
+            with self.subTest(revision=revision):
+                context = {
+                    "task": {"base": "base-commit", "experiments": False},
+                    "turn": {"stage": "code_review", "revision": revision},
+                    "thread": [prior_review, {"speaker": "author", "revision": revision, "body": update}],
+                    "issues": [{"id": 7, "state": "open", "body": "Preview lowercases the branch"}],
+                }
+                instructions, serialized = prompt(context).rsplit("\n", 1)
+                self.assertEqual(json.loads(serialized), context)
+                self.assert_full_code_review(instructions)
+                self.assertIn("compare each pass with prior code reviews in the thread", instructions)
+                self.assertIn("evidence and consequences for new findings, regressions, and changes in impact",
+                              instructions)
+                self.assertIn("For verified fixes, cite the code or assertions", instructions)
+                self.assertIn("For unchanged nonblocking observations, give only a brief reference to the prior "
+                              "turn or revision", instructions)
+                self.assertIn("new evidence establishes a blocker for a previously settled concern", instructions)
+                self.assertIn("open an issue unless one is already open for it", instructions)
 
     def test_both_review_stages_route_findings_and_evidence_through_harness(self):
         for stage in ("design_review", "code_review"):
@@ -93,10 +148,54 @@ class ReviewPrompt(unittest.TestCase):
         design = prompt({"task": {"experiments": True}, "turn": {"stage": "design_review"}})
         self.assertIn("latest design proposal", design)
         self.assertNotIn("git diff", design)
+        self.assertNotIn("compare each pass with prior code reviews", design)
         self.assertNotIn("followup_scenario", design)
 
-    def test_review_prompt_omits_experiment_instructions_when_disabled(self):
-        for stage in ("design_review", "code_review"):
+    def test_requesters_reconsider_a_loopback_run_previously_blocked_at_the_same_commit(self):
+        revision = "reviewed-commit"
+        history = [
+            {"job": 94, "revision": revision, "speaker": "reviewer",
+             "body": "[experiment] Start the server on loopback and connect with the client."},
+            {"job": 95, "revision": revision, "speaker": "experimenter",
+             "body": "[inconclusive] Local bind was denied before the client could connect."},
+        ]
+        for stage in ("design", "implement", "design_review", "code_review"):
+            with self.subTest(stage=stage):
+                context = {"task": {"experiments": True}, "turn": {"stage": stage, "revision": revision},
+                           "thread": history, "build_slots": 1}
+                instructions, serialized = prompt(context).rsplit("\n", 1)
+                self.assertEqual(json.loads(serialized)["thread"], history)
+                self.assertIn("run on the Zavod host", instructions)
+                self.assertIn("prior results from the thread by turn and revision", instructions)
+                self.assertIn("what new evidence the run can establish", instructions)
+                self.assertIn("observe the pass condition on this host", instructions)
+                self.assertIn("check an unknown prerequisite", instructions)
+                self.assertIn("equivalent run was blocked", instructions)
+                self.assertIn("repeat only if", instructions)
+                self.assertIn("changed prerequisite", instructions)
+                self.assertIn("revision change relevant to that failure", instructions)
+                self.assertIn("method available here that can observe the pass condition", instructions)
+                self.assertIn("omit the request", instructions)
+
+    def test_experimenter_can_check_handler_behavior_in_process_when_loopback_is_blocked(self):
+        turn = {"stage": "experiment", "revision": "reviewed-commit",
+                "request": "Use the in-process client if this host still denies a loopback listener.",
+                "pass_condition": "The handler returns status 404 for an unknown route."}
+        context = {"task": {"experiments": True}, "turn": turn,
+                   "thread": [{"job": 95, "revision": turn["revision"], "speaker": "experimenter",
+                               "body": "[inconclusive] Loopback bind failed before the handler ran."}]}
+        instructions, serialized = prompt(context).rsplit("\n", 1)
+        self.assertEqual(json.loads(serialized)["turn"], turn)
+        self.assertIn("check an unknown prerequisite", instructions)
+        self.assertIn("alternative method when it can observe the requested behavior", instructions)
+        self.assertIn("method, commands, observations, and limits", instructions)
+        self.assertIn("pass when the observations meet the pass condition", instructions)
+        self.assertIn("fail when they contradict it", instructions)
+        self.assertIn("unmet prerequisite prevents that observation, choose inconclusive", instructions)
+        self.assertIn("the assertion left untested", instructions)
+
+    def test_requester_prompt_omits_experiment_instructions_when_disabled(self):
+        for stage in ("design", "implement", "design_review", "code_review"):
             with self.subTest(stage=stage):
                 instructions, _ = prompt({"task": {"experiments": False}, "turn": {"stage": stage}}).rsplit("\n", 1)
                 self.assertIn("Scheduled experiments are disabled for this task", instructions)
@@ -818,6 +917,9 @@ class Harness(unittest.TestCase):
         self.close_store()
         self.open_store()
         self.cmd("retry", job=merge["id"])
+        listed, = self.service.view({"repo": "source"})["tasks"]
+        self.assertEqual((listed["state"], listed["turn_summary"]),
+                         ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
         self.service.start()
         self.wait_idle()
         landed = self.cmd("show", task=task["id"])
@@ -5814,6 +5916,45 @@ signal.pause()
         self.assertEqual([turn["stage"] for turn in turns], ["implement", "code_review", "implement"])
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
+
+    def test_task_lists_summarize_all_outstanding_turns(self):
+        task = self.submit("Review a change")["id"]
+        with self.store.db:
+            author = self.store.claim(1)
+            self.store.finish(author, {"action": "submit", "message": "Ready"}, author["revision"])
+            review = self.store.claim(1)
+            self.store.finish(review, {"action": "input", "message": "Which format?", "input_options": ["A", "B"]},
+                              review["revision"])
+        failed = self.cmd("helper", task=task, message="Check a dependency")
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status='failed' WHERE id=?", (failed["id"],))
+        for message in ("Explain the change", "Inspect the result", "Summarize"):
+            self.cmd("helper", task=task, message=message)
+        with self.store.db:
+            self.store.claim(1)
+        self.cmd("helper", repo="source", message="General question")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        draft = self.cmd("draft", repo="other", title="Separate draft")
+
+        listed, other = self.service.view({"page": "tasks", "task": draft["id"]})["tasks"]
+        self.assertEqual((other["id"], other["turn_summary"]), (draft["id"], []))
+        self.assertEqual(self.service.view({"page": "tasks", "repo": "source"})["tasks"], [listed])
+        self.assertEqual((listed["id"], listed["state"], listed["waiting_input"]), (task, "active", 1))
+        self.assertEqual(listed["turn_summary"], [
+            {"stage": "code_review", "status": "waiting_input", "count": 1},
+            {"stage": "help", "status": "failed", "count": 1},
+            {"stage": "help", "status": "running", "count": 1},
+            {"stage": "help", "status": "queued", "count": 2},
+        ])
+        self.cmd("reply", task=task, job=review["id"], attempt=review["attempts"], message="A")
+        self.cmd("retry", job=failed["id"])
+        retried, = self.cmd("list", repo="source")
+        self.assertEqual(retried["waiting_input"], 0)
+        self.assertEqual(retried["turn_summary"], [
+            {"stage": "code_review", "status": "queued", "count": 1},
+            {"stage": "help", "status": "queued", "count": 3},
+            {"stage": "help", "status": "running", "count": 1},
+        ])
 
     def test_input_releases_slot_and_failure_requires_retry(self):
         question = self.submit("question", priority=2)["id"]
