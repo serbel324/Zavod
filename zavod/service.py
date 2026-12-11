@@ -576,7 +576,15 @@ class Service:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
                                            self.workspace)
                 task_id = data.get("task")
-                if not any(task["id"] == task_id for task in tasks):
+                exact_task = data.get("exact_task", False)
+                if type(exact_task) is not bool:
+                    raise Invalid("exact_task must be a boolean")
+                if page == "tasks" and exact_task:
+                    # A permalink identifies a task independently of the visible queue.
+                    if task_id is not None and not self.store.rows(
+                            "SELECT 1 FROM tasks WHERE id=?", integer(task_id, "task")):
+                        task_id = None
+                elif not any(task["id"] == task_id for task in tasks):
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
                     detail = self.store.command("show", {"task": task_id}, self.workspace)

@@ -153,10 +153,11 @@ class HttpClientTest(unittest.TestCase):
         self.assertIsNone(self.view()["detail"])
 
     def test_browser_api_cli_and_restart_during_active_author(self):
-        for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+        for path, mime in (("/", "text/html"), ("/?task=1&tab=discussion", "text/html"),
+                           ("/app.css", "text/css"), ("/app.js", "text/javascript")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
-        for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
+        for command in ("view", "list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
                         "resolve-conflicts", "update-pr", "provider-quotas", "add-build-host", "edit-build-host",
                         "remove-build-host", "check-build-host"):
             with self.assertRaises(HTTPError) as rejected:

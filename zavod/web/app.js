@@ -14,11 +14,11 @@ const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(la
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
+const detailTabs = ["overview", "discussion", "issues", "turns"];
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
-let tab = "overview";
-let selected = null;
+let taskRoute = null;
 let turnsRepository = "";
 let view = null;
 let watching = null;
@@ -35,10 +35,44 @@ const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
 });
 
-const fragment = new URLSearchParams(location.hash.slice(1));
-if (fragment.has("token")) {
-  token = fragment.get("token");
-  history.replaceState(null, "", location.pathname + location.search);
+function taskUrl(id, tab) {
+  return location.pathname + "?" + new URLSearchParams({task: id ?? "", tab});
+}
+
+function readTaskRoute(search) {
+  const params = new URLSearchParams(search);
+  if (!params.has("task")) return null;
+  const rawId = params.get("task");
+  const parsed = Number(rawId);
+  const id = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(parsed) ? parsed : null;
+  const tab = params.get("tab");
+  return {id, tab: detailTabs.includes(tab) ? tab : "overview"};
+}
+
+function openLocation() {
+  const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (handoffToken) token = handoffToken;
+  if ($("#dialog").open) $("#dialog").close();
+  taskRoute = readTaskRoute(location.search);
+  const saved = history.state;
+  page = taskRoute ? "tasks" : saved?.page ?? "tasks";
+  selectedRepository = saved?.selectedRepository ?? "";
+  turnsRepository = saved?.turnsRepository ?? "";
+  $("#merged-filter").checked = saved?.showMerged ?? false;
+  repositoryPanel = null;
+  // Consume the authentication fragment in this entry before making a request or accepting navigation.
+  saveLocation(true);
+  watch();
+}
+
+function saveLocation(replace = false) {
+  // Only the task and tab travel with a shared URL. History also remembers the originating view and filters.
+  const state = {page, selectedRepository, turnsRepository, showMerged: $("#merged-filter").checked};
+  const path = page === "tasks" && taskRoute ? taskUrl(taskRoute.id, taskRoute.tab) : location.pathname;
+  if (path === location.pathname + location.search + location.hash &&
+      JSON.stringify(state) === JSON.stringify(history.state)) return;
+  if (replace) history.replaceState(state, "", path);
+  else history.pushState(state, "", path);
 }
 
 async function api(command, data, signal) {
@@ -69,7 +103,7 @@ function disconnect(message = "") {
   $("#provider-quotas").textContent = "Loading…";
   token = "";
   view = null;
-  selected = null;
+  taskRoute = null;
   taskSubmissions.clear();
   selectedRepository = "";
   repositoryPanel = null;
@@ -78,7 +112,6 @@ function disconnect(message = "") {
   turnsRepository = "";
   $("#merged-filter").checked = false;
   page = "tasks";
-  tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
   $("#connect").hidden = false;
@@ -95,8 +128,10 @@ function setViewPending(pending) {
 
 async function watch() {
   watching?.abort();
+  if (!token) return;
   const controller = new AbortController();
   watching = controller;
+  saveLocation();
   // The old controls stay visible until the response matches the new selection.
   setViewPending(true);
   let after;
@@ -105,7 +140,8 @@ async function watch() {
       let repo = null;
       if (page === "tasks") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
-      const next = await api("view", {task: selected, repo, page, after,
+      const exactTask = page === "tasks" && taskRoute !== null;
+      const next = await api("view", {task: taskRoute?.id ?? null, exact_task: exactTask, repo, page, after,
         include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
@@ -115,7 +151,7 @@ async function watch() {
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
-        selected = next.detail?.id ?? null;
+        if (!taskRoute && next.detail) taskRoute = {id: next.detail.id, tab: "overview"};
       }
       if (page === "turns") turnsRepository = next.repo || "";
       $("#connect").hidden = true;
@@ -123,6 +159,7 @@ async function watch() {
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
       paint();
+      saveLocation(true);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -264,10 +301,14 @@ function turnList(turns) {
     experimentInstructions.push("Start the server with --build-slots to enable experiments.");
   }
   return turns.map(turn => {
-    const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
-      repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
+    const refs = [`Turn #${escapeHTML(turn.id)}`];
+    if (turn.task) {
+      refs.push(`<a data-task-link href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
+    }
+    refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+      .filter(Boolean).map(escapeHTML));
     let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
-      ${badge(turn.status)}</div><span class="meta">${escapeHTML(refs.join(" · "))}</span>`;
+      ${badge(turn.status)}</div><span class="meta">${refs.join(" · ")}</span>`;
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
@@ -289,6 +330,11 @@ function turnList(turns) {
 }
 
 function detail(task) {
+  if (!task && taskRoute) {
+    if (taskRoute.id === null) return '<section class="panel blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
+    return `<section class="panel blank"><h2>Task #${taskRoute.id} is unavailable</h2>
+      <p class="hint">No task with this ID exists in this workspace.</p></section>`;
+  }
   if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
   if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
   if (!task) return `<section class="panel blank"><h2>Create a task</h2>
@@ -301,9 +347,9 @@ function detail(task) {
     submit = submission?.pending ? '<button type="button" class="primary" disabled>Submitting…</button>' :
       action("submit", "Submit task", true);
   }
-  const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
-  const names = tabs.map(([key, name]) =>
-    `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
+  const tab = taskRoute.tab;
+  const names = detailTabs.map(key =>
+    `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
   if (tab === "issues") {
@@ -326,6 +372,7 @@ function detail(task) {
 
 function taskBoard() {
   const tasks = [...view.tasks].reverse();
+  const selected = taskRoute?.id;
   const metrics = metric("Queued turns", view.counts.queued) +
     metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
@@ -401,7 +448,7 @@ function branchPanel(title, branches, {error, empty, button}) {
   else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
   for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
-      <strong>${escapeHTML(branch.title)}</strong>
+      <a data-task-link href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
         ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
       ${button(branch)}</div></article>`;
@@ -561,16 +608,14 @@ function selectTasks(repository, task = null, detailTab = "overview") {
   watching?.abort();
   page = "tasks";
   selectedRepository = repository;
-  selected = task;
-  tab = detailTab;
+  taskRoute = task === null ? null : {id: task, tab: detailTab};
 }
 
 function selectRepository(path) {
   page = "repositories";
   selectedRepository = path;
   repositoryPanel = null;
-  selected = null;
-  tab = "overview";
+  taskRoute = null;
 }
 
 function paintRepositorySidebar(activeRepository) {
@@ -798,7 +843,7 @@ function taskForm(edit) {
       }
     }
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
-    if (edit || isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
+    if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
 }
 
@@ -831,9 +876,9 @@ function messageForm(kind, task) {
   const fields = (kind === "helper" && !task ? repoField(repository) : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
-  modal(title, fields, submit, async form => {
+  modal(title, fields, submit, async (form, submitter, isCurrent) => {
     await api(kind, {task, ...Object.fromEntries(form)});
-    if (task) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
+    if (task && isCurrent()) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
   });
 }
 
@@ -902,7 +947,8 @@ function handleAction(id) {
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "all-tasks") {
-    selectTasks("");
+    const alreadyInQueue = page === "tasks" && !selectedRepository && !$("#content").inert;
+    selectTasks("", alreadyInQueue ? view.tasks.at(-1)?.id : null);
     return watch();
   }
   if (id === "add-build-host") return buildHostForm();
@@ -939,9 +985,9 @@ function handleAction(id) {
   }
   if (id === "add-repo") {
     return modal("Add repository", field("path", "Checkout path on the server", "", "text", true),
-      "Add repository", async form => {
+      "Add repository", async (form, submitter, isCurrent) => {
         const result = await api("add-repo", {path: form.get("path")});
-        selectRepository(result.repository);
+        if (isCurrent()) selectRepository(result.repository);
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
@@ -950,8 +996,6 @@ function handleAction(id) {
       <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
       You can still access any Git branch and worktree on the server.</p>`, "Delete task", async () => {
         await api("delete", {task});
-        selected = null;
-        tab = "overview";
         taskSubmissions.delete(task);
       });
   }
@@ -973,14 +1017,22 @@ function handleAction(id) {
 }
 
 document.addEventListener("click", async event => {
-  const button = event.target.closest("button");
-  if (!button || !view) return;
-  const data = button.dataset;
+  const control = event.target.closest("button, a[data-task-link]");
+  if (!control || !view) return;
+  const data = control.dataset;
   try {
-    if (data.page) {
+    if (data.taskLink !== undefined) {
+      const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+      if (event.defaultPrevented || event.button !== 0 || modified) return;
+      event.preventDefault();
+      const {id, tab} = readTaskRoute(control.search);
+      selectTasks(page === "turns" ? turnsRepository : selectedRepository, id, tab);
+      watch();
+    } else if (data.page) {
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
       if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
       page = data.page;
+      if (page !== "repositories") taskRoute = null;
       watch();
     } else if (data.repositoryPage) {
       if (page !== data.repositoryPage) repositoryPanel = null;
@@ -1001,15 +1053,15 @@ document.addEventListener("click", async event => {
       }
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
-    else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
-    else if (data.tab) { tab = data.tab; paint(); }
+    else if (data.task) { selectTasks(selectedRepository, Number(data.task)); watch(); }
+    else if (data.tab) { taskRoute.tab = data.tab; saveLocation(); paint(); }
     else if (data.action === "submit") {
       const task = view.detail.id;
-      button.disabled = true;
+      control.disabled = true;
       if (await submitTask(task)) watch();
       else paint();
     } else if (data.action) handleAction(data.action);
-    else if (data.answer) await answerTurn(button);
+    else if (data.answer) await answerTurn(control);
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
     else if (data.schedule) {
       await api(data.schedule, {});
@@ -1045,7 +1097,8 @@ $("#content").addEventListener("change", async event => {
 });
 
 $("#merged-filter").addEventListener("change", () => {
-  tab = "overview";
+  if (!$("#merged-filter").checked && view.detail?.state === "merged") taskRoute = null;
+  else if (taskRoute) taskRoute.tab = "overview";
   watch();
 });
 
@@ -1076,6 +1129,10 @@ $("#login").addEventListener("submit", event => {
   event.preventDefault();
   token = event.currentTarget.elements.token.value.trim();
   event.currentTarget.reset();
-  watch();
+  openLocation();
 });
-if (token) watch();
+window.addEventListener("popstate", openLocation);
+window.addEventListener("hashchange", () => {
+  if (location.hash) openLocation();
+});
+openLocation();
