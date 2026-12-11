@@ -7,7 +7,7 @@ import {runInNewContext} from "node:vm";
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
 function mockWorkspace(repositories, tasks = [], {
-  deferRepositoryStatus = false, submitWarning, firstSubmitError, submissionGate,
+  deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
   mergeResult, threads = new Map(), jobs = [],
 } = {}) {
@@ -70,6 +70,9 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         configWrites.push(request);
         return Promise.resolve(response(request));
+      }
+      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
+        return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
       }
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
@@ -427,6 +430,160 @@ test("repository status refresh preserves the New task button for a registered c
   await setImmediate();
   assert.match(element("#content").innerHTML, /Local only/);
   assert.equal(actions.firstElementChild, newTask);
+});
+
+test("fork controls change the PR target and sync the fork independently", async () => {
+  const repo = "/checkouts/fork";
+  const fork = "github.com/team/fork";
+  const original = "github.com/team/project";
+  const branch = {id: 1, title: "Reviewed branch", branch: "task-1", revision: "abc123"};
+  const actions = [];
+  let project = fork;
+  const repositoryApi = (command, request) => {
+    if (command === "repository-status") {
+      return {connection: "network", remotes: ["origin", "upstream", "stale"], remote: "origin", project,
+        source_project: fork, upstream_project: original, base: project === fork ? "fork-main" : "stable",
+        discovery_warning: "Could not verify these GitHub remotes (stale).",
+        branches: [branch], pulls: [{number: 7, title: "Open PR", base: "stable", head: "topic"}]};
+    }
+    actions.push({command, request});
+    if (command === "set-pr-target") project = request.project;
+    if (command === "create-pr") return {number: 8};
+    if (command === "sync-fork") return {base: "fork-main", updated: true};
+    return {project};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  const content = element("#content");
+  const submit = () => element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  assert.match(content.innerHTML, /<option value="github.com\/team\/fork" selected>/);
+  assert.match(content.innerHTML, /Could not verify these GitHub remotes \(stale\)/);
+  assert.match(content.innerHTML, /data-action="sync-fork"/);
+  await content.listeners.get("change")({target: {id: "pr-target", value: original}});
+  await setImmediate();
+  assert.match(content.innerHTML, /<option value="github.com\/team\/project" selected>/);
+  assert.match(content.innerHTML, /href="https:\/\/github.com\/team\/project\/pull\/7"/);
+  await clickButton({integrate: "1"});
+  assert.match(element("#fields").innerHTML, /<code>stable<\/code>/);
+  await submit();
+  await renderView();
+  await clickButton({action: "sync-fork"});
+  assert.equal(element("#dialog-title").textContent, "Sync fork?");
+  await submit();
+  await renderView();
+  assert.match(content.innerHTML, /Synced the fork’s fork-main branch/);
+  assert.match(content.innerHTML, /<option value="github.com\/team\/project" selected>/);
+  assert.deepEqual(actions, [
+    {command: "set-pr-target", request: {repo, project: original, source_project: fork}},
+    {command: "create-pr", request: {repo, task: 1, revision: branch.revision, project: original, base: "stable",
+      source_project: fork}},
+    {command: "sync-fork", request: {repo, source_project: fork, upstream_project: original}},
+  ]);
+});
+
+test("an unavailable saved PR target keeps checkout details and allows a verified fork reset", async () => {
+  const repo = "/checkouts/fork";
+  const fork = "github.com/team/fork";
+  const actions = [];
+  let canReset = false;
+  let unavailable = true;
+  const repositoryApi = (command, request) => {
+    if (command === "set-pr-target") {
+      actions.push(request);
+      unavailable = false;
+      return {project: fork};
+    }
+    assert.equal(command, "repository-status");
+    return {connection: "network", remotes: ["fork"], remote: "fork", source_project: fork,
+      project: unavailable ? null : fork, base: unavailable ? null : "fork-main", checkout_branch: "personal",
+      dirty: true, destination_error: unavailable ? "Original unavailable" : null,
+      can_reset_to_fork: canReset, branches: [], pulls: []};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  const content = element("#content");
+  const {innerHTML} = content;
+  assert.match(innerHTML, /Network remote/);
+  assert.match(innerHTML, /personal/);
+  assert.match(innerHTML, /Uncommitted changes/);
+  assert.match(innerHTML, /Original unavailable/);
+  assert.match(innerHTML, /data-action="refresh-repository"/);
+  assert.doesNotMatch(innerHTML, /id="pr-target"|data-action="(sync-fork|reset-pr-target)"|data-integrate|data-merge-pr/);
+
+  canReset = true;
+  await clickButton({action: "refresh-repository"});
+  await setImmediate();
+  assert.match(content.innerHTML, /data-action="reset-pr-target"/);
+  assert.doesNotMatch(content.innerHTML, /data-action="sync-fork"|data-integrate|data-merge-pr/);
+  await clickButton({action: "reset-pr-target"});
+  await setImmediate();
+  assert.deepEqual(actions, [{repo, project: fork, source_project: fork}]);
+  assert.match(content.innerHTML, /fork-main/);
+  assert.doesNotMatch(content.innerHTML, /Original unavailable|data-action="reset-pr-target"/);
+});
+
+test("an unverified secondary remote keeps origin PRs visible and confirms origin in action dialogs", async () => {
+  const repo = "/checkouts/project";
+  const project = "github.com/team/project";
+  const confirmation = "github.com/1";
+  const branch = {id: 1, title: "Reviewed branch", branch: "task-1", revision: "abc123"};
+  const pull = {number: 7, title: "Open PR", base: "stable", head: "topic", revision: "def456"};
+  const actions = [];
+  const confirmedRefreshes = [];
+  let mergeConfirmationRequired = false;
+  const repositoryApi = (command, request) => {
+    if (command === "repository-status") {
+      if (request.origin_confirmation) {
+        confirmedRefreshes.push(request);
+        mergeConfirmationRequired = false;
+      }
+      return {connection: "network", remotes: ["origin", "stale"], remote: "origin", project,
+        source_project: project, base: "stable", origin_confirmation: confirmation,
+        merge_confirmation_required: mergeConfirmationRequired,
+        discovery_warning: "Could not verify these GitHub remotes (stale).", branches: [branch], pulls: [pull]};
+    }
+    actions.push({command, request});
+    return {number: 8};
+  };
+  const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
+  const submit = () => element("#editor").listeners.get("submit")({preventDefault() {}, currentTarget: new Map()});
+
+  await renderView();
+  await clickButton({repository: repo});
+  await renderView();
+  assert.match(element("#content").innerHTML, /href="https:\/\/github.com\/team\/project\/pull\/7"/);
+  await clickButton({integrate: "1"});
+  assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
+  assert.equal(actions.length, 0);
+  await submit();
+  await renderView();
+  await clickButton({mergePr: "7"});
+  assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
+  assert.equal(actions.length, 1);
+  await submit();
+  const destination = {repo, project, source_project: project, base: "stable", origin_confirmation: confirmation};
+  assert.deepEqual(actions, [
+    {command: "create-pr", request: {...destination, task: 1, revision: branch.revision}},
+    {command: "merge-pr", request: {...destination, number: 7, revision: pull.revision}},
+  ]);
+
+  await renderView();
+  mergeConfirmationRequired = true;
+  await clickButton({action: "refresh-repository"});
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /data-action="confirm-merged-tasks"/);
+  await clickButton({action: "confirm-merged-tasks"});
+  assert.match(element("#fields").innerHTML, /<code>github\.com\/team\/project<\/code>/);
+  assert.deepEqual(confirmedRefreshes, []);
+  await submit();
+  await renderView();
+  assert.deepEqual(confirmedRefreshes, [{repo, origin_confirmation: confirmation}]);
+  assert.doesNotMatch(element("#content").innerHTML, /data-action="confirm-merged-tasks"/);
 });
 
 test("standalone Helper preselects the checkout in context or the configured default", async () => {

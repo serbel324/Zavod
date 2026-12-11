@@ -362,14 +362,26 @@ function repositoriesPage(path) {
   const connection = {
     local: "Local only", filesystem: "Filesystem remote", network: "Network remote", multiple: "Multiple remotes",
   }[result.connection];
-  const remote = [result.remote, result.project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const {project, source_project: source, upstream_project: upstream} = result;
+  const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const destinationError = result.destination_error;
+  const resetTarget = result.can_reset_to_fork ? action("reset-pr-target", "Use fork for pull requests") : "";
+  const forkActions = upstream ? `<div class="actions fork-actions">
+    <label for="pr-target">Pull request target</label>
+    <select id="pr-target">
+      <option value="${escapeHTML(source)}"${project === source ? " selected" : ""}>Fork · ${escapeHTML(source)}</option>
+      <option value="${escapeHTML(upstream)}"${project === upstream ? " selected" : ""}>Original · ${escapeHTML(upstream)}</option>
+    </select>${action("sync-fork", "Sync fork")}</div>` : "";
   const summary = head + `<dl class="repository-facts">
     <div><dt>Connection</dt><dd>${escapeHTML(connection)}${remote ? `<small class="mono">${escapeHTML(remote)}</small>` : ""}</dd></div>
     <div><dt>Checkout</dt><dd>${escapeHTML(result.checkout_branch || "Detached HEAD")}
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl></div></section>`;
+    </dl>${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
+    ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}
+    ${result.merge_confirmation_required ? action("confirm-merged-tasks", "Confirm merged tasks") : ""}</div></section>`;
+  if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",
@@ -447,12 +459,54 @@ function integrationAction(result, branch) {
   return {command: "merge-branch", label: "Merge"};
 }
 
+async function setPrTarget(project) {
+  const {path, result} = repositoryPanel;
+  try {
+    await repositoryAction(path, "set-pr-target", {project, source_project: result.source_project},
+      () => `Pull request target set to ${project}.`);
+  } catch (error) {
+    notice(error.message);
+  }
+}
+
+function syncFork() {
+  const {path, result} = repositoryPanel;
+  const {source_project, upstream_project} = result;
+  modal("Sync fork?", `<p>Fast-forward the default branch of <code>${escapeHTML(source_project)}</code>
+    from <code>${escapeHTML(upstream_project)}</code>.</p>`, "Sync fork", () =>
+    repositoryAction(path, "sync-fork", {source_project, upstream_project}, outcome =>
+      outcome.updated ? `Synced the fork’s ${outcome.base} branch.` : `The fork’s ${outcome.base} branch is up to date.`));
+}
+
+function repositoryDestination(result) {
+  const {project, source_project, origin_confirmation} = result;
+  return {
+    destination: {project, source_project, origin_confirmation},
+    confirmation: origin_confirmation ?
+      '<p class="hint">This action uses the verified <code>origin</code> while other remotes are unavailable.</p>' : "",
+  };
+}
+
+function confirmMergedTasks() {
+  const panel = repositoryPanel;
+  const {path, result: {project, origin_confirmation}} = panel;
+  modal("Confirm merged tasks?", `<p>Use the verified <code>origin</code> (<code>${escapeHTML(project)}</code>)
+    to mark tasks whose approved revisions have already been merged.</p>`, "Confirm merged tasks", async () => {
+    const refreshed = await api("repository-status", {repo: path, origin_confirmation});
+    if (repositoryPanel === panel) {
+      panel.result = refreshed;
+      paint();
+    }
+  });
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
   if (!branch) return;
   const {project, base} = result;
-  const request = {task: id, revision: branch.revision, project, base};
+  const {destination, confirmation} = repositoryDestination(result);
+  const request = {task: id, revision: branch.revision, base, ...destination};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
   const {command, label} = integrationAction(result, branch);
@@ -462,7 +516,7 @@ function integrateBranch(id) {
     request.pull_revision = branch.pull.revision;
     title = `Update PR #${request.number}`;
   }
-  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
+  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}${confirmation}`, project ? label : title, () =>
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
       if (project) {
@@ -477,12 +531,14 @@ function resolveConflicts(id) {
   const branch = result.conflicts.find(item => item.id === id);
   if (!branch) return;
   const {project, base} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   modal("Resolve conflicts?", `<p>${escapeHTML(branch.title)}</p>
     <p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>
-    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>`,
+    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>${confirmation}`,
     "Resolve conflicts", () => repositoryAction(path, "resolve-conflicts",
-      {task: id, revision: branch.revision, project, base}, () => `Queued conflict resolution for task #${id}.`));
+      {task: id, revision: branch.revision, base, ...destination},
+      () => `Queued conflict resolution for task #${id}.`));
 }
 
 function mergePull(number) {
@@ -490,12 +546,13 @@ function mergePull(number) {
   const pr = result.pulls.find(item => item.number === number);
   if (!pr || pr.draft) return;
   const {project} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   const {base, revision} = pr;
   modal(`Merge pull request #${number}?`, `<p>${escapeHTML(pr.title)}</p>
     <p class="hint"><code>${escapeHTML(pr.head)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project)}</p>
-    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>`, "Merge pull request", () =>
-    repositoryAction(path, "merge-pr", {number, project, base, revision},
+    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>${confirmation}`, "Merge pull request", () =>
+    repositoryAction(path, "merge-pr", {number, base, revision, ...destination},
       () => `Merged PR #${number} into ${base}.`));
 }
 
@@ -862,6 +919,9 @@ function handleAction(id) {
         return api("config", {allow_local_builds: allowed});
       });
   }
+  if (id === "reset-pr-target") return setPrTarget(repositoryPanel.result.source_project);
+  if (id === "sync-fork") return syncFork();
+  if (id === "confirm-merged-tasks") return confirmMergedTasks();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;
@@ -971,10 +1031,16 @@ $("#repo-filter").addEventListener("change", event => {
   watch();
 });
 
-$("#content").addEventListener("change", event => {
-  const sortOrder = event.target.dataset?.sortOrder;
+$("#content").addEventListener("change", async event => {
+  const {target} = event;
+  if (target.id === "pr-target") {
+    target.disabled = true;
+    await setPrTarget(target.value);
+    return;
+  }
+  const sortOrder = target.dataset?.sortOrder;
   if (!sortOrder) return;
-  sortOrders[sortOrder] = event.target.value;
+  sortOrders[sortOrder] = target.value;
   paint();
 });
 

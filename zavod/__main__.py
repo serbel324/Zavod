@@ -79,7 +79,7 @@ def parser():
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically schedule conflict resolution after merges")
     config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
-                        help="Allow builds and tests on the Zavod server")
+                        help="Control local experiment scheduling and build instructions for new author and helper turns")
     for role in AGENT_ROLES:
         config.add_argument(f"--{role}-model", metavar="MODEL",
                             help=f"Codex model for the {role} (empty uses the Codex default)")
@@ -112,7 +112,12 @@ def display(command, result):
             if "auto_resolve_conflicts" in result:
                 print(f"Automatic conflict resolution after merges {'enabled' if result['auto_resolve_conflicts'] else 'disabled'}")
             if "allow_local_builds" in result:
-                print(f"Local builds and tests {'allowed' if result['allow_local_builds'] else 'disabled'}")
+                if result["allow_local_builds"]:
+                    print("Local builds and tests allowed.")
+                else:
+                    print("Local experiment scheduling paused. "
+                          "New author and helper turns are instructed to skip local builds and tests. "
+                          "Active turns can finish. Git hooks can still run local checks.")
             for role, model in result.get("models", {}).items():
                 print(f"{role.capitalize()} model: {model or 'Codex default'}")
     else:

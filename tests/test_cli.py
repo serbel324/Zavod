@@ -64,12 +64,17 @@ class CliTest(unittest.TestCase):
                 self.assertIn(f"Automatic conflict resolution after merges {'enabled' if enabled else 'disabled'}", stdout)
 
     def test_cli_sends_and_displays_local_build_setting(self):
-        for enabled, flag in ((True, "--allow-local-builds"), (False, "--no-allow-local-builds")):
+        for enabled, flag, status in (
+            (True, "--allow-local-builds", "Local builds and tests allowed."),
+            (False, "--no-allow-local-builds", "Local experiment scheduling paused. "
+             "New author and helper turns are instructed to skip local builds and tests. "
+             "Active turns can finish. Git hooks can still run local checks."),
+        ):
             with self.subTest(enabled=enabled):
                 settings = {"allow_local_builds": enabled}
                 code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
-                self.assertIn(f"Local builds and tests {'allowed' if enabled else 'disabled'}", stdout)
+                self.assertIn(status, stdout.splitlines())
 
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
