@@ -288,7 +288,7 @@ class Runner:
         self.workspace = workspace
         self.codex = codex
 
-    def run(self, context, control, *, model=None):
+    def run(self, context, control):
         job = context["turn"]
         state = self.workspace.state
         # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
@@ -316,7 +316,7 @@ class Runner:
                     run_git(path, "checkout", "--detach", job["revision"])
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
-                result = self.invoke(path, temp, context, control, lock.fileno(), model=model)
+                result = self.invoke(path, temp, context, control, lock.fileno())
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
@@ -331,7 +331,7 @@ class Runner:
             finally:
                 shutil.rmtree(temp)
 
-    def invoke(self, path, temp, context, control, lock_fd, *, model):
+    def invoke(self, path, temp, context, control, lock_fd):
         stage = context["turn"]["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
@@ -346,8 +346,15 @@ class Runner:
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--json", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
-        if model is not None:
-            command.append(f"--model={model}")
+        model_info = context["turn"]["model_info"]
+        if model_info["model"] is not None:
+            command.append(f"--model={model_info['model']}")
+        if model_info["reasoning_effort"] is not None:
+            effort = json.dumps(model_info["reasoning_effort"], ensure_ascii=False)
+            command.extend(("-c", f"model_reasoning_effort={effort}"))
+        if model_info["fast_mode"] is not None:
+            tier = "fast" if model_info["fast_mode"] else "default"
+            command.extend(("-c", f'service_tier="{tier}"'))
         command.append("-")
         with (
             request.open("rb") as prompt_file,

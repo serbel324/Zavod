@@ -55,6 +55,44 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, stderr, bodies), (0, "", [{}, {"limit": 2, "models": {"author": "test-model"}}]))
         self.assertEqual(json.loads(stdout), after)
 
+    def test_role_options_are_partial_and_fast_mode_can_be_reset(self):
+        config = {**LEGACY_CONFIG, "models": {"author": "sample"}, "reasoning_efforts": {"author": "high"},
+                  "fast_modes": {"author": False}}
+        code, stdout, stderr, bodies = self.run_cli(
+            "config", "--author-reasoning-effort", "high", "--author-fast-mode", "off", responses=[config, config])
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(bodies, [{}, {"reasoning_efforts": {"author": "high"}, "fast_modes": {"author": False}}])
+        self.assertIn("Author model: sample · Reasoning high · Fast mode off", stdout)
+        for flag, value in (("on", True), ("default", None)):
+            changed = {**config, "fast_modes": {"author": value}}
+            code, _, stderr, bodies = self.run_cli(
+                "config", "--author-fast-mode", flag, responses=[changed])
+            self.assertEqual((code, stderr, bodies), (0, "", [{"fast_modes": {"author": value}}]))
+
+    def test_old_server_keeps_model_if_it_cannot_apply_reasoning_level(self):
+        config = {**LEGACY_CONFIG, "models": {"author": "old"}}
+        code, _, stderr, bodies = self.run_cli("config", "--author-model", "new", "--author-reasoning-effort",
+                                              "high", responses=[config])
+        self.assertEqual((code, bodies), (1, [{}]))
+        self.assertIn("Restart the Zavod server", stderr)
+
+    def test_model_catalog_displays_selectable_options(self):
+        catalog = {"models": [{"id": "sample", "name": "Sample Model",
+                               "reasoning_efforts": ["low", "high"], "supports_fast_mode": True}]}
+        code, stdout, stderr, bodies = self.run_cli("model-catalog", responses=[catalog])
+        self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+        self.assertIn("sample (Sample Model) · Reasoning low, high · Fast mode supported", stdout)
+
+    def test_chat_shows_the_model_on_the_agent_message(self):
+        created = "2026-12-10 10:00:00"
+        messages = [{"id": 8, "created": created, "speaker": "helper", "revision": None, "body": "Ready.",
+                     "model_info": {"model": "sample", "reasoning_effort": "low", "fast_mode": False}},
+                    {"id": 9, "created": created, "speaker": "user", "revision": None, "body": "Thanks."}]
+        code, stdout, stderr, bodies = self.run_cli("chat", responses=[messages])
+        self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+        self.assertIn("helper  Model sample · Reasoning low · Fast mode off\nReady.", stdout)
+        self.assertIn("user\nThanks.", stdout)
+
     def test_cli_sends_and_displays_automatic_conflict_resolution_setting(self):
         for enabled, flag in ((True, "--auto-resolve-conflicts"), (False, "--no-auto-resolve-conflicts")):
             with self.subTest(enabled=enabled):

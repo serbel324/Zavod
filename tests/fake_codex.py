@@ -19,6 +19,26 @@ def app_server():
     print(json.dumps({"id": initialize["id"], "result": {}}), flush=True)
     assert json.loads(sys.stdin.readline()) == {"method": "initialized"}
     request = json.loads(sys.stdin.readline())
+    if request["method"] == "config/read":
+        config = {"model": "listed-fast", "model_reasoning_effort": "high", "service_tier": "priority",
+                  "instructions": "private instructions"}
+        print(json.dumps({"id": request["id"], "result": {"config": config}}), flush=True)
+        for cursor, next_cursor, model in (
+            (None, "second-page", {"model": "listed-fast", "displayName": "Listed Fast",
+                                   "description": "First listed model",
+                                   "defaultReasoningEffort": "low", "supportedReasoningEfforts": [
+                                       {"reasoningEffort": "low"}, {"reasoningEffort": "high"}],
+                                   "serviceTiers": [{"id": "priority"}]}),
+            ("second-page", None, {"model": "listed-standard", "displayName": "Listed Standard",
+                                  "isDefault": True, "defaultReasoningEffort": "low",
+                                  "supportedReasoningEfforts": [{"reasoningEffort": "low"}], "serviceTiers": []}),
+        ):
+            request = json.loads(sys.stdin.readline())
+            assert request["method"] == "model/list" and request["params"].get("cursor") == cursor
+            assert request["params"]["includeHidden"] is False
+            result = {"data": [model], "nextCursor": next_cursor}
+            print(json.dumps({"id": request["id"], "result": result}), flush=True)
+        return 0
     assert request["method"] == "account/rateLimits/read"
     limits = {"limitId": "codex", "primary": {"usedPercent": 24, "windowDurationMins": 300, "resetsAt": 1893463200},
               "secondary": {"usedPercent": 68, "windowDurationMins": 10080, "resetsAt": 1893808800}}
@@ -69,6 +89,7 @@ def main():
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
     if model_log:
         options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
+        options.extend(value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "-c")
         with open(model_log, "a") as log:
             print(json.dumps([job["id"], options]), file=log)
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())

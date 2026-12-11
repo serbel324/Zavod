@@ -1,0 +1,124 @@
+"""Discover the model choices offered by Codex and validate per-role overrides."""
+from .codex_rpc import CachedCodexQuery, query_codex
+from .protocol import AGENT_ROLES, Invalid
+
+
+MODEL_FIELDS = {"models": "model", "reasoning_efforts": "reasoning_effort", "fast_modes": "fast_mode"}
+
+
+def printable_choice(value):
+    return isinstance(value, str) and bool(value.strip()) and value.isprintable()
+
+
+def valid_model_id(value):
+    return printable_choice(value) and not any(char.isspace() for char in value)
+
+
+def role_overrides(data):
+    for field, column in MODEL_FIELDS.items():
+        if field not in data:
+            continue
+        overrides = data[field]
+        if not isinstance(overrides, dict):
+            raise Invalid(f"{field} must be an object keyed by agent role")
+        for role, value in overrides.items():
+            if role not in AGENT_ROLES:
+                raise Invalid("Choose an agent role: " + ", ".join(AGENT_ROLES))
+            if isinstance(value, str) and column != "fast_mode":
+                value = value.strip() or None
+            if value is not None:
+                if column == "model" and not valid_model_id(value):
+                    raise Invalid(f"Model for {role} must be a single model ID or null")
+                if column == "reasoning_effort" and not printable_choice(value):
+                    raise Invalid(f"Reasoning effort for {role} must be an effort ID or null")
+                if column == "fast_mode" and type(value) is not bool:
+                    raise Invalid(f"Fast mode for {role} must be a boolean or null")
+            yield role, column, value
+
+
+def catalog_model(row):
+    if not isinstance(row, dict) or row.get("hidden"):
+        return None
+    identifier = row.get("model") or row.get("id")
+    if not valid_model_id(identifier):
+        return None
+    efforts = []
+    options = row.get("supportedReasoningEfforts")
+    if isinstance(options, list):
+        efforts = [item["reasoningEffort"] for item in options
+                   if isinstance(item, dict) and printable_choice(item.get("reasoningEffort"))]
+    tiers = row.get("serviceTiers")
+    if isinstance(tiers, list) and tiers:
+        fast = any(isinstance(tier, dict) and tier.get("id") in ("priority", "fast") for tier in tiers)
+    else:
+        speeds = row.get("additionalSpeedTiers")
+        fast = isinstance(speeds, list) and "fast" in speeds
+    name = row.get("displayName")
+    description = row.get("description")
+    effort = row.get("defaultReasoningEffort")
+    tier = row.get("defaultServiceTier")
+    return {"id": identifier, "name": name if isinstance(name, str) and name else identifier,
+            "description": description if isinstance(description, str) else "",
+            "reasoning_efforts": efforts, "default_reasoning_effort": effort if printable_choice(effort) else None,
+            "default_service_tier": tier if isinstance(tier, str) else None, "supports_fast_mode": fast}
+
+
+def empty_catalog():
+    return {"models": [], "defaults": {"model": None, "reasoning_effort": None, "service_tier": None}}
+
+
+def read_catalog(request):
+    catalog = empty_catalog()
+    # config/read can include credentials and instructions. Only expose these display fields.
+    config = (request("config/read", {}) or {}).get("config")
+    defaults = catalog["defaults"]
+    if isinstance(config, dict):
+        for field, key in (("model", "model"), ("reasoning_effort", "model_reasoning_effort"),
+                           ("service_tier", "service_tier")):
+            value = config.get(key)
+            if isinstance(value, str) and value:
+                defaults[field] = value
+    params = {"includeHidden": False}
+    cursors = set()
+    seen = set()
+    while True:
+        page = request("model/list", params) or {}
+        rows = page.get("data")
+        if not isinstance(rows, list):
+            break
+        for row in rows:
+            model = catalog_model(row)
+            if model and model["id"] not in seen:
+                seen.add(model["id"])
+                catalog["models"].append(model)
+                if row.get("isDefault") and not defaults["model"]:
+                    defaults["model"] = model["id"]
+        cursor = page.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor or cursor in cursors:
+            break
+        cursors.add(cursor)
+        params = {**params, "cursor": cursor}
+    return catalog
+
+
+class ModelCatalog(CachedCodexQuery):
+    def query(self):
+        return query_codex(self.codex, read_catalog) or empty_catalog()
+
+
+def validate_model_choices(data, config, catalog):
+    models = {model["id"]: model for model in catalog["models"]}
+    for role in AGENT_ROLES:
+        identifier = config["models"][role] or catalog["defaults"]["model"]
+        model = models.get(identifier)
+        if model is None:
+            # Private providers and existing custom model IDs may be absent from model/list.
+            continue
+        model_changed = role in data.get("models", {})
+        if model_changed or role in data.get("reasoning_efforts", {}):
+            effort = config["reasoning_efforts"][role]
+            if effort is not None and effort not in model["reasoning_efforts"]:
+                raise Invalid(f"{identifier} does not offer reasoning effort {effort} for {role}")
+        if model_changed or role in data.get("fast_modes", {}):
+            if config["fast_modes"][role] and not model["supports_fast_mode"]:
+                raise Invalid(f"{identifier} does not offer fast mode for {role}")

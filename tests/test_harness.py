@@ -5553,6 +5553,8 @@ signal.pause()
             self.assertEqual((issue["body"], issue["state"], issue["decision_message"]),
                              ("Check both interfaces", "resolved", None))
             self.assertIn("Issue #5 resolved: Verified both interfaces.", [entry["body"] for entry in store.chat(9)])
+            self.assertTrue(all(entry["model_info"] is None for entry in store.chat(9)))
+            self.assertTrue(all(turn["model_info"] is None for turn in store.turns()))
             for turn in (12, 13):
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
@@ -5686,7 +5688,7 @@ signal.pause()
         release_experiment = threading.Event()
         run = self.runner.run
 
-        def wait_during_experiment(context, control, *, model):
+        def wait_during_experiment(context, control):
             if context["turn"]["stage"] == "implement":
                 self.assertIs(context["allow_local_builds"], False)
                 self.assertEqual(context["build_slots"], 0)
@@ -5695,7 +5697,7 @@ signal.pause()
                 self.assertEqual(context["build_slots"], 1)
                 experiment_started.set()
                 self.assertTrue(release_experiment.wait(15))
-            return run(context, control, model=model)
+            return run(context, control)
 
         def task_state():
             return self.cmd("show", task=task)
@@ -5761,14 +5763,17 @@ signal.pause()
         self.cmd("add-repo", path=str(other))
         task = self.submit("cycle", design=True, repo="source")
         helper = self.cmd("helper", repo="other", message="Use the configured helper")
+        self.assertIsNone(helper["model_info"])
         self.cmd("config", models={"author": "author-test", "reviewer": "review-test",
-                                   "experimenter": "build-test", "helper": "--helper-test"})
+                                   "experimenter": "build-test", "helper": "--helper-test"},
+                 reasoning_efforts={"reviewer": "high", "helper": "low"},
+                 fast_modes={"author": True, "helper": False})
 
         log = self.root / "models.jsonl"
         with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log)}):
             self.service.start()
             self.wait_idle()
-            self.cmd("config", models={"helper": " "})
+            self.cmd("config", models={"helper": " "}, reasoning_efforts={"helper": None}, fast_modes={"helper": None})
             default_helper = self.cmd("helper", repo="other", message="Use the default helper")
             self.wait_idle()
 
@@ -5777,12 +5782,58 @@ signal.pause()
         models_by_stage = {"design": "author-test", "implement": "author-test", "design_review": "review-test",
                            "code_review": "review-test", "experiment": "build-test"}
         self.assertEqual({turn["stage"] for turn in state["turns"]}, set(models_by_stage))
-        expected = {turn["id"]: [f"--model={models_by_stage[turn['stage']]}"] for turn in state["turns"]}
-        expected.update({helper["id"]: ["--model=--helper-test"], default_helper["id"]: []})
+        expected = {}
+        for turn in state["turns"]:
+            model = models_by_stage[turn["stage"]]
+            flags = [f"--model={model}"]
+            info = {"model": model, "reasoning_effort": None, "fast_mode": None}
+            if model == "author-test":
+                flags.append('service_tier="fast"')
+                info["fast_mode"] = True
+            elif model == "review-test":
+                flags.append('model_reasoning_effort="high"')
+                info["reasoning_effort"] = "high"
+            self.assertEqual(turn["model_info"], info)
+            expected[turn["id"]] = flags
+        expected[helper["id"]] = ["--model=--helper-test", 'model_reasoning_effort="low"', 'service_tier="default"']
+        expected[default_helper["id"]] = []
         actual = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(actual), len(expected))
         self.assertEqual(dict(actual), expected)
         self.assertTrue(all(turn["status"] == "done" for turn in self.cmd("jobs")))
+        helper_replies = [msg for msg in self.service.view({"page": "helper"})["helper"] if msg["speaker"] == "helper"]
+        self.assertEqual([msg["model_info"] for msg in helper_replies], [
+            {"model": "--helper-test", "reasoning_effort": "low", "fast_mode": False},
+            {"model": None, "reasoning_effort": None, "fast_mode": None},
+        ])
+
+    def test_discussion_keeps_each_attempts_model_settings_after_a_resume_and_restart(self):
+        first = {"model": "first", "reasoning_effort": "high", "fast_mode": True}
+        second = {"model": "second", "reasoning_effort": None, "fast_mode": False}
+        self.cmd("config", models={"author": "first"}, reasoning_efforts={"author": "high"},
+                 fast_modes={"author": True})
+        task = self.submit("question")["id"]
+        run = self.runner.run
+
+        def reconfigure_while_running(context, control):
+            self.cmd("config", models={"author": "second"}, reasoning_efforts={"author": None},
+                     fast_modes={"author": False})
+            return run(context, control)
+
+        with patch.object(self.runner, "run", side_effect=reconfigure_while_running):
+            self.service.start()
+            self.wait_idle()
+        turn, = self.cmd("show", task=task)["turns"]
+        self.assertEqual((turn["status"], turn["model_info"]), ("waiting_input", first))
+        self.cmd("reply", task=task, job=turn["id"], attempt=1, message="use blue")
+        self.wait_idle()
+        self.close_store()
+        self.open_store()
+        author = self.cmd("show", task=task)["turns"][0]
+        self.assertEqual((author["id"], author["attempts"], author["model_info"]), (turn["id"], 2, second))
+        history = self.service.view({"page": "tasks", "task": task})["thread"]
+        self.assertEqual([msg["model_info"] for msg in history if msg["speaker"] == "author"], [first, second])
+        self.assertTrue(all(msg["model_info"] is None for msg in history if msg["speaker"] in ("user", "scheduler")))
 
     def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
@@ -6419,12 +6470,12 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
         release = threading.Event()
         run = self.runner.run
 
-        def delayed_helper(context, control, *, model):
+        def delayed_helper(context, control):
             if context["turn"]["id"] == first["id"]:
                 entered.set()
                 release.wait()
                 control.check()
-            return run(context, control, model=model)
+            return run(context, control)
 
         with patch.object(self.runner, "run", delayed_helper):
             self.cmd("config", limit=3)
@@ -6462,7 +6513,7 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
             def __init__(self):
                 self.gates = {title: threading.Event() for title in ("a", "b", "c")}
 
-            def run(self, context, control, *, model):
+            def run(self, context, control):
                 title = context["task"]["title"]
                 if not self.gates[title].wait(10):
                     raise RuntimeError("Gate timed out")

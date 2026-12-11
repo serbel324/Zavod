@@ -15,7 +15,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [],
+  mergeResult, threads = new Map(), jobs = [], modelCatalog,
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -76,6 +76,9 @@ function mockWorkspace(repositories, tasks = [], {
     fetch(path, {body, signal}) {
       requests.push(path);
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (path === "/api/model-catalog") {
+        return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
+      }
       if (path === "/api/config") {
         const request = JSON.parse(body);
         configWrites.push(request);
@@ -174,6 +177,65 @@ function mockWorkspace(repositories, tasks = [], {
   return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, overviews, repositoryStatuses,
     document, clickButton, submitForm, renderView};
 }
+
+test("Scheduler shows effective defaults and saves model, effort and fast overrides independently", async () => {
+  const modelCatalog = {defaults: {model: "alpha", reasoning_effort: "low", service_tier: "priority"}, models: [
+    {id: "alpha", name: "Alpha", description: "Analysis <model>", reasoning_efforts: ["low", "high"],
+      default_reasoning_effort: "high", supports_fast_mode: true},
+    {id: "beta", name: "Beta", reasoning_efforts: ["medium"], default_reasoning_effort: "medium", supports_fast_mode: false},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  const config = {parallelism: 2, models: {author: null, reviewer: "private/review"},
+    reasoning_efforts: {author: "high", reviewer: "high"}, fast_modes: {author: false, reviewer: null}};
+  await renderView(undefined, [], {config});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /name="model-author"[^>]*><option value="" selected>Codex default \(alpha\)/);
+  assert.match(roles.innerHTML, /value="beta">Beta \(beta\)/);
+  assert.match(roles.innerHTML, /Analysis &lt;model&gt;/);
+  assert.match(roles.innerHTML, /name="effort-author"><option value="">Codex default \(low\).*?value="high" selected/s);
+  assert.match(roles.innerHTML, /name="fast-author"><option value="">Codex default \(On\).*?value="off" selected/s);
+  assert.match(roles.innerHTML, /name="custom-reviewer" value="private\/review" required/);
+
+  const choice = {value: "beta"};
+  const customInput = {value: ""};
+  const overrides = {};
+  const roleControls = {"[data-model-choice]": choice, "[data-custom-model]": {querySelector: () => customInput},
+    '[name="effort-author"]': {value: "high"}, '[name="fast-author"]': {value: "on"}, ".model-options": overrides};
+  const row = {dataset: {role: "author"}, querySelector: key => roleControls[key]};
+  roles.listeners.get("change")({target: {matches: () => true, closest: () => row}});
+  assert.match(overrides.innerHTML, /name="effort-author"><option value="">Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /name="fast-author"><option value="" selected>Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /<option value="medium">/);
+  assert.doesNotMatch(overrides.innerHTML, /value="high"/);
+  assert.match(overrides.innerHTML, /value="on" disabled>On \(unavailable\)/);
+  assert.equal(customInput.required, false);
+
+  // The dialog stays open during live updates. Keep untouched overrides from the newer configuration.
+  await renderView(undefined, [], {config: {...config, models: {author: null, reviewer: "new-reviewer"}}});
+  await submitForm({limit: "2", "model-author": "beta", "effort-author": "medium", "fast-author": "",
+    "model-reviewer": "custom model", "custom-reviewer": "private/review", "effort-reviewer": "high",
+    "fast-reviewer": "off"}, element("#save"));
+  assert.deepEqual(configWrites, [{models: {author: "beta"}, reasoning_efforts: {author: "medium"},
+    fast_modes: {author: null, reviewer: false}}]);
+});
+
+test("Scheduler retains custom model settings when the catalog is unavailable", async () => {
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([]);
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: "custom/helper"},
+    reasoning_efforts: {helper: "future"}, fast_modes: {helper: true}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /Model list unavailable/);
+  assert.match(roles.innerHTML, /name="custom-helper" value="custom\/helper" required/);
+  assert.match(roles.innerHTML, /name="effort-helper" value="future"/);
+  assert.match(roles.innerHTML, /value="on" selected>On</);
+  await submitForm({limit: "1", "model-helper": "custom model", "custom-helper": "custom/helper",
+    "effort-helper": "future", "fast-helper": "on"}, element("#save"));
+  assert.deepEqual(configWrites, []);
+});
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
   const repository = "/checkouts/source";
@@ -297,6 +359,46 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   await renderView();
   checkSort("turns", "oldest", "Turn #12", "Turn #18");
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
+});
+
+test("Turns and Discussion show the model settings recorded for each run", async () => {
+  const repository = "/checkouts/source";
+  const initial = {model: "provider/<first>", reasoning_effort: "high", fast_mode: true};
+  const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false};
+  const inherited = {model: null, reasoning_effort: null, fast_mode: null};
+  const turns = [
+    {id: 4, repository, stage: "implement", status: "done", model_info: resumed},
+    {id: 5, repository, stage: "code_review", status: "running", model_info: inherited},
+    {id: 6, repository, stage: "help", status: "queued", model_info: null},
+  ];
+  const created = "2026-12-10 10:00:00";
+  const messages = [
+    {id: 10, job: 4, speaker: "author", body: "[input] Which option?", model_info: initial, created},
+    {id: 11, job: 4, speaker: "user", body: "Option two", created},
+    {id: 12, job: 4, speaker: "author", body: "[submit] Applied", model_info: resumed, created},
+  ];
+  const task = {id: 1, title: "Record options", repository, state: "active", issues: [], turns};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {
+    threads: new Map([[task.id, messages]]), jobs: turns,
+  });
+  const content = element("#content");
+  await renderView();
+  await clickButton({tab: "discussion"});
+  const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
+  const discussion = new Map(entries.map(([, id, html]) => [id, html]));
+  assert.match(discussion.get("10"), /Model provider\/&lt;first&gt; · Reasoning high · Fast mode on/);
+  assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
+  assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
+  function checkTurns() {
+    assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
+    assert.match(content.innerHTML, /Model Codex default · Reasoning default · Fast mode default/);
+    assert.equal(content.innerHTML.match(/Fast mode/g).length, 2);
+  }
+  await clickButton({tab: "turns"});
+  checkTurns();
+  await clickButton({page: "turns"});
+  await renderView();
+  checkTurns();
 });
 
 test("Issues shows each decision maker and opens the exact review or human reason in Discussion", async () => {

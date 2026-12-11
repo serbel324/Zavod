@@ -74,6 +74,7 @@ def parser():
     experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
     experiment.add_argument("scenario")
     experiment.add_argument("--pass-condition", required=True)
+    command("model-catalog", "List Codex models, reasoning levels and fast mode support")
     config = command("config", "View or update shared scheduler, build and agent model settings")
     config.add_argument("--limit", type=int)
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
@@ -83,6 +84,10 @@ def parser():
     for role in AGENT_ROLES:
         config.add_argument(f"--{role}-model", metavar="MODEL",
                             help=f"Codex model for the {role} (empty uses the Codex default)")
+        config.add_argument(f"--{role}-reasoning-effort", metavar="LEVEL",
+                            help=f"Reasoning level for the {role} (empty uses the Codex default)")
+        config.add_argument(f"--{role}-fast-mode", choices=("on", "off", "default"),
+                            help=f"Fast mode for the {role} (default inherits the Codex setting)")
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
@@ -90,11 +95,20 @@ def parser():
     return cli
 
 
+def model_details(model, effort, fast):
+    speed = {True: "on", False: "off", None: "default"}[fast]
+    return f"{model or 'Codex default'} · Reasoning {effort or 'default'} · Fast mode {speed}"
+
+
 def display(command, result):
     if command == "chat":
         for row in result:
             revision = f" @{row['revision'][:12]}" if row['revision'] else ""
-            print(f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
+            header = f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}"
+            info = row.get("model_info")
+            if info:
+                header += "  Model " + model_details(info["model"], info["reasoning_effort"], info["fast_mode"])
+            print(f"{header}\n{row['body']}\n")
     elif command == "delete":
         print(f"Deleted task #{result['id']}.")
     elif command == "restart":
@@ -105,6 +119,16 @@ def display(command, result):
     elif command == "list":
         for row in result:
             print(f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})")
+    elif command == "model-catalog":
+        if not result["models"]:
+            print("No model list available from Codex.")
+        for model in result["models"]:
+            title = model["id"]
+            if model["name"] != title:
+                title += f" ({model['name']})"
+            levels = ", ".join(model["reasoning_efforts"]) or "default"
+            fast = "supported" if model["supports_fast_mode"] else "unavailable"
+            print(f"{title} · Reasoning {levels} · Fast mode {fast}")
     elif command in ("config", "halt", "resume"):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
@@ -119,7 +143,10 @@ def display(command, result):
                           "New author and helper turns are instructed to skip local builds and tests. "
                           "Active turns can finish. Git hooks can still run local checks.")
             for role, model in result.get("models", {}).items():
-                print(f"{role.capitalize()} model: {model or 'Codex default'}")
+                details = model or "Codex default"
+                if "reasoning_efforts" in result and "fast_modes" in result:
+                    details = model_details(model, result["reasoning_efforts"][role], result["fast_modes"][role])
+                print(f"{role.capitalize()} model: {details}")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -152,10 +179,19 @@ def main(argv=None):
         body = {key: value for key, value in args.items() if value is not None}
         config_fields = {}
         if command == "config":
-            models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
-            if models:
-                body["models"] = models
-                config_fields["models"] = "agent model settings"
+            for option, field in (("model", "models"), ("reasoning_effort", "reasoning_efforts"),
+                                  ("fast_mode", "fast_modes")):
+                edits = {}
+                for role in AGENT_ROLES:
+                    key = f"{role}_{option}"
+                    if key in body:
+                        value = body.pop(key)
+                        if field == "fast_modes":
+                            value = {"on": True, "off": False, "default": None}[value]
+                        edits[role] = value
+                if edits:
+                    body[field] = edits
+                    config_fields[field] = "agent model settings"
             if "auto_resolve_conflicts" in body:
                 config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
             if "allow_local_builds" in body:
