@@ -998,7 +998,8 @@ async function loadAgentModels(container, config) {
     </fieldset>`;
   });
   const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
-  const efforts = new Set(catalog.models.flatMap(model => model.reasoning_efforts || []));
+  const efforts = new Set([...(catalog.reasoning_efforts || []),
+    ...catalog.models.flatMap(model => model.reasoning_efforts || [])]);
   const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
   container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
   container.addEventListener("change", ({target}) => {

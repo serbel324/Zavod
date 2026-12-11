@@ -101,7 +101,12 @@ class Service:
         if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
                     "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
-        catalog = self.model_catalog.read() if name == "config" and MODEL_FIELDS.keys() & data.keys() else None
+        catalog = None
+        if name == "config" and MODEL_FIELDS.keys() & data.keys():
+            # Check the incoming values before taking the scheduler lock. Model-specific
+            # validation still uses the merged settings inside the write transaction.
+            self.model_catalog.validate_reasoning_overrides(data)
+            catalog = self.model_catalog.read()
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")

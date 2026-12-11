@@ -221,8 +221,8 @@ test("Scheduler shows server defaults and saves model, effort and fast overrides
     fast_modes: {author: null, reviewer: false}}]);
 });
 
-test("Scheduler allows effort and fast overrides beyond the server default model's capabilities", async () => {
-  const modelCatalog = {defaults: {model: "standard"}, models: [
+test("Scheduler suggests independent efforts and fast mode for inherited models", async () => {
+  const modelCatalog = {defaults: {model: "standard"}, reasoning_efforts: ["low", "high", "xhigh"], models: [
     {id: "standard", reasoning_efforts: ["low"], supports_fast_mode: false},
     {id: "fast", reasoning_efforts: ["high"], supports_fast_mode: true},
   ]};
@@ -233,11 +233,11 @@ test("Scheduler allows effort and fast overrides beyond the server default model
   await setImmediate();
   const roles = element("#role-models").innerHTML;
   assert.match(roles, /<input name="effort-helper"[^>]+list="catalog-efforts"/);
-  assert.match(roles, /<datalist id="catalog-efforts"><option value="low"><\/option><option value="high">/);
+  assert.match(roles, /<datalist id="catalog-efforts">.*<option value="xhigh">/);
   assert.match(roles, /value="on">On<\/option>/);
-  await submitForm({limit: "1", "model-helper": "", "effort-helper": "private-level", "fast-helper": "on"},
+  await submitForm({limit: "1", "model-helper": "", "effort-helper": "xhigh", "fast-helper": "on"},
     element("#save"));
-  assert.deepEqual(configWrites, [{reasoning_efforts: {helper: "private-level"}, fast_modes: {helper: true}}]);
+  assert.deepEqual(configWrites, [{reasoning_efforts: {helper: "xhigh"}, fast_modes: {helper: true}}]);
 });
 
 test("Scheduler retains custom model settings when the catalog is unavailable", async () => {

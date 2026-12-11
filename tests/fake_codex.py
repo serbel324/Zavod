@@ -8,8 +8,18 @@ import subprocess
 import sys
 
 
+LEGACY_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
+
+
 def app_server():
-    assert sys.argv[2:] == ["--listen", "stdio://"]
+    assert sys.argv[2:4] == ["--listen", "stdio://"]
+    effort_override = None
+    if sys.argv[4:]:
+        flag, override = sys.argv[4:]
+        assert flag == "-c" and override.startswith("model_reasoning_effort=")
+        effort_override = json.loads(override.split("=", 1)[1])
+        if os.environ.get("ZAVOD_TEST_LEGACY_CODEX") and effort_override not in LEGACY_EFFORTS:
+            return 1
     initialize = json.loads(sys.stdin.readline())
     assert initialize["method"] == "initialize"
     if os.environ.get("ZAVOD_TEST_QUOTA") == "timeout":
@@ -25,6 +35,8 @@ def app_server():
         legacy = Path(".fake-codex-legacy-profile")
         if legacy.is_file():
             config.update(json.loads(legacy.read_text()))
+        if effort_override is not None:
+            config["model_reasoning_effort"] = effort_override
         if "cwd" in request["params"]:
             assert Path(request["params"]["cwd"]) == Path.cwd()
             if started := os.environ.get("ZAVOD_TEST_STALLED_CONFIG"):
@@ -114,6 +126,8 @@ def report_exec_settings(options):
 
     model = next((arg.split("=", 1)[1] for arg in options if arg.startswith("--model=")), settings["model"])
     effort = settings.get("model_reasoning_effort")
+    if legacy.is_file():
+        assert effort is None or effort in LEGACY_EFFORTS
     effort = f"Some({effort.capitalize()})" if effort else "None"
     print("2026-01-01T10:00:00Z INFO codex.exec{}: codex_exec: Codex initialized with event: "
           f"SessionConfiguredEvent {{ thread_name: None, model: {json.dumps(model)}, "

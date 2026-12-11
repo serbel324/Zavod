@@ -95,12 +95,27 @@ def parser():
     return cli
 
 
-def model_details(info):
-    model = info["model"] or "Codex default"
-    if effective := info.get("effective_model"):
-        model = f"Codex default ({effective})"
-    speed = {True: "on", False: "off", None: "default"}[info["fast_mode"]]
-    return f"{model} · Reasoning {info['reasoning_effort'] or 'default'} · Fast mode {speed}"
+def reported_setting(requested, effective):
+    if requested is None:
+        return f"Codex default ({effective})" if effective is not None else "Codex default"
+    if effective is not None and effective != requested:
+        return f"{effective} ({requested} requested)"
+    return requested
+
+
+def model_details(info, *, attempt=False):
+    model = reported_setting(info["model"], info.get("effective_model"))
+    effort = reported_setting(info["reasoning_effort"], info.get("effective_reasoning_effort"))
+    speeds = {True: "on", False: "off", None: None}
+    requested = speeds[info["fast_mode"]]
+    effective = speeds[info.get("effective_fast_mode")]
+    if requested is None and effective is None:
+        speed = "default"
+    elif attempt and effective is None:
+        speed = f"{requested} requested"
+    else:
+        speed = reported_setting(requested, effective)
+    return f"{model} · Reasoning {effort} · Fast mode {speed}"
 
 
 def display(command, result):
@@ -110,7 +125,7 @@ def display(command, result):
             header = f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}"
             info = row.get("model_info")
             if info:
-                header += "  Model " + model_details(info)
+                header += "  Model " + model_details(info, attempt=True)
             print(f"{header}\n{row['body']}\n")
     elif command == "delete":
         print(f"Deleted task #{result['id']}.")

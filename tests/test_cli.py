@@ -87,16 +87,24 @@ class CliTest(unittest.TestCase):
         created = "2026-12-10 10:00:00"
         helper = {"id": 8, "created": created, "speaker": "helper", "revision": None, "body": "Ready."}
         user = {"id": 9, "created": created, "speaker": "user", "revision": None, "body": "Thanks."}
-        for model_info, expected in (
-            ({"model": "sample"}, "sample"),
-            ({"model": None}, "Codex default"),
-            ({"model": None, "effective_model": "sample"}, "Codex default (sample)"),
+        for info, expected in (
+            ({"model": "sample", "reasoning_effort": "low", "fast_mode": False},
+             "sample · Reasoning low · Fast mode off requested"),
+            ({"model": None, "reasoning_effort": None, "fast_mode": None},
+             "Codex default · Reasoning Codex default · Fast mode default"),
+            ({"model": None, "effective_model": "sample", "reasoning_effort": None,
+              "effective_reasoning_effort": "Deep", "fast_mode": None, "effective_fast_mode": True},
+             "Codex default (sample) · Reasoning Codex default (Deep) · Fast mode Codex default (on)"),
+            ({"model": "sample", "effective_model": "sample", "reasoning_effort": "low",
+              "effective_reasoning_effort": "high", "fast_mode": True, "effective_fast_mode": False},
+             "sample · Reasoning high (low requested) · Fast mode off (on requested)"),
+            ({"model": "requested", "effective_model": "sample", "reasoning_effort": "low", "fast_mode": None},
+             "sample (requested requested) · Reasoning low · Fast mode default"),
         ):
-            with self.subTest(model_info=model_info):
-                info = {**model_info, "reasoning_effort": "low", "fast_mode": False}
+            with self.subTest(info=info):
                 code, stdout, stderr, bodies = self.run_cli("chat", responses=[[{**helper, "model_info": info}, user]])
                 self.assertEqual((code, stderr, bodies), (0, "", [{}]))
-                self.assertIn(f"helper  Model {expected} · Reasoning low · Fast mode off\nReady.", stdout)
+                self.assertIn(f"helper  Model {expected}\nReady.", stdout)
                 self.assertIn("user\nThanks.", stdout)
 
     def test_cli_sends_and_displays_automatic_conflict_resolution_setting(self):

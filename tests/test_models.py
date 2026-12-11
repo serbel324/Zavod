@@ -124,6 +124,31 @@ class ModelSettingsTest(unittest.TestCase):
             service.command("config", {"models": {"author": "listed-fast"}})
             self.assertEqual(settings, service.command("config", {"models": {"author": None}}))
 
+    def test_legacy_cli_rejects_custom_efforts_before_saving_any_settings(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        service = Service(store, SimpleNamespace(codex=FAKE), None, 0)
+        with patch.dict(os.environ, {"ZAVOD_TEST_LEGACY_CODEX": "1"}):
+            before = service.command("config", {"reasoning_efforts": {"helper": "xhigh"}})
+            for model in (None, "private/model"):
+                with self.subTest(model=model), self.assertRaisesRegex(Invalid, "Could not verify reasoning effort"):
+                    service.command("config", {"limit": 2, "models": {"helper": model},
+                                               "reasoning_efforts": {"helper": "private-level"}})
+                self.assertEqual(service.command("config", {}), before)
+            self.assertIsNone(before["models"]["helper"])
+            self.assertEqual(before["reasoning_efforts"]["helper"], "xhigh")
+
+    def test_cli_can_verify_custom_efforts_even_when_the_model_list_fails(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        service = Service(store, SimpleNamespace(codex=FAKE), None, 0)
+        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LIST": "error"}):
+            effort = 'Custom "Deep"'
+            configured = service.command("config", {"reasoning_efforts": {"helper": effort}})
+            self.assertEqual(configured["reasoning_efforts"]["helper"], effort)
+            self.assertIsNone(configured["models"]["helper"])
+            self.assertFalse(service.command("model-catalog", {})["models"])
+
     def test_legacy_models_migrate_and_custom_choices_survive_without_catalog(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.db"
@@ -139,9 +164,9 @@ class ModelSettingsTest(unittest.TestCase):
                 self.assertEqual(config["models"]["author"], "private/model")
                 self.assertIsNone(config["reasoning_efforts"]["author"])
                 self.assertIsNone(config["fast_modes"]["author"])
-                configured = service.command("config", {"reasoning_efforts": {"author": 'Custom "Deep"'},
+                configured = service.command("config", {"reasoning_efforts": {"author": "high"},
                                                         "fast_modes": {"author": True}})
-                self.assertEqual(configured["reasoning_efforts"]["author"], 'Custom "Deep"')
+                self.assertEqual(configured["reasoning_efforts"]["author"], "high")
             finally:
                 store.db.close()
             reopened = Store(path)

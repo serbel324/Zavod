@@ -27,9 +27,11 @@ def rpc_messages(selector, stream):
                 yield message
 
 
-def query_codex(codex, query, *, cwd=None, guard=None):
+def query_codex(codex, query, *, cwd=None, guard=None, overrides=()):
     env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
     args = [codex, "app-server", "--listen", "stdio://"]
+    for override in overrides:
+        args.extend(("-c", override))
     command = guard(args) if guard else nullcontext((args, (), None))
     try:
         with command as (args, pass_fds, cancel), subprocess.Popen(

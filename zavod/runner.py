@@ -11,7 +11,7 @@ import threading
 
 from .codex_rpc import query_codex
 from .guard import guarded_command
-from .models import active_profile, read_config, valid_model_id
+from .models import active_profile, printable_choice, read_config, valid_model_id
 from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
@@ -102,7 +102,8 @@ LOG_TAIL_BYTES = 64 * 1024
 DIAGNOSTIC_LIMIT = 400
 CODEX_STARTUP_EVENT = re.compile(rb"\bINFO .*codex_exec: Codex initialized with event: SessionConfiguredEvent \{ ")
 CODEX_MODEL = re.compile(rb', model: ("(?:[^"\\]|\\.)*"), model_provider_id: "(?:[^"\\]|\\.)*", service_tier: ([^,]+),')
-CODEX_EFFORT = rb', reasoning_effort: Some\(([A-Za-z]+)\),'
+CODEX_EFFORT = re.compile(rb', reasoning_effort: Some\((?:([A-Za-z]+)|Custom\(("(?:[^"\\]|\\.)*")\))\),')
+RUST_STRING_ESCAPE = re.compile(rb'\\(?:u\{([0-9a-f]{1,6})\}|.)')
 STARTUP_DIAGNOSTICS = {
     b"Error loading config.toml:": rb".+:\d+:\d+: .+",
     b"Error loading rules:": rb"(?:.+\.rules(?::\d+)?|failed to read rules files from .+): .+",
@@ -175,6 +176,27 @@ def agent_diagnostic(events, stderr):
     return ""
 
 
+def reported_reasoning_effort(line):
+    match = CODEX_EFFORT.search(line)
+    if match is None:
+        return None
+    builtin, custom = match.groups()
+    if builtin:
+        return builtin.decode("ascii").lower()
+
+    def json_escape(escape):
+        if escape[1]:
+            return json.dumps(chr(int(escape[1], 16))).encode("ascii")[1:-1]
+        return escape[0]
+
+    # Rust Debug uses \u{...} for some Unicode characters.
+    try:
+        effort = json.loads(RUST_STRING_ESCAPE.sub(json_escape, custom))
+    except ValueError:
+        return None
+    return effort if printable_choice(effort) else None
+
+
 def reported_model_settings(stderr):
     # Exec's JSONL thread.started event has only the ID. Its startup trace reports
     # the configuration from thread/start under the same auth and profile as the turn.
@@ -199,8 +221,8 @@ def reported_model_settings(stderr):
             settings["effective_fast_mode"] = True
         elif tier in (b'None', b'Some(Flex)', b'Some("flex")', b'Some("default")'):
             settings["effective_fast_mode"] = False
-        if effort := re.search(CODEX_EFFORT, line[launch.end():]):
-            settings["effective_reasoning_effort"] = effort[1].decode("ascii").lower()
+        if effort := reported_reasoning_effort(line[launch.end():]):
+            settings["effective_reasoning_effort"] = effort
         return settings
     return {}
 

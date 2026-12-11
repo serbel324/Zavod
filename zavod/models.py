@@ -1,6 +1,12 @@
 """Discover the model choices offered by Codex and validate per-role overrides."""
+import json
+
 from .codex_rpc import CachedCodexQuery, query_codex
 from .protocol import AGENT_ROLES, MODEL_FIELDS, Invalid
+
+
+# These identifiers are accepted by the closed reasoning enum on older Codex CLIs.
+STANDARD_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
 
 
 def printable_choice(value):
@@ -61,7 +67,8 @@ def catalog_model(row):
 
 
 def empty_catalog():
-    return {"models": [], "defaults": {"model": None, "reasoning_effort": None, "service_tier": None}}
+    return {"models": [], "reasoning_efforts": STANDARD_REASONING_EFFORTS,
+            "defaults": {"model": None, "reasoning_effort": None, "service_tier": None}}
 
 
 def read_config(request, cwd=None):
@@ -130,6 +137,20 @@ class ModelCatalog(CachedCodexQuery):
 
     def query(self):
         return query_codex(self.codex, read_catalog)
+
+    def validate_reasoning_overrides(self, data):
+        checked = set(STANDARD_REASONING_EFFORTS)
+        for role, column, effort in role_overrides(data):
+            if column != "reasoning_effort" or effort is None or effort in checked:
+                continue
+            # Ask the configured binary to decode the same setting we pass to exec.
+            # A catalog can be unavailable or describe a different model from the turn.
+            override = "model_reasoning_effort=" + json.dumps(effort, ensure_ascii=False)
+            settings = query_codex(self.codex, read_config, overrides=(override,)) or {}
+            if settings.get("model_reasoning_effort") != effort:
+                raise Invalid(f"Could not verify reasoning effort {effort!r} for {role} with the configured Codex CLI. "
+                              "Choose a standard level or use the Codex default.")
+            checked.add(effort)
 
 
 def validate_model_choices(data, config, catalog):

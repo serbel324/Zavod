@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
+from io import BytesIO
 import json
 import os
 import selectors
@@ -22,7 +23,7 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
                                 GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
                                 retry_github_reads, submodule_check_refs)
-from zavod.runner import Control, Runner, prompt
+from zavod.runner import Control, Runner, prompt, reported_model_settings
 from zavod.service import Service
 from zavod.store import Store
 from zavod.workspace import Workspace, alternate_task_branch, git
@@ -242,6 +243,20 @@ class InputProtocol(unittest.TestCase):
         validate_result("implement", dict(response, input_options=options), experiments=False)
         with self.assertRaises(Invalid):
             validate_result("implement", dict(response, action="submit", input_options=options), experiments=False)
+
+
+class ModelAttribution(unittest.TestCase):
+    def test_preserves_reported_custom_effort_case_and_escapes(self):
+        startup = (
+            rb'2026-01-01T10:00:00Z INFO codex.exec{}: codex_exec: Codex initialized with event: '
+            rb'SessionConfiguredEvent { thread_name: None, model: "custom-model", '
+            rb'model_provider_id: "fixture", service_tier: None, cwd: "/fixture", '
+            rb'reasoning_effort: Some(Custom("Deep \"Re\u{301}view\" \\custom")), rollout_path: None }'
+        )
+        self.assertEqual(reported_model_settings(BytesIO(startup)), {
+            "effective_model": "custom-model", "effective_reasoning_effort": 'Deep "Re\u0301view" \\custom',
+            "effective_fast_mode": False,
+        })
 
 
 class Harness(unittest.TestCase):
@@ -5909,9 +5924,20 @@ signal.pause()
             "effective_model": "profile-model", "effective_reasoning_effort": "high", "effective_fast_mode": True,
         })
 
+        def verify_flex(stderr):
+            settings = reported_model_settings(stderr)
+            stderr.seek(0)
+            self.assertIn(b"service_tier: Some(Flex),", stderr.read())
+            return settings
+
+        self.cmd("config", fast_modes={"helper": False})
+        with patch("zavod.runner.reported_model_settings", side_effect=verify_flex):
+            flex = self.cmd("helper", message="Keep the profile's flex tier when Fast mode is Off")
+            self.wait_idle()
+        self.assertIs(self.store.job(flex["id"])["model_info"]["effective_fast_mode"], False)
+
         profile["service_tier"] = "fast"
         config_path.write_text(json.dumps(config))
-        self.cmd("config", fast_modes={"helper": False})
         second = self.cmd("helper", message="Disable the profile's fast tier on a fast/flex-only CLI")
         self.wait_idle()
         self.assertEqual(self.store.job(second["id"])["model_info"], {
