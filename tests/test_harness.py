@@ -76,6 +76,7 @@ class ReviewPrompt(unittest.TestCase):
         self.assertIn("3. Correctness", instructions)
         self.assertIn("4. Tests", instructions)
         self.assertIn("nonblocking follow-up experiment", instructions)
+        self.assertIn("Justify the follow-up against prior results and host capabilities", instructions)
         self.assertIn("followup_scenario and pass_condition together", instructions)
 
     def test_both_review_stages_route_findings_and_evidence_through_harness(self):
@@ -95,8 +96,51 @@ class ReviewPrompt(unittest.TestCase):
         self.assertNotIn("git diff", design)
         self.assertNotIn("followup_scenario", design)
 
-    def test_review_prompt_omits_experiment_instructions_when_disabled(self):
-        for stage in ("design_review", "code_review"):
+    def test_requesters_reconsider_a_loopback_run_previously_blocked_at_the_same_commit(self):
+        revision = "reviewed-commit"
+        history = [
+            {"job": 94, "revision": revision, "speaker": "reviewer",
+             "body": "[experiment] Start the server on loopback and connect with the client."},
+            {"job": 95, "revision": revision, "speaker": "experimenter",
+             "body": "[inconclusive] Local bind was denied before the client could connect."},
+        ]
+        for stage in ("design", "implement", "design_review", "code_review"):
+            with self.subTest(stage=stage):
+                context = {"task": {"experiments": True}, "turn": {"stage": stage, "revision": revision},
+                           "thread": history, "build_slots": 1}
+                instructions, serialized = prompt(context).rsplit("\n", 1)
+                self.assertEqual(json.loads(serialized)["thread"], history)
+                self.assertIn("run on the Zavod host", instructions)
+                self.assertIn("prior results from the thread by turn and revision", instructions)
+                self.assertIn("what new evidence the run can establish", instructions)
+                self.assertIn("observe the pass condition on this host", instructions)
+                self.assertIn("check an unknown prerequisite", instructions)
+                self.assertIn("equivalent run was blocked", instructions)
+                self.assertIn("repeat only if", instructions)
+                self.assertIn("changed prerequisite", instructions)
+                self.assertIn("revision change relevant to that failure", instructions)
+                self.assertIn("method available here that can observe the pass condition", instructions)
+                self.assertIn("omit the request", instructions)
+
+    def test_experimenter_can_check_handler_behavior_in_process_when_loopback_is_blocked(self):
+        turn = {"stage": "experiment", "revision": "reviewed-commit",
+                "request": "Use the in-process client if this host still denies a loopback listener.",
+                "pass_condition": "The handler returns status 404 for an unknown route."}
+        context = {"task": {"experiments": True}, "turn": turn,
+                   "thread": [{"job": 95, "revision": turn["revision"], "speaker": "experimenter",
+                               "body": "[inconclusive] Loopback bind failed before the handler ran."}]}
+        instructions, serialized = prompt(context).rsplit("\n", 1)
+        self.assertEqual(json.loads(serialized)["turn"], turn)
+        self.assertIn("check an unknown prerequisite", instructions)
+        self.assertIn("alternative method when it can observe the requested behavior", instructions)
+        self.assertIn("method, commands, observations, and limits", instructions)
+        self.assertIn("pass when the observations meet the pass condition", instructions)
+        self.assertIn("fail when they contradict it", instructions)
+        self.assertIn("unmet prerequisite prevents that observation, choose inconclusive", instructions)
+        self.assertIn("the assertion left untested", instructions)
+
+    def test_requester_prompt_omits_experiment_instructions_when_disabled(self):
+        for stage in ("design", "implement", "design_review", "code_review"):
             with self.subTest(stage=stage):
                 instructions, _ = prompt({"task": {"experiments": False}, "turn": {"stage": stage}}).rsplit("\n", 1)
                 self.assertIn("Scheduled experiments are disabled for this task", instructions)

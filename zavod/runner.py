@@ -40,8 +40,14 @@ DIRECTIONS = {
         "Report each finding in its most relevant pass, ordered by severity and then certainty. "
         "Attribute reported checks to the author or experimenter as appropriate."
     ),
-    "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
-                  "the pass condition. Report the commands and evidence, including any limitations.",
+    "experiment": (
+        "Run the requested scenario at the assigned commit on the Zavod host. Use prior results in the "
+        "thread. You can check an unknown prerequisite directly. If setup is blocked, use an "
+        "alternative method when it can observe the requested behavior. Report the method, commands, "
+        "observations, and limits of what they establish. Choose pass when the observations meet the "
+        "pass condition and fail when they contradict it. If an unmet prerequisite prevents that "
+        "observation, choose inconclusive and identify the prerequisite and the assertion left untested."
+    ),
 }
 
 
@@ -159,11 +165,20 @@ def prompt(context):
             instructions += (
                 " Use experiment when evidence is needed: put the scenario in message and its pass condition "
                 "in pass_condition. Leave pass_condition empty for actions that request no testing. "
+                "Scheduled experiments run on the Zavod host, even when SSH build hosts are listed. "
+                "In the scenario, cite relevant prior results from the thread by turn and revision. "
+                "State what new evidence the run can establish and how the method can observe the "
+                "pass condition on this host. The run can first check an unknown prerequisite. "
+                "If an equivalent run was blocked by the environment, request a repeat only if you "
+                "identify a changed prerequisite, a revision change relevant to that failure, or a "
+                "different method available here that can observe the pass condition. "
+                "Otherwise report the remaining gap and omit the request. "
                 "When build_slots is zero, an experiment waits for a local build slot on the Zavod server."
             )
             if stage == "code_review":
                 instructions += (
                     " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
+                    "Justify the follow-up against prior results and host capabilities as for a blocking request. "
                     "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
                 )
         else:
