@@ -24,6 +24,7 @@ function mockWorkspace(repositories, tasks = [], {
   const edits = [];
   const submissions = [];
   const replies = [];
+  const retries = [];
   const configWrites = [];
   const overviews = [];
   const repositoryStatuses = [];
@@ -58,12 +59,13 @@ function mockWorkspace(repositories, tasks = [], {
   };
   const response = data => ({ok: true, json: async () => data});
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
+  const document = {
+    querySelector: element,
+    querySelectorAll: () => [],
+    addEventListener: (type, handler) => { if (type === "click") click = handler; },
+  };
   runInNewContext(source, {
-    document: {
-      querySelector: element,
-      querySelectorAll: () => [],
-      addEventListener: (type, handler) => { if (type === "click") click = handler; },
-    },
+    document,
     sessionStorage: {getItem: () => "test-token", setItem() {}},
     location: {hash: ""},
     AbortController, URLSearchParams, performance,
@@ -127,6 +129,10 @@ function mockWorkspace(repositories, tasks = [], {
         task.waiting_input = false;
         return Promise.resolve(response(task));
       }
+      if (path === "/api/retry") {
+        retries.push(JSON.parse(body));
+        return Promise.resolve(response({}));
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -165,8 +171,8 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
-    clickButton, submitForm, renderView};
+  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, overviews, repositoryStatuses,
+    document, clickButton, submitForm, renderView};
 }
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
@@ -355,16 +361,19 @@ test("the task details show a deferred remote branch check after submission", as
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
 });
 
-test("answer from the task overview or Turns with a suggestion or custom text", async () => {
+test("the work order targets each blocked turn and Turns also accepts custom answers", async () => {
   const repository = "/checkouts/source";
   const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
     options: ["Keep <old>", "Adopt the new interface"]};
   const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: [],
-    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}]};
+    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}, {stage: "help", status: "failed", count: 1}]};
   const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
     input_request: question};
-  task.turns.push(turn);
-  const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
+  const failed = {id: 8, task: task.id, repository, stage: "help", status: "failed"};
+  task.turns.push(turn, failed);
+  const {element, views, replies, retries, clickButton, renderView} = mockWorkspace([repository], [task], {
+    jobs: [turn, failed],
+  });
   const content = element("#content");
   await renderView();
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
@@ -372,15 +381,21 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
   assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  assert.match(content.innerHTML, /data-retry="8"/);
+  assert.doesNotMatch(content.innerHTML, /data-retry="7"|data-answer="8"/);
+  await clickButton({retry: "8"});
+  assert.deepEqual(retries, [{job: 8}]);
+  assert.equal(replies.length, 0);
   const pendingView = views.at(-1);
   await clickButton({answer: "7", choice: "1"});
   assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
   assert.equal(views.at(-1), pendingView);
   assert.equal(content.inert, false);
-  task.turn_summary = [{stage: "implement", status: "queued", count: 1}];
+  failed.status = "queued";
+  task.turn_summary = [{stage: "implement", status: "queued", count: 1}, {stage: "help", status: "queued", count: 1}];
   await renderView(pendingView);
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Queued/);
-  assert.doesNotMatch(content.innerHTML, /data-answer/);
+  assert.doesNotMatch(content.innerHTML, /data-answer|data-retry/);
   assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
 
   turn.status = "waiting_input";
@@ -804,12 +819,45 @@ test("empty task queues keep their scope-specific guidance", async () => {
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Select a repository to draft a task/);
+  assert.doesNotMatch(content.innerHTML, /data-action="new"/);
   await clickButton({repository});
   await renderView();
   await clickButton({repositoryPage: "tasks"});
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Create a task/);
+  assert.match(content.innerHTML, /data-action="new"/);
+  await clickButton({action: "new"});
+  assert.equal(element("#dialog-title").textContent, "New task");
+  assert.match(element("#fields").innerHTML, /value="\/checkouts\/empty"[^>]* selected>/);
+});
+
+test("refreshing the scoped queue keeps keyboard focus on New task", async () => {
+  const repository = "/checkouts/first";
+  const {document, element, clickButton, renderView} = mockWorkspace([repository]);
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+
+  const content = element("#content");
+  assert.match(content.innerHTML, /data-action="new"/);
+  const queue = {dataset: {scope: repository}, scrollTop: 0};
+  const replacement = {dataset: {action: "new"}, focus() { document.activeElement = this; }};
+  content.querySelector = selector => {
+    if (selector === ".queue") return queue;
+    if (selector === '[data-action="new"]') return replacement;
+    return null;
+  };
+  document.activeElement = {dataset: {action: "new"}};
+  await renderView();
+  assert.equal(document.activeElement, replacement);
+
+  const filter = element("#merged-filter");
+  document.activeElement = filter;
+  await renderView();
+  assert.equal(document.activeElement, filter);
 });
 
 test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {
