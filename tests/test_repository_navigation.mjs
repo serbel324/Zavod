@@ -55,7 +55,9 @@ function mockWorkspace(repositories, tasks = [], {
   const edits = [];
   const submissions = [];
   const replies = [];
+  const retries = [];
   const configWrites = [];
+  const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
   const browser = browserHistory(url);
@@ -94,12 +96,13 @@ function mockWorkspace(repositories, tasks = [], {
   const login = element("#login");
   login.elements = {token: {value: "", focus() {}}};
   login.reset = () => { login.elements.token.value = ""; };
+  const document = {
+    querySelector: element,
+    querySelectorAll: () => [],
+    addEventListener: (type, handler) => { if (type === "click") click = handler; },
+  };
   runInNewContext(source, {
-    document: {
-      querySelector: element,
-      querySelectorAll: () => [],
-      addEventListener: (type, handler) => { if (type === "click") click = handler; },
-    },
+    document,
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
     window: browser, ...browser,
@@ -115,6 +118,10 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         configWrites.push(request);
         return Promise.resolve(response(request));
+      }
+      if (path === "/api/halt" || path === "/api/resume") {
+        return new Promise(resolve => scheduleChanges.push({command: path.slice(5),
+          finish: () => resolve(response({}))}));
       }
       if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
@@ -164,6 +171,10 @@ function mockWorkspace(repositories, tasks = [], {
         task.waiting_input = false;
         return Promise.resolve(response(task));
       }
+      if (path === "/api/retry") {
+        retries.push(JSON.parse(body));
+        return Promise.resolve(response({}));
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -207,8 +218,9 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
-    clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
+  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, scheduleChanges,
+    overviews, repositoryStatuses,
+    document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
 
@@ -220,7 +232,7 @@ function taskLink(workspace, taskId) {
     const url = new URL(href, workspace.location);
     if (url.searchParams.get("task") !== String(taskId)) continue;
     assert.equal(url.origin, workspace.location.origin);
-    const dataset = /\bdata-task-link\b/.test(attributes) ? {taskLink: ""} : {};
+    const dataset = /(?:^|\s)data-task-link(?=\s|=|$)/.test(attributes) ? {taskLink: ""} : {};
     return {href: url.href, search: url.search, label, dataset, tagName: "A"};
   }
   assert.fail(`No task link to #${taskId}`);
@@ -229,15 +241,24 @@ function taskLink(workspace, taskId) {
 async function clickLink(workspace, anchor, options = {}) {
   const event = {button: 0, defaultPrevented: false, ...options,
     preventDefault() { this.defaultPrevented = true; },
-    target: {closest: selector => selector.split(",").some(part => part.trim().startsWith("a")) ? anchor : null}};
+    target: {closest(selector) {
+      const matches = selector.split(",").some(part => part.trim() === "a[data-task-link]" &&
+        Object.hasOwn(anchor.dataset, "taskLink"));
+      return matches ? anchor : null;
+    }}};
   await workspace.click(event);
   return event.defaultPrevented;
+}
+
+function isTaskTabSelected(html, tab) {
+  const buttons = html.match(/<button\b[^>]*>/g) ?? [];
+  return buttons.some(button => button.includes(` data-tab="${tab}"`) && button.includes(' aria-current="true"'));
 }
 
 function assertTaskDetail(workspace, title, tab) {
   const html = workspace.element("#content").innerHTML;
   assert.ok(html.includes(`<h2>${title}</h2>`));
-  assert.match(html, new RegExp(`<[^>]*data-tab="${tab}"[^>]*aria-current="true"`));
+  assert.ok(isTaskTabSelected(html, tab), `Expected the selected tab to be ${tab}`);
 }
 
 test("Turn links open the task’s Turns tab and Back and Forward restore both detail and source", async () => {
@@ -259,6 +280,14 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   const entries = workspace.element("#content").innerHTML.match(/<article\b.*?<\/article>/gs);
   const helperEntry = entries.find(entry => entry.includes("Turn #21"));
   assert.doesNotMatch(helperEntry, /<a\b/);
+  const tabFocus = [];
+  const content = workspace.element("#content");
+  const turnsTab = {dataset: {tab: "turns"}, focus(options) {
+    workspace.document.activeElement = this;
+    tabFocus.push(options?.preventScroll ?? false);
+  }};
+  content.querySelector = selector => selector === '[data-tab][aria-current="true"]' &&
+    isTaskTabSelected(content.innerHTML, "turns") ? turnsTab : null;
 
   const sourcePoll = workspace.views.at(-1);
   for (const modifiedClick of [{metaKey: true}, {ctrlKey: true}, {shiftKey: true}, {altKey: true}, {button: 1}]) {
@@ -268,9 +297,15 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   assert.equal(await clickLink(workspace, link), true);
   assert.equal(sourcePoll.signal.aborted, true);
   await workspace.renderView(sourcePoll);
+  assert.deepEqual(tabFocus, []);
   await workspace.renderView();
   assertTaskDetail(workspace, task.title, "turns");
+  assert.match(taskRow(content.innerHTML, task.id), /aria-pressed="true"/);
+  assert.match(taskRow(content.innerHTML, other.id), /aria-pressed="false"/);
   assert.equal(workspace.location.href, link.href);
+  assert.deepEqual(tabFocus, [false]);
+  await workspace.renderView();
+  assert.deepEqual(tabFocus, [false, true]);
 
   await workspace.clickButton({tab: "discussion"});
   await workspace.renderView();
@@ -338,6 +373,33 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   assertTaskDetail(workspace, updatedTitle, "overview");
 });
 
+test("Halt finishing after Back keeps the replacement draft editor open", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
+  const workspace = mockWorkspace([repository], [task]);
+  await workspace.renderView();
+  await workspace.clickButton({tab: "discussion"});
+  await workspace.clickButton({action: "config"});
+  const halting = workspace.clickButton({schedule: "halt"});
+  const [change] = workspace.scheduleChanges;
+  assert.equal(change.command, "halt");
+
+  workspace.history.back();
+  await workspace.renderView();
+  await workspace.clickButton({action: "edit"});
+  change.finish();
+  await halting;
+  await workspace.renderView();
+
+  assert.equal(workspace.element("#dialog").open, true);
+  assert.equal(workspace.element("#dialog-title").textContent, "Edit draft");
+  const saving = workspace.submitForm({title: "Unsaved changes", revision: "", branch: "", priority: "0"},
+    workspace.element("#save"));
+  assert.equal(workspace.edits[0].request.title, "Unsaved changes");
+  workspace.edits[0].save("Unsaved changes");
+  await saving;
+});
+
 test("ready and conflicted branch links open the associated task Overview in a new tab", async () => {
   const repository = "/checkouts/source";
   const branch = id => ({id, title: `Change ${id}`, branch: `topic-${id}`, revision: `abc${id}`});
@@ -392,6 +454,10 @@ test("auth handoff preserves linked discussion for a merged task from a removed 
     login.elements.token.value = token;
     login.listeners.get("submit")({preventDefault() {}, currentTarget: login});
   };
+  connect("   ");
+  assert.equal(opened.views.length, 0);
+  assert.equal(login.elements.token.value, "   ");
+  assert.match(opened.element("#login-error").textContent, /Enter a token/);
   connect("expired-token");
   opened.views[0].resolve({ok: false, status: 401, json: async () => ({error: "Valid bearer token required"})});
   await setImmediate();
@@ -746,16 +812,20 @@ test("the task details show a deferred remote branch check after submission", as
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
 });
 
-test("answer from the task overview or Turns with a suggestion or custom text", async () => {
+test("the work order targets each blocked turn and Turns also accepts custom answers", async () => {
   const repository = "/checkouts/source";
   const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
     options: ["Keep <old>", "Adopt the new interface"]};
   const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: [],
-    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}]};
+    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}, {stage: "help", status: "failed", count: 1}]};
   const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
     input_request: question};
-  task.turns.push(turn);
-  const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
+  const failed = {id: 8, task: task.id, repository, stage: "help", status: "failed"};
+  task.turns.push(turn, failed);
+  const workspace = mockWorkspace([repository], [task], {
+    jobs: [turn, failed],
+  });
+  const {element, views, replies, retries, clickButton, renderView} = workspace;
   const content = element("#content");
   await renderView();
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
@@ -763,15 +833,21 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
   assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  assert.match(content.innerHTML, /data-retry="8"/);
+  assert.doesNotMatch(content.innerHTML, /data-retry="7"|data-answer="8"/);
+  await clickButton({retry: "8"});
+  assert.deepEqual(retries, [{job: 8}]);
+  assert.equal(replies.length, 0);
   const pendingView = views.at(-1);
   await clickButton({answer: "7", choice: "1"});
   assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
   assert.equal(views.at(-1), pendingView);
   assert.equal(content.inert, false);
-  task.turn_summary = [{stage: "implement", status: "queued", count: 1}];
+  failed.status = "queued";
+  task.turn_summary = [{stage: "implement", status: "queued", count: 1}, {stage: "help", status: "queued", count: 1}];
   await renderView(pendingView);
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Queued/);
-  assert.doesNotMatch(content.innerHTML, /data-answer/);
+  assert.doesNotMatch(content.innerHTML, /data-answer|data-retry/);
   assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
 
   turn.status = "waiting_input";
@@ -780,6 +856,7 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   await clickButton({page: "turns"});
   await renderView();
   assert.match(content.innerHTML, /Keep the &lt;old&gt; interface/);
+  assert.match(taskLink(workspace, task.id).label, /Task #4/);
   await clickButton({answer: "7"});
   assert.equal(element("#dialog-title").textContent, "Answer the agent");
   assert.match(element("#fields").innerHTML, /Keep the &lt;old&gt; interface.*?<textarea name="message" required>/s);
@@ -1195,12 +1272,45 @@ test("empty task queues keep their scope-specific guidance", async () => {
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Select a repository to draft a task/);
+  assert.doesNotMatch(content.innerHTML, /data-action="new"/);
   await clickButton({repository});
   await renderView();
   await clickButton({repositoryPage: "tasks"});
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Create a task/);
+  assert.match(content.innerHTML, /data-action="new"/);
+  await clickButton({action: "new"});
+  assert.equal(element("#dialog-title").textContent, "New task");
+  assert.match(element("#fields").innerHTML, /value="\/checkouts\/empty"[^>]* selected>/);
+});
+
+test("refreshing the scoped queue keeps keyboard focus on New task", async () => {
+  const repository = "/checkouts/first";
+  const {document, element, clickButton, renderView} = mockWorkspace([repository]);
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+
+  const content = element("#content");
+  assert.match(content.innerHTML, /data-action="new"/);
+  const queue = {dataset: {scope: repository}, scrollTop: 0};
+  const replacement = {dataset: {action: "new"}, focus() { document.activeElement = this; }};
+  content.querySelector = selector => {
+    if (selector === ".queue") return queue;
+    if (selector === '[data-action="new"]') return replacement;
+    return null;
+  };
+  document.activeElement = {dataset: {action: "new"}};
+  await renderView();
+  assert.equal(document.activeElement, replacement);
+
+  const filter = element("#merged-filter");
+  document.activeElement = filter;
+  await renderView();
+  assert.equal(document.activeElement, filter);
 });
 
 test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {

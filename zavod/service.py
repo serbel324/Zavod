@@ -13,7 +13,7 @@ from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
-from .runner import Control, Interrupted
+from .runner import AgentExit, Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -663,7 +663,9 @@ class Service:
                     updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
                                                        WHERE id=? AND status='running'""", (str(error), turn))
                     if updated.rowcount:
-                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
+                        # The thread is fed back to agents. Keep Codex's own diagnostic on the turn.
+                        reason = error.summary if isinstance(error, AgentExit) else str(error)
+                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {reason}",
                                            job["revision"], turn)
         finally:
             with self.changed:

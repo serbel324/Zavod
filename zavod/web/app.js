@@ -116,6 +116,7 @@ function disconnect(message = "") {
   page = "tasks";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
+  $("#repository-picker").open = false;
   $("#connect").hidden = false;
   $("#login-error").textContent = message;
   if ($("#dialog").open) $("#dialog").close();
@@ -128,7 +129,7 @@ function setViewPending(pending) {
   $("#content").inert = pending;
 }
 
-async function watch({deferHistory = false} = {}) {
+async function watch({deferHistory = false, focusTaskTab = false} = {}) {
   watching?.abort();
   if (!token) return;
   const controller = new AbortController();
@@ -168,6 +169,10 @@ async function watch({deferHistory = false} = {}) {
       setViewPending(false);
       paint(document.activeElement === document.body ? pendingTaskFocus : null);
       pendingTaskFocus = null;
+      if (focusTaskTab && !$("#dialog").open) {
+        $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
+      }
+      focusTaskTab = false;
       saveLocation(!deferHistory);
       deferHistory = false;
     } catch (error) {
@@ -244,16 +249,16 @@ function repoField(repository) {
 
 function overview(task) {
   const refs = [
+    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
-    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
-    ${pending.length ? `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>` : ""}
+    ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse())}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
@@ -328,8 +333,17 @@ function turnList(turns) {
     }
     refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
-    let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
-      ${badge(turn.status)}</div><span class="meta">${refs.join(" · ")}</span>`;
+    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${refs.join(" · ")}</span></div>`;
+    if (turn.status === "waiting_input") {
+      const {question, options} = turn.input_request ?? {options: []};
+      if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
+      const choices = options.map((option, index) =>
+        `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("");
+      html += `<div class="input-answers" role="group" aria-label="Answer the agent">
+        ${choices ? `<div class="answer-options">${choices}</div>` : ""}
+        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
+    }
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
@@ -339,28 +353,22 @@ function turnList(turns) {
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
-    if (turn.status === "waiting_input") {
-      const {question, options} = turn.input_request ?? {options: []};
-      if (question) html += `<p>${escapeHTML(question)}</p>`;
-      html += `<div class="actions input-answers" role="group" aria-label="Answer the agent">
-        ${options.map((option, index) => `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("")}
-        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
-    }
     return html + "</article>";
   }).join("");
 }
 
 function detail(task) {
   if (!task && taskRoute) {
-    if (taskRoute.id === null) return '<section class="panel blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
+    if (taskRoute.id === null) return '<section class="work-order blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
     const hint = view.missing_task === taskRoute.id ? "No task with this ID exists in this workspace." :
       "Restart the Zavod server to open this task link.";
-    return `<section class="panel blank"><h2>Task #${taskRoute.id} is unavailable</h2>
+    return `<section class="work-order blank"><h2>Task #${taskRoute.id} is unavailable</h2>
       <p class="hint">${hint}</p></section>`;
   }
-  if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
-  if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
+  if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
+    <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
+  if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
+  if (!task) return `<section class="work-order blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
@@ -383,14 +391,14 @@ function detail(task) {
     body = orderedList("discussion", view.thread, thread,
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
   }
-  return `<section class="panel"><div class="detail-head"><div class="item-head">
-    <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
+  return `<section class="work-order"><header class="detail-head"><div class="order-meta">
+    ${badge(task.state)}<span class="order-id">Task #${task.id}</span></div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
-    <div class="actions">${draft ? action("edit", "Edit draft") : ""}
-      ${submit}${action("delete", "Delete task")}</div>
+    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     ${draft && submission?.error ? `<p class="error" role="alert">${escapeHTML(submission.error)}</p>` : ""}
     ${!draft && submission?.warning ? `<p class="hint" role="status">${escapeHTML(submission.warning)}</p>` : ""}
-    </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
+    </header><nav class="tabs" aria-label="Task details">${names}</nav><div class="order-body">${body}</div>
+    <footer class="order-actions">${action("delete", "Delete task")}</footer></section>`;
 }
 
 const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
@@ -404,10 +412,13 @@ function taskRow(task) {
     return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
   });
   if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
-  return `<button type="button" data-task="${task.id}" class="${selected ? "selected" : ""}"
-    aria-pressed="${selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong>
-    ${work.length ? `<span class="task-work">${work.join(" ")}</span>` : ""}</button>`;
+  const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
+  return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
+    aria-pressed="${selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+      ${work.length ? badge(task.state) : ""}</span>
+    <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
+    <strong>${escapeHTML(task.title)}</strong>
+    ${selectedRepository ? "" : `<span class="queue-repo">${escapeHTML(repoName(task.repository))}</span>`}</span></button>`;
 }
 
 function taskBoard() {
@@ -417,9 +428,12 @@ function taskBoard() {
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
   const rows = tasks.map(taskRow).join("");
-  return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
-    <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+  return `<div class="board"><section class="dispatch-roster" aria-label="Task queue">
+    <header class="roster-head"><div class="roster-title"><h2>Task queue</h2>
+      <span class="roster-count" aria-label="${tasks.length} tasks">${tasks.length}</span></div>
+      ${selectedRepository ? action("new", "+ New task") : ""}</header>
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div>
+    <div class="metrics">${metrics}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -655,7 +669,7 @@ function selectRepository(path) {
   repositoryPanel = null;
 }
 
-function paintRepositorySidebar(activeRepository) {
+function paintRepositoryMenu(activeRepository) {
   const paths = view.repositories;
   const list = $("#repository-list");
   const existing = list.querySelectorAll("button");
@@ -732,6 +746,8 @@ function paint(pendingTaskFocus) {
   if (activeRepository) title = repoName(activeRepository);
   if (allTasks) title = "All tasks";
   $("#page-title").textContent = title;
+  $(".page-head").classList.toggle("task-context", page === "tasks");
+  $("#repository-picker summary").textContent = activeRepository || allTasks ? "Repositories" : "Workspace";
   $("#repository-nav").hidden = !activeRepository;
   const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
   const showMergedFilter = page === "tasks";
@@ -739,7 +755,7 @@ function paint(pendingTaskFocus) {
   $("#scope-label").hidden = !showRepositoryFilter;
   $("#merged-label").hidden = !showMergedFilter;
   if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
-  paintRepositorySidebar(activeRepository);
+  paintRepositoryMenu(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
   for (const button of document.querySelectorAll("[data-page], [data-repository-page], [data-action=all-tasks]")) {
@@ -750,7 +766,7 @@ function paint(pendingTaskFocus) {
   }
   let headerAction;
   let headerLabel;
-  if (activeRepository) {
+  if (activeRepository && page === "repositories") {
     headerAction = "new";
     headerLabel = "+ New task";
   } else if (page === "helper" && view.repositories.length) {
@@ -774,11 +790,18 @@ function paint(pendingTaskFocus) {
   const focusedSort = document.activeElement?.dataset?.sortOrder;
   if (page === "tasks") {
     const queue = content.querySelector(".queue");
-    const scrollTop = queue?.dataset.scope === selectedRepository ? queue.scrollTop : 0;
-    const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+    const sameScope = queue?.dataset.scope === selectedRepository;
+    const scrollTop = sameScope ? queue.scrollTop : 0;
+    const focusedControl = document.activeElement?.dataset;
+    const focusedTask = focusedControl?.task || pendingTaskFocus;
+    const focusedNewTask = sameScope && focusedControl?.action === "new";
     content.innerHTML = taskBoard();
     if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
     if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+    else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
+    else if (focusedControl?.tab && focusedControl.tab === taskRoute?.tab) {
+      content.querySelector('[data-tab][aria-current="true"]')?.focus({preventScroll: true});
+    }
   }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
@@ -1066,6 +1089,12 @@ function handleAction(id) {
 
 document.addEventListener("click", async event => {
   const control = event.target.closest("button, a[data-task-link]");
+  const button = control?.tagName === "BUTTON" ? control : null;
+  const picker = $("#repository-picker");
+  if (picker.open && (button || !picker.contains(event.target))) {
+    if (button && picker.contains(button)) picker.querySelector("summary").focus();
+    picker.open = false;
+  }
   if (!control || !view) return;
   const data = control.dataset;
   try {
@@ -1075,7 +1104,7 @@ document.addEventListener("click", async event => {
       event.preventDefault();
       const {id, tab} = readTaskRoute(control.search);
       selectTasks(page === "turns" ? turnsRepository : selectedRepository, id, tab);
-      watch();
+      watch({focusTaskTab: true});
     } else if (data.page) {
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
       if (data.page === "helper" && page === "turns" && selectedRepository !== turnsRepository) {
@@ -1123,9 +1152,16 @@ document.addEventListener("click", async event => {
     else if (data.answer) await answerTurn(control);
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
     else if (data.schedule) {
-      await api(data.schedule, {});
-      $("#dialog").close();
-      watch();
+      const dialog = $("#dialog");
+      const editor = submitEditor;
+      try {
+        await api(data.schedule, {});
+        if (dialog.open && submitEditor === editor) dialog.close();
+        watch();
+      } catch (error) {
+        if (dialog.open && submitEditor === editor) $("#form-error").textContent = error.message;
+        else notice(error.message);
+      }
     } else if (data.decision) {
       const task = view.detail.id;
       modal(`${label(data.decision)} issue #${data.issue}`, field("reason", "Reason", "", "textarea", true),
@@ -1135,6 +1171,17 @@ document.addEventListener("click", async event => {
     if ($("#dialog").open) $("#form-error").textContent = error.message;
     else notice(error.message);
   }
+});
+
+$("#repository-picker").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.currentTarget.open) {
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary").focus();
+  }
+});
+
+$("#repository-picker").addEventListener("focusout", event => {
+  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
 });
 
 $("#repo-filter").addEventListener("change", event => {
@@ -1186,8 +1233,16 @@ $("#editor").addEventListener("submit", async event => {
 
 $("#login").addEventListener("submit", event => {
   event.preventDefault();
-  token = event.currentTarget.elements.token.value.trim();
-  event.currentTarget.reset();
+  const form = event.currentTarget;
+  const enteredToken = form.elements.token.value.trim();
+  if (!enteredToken) {
+    $("#login-error").textContent = "Enter a token to connect.";
+    form.elements.token.focus();
+    return;
+  }
+  token = enteredToken;
+  $("#login-error").textContent = "";
+  form.reset();
   openLocation();
 });
 window.addEventListener("popstate", openLocation);

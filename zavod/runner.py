@@ -1,7 +1,9 @@
 import fcntl
 from functools import partial
+from itertools import pairwise
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -85,6 +87,86 @@ REVIEW_DIRECTIONS = (
 
 class Interrupted(Exception):
     pass
+
+
+class AgentExit(Invalid):
+    def __init__(self, returncode, diagnostic):
+        self.summary = f"Agent exited with code {returncode}."
+        super().__init__(f"{self.summary} {diagnostic}" if diagnostic else self.summary)
+
+
+LOG_TAIL_BYTES = 64 * 1024
+DIAGNOSTIC_LIMIT = 400
+STARTUP_DIAGNOSTICS = {
+    b"Error loading config.toml:": rb".+:\d+:\d+: .+",
+    b"Error loading rules:": rb"(?:.+\.rules(?::\d+)?|failed to read rules files from .+): .+",
+}
+
+
+def log_tail_lines(stream):
+    # Tool output can contain very large JSONL records. Skip a partial first record.
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - LOG_TAIL_BYTES - 1))
+    if size > LOG_TAIL_BYTES:
+        stream.readline(LOG_TAIL_BYTES + 1)
+    return stream.read(LOG_TAIL_BYTES).splitlines()
+
+
+def diagnostic_line(message):
+    if isinstance(message, str) and message.strip():
+        line = message.strip().splitlines()[0]
+        if line.isprintable():
+            if len(line) > DIAGNOSTIC_LIMIT:
+                return line[:DIAGNOSTIC_LIMIT - 1] + "…"
+            return line
+    return ""
+
+
+def startup_diagnostic(lines):
+    # Only the path and cause following a recognized heading belong in Error details.
+    for heading, cause in pairwise(lines):
+        pattern = STARTUP_DIAGNOSTICS.get(heading)
+        if pattern and re.fullmatch(pattern, cause):
+            if detail := diagnostic_line(cause.decode(errors="replace")):
+                return detail
+    return ""
+
+
+def agent_diagnostic(events, stderr):
+    for line in reversed(log_tail_lines(events)):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+        elif event.get("type") == "error":
+            error = event
+        else:
+            continue
+        if isinstance(error, dict) and (detail := diagnostic_line(error.get("message"))):
+            return detail
+
+    # Startup failures can reach stderr before Codex emits any events.
+    lines = log_tail_lines(stderr)
+    size = stderr.tell()
+    if detail := startup_diagnostic(lines):
+        return detail
+    if size > LOG_TAIL_BYTES:
+        # A long source excerpt can push the location and cause out of the tail.
+        stderr.seek(0)
+        if detail := startup_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
+            return detail
+
+    lines = [line for line in map(bytes.strip, lines) if line]
+    single_diagnostic = len(lines) == 1 and size <= DIAGNOSTIC_LIMIT
+    for line in reversed(lines):
+        if single_diagnostic or line.lower().startswith((b"error:", b"fatal:")):
+            if detail := diagnostic_line(line.decode(errors="replace")):
+                return detail
+    return ""
 
 
 class Control:
@@ -254,7 +336,6 @@ class Runner:
         schema = temp / "schema.json"
         request = temp / "prompt"
         output = temp / "answer.json"
-        log = temp / "agent.log"
         task = context["task"]
         editable = stage == "help" and task is not None and task["state"] == "draft"
         experiments = task is None or bool(task["experiments"])
@@ -263,21 +344,22 @@ class Runner:
                                                    resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
-        command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
+        command = [self.codex, "exec", "--json", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
         if model is not None:
             command.append(f"--model={model}")
         command.append("-")
-        with request.open("rb") as prompt_file, log.open("wb") as stream:
-            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
-                                  stderr=subprocess.STDOUT,
+        with (
+            request.open("rb") as prompt_file,
+            (temp / "events.jsonl").open("w+b") as events,
+            (temp / "stderr.log").open("w+b") as stderr,
+        ):
+            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file,
+                                  stdout=events, stderr=stderr,
                                   env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
-        control.check()
-        if process.returncode:
-            with log.open("rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 3000))
-                detail = stream.read().decode(errors="replace").strip()
-            raise Invalid(f"Agent exited with code {process.returncode}. {detail}")
+            control.check()
+            if process.returncode:
+                raise AgentExit(process.returncode, agent_diagnostic(events, stderr))
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
