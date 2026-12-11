@@ -973,6 +973,9 @@ class Harness(unittest.TestCase):
     def test_delivery_uses_the_linked_main_worktree_merge_driver(self):
         self.check_delivery_from_release(linked_main=True)
 
+    def test_delivery_ignores_release_worktree_config_when_main_has_no_checkout(self):
+        self.check_delivery_from_release(linked_main=False, release_worktree_policy=True)
+
     def test_delivery_checks_the_reviewed_tip_with_mains_merge_strategy(self):
         self.check_delivery_uses_branch_strategy("main")
 
@@ -1001,7 +1004,7 @@ class Harness(unittest.TestCase):
             self.assertIsNone(git(self.repo, "-c", "core.filesRefLockTimeout=0", "update-ref",
                                   "refs/heads/main", revision, tip or "0" * len(revision), absent_status=128))
 
-    def check_delivery_from_release(self, *, linked_main):
+    def check_delivery_from_release(self, *, linked_main, release_worktree_policy=False):
         feature = self.repo / "feature"
         feature.write_text("original\n")
         git(self.repo, "add", "feature")
@@ -1017,6 +1020,12 @@ class Harness(unittest.TestCase):
             git(self.repo, "worktree", "add", str(main), "main")
             git(self.repo, "config", "extensions.worktreeConfig", "true")
             git(main, "config", "--worktree", "merge.default", "union")
+        elif release_worktree_policy:
+            policy = self.root / "main.gitconfig"
+            git(self.repo, "config", "--file", str(policy), "merge.default", "text")
+            git(self.repo, "config", "includeIf.onbranch:main.path", str(policy))
+            git(self.repo, "config", "extensions.worktreeConfig", "true")
+            git(self.repo, "config", "--worktree", "merge.default", "union")
         else:
             policy = self.root / "release.gitconfig"
             git(self.repo, "config", "--file", str(policy), "merge.default", "union")
@@ -1032,6 +1041,7 @@ class Harness(unittest.TestCase):
             self.assertEqual(author["result_revision"], review["revision"])
             self.assertEqual(git(main, "symbolic-ref", "--short", "HEAD"), "main")
         else:
+            self.assertEqual(len(detail["turns"]), 4, detail["turns"])
             _, original_review, resolution, review = detail["turns"]
             self.assertEqual((resolution["stage"], resolution["revision"], resolution["merge_target"]),
                              ("implement", original_review["revision"], target))
@@ -1040,6 +1050,8 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "main"), target)
         self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "release")
         self.assertEqual(feature.read_text(), "local release edit\n")
+        if release_worktree_policy:
+            self.assertEqual(git(self.repo, "config", "--worktree", "--get", "merge.default"), "union")
 
     def make_reverted_task_edit(self, *, topic_merge=None):
         (self.repo / "shared").write_text("original\n")
@@ -1506,6 +1518,55 @@ class Harness(unittest.TestCase):
 
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["revision"]), ("delivered", author["result_revision"]))
+
+    def test_delivery_keeps_queued_reconciliation_target_through_prune_and_restart(self):
+        task = self.submit("Reconcile a rewritten main")
+        (self.repo / "feature").write_text("main's change\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflicting main tip")
+        target = git(self.repo, "rev-parse", "main")
+        finish = self.store.finish
+
+        def halt_after_queue(job, *args, **kwargs):
+            queued = finish(job, *args, **kwargs)
+            if queued is not None:
+                # Set the scheduler flag in the handoff transaction without canceling the worker.
+                self.store.command("halt", {}, self.ws)
+            return queued
+
+        with patch.object(self.store, "finish", halt_after_queue):
+            self.service.start()
+            self.wait(lambda: self.store.config()["halted"] and not self.service.active)
+        detail = self.cmd("show", task=task["id"])
+        _, review, resolution = detail["turns"]
+        self.assertEqual((resolution["status"], resolution["merge_target"]), ("queued", target))
+
+        pin = self.service.merge_target_ref(resolution)
+        self.assertEqual(git(self.repo, "rev-parse", pin), target)
+        stale_pin = self.service.merge_target_ref(review)
+        git(self.repo, "update-ref", stale_pin, task["base"])
+        self.close_store()
+        git(self.repo, "reset", "--hard", task["base"])
+        git(self.repo, "update-ref", "-d", "ORIG_HEAD")
+        git(self.repo, "reflog", "expire", "--expire=now", "--all")
+        self.assertEqual(git(self.repo, "for-each-ref", "--contains", target, "--format=%(refname)"), pin)
+        unreachable = git(self.repo, "commit-tree", f"{target}^{{tree}}", "-m", "Unreferenced control commit")
+        git(self.repo, "prune", "--expire=now")
+        self.assertIsNone(git(self.repo, "rev-parse", "--quiet", "--verify", unreachable + "^{commit}",
+                              absent_status=1))
+
+        self.open_store()
+        self.service.start()
+        self.assertIsNone(git(self.repo, "show-ref", "--verify", "--hash", stale_pin, absent_status=128))
+        self.assertEqual(git(self.repo, "rev-parse", pin), target)
+        self.cmd("resume")
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        self.assertEqual(git(self.repo, "rev-list", "--parents", "-1", detail["revision"]).split()[1:],
+                         [review["revision"], target])
+        self.assertIsNone(git(self.repo, "show-ref", "--verify", "--hash", pin, absent_status=128))
 
     def test_delivery_fails_if_the_task_branch_moves_during_the_probe(self):
         task = self.submit("Task branch moves after review")

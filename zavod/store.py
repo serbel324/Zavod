@@ -312,13 +312,14 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None):
+                repository=None, merge_target=None, job_id=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
                 raise Invalid("Experiments are disabled for this task")
             repository = task["repository"]
-        job_id = self.next_id("jobs")
+        if job_id is None:
+            job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
                                             merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))
@@ -562,7 +563,9 @@ class Store:
                              WHERE task=? AND status='done' AND merge_target IS NOT NULL
                                AND result_revision IS NOT NULL ORDER BY id DESC""", task)
 
-    def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None):
+    def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None,
+               reconciliation_job_id=None):
+        """Record the result and return the queued job ID for delivery reconciliation."""
         task = job["task"]
         turn = job["id"]
         stage = job["stage"]
@@ -625,8 +628,8 @@ class Store:
             elif delivery_conflict_target is not None:
                 message = f"The delivery check requires reconciliation with local main at commit {delivery_conflict_target}."
                 self.message(task, "scheduler", message, revision, turn)
-                self.enqueue(task, "implement", revision, f"{message} Integrate this commit and verify the result.",
-                             merge_target=delivery_conflict_target)
+                return self.enqueue(task, "implement", revision, f"{message} Integrate this commit and verify the result.",
+                                    merge_target=delivery_conflict_target, job_id=reconciliation_job_id)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)

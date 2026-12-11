@@ -28,6 +28,7 @@ GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
 TEMPORARY_TARGET_RECORD = "temporary-target"
 DELIVERY_SCRATCH = "delivery-rebase"
+PRIVATE_REF_UPDATE = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false", "update-ref")
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash")
 SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                       "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
@@ -935,7 +936,8 @@ class Repository:
 
 
 @contextmanager
-def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconciliations=(), check=None):
+def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconciliations=(), check=None,
+                               reserve_reconciliation_ref=None):
     """Keep the reviewed branch and local main stable through the approval handoff."""
     main = "refs/heads/main"
     task_ref = BRANCH_REF_PREFIX + branch
@@ -990,12 +992,15 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
                                                              reconciliations=reconciliations,
                                                              scratch_directory=directory / DELIVERY_SCRATCH):
                                 conflict = tip
+                if conflict is not None and reserve_reconciliation_ref is not None:
+                    # Pin before preparing the verification transaction. Reftable
+                    # can hold a repository-wide write lock until that transaction ends.
+                    run_git(checkout, *PRIVATE_REF_UPDATE, "--no-deref", reserve_reconciliation_ref(), conflict,
+                            pass_fds=(lock_fd,))
                 # External Git writers do not take Zavod's publication lock.
                 # Prepare a read-only Git transaction after the expensive replay.
-                command = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
-                           "update-ref")
                 verified.enter_context(prepared_ref_transaction(
-                    checkout, task_ref, command, updates, check, lock_fd, commit=False))
+                    checkout, task_ref, PRIVATE_REF_UPDATE, updates, check, lock_fd, commit=False))
             except Invalid as error:
                 if run_git(checkout, "show-ref", "--verify", "--hash", task_ref, absent_status=128) != revision:
                     raise Invalid(branch_moved_message) from error
@@ -1601,6 +1606,11 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
         run_git(path, *hook_options, "worktree", "add", "--quiet", *options, "--", str(checkout), start,
                 pass_fds=(lock_fd,))
         if delivery_tip is not None:
+            # Git can copy the source checkout's worktree configuration. This
+            # temporary target represents an unchecked branch and has no overrides.
+            git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir",
+                                   preserve_output=True).removesuffix("\n"))
+            (git_dir / "config.worktree").unlink(missing_ok=True)
             run_git(checkout, *hook_options, "symbolic-ref", "HEAD", f"refs/heads/{base}", pass_fds=(lock_fd,))
         tree_attributes = False
         if probe:

@@ -33,6 +33,8 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.instance = store.config()["instance"]
+        self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
         # A Build Hosts view reads scheduler and probe state under the same lock.
         lock = threading.RLock()
@@ -56,6 +58,7 @@ class Service:
                                             lambda: self.closing, store.build_hosts())
 
     def start(self):
+        self.reconcile_merge_targets()
         recovery_git = guarded_local_git()
         # A claimed merge can create a temporary checkout after unregistering.
         # Release it on restart even if its turn is ineligible to run.
@@ -490,6 +493,8 @@ class Service:
                 with self.changed, self.store.db:
                     control.check()
                     self.store.finish(job, result, revision, draft_snapshot=context["task"])
+                if job["merge_target"] and result["action"] != "input":
+                    self.release_merge_target(job)
         except Exception as error:
             with self.changed, self.store.db:
                 if job["task"] in self.deleting:
@@ -527,7 +532,20 @@ class Service:
             reconciliations = self.store.completed_reconciliations(task)
             lock = self.repository_locks[path]
         # A manual merge can hold the checkout lock while a user hook is running.
-        with ExitStack() as locks:
+        with ExitStack() as cleanup, ExitStack() as locks:
+            reconciliation = None
+
+            def reserve_reconciliation_ref():
+                nonlocal reconciliation
+                if reconciliation is None:
+                    # The reservation must survive a rollback of the approval so a
+                    # later turn cannot reuse the ref left by an interrupted write.
+                    with self.changed, self.store.db:
+                        control.check()
+                        reconciliation = {"id": self.store.next_id("jobs"), "repository": path}
+                    cleanup.callback(self.release_merge_target, reconciliation)
+                return self.merge_target_ref(reconciliation)
+
             while not lock.acquire(timeout=0.1):
                 control.check()
             locks.callback(lock.release)
@@ -537,7 +555,8 @@ class Service:
                 run_git = guarded_local_git(control)
                 checkout = self.workspace.checkout(path, run_git)
                 conflict_target = locks.enter_context(repositories.verified_delivery_conflict(
-                    checkout, branch, revision, run_git, check=control.check, reconciliations=reconciliations))
+                    checkout, branch, revision, run_git, check=control.check, reconciliations=reconciliations,
+                    reserve_reconciliation_ref=reserve_reconciliation_ref))
             except (Invalid, OSError) as error:
                 probe_error = error
 
@@ -546,7 +565,39 @@ class Service:
                 # A finding opened during the probe takes precedence even if Git failed.
                 if probe_error is not None and not self.store.has_open_issues(task, after_review=result):
                     raise probe_error
-                self.store.finish(job, result, revision, delivery_conflict_target=conflict_target)
+                queued = self.store.finish(job, result, revision, delivery_conflict_target=conflict_target,
+                                           reconciliation_job_id=reconciliation["id"] if reconciliation else None)
+            if queued is not None:
+                cleanup.pop_all()  # The queued turn now owns the ref.
+
+    def merge_target_ref(self, job):
+        return f"{self.merge_target_prefix}{job['id']}"
+
+    def reconcile_merge_targets(self):
+        # IDs are global to this state directory. Linked checkouts can share the refs.
+        retained = {self.merge_target_ref(job) for job in self.store.rows(
+            "SELECT id FROM jobs WHERE merge_target IS NOT NULL AND status!='done'")}
+        run_git = guarded_local_git()
+        for path in self.store.repositories(include_unregistered=True):
+            try:
+                checkout = self.workspace.checkout(path, run_git)
+                refs = run_git(checkout, "for-each-ref", "--format=%(refname) %(objectname)", self.merge_target_prefix)
+                for entry in refs.splitlines():
+                    ref, target = entry.split()
+                    suffix = ref.removeprefix(self.merge_target_prefix)
+                    if suffix.isascii() and suffix.isdecimal() and ref not in retained:
+                        run_git(checkout, *repositories.PRIVATE_REF_UPDATE, "--no-deref", "-d", ref, target)
+            except (Invalid, OSError) as error:
+                logging.getLogger(__name__).warning("Could not reconcile merge targets in %s: %s", path, error)
+
+    def release_merge_target(self, job):
+        ref = self.merge_target_ref(job)
+        try:
+            run_git = guarded_local_git()
+            checkout = self.workspace.checkout(job["repository"], run_git)
+            run_git(checkout, *repositories.PRIVATE_REF_UPDATE, "--no-deref", "-d", ref)
+        except (Invalid, OSError) as error:
+            logging.getLogger(__name__).warning("Could not release merge target for turn %s: %s", job["id"], error)
 
     @contextmanager
     def publish_local(self, path, task_id, control):
