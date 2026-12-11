@@ -57,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-                  "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml")}
+                  "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml"),
+                  "/fonts/barlow-condensed-800.woff2": ("fonts/barlow-condensed-800.woff2", "font/woff2")}
         asset = assets.get(self.path.partition("?")[0])
         if not asset:
             self.respond(404, {"error": "Unknown endpoint"})
@@ -65,7 +66,7 @@ class Handler(BaseHTTPRequestHandler):
         filename, mime = asset
         content = (Path(__file__).with_name("web") / filename).read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type", f"{mime}; charset=utf-8")
+        self.send_header("Content-Type", f"{mime}; charset=utf-8" if mime.startswith("text/") else mime)
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)

@@ -81,6 +81,7 @@ function disconnect(message = "") {
   tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
+  $("#repository-picker").open = false;
   $("#connect").hidden = false;
   $("#login-error").textContent = message;
   if ($("#dialog").open) $("#dialog").close();
@@ -97,7 +98,8 @@ async function watch() {
   watching?.abort();
   const controller = new AbortController();
   watching = controller;
-  // The old controls stay visible until the response matches the new selection.
+  // Making the previous view inert can blur the task button that started this request.
+  let pendingTaskFocus = document.activeElement?.dataset?.task;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -122,7 +124,8 @@ async function watch() {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint({liveUpdate: true});
+      paint({liveUpdate: true, pendingTaskFocus: document.activeElement === document.body ? pendingTaskFocus : null});
+      pendingTaskFocus = null;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -197,16 +200,16 @@ function repoField(repository) {
 
 function overview(task) {
   const refs = [
+    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
-    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
-    ${pending.length ? `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>` : ""}
+    ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse())}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
@@ -231,14 +234,15 @@ function messageTime(msg) {
   return new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
 }
 
-function thread(messages, anchorMessages = false) {
+function thread(messages, inDiscussion = false) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
-    const anchor = anchorMessages ? ` id="discussion-message-${escapeHTML(msg.id)}" data-discussion-message="${escapeHTML(msg.id)}"` : "";
+    const anchor = inDiscussion ? ` data-discussion-message="${escapeHTML(msg.id)}"` : "";
+    const message = inDiscussion ? `Message #${escapeHTML(msg.id)} · ` : "";
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    return `<article class="entry"${anchor}><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${escapeHTML(messageTime(msg))}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"${anchor}><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${message}${escapeHTML(messageTime(msg))}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
@@ -300,14 +304,24 @@ function discussion(messages, turns) {
 
 function issues(entries) {
   if (!entries.length) return '<p class="hint">No issues recorded.</p>';
+  const messages = new Map(view.thread.map(message => [message.id, message]));
   let html = "";
   for (const issue of entries) {
+    const decision = messages.get(issue.decision_message);
+    let attribution = `Opened by ${escapeHTML(issue.opener)}`;
+    if (decision) attribution += ` · ${escapeHTML(label(issue.state))} by ${escapeHTML(decision.speaker)}`;
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
-      <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
+      <p>${escapeHTML(issue.body)}</p><span class="meta">${attribution}</span>`;
     if (issue.state === "open") {
       html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
       if (issue.opener === "user") html += `<button data-issue="${issue.id}" data-decision="dismiss">Dismiss</button>`;
       html += "</div>";
+    } else if (decision) {
+      if (decision.speaker === "user") html += `<p>${escapeHTML(decision.body)}</p>`;
+      const link = decision.job ? `View review from turn #${escapeHTML(decision.job)}` : "View decision in Discussion";
+      html += `<div class="actions"><button data-tab="discussion" data-message="${escapeHTML(decision.id)}">${link}</button></div>`;
+    } else {
+      html += '<div class="actions"><button data-tab="discussion">View discussion</button></div>';
     }
     html += "</article>";
   }
@@ -326,8 +340,17 @@ function turnList(turns) {
   return turns.map(turn => {
     const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
       repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
-    let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
-      ${badge(turn.status)}</div><span class="meta">${escapeHTML(refs.join(" · "))}</span>`;
+    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${escapeHTML(refs.join(" · "))}</span></div>`;
+    if (turn.status === "waiting_input") {
+      const {question, options} = turn.input_request ?? {options: []};
+      if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
+      const choices = options.map((option, index) =>
+        `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("");
+      html += `<div class="input-answers" role="group" aria-label="Answer the agent">
+        ${choices ? `<div class="answer-options">${choices}</div>` : ""}
+        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
+    }
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
@@ -337,21 +360,15 @@ function turnList(turns) {
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
-    if (turn.status === "waiting_input") {
-      const {question, options} = turn.input_request ?? {options: []};
-      if (question) html += `<p>${escapeHTML(question)}</p>`;
-      html += `<div class="actions input-answers" role="group" aria-label="Answer the agent">
-        ${options.map((option, index) => `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("")}
-        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
-    }
     return html + "</article>";
   }).join("");
 }
 
 function detail(task) {
-  if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
-  if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
+  if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
+    <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
+  if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
+  if (!task) return `<section class="work-order blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
@@ -375,14 +392,33 @@ function detail(task) {
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
     body = `<div data-discussion-task="${escapeHTML(task.id)}">${list}</div>`;
   }
-  return `<section class="panel"><div class="detail-head"><div class="item-head">
-    <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
+  return `<section class="work-order"><header class="detail-head"><div class="order-meta">
+    ${badge(task.state)}<span class="order-id">Task #${task.id}</span></div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
-    <div class="actions">${draft ? action("edit", "Edit draft") : ""}
-      ${submit}${action("delete", "Delete task")}</div>
+    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     ${draft && submission?.error ? `<p class="error" role="alert">${escapeHTML(submission.error)}</p>` : ""}
     ${!draft && submission?.warning ? `<p class="hint" role="status">${escapeHTML(submission.warning)}</p>` : ""}
-    </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
+    </header><nav class="tabs" aria-label="Task details">${names}</nav><div class="order-body">${body}</div>
+    <footer class="order-actions">${action("delete", "Delete task")}</footer></section>`;
+}
+
+const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
+
+function taskRow(task) {
+  const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
+    queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
+  const work = groups.map(({stage, status, count}) => {
+    const quantity = count > 1 ? ` ×${count}` : "";
+    return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
+  });
+  if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
+  const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
+  return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
+    aria-pressed="${task.id === selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+      ${work.length ? badge(task.state) : ""}</span>
+    <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
+    <strong>${escapeHTML(task.title)}</strong>
+    ${selectedRepository ? "" : `<span class="queue-repo">${escapeHTML(repoName(task.repository))}</span>`}</span></button>`;
 }
 
 function taskBoard() {
@@ -391,12 +427,13 @@ function taskBoard() {
     metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
-  const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
-    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.waiting_input ? "waiting_input" : task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
-  return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
-    <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+  const rows = tasks.map(taskRow).join("");
+  return `<div class="board"><section class="dispatch-roster" aria-label="Task queue">
+    <header class="roster-head"><div class="roster-title"><h2>Task queue</h2>
+      <span class="roster-count" aria-label="${tasks.length} tasks">${tasks.length}</span></div>
+      ${selectedRepository ? action("new", "+ New task") : ""}</header>
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div>
+    <div class="metrics">${metrics}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -634,7 +671,7 @@ function selectRepository(path) {
   tab = "overview";
 }
 
-function paintRepositorySidebar(activeRepository) {
+function paintRepositoryMenu(activeRepository) {
   const paths = view.repositories;
   const list = $("#repository-list");
   const existing = list.querySelectorAll("button");
@@ -721,35 +758,44 @@ function discussionAnchor(discussion) {
   return firstMessage ?? firstSummary;
 }
 
-function boardFocusSelector(content, sameTask) {
+function discussionFocusSelector(content, sameTask) {
   const focused = document.activeElement;
-  if (!focused || !content.contains(focused)) return;
-  // Only queue and tab navigation retain their identity when another task replaces this one.
-  if (!sameTask && !focused.matches("[data-task], [data-tab]")) return;
+  if (!focused?.closest(".work-order") || !content.contains(focused)) return;
+  // Tab navigation retains its identity when another task replaces this one.
+  if (!sameTask && !focused.matches("[data-tab]")) return;
   if (focused.id) return `#${CSS.escape(focused.id)}`;
-  for (const attribute of ["data-tab", "data-task", "data-action"]) {
+  for (const attribute of ["data-tab", "data-action"]) {
     if (focused.hasAttribute(attribute)) {
       return `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
     }
   }
 }
 
-function paintDiscussionBoard(content, taskId, liveUpdate) {
-  const discussion = content.querySelector(`[data-discussion-task="${taskId}"]`);
+function paintTaskBoard(content, {liveUpdate, pendingTaskFocus}) {
+  const queue = content.querySelector(".queue");
+  const sameScope = queue?.dataset.scope === selectedRepository;
+  const scrollTop = sameScope ? queue.scrollTop : 0;
+  const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+  const focusedNewTask = sameScope && document.activeElement?.dataset?.action === "new";
+  const onDiscussion = tab === "discussion" && view.detail;
+  const discussion = onDiscussion && content.querySelector(`[data-discussion-task="${view.detail.id}"]`);
   const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
-  const focusSelector = boardFocusSelector(content, Boolean(discussion));
+  const focusSelector = onDiscussion && discussionFocusSelector(content, Boolean(discussion));
   const anchor = liveUpdate && discussion && discussionAnchor(discussion);
   content.innerHTML = taskBoard();
+  if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
   for (const id of opened) {
     const summary = document.getElementById(id);
     if (summary) summary.parentElement.open = true;
   }
-  if (focusSelector) content.querySelector(focusSelector)?.focus({preventScroll: true});
+  if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+  else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
+  else if (focusSelector) content.querySelector(focusSelector)?.focus({preventScroll: true});
   const row = anchor && document.getElementById(anchor.id);
   if (row) window.scrollBy(0, row.getBoundingClientRect().top - anchor.top);
 }
 
-function paint({liveUpdate = false} = {}) {
+function paint({liveUpdate = false, pendingTaskFocus} = {}) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -760,6 +806,8 @@ function paint({liveUpdate = false} = {}) {
   if (activeRepository) title = repoName(activeRepository);
   if (allTasks) title = "All tasks";
   $("#page-title").textContent = title;
+  $(".page-head").classList.toggle("task-context", page === "tasks");
+  $("#repository-picker summary").textContent = activeRepository || allTasks ? "Repositories" : "Workspace";
   $("#repository-nav").hidden = !activeRepository;
   const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
   const showMergedFilter = page === "tasks";
@@ -767,7 +815,7 @@ function paint({liveUpdate = false} = {}) {
   $("#scope-label").hidden = !showRepositoryFilter;
   $("#merged-label").hidden = !showMergedFilter;
   if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
-  paintRepositorySidebar(activeRepository);
+  paintRepositoryMenu(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
   for (const button of document.querySelectorAll("[data-page], [data-repository-page], [data-action=all-tasks]")) {
@@ -778,7 +826,7 @@ function paint({liveUpdate = false} = {}) {
   }
   let headerAction;
   let headerLabel;
-  if (activeRepository) {
+  if (activeRepository && page === "repositories") {
     headerAction = "new";
     headerLabel = "+ New task";
   } else if (page === "helper" && view.repositories.length) {
@@ -800,10 +848,7 @@ function paint({liveUpdate = false} = {}) {
   buildHostsMarkup = null;
   const content = $("#content");
   const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") {
-    if (tab === "discussion" && view.detail) paintDiscussionBoard(content, view.detail.id, liveUpdate);
-    else content.innerHTML = taskBoard();
-  }
+  if (page === "tasks") paintTaskBoard(content, {liveUpdate, pendingTaskFocus});
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
@@ -1087,6 +1132,11 @@ function handleAction(id) {
 
 document.addEventListener("click", async event => {
   const button = event.target.closest("button");
+  const picker = $("#repository-picker");
+  if (picker.open && (button || !picker.contains(event.target))) {
+    if (button && picker.contains(button)) picker.querySelector("summary").focus();
+    picker.open = false;
+  }
   if (!button || !view) return;
   const data = button.dataset;
   try {
@@ -1115,7 +1165,18 @@ document.addEventListener("click", async event => {
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
     else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
-    else if (data.tab) { tab = data.tab; paint(); }
+    else if (data.tab) {
+      tab = data.tab;
+      paint();
+      if (data.message) {
+        const message = $(`#message-${Number(data.message)}`);
+        if (message) {
+          message.closest(".discussion-entry").open = true;
+          message.focus({preventScroll: true});
+          message.scrollIntoView({block: "start"});
+        }
+      }
+    }
     else if (data.action === "submit") {
       const task = view.detail.id;
       button.disabled = true;
@@ -1137,6 +1198,17 @@ document.addEventListener("click", async event => {
     if ($("#dialog").open) $("#form-error").textContent = error.message;
     else notice(error.message);
   }
+});
+
+$("#repository-picker").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.currentTarget.open) {
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary").focus();
+  }
+});
+
+$("#repository-picker").addEventListener("focusout", event => {
+  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
 });
 
 $("#repo-filter").addEventListener("change", event => {

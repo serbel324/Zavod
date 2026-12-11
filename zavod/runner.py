@@ -1,7 +1,9 @@
 import fcntl
 from functools import partial
+from itertools import pairwise
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -14,16 +16,23 @@ from .workspace import git
 DIRECTIONS = {
     "help": "Assist the human with the current request in turn.request.",
     "design": "Write the design proposal or revision directly in your message for the reviewer.",
-    "implement": "Implement the task and address feedback in this private worktree. Run relevant checks. "
-                 "If the work warrants a design review first, choose propose_design with the proposal "
-                 "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.",
+    "implement": (
+        "Implement the task and address feedback in this private worktree. Run relevant checks. "
+        "If the work warrants a design review first, choose propose_design with the proposal "
+        "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
+        "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
+        "the user acted on through to the write and its recorded result. Before handoff, walk through "
+        "one plausible intervening change. Check that the write respects the user's intent and the "
+        "record reflects what happened. Add a focused regression check when warranted. If local checks "
+        "are unavailable, state which outcome remains unverified and why."
+    ),
     "design_review": (
         "Review the author's latest design proposal in the task thread against the task and acceptance "
         "criteria. Inspect relevant repository interfaces and constraints to assess feasibility, scope, "
         "dependencies, alternatives, compatibility, failure modes, and the proposed verification."
     ),
     "code_review": (
-        "Review the entire committed change in this worktree using `git diff <base> <revision>` with "
+        "On every code review, inspect the entire committed change using `git diff <base> <revision>` with "
         "task.base and turn.revision. Include all changed paths, including renames, deletions, build "
         "declarations, and tests. Check the change against the task requirements and acceptance "
         "criteria, and look for regressions. Report using these four passes in order.\n"
@@ -38,10 +47,22 @@ DIRECTIONS = {
         "and interactions, along with test cost and suite placement where relevant.\n"
         "Identify the reviewed revision, mark passes with no findings, and disclose coverage gaps. "
         "Report each finding in its most relevant pass, ordered by severity and then certainty. "
-        "Attribute reported checks to the author or experimenter as appropriate."
+        "Attribute reported checks to the author or experimenter as appropriate.\n\n"
+        "Make the first code review self-contained. On a re-review, compare each pass with prior code "
+        "reviews in the thread. Give current evidence and consequences for new findings, regressions, "
+        "and changes in impact. For verified fixes, cite the code or assertions that address the finding. "
+        "For unchanged nonblocking observations, give only a brief reference to the prior turn or "
+        "revision. If new evidence establishes a blocker for a previously settled concern, explain "
+        "what changed and open an issue unless one is already open for it."
     ),
-    "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
-                  "the pass condition. Report the commands and evidence, including any limitations.",
+    "experiment": (
+        "Run the requested scenario at the assigned commit on the Zavod host. Use prior results in the "
+        "thread. You can check an unknown prerequisite directly. If setup is blocked, use an "
+        "alternative method when it can observe the requested behavior. Report the method, commands, "
+        "observations, and limits of what they establish. Choose pass when the observations meet the "
+        "pass condition and fail when they contradict it. If an unmet prerequisite prevents that "
+        "observation, choose inconclusive and identify the prerequisite and the assertion left untested."
+    ),
 }
 
 
@@ -66,6 +87,86 @@ REVIEW_DIRECTIONS = (
 
 class Interrupted(Exception):
     pass
+
+
+class AgentExit(Invalid):
+    def __init__(self, returncode, diagnostic):
+        self.summary = f"Agent exited with code {returncode}."
+        super().__init__(f"{self.summary} {diagnostic}" if diagnostic else self.summary)
+
+
+LOG_TAIL_BYTES = 64 * 1024
+DIAGNOSTIC_LIMIT = 400
+STARTUP_DIAGNOSTICS = {
+    b"Error loading config.toml:": rb".+:\d+:\d+: .+",
+    b"Error loading rules:": rb"(?:.+\.rules(?::\d+)?|failed to read rules files from .+): .+",
+}
+
+
+def log_tail_lines(stream):
+    # Tool output can contain very large JSONL records. Skip a partial first record.
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - LOG_TAIL_BYTES - 1))
+    if size > LOG_TAIL_BYTES:
+        stream.readline(LOG_TAIL_BYTES + 1)
+    return stream.read(LOG_TAIL_BYTES).splitlines()
+
+
+def diagnostic_line(message):
+    if isinstance(message, str) and message.strip():
+        line = message.strip().splitlines()[0]
+        if line.isprintable():
+            if len(line) > DIAGNOSTIC_LIMIT:
+                return line[:DIAGNOSTIC_LIMIT - 1] + "…"
+            return line
+    return ""
+
+
+def startup_diagnostic(lines):
+    # Only the path and cause following a recognized heading belong in Error details.
+    for heading, cause in pairwise(lines):
+        pattern = STARTUP_DIAGNOSTICS.get(heading)
+        if pattern and re.fullmatch(pattern, cause):
+            if detail := diagnostic_line(cause.decode(errors="replace")):
+                return detail
+    return ""
+
+
+def agent_diagnostic(events, stderr):
+    for line in reversed(log_tail_lines(events)):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+        elif event.get("type") == "error":
+            error = event
+        else:
+            continue
+        if isinstance(error, dict) and (detail := diagnostic_line(error.get("message"))):
+            return detail
+
+    # Startup failures can reach stderr before Codex emits any events.
+    lines = log_tail_lines(stderr)
+    size = stderr.tell()
+    if detail := startup_diagnostic(lines):
+        return detail
+    if size > LOG_TAIL_BYTES:
+        # A long source excerpt can push the location and cause out of the tail.
+        stderr.seek(0)
+        if detail := startup_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
+            return detail
+
+    lines = [line for line in map(bytes.strip, lines) if line]
+    single_diagnostic = len(lines) == 1 and size <= DIAGNOSTIC_LIMIT
+    for line in reversed(lines):
+        if single_diagnostic or line.lower().startswith((b"error:", b"fatal:")):
+            if detail := diagnostic_line(line.decode(errors="replace")):
+                return detail
+    return ""
 
 
 class Control:
@@ -159,11 +260,20 @@ def prompt(context):
             instructions += (
                 " Use experiment when evidence is needed: put the scenario in message and its pass condition "
                 "in pass_condition. Leave pass_condition empty for actions that request no testing. "
+                "Scheduled experiments run on the Zavod host, even when SSH build hosts are listed. "
+                "In the scenario, cite relevant prior results from the thread by turn and revision. "
+                "State what new evidence the run can establish and how the method can observe the "
+                "pass condition on this host. The run can first check an unknown prerequisite. "
+                "If an equivalent run was blocked by the environment, request a repeat only if you "
+                "identify a changed prerequisite, a revision change relevant to that failure, or a "
+                "different method available here that can observe the pass condition. "
+                "Otherwise report the remaining gap and omit the request. "
                 "When build_slots is zero, an experiment waits for a local build slot on the Zavod server."
             )
             if stage == "code_review":
                 instructions += (
                     " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
+                    "Justify the follow-up against prior results and host capabilities as for a blocking request. "
                     "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
                 )
         else:
@@ -226,7 +336,6 @@ class Runner:
         schema = temp / "schema.json"
         request = temp / "prompt"
         output = temp / "answer.json"
-        log = temp / "agent.log"
         task = context["task"]
         editable = stage == "help" and task is not None and task["state"] == "draft"
         experiments = task is None or bool(task["experiments"])
@@ -235,21 +344,22 @@ class Runner:
                                                    resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
-        command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
+        command = [self.codex, "exec", "--json", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
         if model is not None:
             command.append(f"--model={model}")
         command.append("-")
-        with request.open("rb") as prompt_file, log.open("wb") as stream:
-            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
-                                  stderr=subprocess.STDOUT,
+        with (
+            request.open("rb") as prompt_file,
+            (temp / "events.jsonl").open("w+b") as events,
+            (temp / "stderr.log").open("w+b") as stderr,
+        ):
+            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file,
+                                  stdout=events, stderr=stderr,
                                   env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
-        control.check()
-        if process.returncode:
-            with log.open("rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 3000))
-                detail = stream.read().decode(errors="replace").strip()
-            raise Invalid(f"Agent exited with code {process.returncode}. {detail}")
+            control.check()
+            if process.returncode:
+                raise AgentExit(process.returncode, agent_diagnostic(events, stderr))
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))

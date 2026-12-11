@@ -51,15 +51,15 @@ The container runs as a non-root user with all capabilities dropped. Codex uses 
 
 ## Work across repositories
 
-Use **Add repository** in the left sidebar or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
+Use **Add repository** in the menu beside the page title or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
 
 Use **Remove repository** on the checkout’s **Overview** or `python3 -m zavod remove-repo /path/to/checkout` to unregister it. Active turns finish and queued work waits until you register the same path again. Task history, branches and worktrees are preserved. You can remove the last checkout.
 
-Select a checkout in the sidebar and use **New task** in its repository bar to create a task there. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
+Select a checkout in that menu and use **New task** on its **Overview** or beside **Task queue** to create a task there. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
 
-Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the sidebar includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
+Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the repository menu includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
 
-Select a checkout in the sidebar to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
+Select a checkout in the repository menu to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
 
 For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.
 
@@ -77,7 +77,7 @@ Set an optional **Priority** while drafting. Higher numbers run first and a blan
 
 Set **Branch name** to `area/component/feature`, for example `storage/disk/improve-trim-admission`. Use `--branch` with `draft` or `edit` in the CLI. A blank name generates `<checkout>/tasks/<short-feature>` with Git-safe segments. Zavod derives the feature from the title, skips common English connecting words, and caps it at 40 characters before adding any numeric suffix for a conflict. At submission, Zavod checks local names and checks remote availability if it already knows where to publish. It then reserves the local branch. If Zavod needs fork discovery to identify the publishing remote or the remote check fails, it checks availability when you create a pull request. **Create PR** can publish the approved commit under a free name if the requested name is taken.
 
-When a task is **Waiting for input**, open it and find the decision under **Needs attention** on its **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
+When a task is **Waiting for input**, select its queue row to see the agent’s question at the top of the work order’s **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
 
 The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 

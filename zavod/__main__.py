@@ -94,7 +94,7 @@ def display(command, result):
     if command == "chat":
         for row in result:
             revision = f" @{row['revision'][:12]}" if row['revision'] else ""
-            print(f"{row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
+            print(f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
     elif command == "delete":
         print(f"Deleted task #{result['id']}.")
     elif command == "restart":
