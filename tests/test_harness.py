@@ -5676,11 +5676,15 @@ signal.pause()
 
     def test_server_reports_the_revision_of_its_checkout_at_startup(self):
         source = self.make_repo("server")
+        (source / "zavod").mkdir()
+        (source / "zavod" / "server.py").write_text("# server entry point\n")
+        git(source, "add", "zavod/server.py")
+        git(source, "commit", "-qm", "add server entry point")
         checkout = self.root / "server-worktree"
         git(source, "worktree", "add", "--detach", str(checkout))
         startup_head = git(checkout, "rev-parse", "HEAD")
         package = checkout / "zavod"
-        package.mkdir()
+        (package / "server.py").write_text("# local changes\n")
         with patch("zavod.server_info.__file__", str(package / "server_info.py")):
             self.close_store()
             before = datetime.now(timezone.utc)
@@ -5706,6 +5710,19 @@ signal.pause()
             restarted = self.cmd("config")
             self.assertEqual(restarted["server_revision"], next_head)
             self.assertNotEqual(restarted["server_started_at"], config["server_started_at"])
+
+    def test_unstamped_package_in_unrelated_checkout_has_no_revision(self):
+        package = self.repo / "zavod"
+        package.mkdir()
+        (package / "server.py").write_text("# unpacked server entry point\n")
+        # Even adding the file to the index cannot identify it with this commit.
+        git(self.repo, "add", "zavod/server.py")
+        with patch("zavod.server_info.__file__", str(package / "server_info.py")):
+            self.close_store()
+            self.open_store()
+            self.service.start()
+            self.assertIsNone(self.cmd("config")["server_revision"])
+            self.assertIsNone(self.service.view({})["config"]["server_revision"])
 
     def test_server_starts_with_and_without_packaged_revision_metadata(self):
         # An unpacked copy inside a managed repository has no revision of its own.

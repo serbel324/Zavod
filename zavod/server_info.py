@@ -19,8 +19,12 @@ def startup_revision():
             # Only the loaded package's checkout can identify the server. Ignore
             # ambient Git overrides and prevent discovery in parent directories.
             env = {name: None for name in os.environ if name.startswith("GIT_")}
-            revision = git(package.parent, "--git-dir=.git", "rev-parse", "--verify", "HEAD",
-                           env=env, run=partial(subprocess.run, timeout=5))
+            checkout_git = partial(git, package.parent, "--git-dir=.git",
+                                   env=env, run=partial(subprocess.run, timeout=5))
+            revision = checkout_git("rev-parse", "--verify", "HEAD^{commit}")
+            # An archive unpacked into another checkout can share its .git directory.
+            if checkout_git("cat-file", "-t", f"{revision}:zavod/server.py") != "blob":
+                return None
     except (OSError, Invalid, UnicodeError, subprocess.TimeoutExpired):
         return None
     if len(revision) in (40, 64) and re.fullmatch(r"[0-9a-fA-F]+", revision):
