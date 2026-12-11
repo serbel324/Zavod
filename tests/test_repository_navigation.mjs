@@ -345,6 +345,45 @@ test("Discussion groups interleaved turns and preserves each original message in
   checkRows([[11, 4, 2], [10], [9], [8], [7], [6, 5, 3], [1]]);
 });
 
+test("resumed discussion turns preview the answer linked to the latest question", async () => {
+  const repository = "/checkouts/source";
+  const turn = {id: 12, stage: "implement", outcome: "input", status: "queued"};
+  const task = {id: 4, title: "Resume after input", repository, state: "active", turns: [turn]};
+  const messages = [];
+  function add(job, speaker, body, revision = "abcdef0123") {
+    messages.push({id: messages.length + 1, job, speaker, body, revision, created: "2026-12-10 10:00:00"});
+  }
+  add(turn.id, "author", "[input] Which branch?");
+  add(turn.id, "user", "Use main");
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  const content = element("#content");
+  function checkSummary(status, excerpt) {
+    const summary = content.innerHTML.match(/<summary id="discussion-turn-12">(.*?)<\/summary>/s)[1];
+    assert.ok(summary.includes('class="badge input">Input requested</span>'));
+    assert.ok(summary.includes(`class="badge ${status}"`));
+    assert.ok(summary.includes(`class="discussion-excerpt">${excerpt}</span>`));
+  }
+  await renderView();
+  await clickButton({tab: "discussion"});
+  checkSummary("queued", "Use main");
+  assert.ok(content.innerHTML.includes("<p>[input] Which branch?</p>"));
+  add(turn.id, "scheduler", "Turn #12 failed: Worker timed out");
+  add(turn.id, "user", "Retry turn #12.", null);
+  turn.status = "running";
+  await renderView();
+  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "oldest"}});
+  checkSummary("running", "Use main");
+
+  add(turn.id, "author", "[input] Which target?");
+  turn.status = "waiting_input";
+  await renderView();
+  checkSummary("waiting_input", "Which target?");
+  add(null, "user", "Use staging");
+  turn.status = "queued";
+  await renderView();
+  checkSummary("queued", "Which target?");
+});
+
 test("a failed discussion turn shows its current error and keeps the answered question on expansion", async () => {
   const repository = "/checkouts/source";
   const turn = {id: 12, repository, stage: "implement", outcome: "input", status: "failed", error: "Worker timed out"};

@@ -268,9 +268,15 @@ function discussionTurn(messages, turn) {
   let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
   if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
   if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
-  // A resumed turn can fail while its outcome still describes the answered input request.
   let body = result ? result.body.slice(prefix.length) : representative.body;
-  if (turn?.status === "failed") body = turn.error || newestFirst[0].body;
+  if (turn?.status === "failed") {
+    body = turn.error || newestFirst[0].body;
+  } else if (turn?.outcome === "input" && result && ["queued", "running"].includes(turn.status)) {
+    // Targeted answers carry the question's revision. A later manual retry has no revision.
+    const answer = newestFirst.find(msg =>
+      msg.speaker === "user" && msg.id > result.id && msg.revision === result.revision);
+    if (answer) body = answer.body;
+  }
   return discussionDisclosure("turn", job, heading, body, messages);
 }
 
@@ -715,9 +721,11 @@ function discussionAnchor(discussion) {
   return firstMessage ?? firstSummary;
 }
 
-function boardFocusSelector(content) {
+function boardFocusSelector(content, sameTask) {
   const focused = document.activeElement;
   if (!focused || !content.contains(focused)) return;
+  // Only queue and tab navigation retain their identity when another task replaces this one.
+  if (!sameTask && !focused.matches("[data-task], [data-tab]")) return;
   if (focused.id) return `#${CSS.escape(focused.id)}`;
   for (const attribute of ["data-tab", "data-task", "data-action"]) {
     if (focused.hasAttribute(attribute)) {
@@ -729,7 +737,7 @@ function boardFocusSelector(content) {
 function paintDiscussionBoard(content, taskId, liveUpdate) {
   const discussion = content.querySelector(`[data-discussion-task="${taskId}"]`);
   const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
-  const focusSelector = boardFocusSelector(content);
+  const focusSelector = boardFocusSelector(content, Boolean(discussion));
   const anchor = liveUpdate && discussion && discussionAnchor(discussion);
   content.innerHTML = taskBoard();
   for (const id of opened) {

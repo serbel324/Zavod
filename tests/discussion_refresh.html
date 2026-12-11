@@ -4,8 +4,11 @@
 <title>Discussion refresh regression</title>
 <h1>Discussion refresh regression</h1>
 <p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/discussion_refresh.html</code>.</p>
+<p>To exercise native keyboard activation, <a href="?keyboard">run the keyboard check</a> and press Enter when prompted at each width.</p>
 <pre id="result">Running…</pre>
 <script>
+const keyboardCheck = new URLSearchParams(location.search).has("keyboard");
+
 async function exercise(width, markup) {
   function check(condition, message) {
     if (!condition) throw Error(`${width} px: ${message}`);
@@ -21,8 +24,13 @@ async function exercise(width, markup) {
   Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
   let poll = Promise.withResolvers();
   let respond;
-  win.fetch = path => {
+  let submittedTask;
+  win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/submit") {
+      submittedTask = JSON.parse(options.body).task;
+      return Promise.resolve({ok: true, json: () => ({})});
+    }
     check(path === "/api/view", `Unexpected request ${path}`);
     const response = Promise.withResolvers();
     respond = response.resolve;
@@ -53,10 +61,11 @@ async function exercise(width, markup) {
   const requestId = add(helper.id, "user", "Please review these details.\n" + "A line of original text.\n".repeat(75));
   const noteId = add(null, "user", "Another note while the helper is working.");
   const task = {id: 1, title: "Long discussion", repository: "/repo", state: "active", turns};
-  async function refresh() {
+  let version = 0;
+  async function refresh(tasks = [task], messages = thread) {
     await poll.promise;
     poll = Promise.withResolvers();
-    respond({ok: true, json: () => ({version: String(thread.length), tasks: [task], detail: task, thread,
+    respond({ok: true, json: () => ({version: String(++version), tasks, detail: tasks.at(-1), thread: messages,
       repositories: [task.repository], active: 0, counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})});
     await poll.promise;
   }
@@ -118,6 +127,35 @@ async function exercise(width, markup) {
   summary().focus();
   await checkPosition(original, -170);
   check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
+
+  const draftB = {id: 2, title: "Draft B", repository: task.repository, state: "draft", turns: []};
+  const draftA = {...draftB, id: 3, title: "Draft A"};
+  const drafts = [draftB, draftA];
+  const submitButton = () => doc.querySelector('#content [data-action="submit"]');
+  await refresh(drafts, []);
+  check(doc.querySelector(`[data-discussion-task="${draftA.id}"]`), "Expected draft A's discussion");
+  submitButton().focus();
+  draftA.title = "Updated draft A";
+  await refresh(drafts, []);
+  check(doc.activeElement === submitButton(), "Submit lost focus on the same draft");
+
+  // Another client deletes A. The server falls back to the remaining draft.
+  await refresh([draftB], []);
+  check(doc.querySelector(`[data-task="${draftB.id}"][aria-pressed="true"]`), "Draft B was not selected");
+  const replacementSubmit = submitButton();
+  check(replacementSubmit && !replacementSubmit.disabled, "Draft B should have an enabled Submit button");
+  const focusedAfterDeletion = doc.activeElement;
+  if (keyboardCheck) {
+    result.textContent = `${width} px: Draft A was removed. Press Enter now.`;
+    result.scrollIntoView();
+    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
+      if (event.key !== "Enter" || !event.isTrusted) return;
+      doc.removeEventListener("keyup", onKey);
+      resolve();
+    }));
+  }
+  check(submittedTask === undefined, `Unexpected submission of task #${submittedTask}`);
+  check(focusedAfterDeletion !== replacementSubmit, "Submit focus moved to draft B");
 }
 
 async function run() {
@@ -136,7 +174,7 @@ async function run() {
 const result = document.getElementById("result");
 let timer;
 const timeout = new Promise((_, reject) => {
-  timer = setTimeout(() => reject(Error("Timed out waiting for the board")), 15000);
+  timer = setTimeout(() => reject(Error("Timed out waiting for the board")), keyboardCheck ? 120000 : 15000);
 });
 Promise.race([run(), timeout]).catch(error => { result.textContent += `\nFAIL ${error.message}`; })
   .finally(() => clearTimeout(timer));
