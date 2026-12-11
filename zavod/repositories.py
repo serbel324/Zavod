@@ -27,6 +27,7 @@ from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_over
 GITHUB_TIMEOUT = 60
 LOCAL_GIT_TIMEOUT = 60
 TEMPORARY_TARGET_RECORD = "temporary-target"
+DELIVERY_SCRATCH = "delivery-rebase"
 MERGE_OPTIONS = ("--no-edit", "--no-autostash", "--no-overwrite-ignore", "--no-squash")
 SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                       "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
@@ -958,7 +959,7 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
         return main, ""
 
     is_ancestor = partial(run_git, checkout, "merge-base", "--is-ancestor", absent_status=1)
-    with local_target_lock(checkout, run_git, check) as (directory, lock_fd), ExitStack() as verified:
+    with local_target_lock(checkout, run_git, check, wait_for_owner=True) as (directory, lock_fd), ExitStack() as verified:
         while True:
             ref, tip = target_ref()
             lookup = main + ref[len(main):]
@@ -977,12 +978,18 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
                              is_ancestor(tip, revision) is None and is_ancestor(revision, tip) is None)
                 if divergent:
                     recover_target(checkout, directory, check, lock_fd)
-                    base = ref.removeprefix(BRANCH_REF_PREFIX)
-                    with locked_local_target(checkout, base, run_git, directory, lock_fd,
-                                             probe=True, delivery_tip=tip) as (target_checkout, _):
-                        if has_delivery_rebase_conflicts(target_checkout, revision, tip, run_git,
-                                                         base=base, reconciliations=reconciliations):
-                            conflict = tip
+                    if run_git(checkout, "merge-base", tip, revision, absent_status=1) is None:
+                        # Local integration requires a common base, even for disjoint trees.
+                        conflict = tip
+                    else:
+                        base = ref.removeprefix(BRANCH_REF_PREFIX)
+                        with locked_local_target(checkout, base, run_git, directory, lock_fd,
+                                                 probe=True, delivery_tip=tip) as (target_checkout, _):
+                            probe_git = partial(run_git, pass_fds=(lock_fd,))
+                            if has_delivery_rebase_conflicts(target_checkout, revision, tip, probe_git, base=base,
+                                                             reconciliations=reconciliations,
+                                                             scratch_directory=directory / DELIVERY_SCRATCH):
+                                conflict = tip
                 # External Git writers do not take Zavod's publication lock.
                 # Prepare a read-only Git transaction after the expensive replay.
                 command = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
@@ -1003,12 +1010,14 @@ class UnrelatedOctopusParents(Exception):
     """Git's octopus strategy needs a common base with the parents merged so far."""
 
 
-def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, reconciliations=()):
+def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, reconciliations=(), scratch_directory=None):
     # Replay the commits without changing the branch or the revision that was reviewed.
-    with isolated_merge_checkout(checkout, base, target, run_git, run_hooks=False) as (scratch, scratch_git):
-        # The probe creates disposable commits even when the checkout has no committer configured.
+    with isolated_merge_checkout(checkout, base, target, run_git, run_hooks=False,
+                                 scratch_directory=scratch_directory) as (scratch, scratch_git):
+        # Rebase creates unsigned temporary commits, including the parents of recreated merges.
         scratch_git = partial(scratch_git, "-c", "user.name=Zavod", "-c", "user.email=zavod@localhost",
-                              "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false")
+                              "-c", "commit.gpgSign=false", "-c", "merge.verifySignatures=false",
+                              "-c", "rerere.enabled=false")
         # Rebase can skip a patch cherry-picked onto main even after another
         # main commit supersedes it. The original tip must merge under main's strategy.
         if worktree_merge_conflicts(scratch_git, revision, "--allow-unrelated-histories"):
@@ -1018,7 +1027,7 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, 
         is_ancestor = partial(scratch_git, "merge-base", "--is-ancestor", absent_status=1)
 
         def rebase(upstream, source, *, onto=None):
-            amendments = delivery_merge_amendments(scratch_git, upstream, source)
+            amendments = delivery_merge_amendments(scratch_git, upstream, source, onto=onto or upstream)
             options = []
             if onto is not None:
                 options.extend(("--onto", onto))
@@ -1073,24 +1082,68 @@ def stopped_rebase_conflicts(scratch, scratch_git):
     if scratch_git("ls-files", "--unmerged"):
         return True
     metadata = scratch / ".git"
-    stopped = metadata / "rebase-merge" / "stopped-sha"
+    sequencer = metadata / "rebase-merge"
+    stopped = sequencer / "stopped-sha"
     if not stopped.is_file():
         return False
+    revision = stopped.read_text().strip()
     # A stopped step with no unmerged entries can also mean a Git error. Check the
     # three-way merge of the actual rebased parents, or of the patch being picked.
     merge_head = metadata / "MERGE_HEAD"
     if merge_head.is_file():
         heads = merge_head.read_text().splitlines()
-        if len(heads) != 1:
-            return False
-        current = "HEAD"
-        incoming, = heads
     else:
-        incoming, *parents = scratch_git("rev-list", "--parents", "-1", stopped.read_text().strip()).split()
+        # A refused octopus can roll back the index and leave no MERGE_HEAD.
+        # Its saved instruction names the rebased parents, including rewritten labels.
+        heads = stopped_octopus_heads(sequencer, revision, scratch_git)
+    if not heads:
+        _, *parents = scratch_git("rev-list", "--parents", "-1", revision).split()
         if len(parents) != 1:
             return False
         # A pick uses the original parent as its base regardless of HEAD's actual ancestry.
         current = scratch_git("commit-tree", "HEAD^{tree}", "-p", parents[0], "-m", "Rebase position")
+        return merge_tree_conflicts(scratch_git, current, revision)
+    if len(heads) == 1:
+        return merge_tree_conflicts(scratch_git, "HEAD", heads[0])
+    if len(heads) > 1:
+        current = scratch_git("rev-parse", "HEAD")
+        # git merge drops duplicate and subsumed parents before running the strategy.
+        independent = scratch_git("merge-base", "--independent", current, *heads).splitlines()
+        incoming = [head for head in dict.fromkeys(heads) if head != current and head in independent]
+        if len(incoming) == 1:
+            return merge_tree_conflicts(scratch_git, current, incoming[0])
+        if len(incoming) > 1:
+            run_octopus(scratch_git, current, incoming, ok_status=(0, 1, 2))
+            return bool(scratch_git("ls-files", "--unmerged"))
+    return False
+
+
+def stopped_octopus_heads(sequencer, revision, scratch_git):
+    done = sequencer / "done"
+    if not done.is_file():
+        return []
+    steps = done.read_bytes().splitlines()
+    if not steps:
+        return []
+    words = steps[-1].split()
+    if len(words) < 4:
+        return []
+    command, option, original, *labels = words
+    if command not in (b"merge", b"m") or option != b"-C" or original != revision.encode("ascii"):
+        return []
+    heads = []
+    for token in labels:
+        if token == b"#":
+            break
+        label = os.fsdecode(token)
+        head = scratch_git("show-ref", "--verify", "--hash", f"refs/rewritten/{label}", absent_status=128)
+        if head is None:
+            head = scratch_git("rev-parse", "--verify", "--end-of-options", f"{label}^{{commit}}")
+        heads.append(head)
+    return heads
+
+
+def merge_tree_conflicts(scratch_git, current, incoming):
     return scratch_git("merge-tree", "--write-tree", "--allow-unrelated-histories", current, incoming,
                        absent_status=1) is None
 
@@ -1119,13 +1172,19 @@ todo.write_bytes(b''.join(lines))
 """
 
 
-def delivery_merge_amendments(scratch_git, upstream, source):
+def delivery_merge_amendments(scratch_git, upstream, source, *, onto):
     amendments = {}
     merges = scratch_git("rev-list", "--parents", "--merges", source, f"^{upstream}")
+    onto_tree = scratch_git("rev-parse", f"{onto}^{{tree}}") if merges else None
     for line in merges.splitlines():
         merge, first_parent, *other_parents = line.split()
-        natural_tree = natural_merge_tree(scratch_git, first_parent, other_parents)
         reviewed_tree = scratch_git("rev-parse", f"{merge}^{{tree}}")
+        if reviewed_tree == onto_tree and all(
+                scratch_git("merge-base", "--is-ancestor", parent, onto, absent_status=1) is not None
+                for parent in (first_parent, *other_parents)):
+            # The replay already starts with the parents and their recorded resolution.
+            continue
+        natural_tree = natural_merge_tree(scratch_git, first_parent, other_parents)
         if natural_tree != reviewed_tree:
             baseline = scratch_git("commit-tree", natural_tree, "-m", "Automatically merged tree")
             amendments[merge] = scratch_git("commit-tree", reviewed_tree, "-p", baseline, "-m", "Recorded merge edits")
@@ -1144,8 +1203,7 @@ def natural_merge_tree(scratch_git, first_parent, other_parents):
     # Invoke Git's octopus strategy directly. When an early parent conflicts,
     # git merge restores the index before returning status 2. The strategy
     # leaves the unmerged stages for the caller to distinguish from Git errors.
-    result = scratch_git("-c", "submodule.recurse=false", "merge-octopus", "--",
-                         first_parent, *other_parents, absent_status=1)
+    result = run_octopus(scratch_git, first_parent, other_parents, absent_status=1)
     if result is None:
         if not scratch_git("ls-files", "--unmerged"):
             # The strategy also exits 1 without index stages when a parent
@@ -1163,12 +1221,29 @@ def natural_merge_tree(scratch_git, first_parent, other_parents):
     return tree
 
 
+def run_octopus(scratch_git, first_parent, other_parents, **statuses):
+    return scratch_git("-c", "submodule.recurse=false", "merge-octopus", "--", first_parent, *other_parents, **statuses)
+
+
 @contextmanager
-def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True):
+def scratch_checkout_directory(directory):
+    if directory is None:
+        with tempfile.TemporaryDirectory(prefix="zavod-merge-") as temporary:
+            yield Path(temporary)
+        return
+    directory.mkdir(mode=0o700)
+    try:
+        yield directory
+    finally:
+        shutil.rmtree(directory)
+
+
+@contextmanager
+def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True, scratch_directory=None):
     # A linked worktree shares branch refs. A local mirror gives drivers and
     # validation hooks the real branch name without sharing writable refs.
-    with tempfile.TemporaryDirectory(prefix="zavod-merge-") as directory:
-        scratch = Path(directory) / "checkout"
+    with scratch_checkout_directory(scratch_directory) as directory:
+        scratch = directory / "checkout"
         scratch.mkdir()
         metadata = scratch / ".git"
         # A Git environment inherited from the launcher can otherwise redirect
@@ -1200,7 +1275,7 @@ def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True):
         # integration candidate can still use the merge and message hooks.
         deferred = {"post-merge", "reference-transaction"}
         hooks = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "hooks"))
-        wrappers = Path(directory) / "hooks"
+        wrappers = directory / "hooks"
         wrappers.mkdir()
         # Dispatch via the real path so hooks can locate sibling files relative to $0.
         if run_hooks and hooks.is_dir():
@@ -1415,20 +1490,20 @@ def publication_directory(checkout, run_git):
     return Path(common_dir) / "zavod-publication"
 
 
-def target_publication_lock(directory, check):
-    return publication_lock(directory, check, name="target.lock")
+def target_publication_lock(directory, check, *, wait_for_owner=False):
+    return publication_lock(directory, check, name="target.lock", wait_for_owner=wait_for_owner)
 
 
 @contextmanager
-def local_target_lock(checkout, run_git, check=None):
+def local_target_lock(checkout, run_git, check=None, *, wait_for_owner=False):
     directory = publication_directory(checkout, run_git)
-    with target_publication_lock(directory, check) as lock_fd:
+    with target_publication_lock(directory, check, wait_for_owner=wait_for_owner) as lock_fd:
         yield directory, lock_fd
 
 
 def recover_local_publication(path, *, run_git, check=None, temporary_only=False):
     directory = publication_directory(path, run_git)
-    if temporary_only and not (directory / TEMPORARY_TARGET_RECORD).exists():
+    if temporary_only and not any((directory / name).exists() for name in (TEMPORARY_TARGET_RECORD, DELIVERY_SCRATCH)):
         return
     if directory.exists():
         with target_publication_lock(directory, check) as lock_fd:
@@ -1436,6 +1511,11 @@ def recover_local_publication(path, *, run_git, check=None, temporary_only=False
 
 
 def recover_target(path, directory, check, target_lock_fd):
+    # Delivery owns this slot for the lifetime of the target lock. Its Git
+    # guards inherit the lock so recovery can discard the mirror after a crash.
+    scratch = directory / DELIVERY_SCRATCH
+    if scratch.exists():
+        shutil.rmtree(scratch)
     journal = directory / "transaction"
     record = directory / TEMPORARY_TARGET_RECORD
     if journal.exists():
@@ -1544,7 +1624,7 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
 
 
 @contextmanager
-def publication_lock(directory, check, *, name="lock"):
+def publication_lock(directory, check, *, name="lock", wait_for_owner=False):
     directory.mkdir(exist_ok=True)
     with (directory / name).open("a") as lock:
         # A Git child can still be releasing locks after the parent dies. It
@@ -1557,7 +1637,7 @@ def publication_lock(directory, check, *, name="lock"):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError as error:
-                if monotonic() >= deadline:
+                if not wait_for_owner and monotonic() >= deadline:
                     raise Invalid("Timed out waiting for the interrupted local merge to stop.") from error
                 sleep(0.1)
         yield lock.fileno()

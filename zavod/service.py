@@ -65,11 +65,11 @@ class Service:
             except Invalid:
                 continue
             try:
-                # Release owned branch checkouts even when the queue is halted
+                # Release owned probe checkouts even when the queue is halted
                 # or a crash interrupted a scan after its merge was recorded.
                 recover_local_publication(checkout, run_git=recovery_git, temporary_only=True)
             except (Invalid, OSError, ValueError) as error:
-                logging.getLogger(__name__).warning("Could not recover the temporary merge checkout for %s: %s", path, error)
+                logging.getLogger(__name__).warning("Could not recover the temporary Git checkouts for %s: %s", path, error)
         self.scheduler.start()
         self.build_hosts.start()
 

@@ -1178,6 +1178,119 @@ class Harness(unittest.TestCase):
     def test_delivery_routes_an_octopus_with_unrelated_parents_to_resolution(self):
         self.check_refused_octopus_replay(unrelated=True)
 
+    def test_delivery_routes_a_conflict_between_rebased_octopus_parents_to_resolution(self):
+        (self.repo / "shared").write_text("0\n")
+        git(self.repo, "add", "shared")
+        git(self.repo, "commit", "-qm", "Common starting contents")
+        task = self.submit("Resolve a conflict introduced by replaying the octopus")
+        git(self.repo, "switch", "-qc", "topic-one")
+        (self.repo / "shared").write_text("2\n")
+        git(self.repo, "commit", "-qam", "Change the topic line")
+        (self.repo / "shared").write_text("1\n")
+        git(self.repo, "commit", "-qam", "Bring the topic line into agreement")
+        git(self.repo, "switch", "-qc", "topic-two", task["base"])
+        (self.repo / "topic-only").write_text("independent change\n")
+        git(self.repo, "add", "topic-only")
+        git(self.repo, "commit", "-qm", "Add an independent file")
+        git(self.repo, "switch", "main")
+        (self.repo / "shared").write_text("2\n")
+        (self.repo / "main-only").write_text("independent change on main\n")
+        git(self.repo, "add", "main-only")
+        git(self.repo, "commit", "-qam", "Change the line and add a file on main")
+        git(self.repo, "cherry-pick", "-x", "topic-one")
+        (self.repo / "shared").write_text("0\n")
+        git(self.repo, "commit", "-qam", "Restore the original line")
+        target = git(self.repo, "rev-parse", "main")
+        invoke = self.runner.invoke
+
+        def merge_topics(path, temp, context, control, lock_fd, *, model):
+            turn = context["turn"]
+            if turn["stage"] == "implement" and not turn["merge_target"]:
+                (path / "shared").write_text("1\n")
+                git(path, "commit", "-qam", "Change the task line")
+                git(path, "merge", "--no-edit", "topic-one", "topic-two")
+            return invoke(path, temp, context, control, lock_fd, model=model)
+
+        with patch.object(self.runner, "invoke", merge_topics):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        _, initial_review, resolution, final_review = detail["turns"]
+        merged_tree = git(self.repo, "merge-tree", "--write-tree", target, initial_review["revision"])
+        self.assertEqual(git(self.repo, "show", f"{merged_tree}:shared"), "1")
+        self.assertEqual((resolution["revision"], resolution["merge_target"]), (initial_review["revision"], target))
+        self.assertEqual(final_review["revision"], detail["revision"])
+
+    def test_delivery_replays_a_signed_octopus_with_verification_enabled_on_main(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("SSH signing requires ssh-keygen")
+        key = self.root / "signing-key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        allowed = self.root / "allowed-signers"
+        allowed.write_text(f"test@example.invalid {key.with_suffix('.pub').read_text()}")
+        git(self.repo, "config", "gpg.format", "ssh")
+        git(self.repo, "config", "user.signingKey", str(key))
+        git(self.repo, "config", "gpg.ssh.allowedSignersFile", str(allowed))
+        git(self.repo, "config", "commit.gpgSign", "true")
+        task = self.submit("Deliver a signed octopus")
+        for branch in ("topic-one", "topic-two", "main"):
+            if branch == "main":
+                git(self.repo, "switch", "main")
+            else:
+                git(self.repo, "switch", "-qc", branch, task["base"])
+            (self.repo / branch).write_text(f"{branch} contents\n")
+            git(self.repo, "add", branch)
+            git(self.repo, "commit", "-qm", f"Advance {branch} independently")
+        git(self.repo, "config", "merge.verifySignatures", "true")
+        invoke = self.runner.invoke
+
+        def merge_topics(path, temp, context, control, lock_fd, *, model):
+            if context["turn"]["stage"] == "implement":
+                (path / "task-only").write_text("task contents\n")
+                git(path, "add", "task-only")
+                git(path, "commit", "-qm", "Advance the first parent independently")
+                git(path, "merge", "--no-edit", "topic-one", "topic-two")
+            return invoke(path, temp, context, control, lock_fd, model=model)
+
+        with patch.object(self.runner, "invoke", merge_topics):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        author, review = detail["turns"]
+        self.assertEqual(detail["revision"], author["result_revision"])
+        self.assertEqual(detail["revision"], review["revision"])
+        octopus = git(self.repo, "rev-parse", f"{detail['revision']}^")
+        parents = git(self.repo, "rev-list", "--parents", "-1", octopus).split()[1:]
+        self.assertEqual(len(parents), 3)
+        for commit in (detail["revision"], octopus, *parents):
+            git(self.repo, "verify-commit", commit)
+        self.assertEqual(git(self.repo, "config", "--bool", "merge.verifySignatures"), "true")
+
+    def test_delivery_does_not_reconstruct_an_octopus_already_resolved_on_main(self):
+        (self.repo / "shared").write_text("0\n")
+        git(self.repo, "add", "shared")
+        git(self.repo, "commit", "-qm", "Common starting contents")
+        base = git(self.repo, "rev-parse", "HEAD")
+        for branch, path, value in (("first-parent", "shared", "1"), ("topic-one", "shared", "2"),
+                                    ("topic-two", "independent", "3")):
+            git(self.repo, "switch", "-qc", branch, base)
+            (self.repo / path).write_text(value + "\n")
+            git(self.repo, "add", path)
+            git(self.repo, "commit", "-qm", f"Advance {branch}")
+        git(self.repo, "switch", "-qc", "task", "first-parent")
+        git(self.repo, "merge", "-s", "ours", "-m", "Record the resolution on task", "topic-one", "topic-two")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "main")
+        git(self.repo, "merge", "--ff-only", "first-parent")
+        git(self.repo, "merge", "-s", "ours", "-m", "Record the same resolution on main", "topic-one", "topic-two")
+        self.assertNotEqual(git(self.repo, "rev-parse", "main"), revision)
+        self.assertEqual(git(self.repo, "rev-parse", "main^{tree}"), git(self.repo, "rev-parse", f"{revision}^{{tree}}"))
+        self.assertIsNone(self.delivery_conflict(revision))
+
     def check_refused_octopus_replay(self, *, unrelated):
         (self.repo / "shared").write_text("initial contents\n")
         git(self.repo, "add", "shared")
@@ -1275,13 +1388,20 @@ class Harness(unittest.TestCase):
                          git(self.repo, "rev-parse", "main"))
 
     def test_delivery_resolves_conflicts_from_an_unrelated_starting_revision(self):
+        self.check_delivery_from_unrelated_start(conflicting=True)
+
+    def test_delivery_reconciles_disjoint_unrelated_histories(self):
+        self.check_delivery_from_unrelated_start(conflicting=False)
+
+    def check_delivery_from_unrelated_start(self, *, conflicting):
         (self.repo / "feature").write_text("main's change\n")
         git(self.repo, "add", "feature")
         git(self.repo, "commit", "-qm", "Add feature on main")
         target = git(self.repo, "rev-parse", "main")
         git(self.repo, "switch", "--orphan", "independent")
-        (self.repo / "feature").write_text("task's starting content\n")
-        git(self.repo, "add", "feature")
+        starting_file = "feature" if conflicting else "independent"
+        (self.repo / starting_file).write_text("task's starting content\n")
+        git(self.repo, "add", starting_file)
         git(self.repo, "commit", "-qm", "Add feature on independent branch")
         git(self.repo, "switch", "main")
         (self.repo / ".git" / "info" / "exclude").write_text("private-note\n")
@@ -1294,6 +1414,9 @@ class Harness(unittest.TestCase):
             if context["turn"]["stage"] == "implement" and not context["turn"]["merge_target"]:
                 # Exercise the overwrite preview as well as the real merge.
                 (path / "private-note").write_text("preserved\n")
+                if not conflicting:
+                    (path / "feature").unlink()
+                    (path / "independent").write_text("implemented\n")
             return result
 
         with patch.object(self.runner, "invoke", leave_ignored_file):
@@ -1306,7 +1429,11 @@ class Harness(unittest.TestCase):
         self.assertEqual((resolution["revision"], resolution["merge_target"]), (initial_review["revision"], target))
         self.assertEqual(detail["revision"], final_review["revision"])
         self.assertEqual(git(self.repo, "rev-parse", f"{detail['revision']}^2"), target)
-        self.assertEqual(git(self.repo, "show", f"{detail['revision']}:feature"), "implemented\nmain's change")
+        if conflicting:
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:feature"), "implemented\nmain's change")
+        else:
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:feature"), "main's change")
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:independent"), "implemented")
         worktree = self.ws.state / "worktrees" / str(task["id"])
         self.assertEqual((worktree / "private-note").read_text(), "preserved\n")
 
@@ -1456,6 +1583,42 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("delivered", 2))
+
+    def test_delivery_waits_for_the_shared_publication_lock_past_the_git_deadline(self):
+        task = self.submit("Approval waits for another checkout to finish")
+        directory = repositories.publication_directory(self.repo, git)
+        waited = threading.Event()
+        release = threading.Event()
+        flock = repositories.fcntl.flock
+        monotonic = repositories.monotonic
+        elapsed = 0
+
+        def lock_with_contention(file, flags):
+            nonlocal elapsed
+            try:
+                flock(file, flags)
+            except BlockingIOError:
+                elapsed = 2 * repositories.LOCAL_GIT_TIMEOUT
+                raise
+
+        def wait_until_released(seconds):
+            waited.set()
+            if not release.wait(10):
+                raise AssertionError("The test did not release the publication lock")
+
+        with (patch.object(repositories.fcntl, "flock", lock_with_contention),
+              patch.object(repositories, "monotonic", lambda: monotonic() + elapsed),
+              patch.object(repositories, "sleep", wait_until_released)):
+            try:
+                with repositories.target_publication_lock(directory, None):
+                    self.service.start()
+                    self.assertTrue(waited.wait(10), self.cmd("jobs"))
+            finally:
+                release.set()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("delivered", 1))
 
     def test_delivery_without_main_when_a_branch_uses_its_namespace(self):
         revision = git(self.repo, "rev-parse", "HEAD")
@@ -4997,6 +5160,64 @@ with open({str(release)!r}, "rb") as gate:
         delivered = self.cmd("show", task=task["id"])
         self.assertEqual((delivered["state"], delivered["revision"]), ("delivered", author["result_revision"]))
         self.assertEqual(delivered["turns"][-1]["attempts"], 2)
+
+    def test_startup_removes_the_delivery_checkout_left_by_a_crash(self):
+        task = self.submit("Recover an interrupted scratch replay")
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        directory = repositories.publication_directory(self.repo, git) / repositories.DELIVERY_SCRATCH
+        self.close_store()
+        worker = """
+from contextlib import contextmanager
+import os
+import sys
+import threading
+from unittest.mock import patch
+from zavod import repositories
+from zavod.runner import Runner
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace
+
+isolated = repositories.isolated_merge_checkout
+
+@contextmanager
+def interrupt(*args, **kwargs):
+    with isolated(*args, **kwargs) as (scratch, scratch_git):
+        def stop_at_replay(*args, **kwargs):
+            if "rebase" in args:
+                os.write(1, b'R')
+                threading.Event().wait()
+            return scratch_git(*args, **kwargs)
+        yield scratch, stop_at_replay
+
+workspace = Workspace(sys.argv[1])
+service = Service(Store(workspace.state / 'state.db'), Runner(workspace, sys.argv[2]), workspace, 1)
+with patch.object(repositories, 'isolated_merge_checkout', interrupt):
+    service.start()
+    service.scheduler.join()
+"""
+        with subprocess.Popen([sys.executable, "-c", worker, str(self.ws.state), FAKE],
+                              stdout=subprocess.PIPE) as process:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(15), "Delivery did not reach the crash point")
+                    self.assertEqual(os.read(process.stdout.fileno(), 1), b"R")
+            finally:
+                process.kill()
+                process.wait(timeout=15)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertTrue((directory / "checkout" / ".git").is_dir())
+        self.open_store()
+        self.cmd("halt")
+        self.service.start()
+        self.assertFalse(directory.exists())
+        self.assertEqual(self.cmd("show", task=task["id"])["turns"][-1]["status"], "queued")
+        self.cmd("resume")
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("delivered", 2))
+        self.assertFalse(directory.exists())
 
     def test_shutdown_interrupts_conflict_scan_after_auto_merge(self):
         self.configure_blocking_merge_driver()

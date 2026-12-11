@@ -122,7 +122,7 @@ def prompt(context):
     instructions = DIRECTIONS[stage]
     if stage == "implement" and context["turn"].get("merge_target"):
         instructions += (
-            " This author turn was requested to resolve merge conflicts. See turn.request for the target. "
+            " This author turn was requested to reconcile the task with a merge target. See turn.request for the target. "
             "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
             "Inspect the merge result, reconcile any remaining conflicts, and run relevant checks. List every path still "
             "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "

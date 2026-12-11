@@ -623,7 +623,7 @@ class Store:
             elif stage == "design_review":
                 self.enqueue(task, "implement", revision)
             elif delivery_conflict_target is not None:
-                message = f"The delivery rebase found conflicts with local main at commit {delivery_conflict_target}."
+                message = f"The delivery check requires reconciliation with local main at commit {delivery_conflict_target}."
                 self.message(task, "scheduler", message, revision, turn)
                 self.enqueue(task, "implement", revision, f"{message} Integrate this commit and verify the result.",
                              merge_target=delivery_conflict_target)
