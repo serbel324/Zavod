@@ -23,7 +23,7 @@ DIRECTIONS = {
         "dependencies, alternatives, compatibility, failure modes, and the proposed verification."
     ),
     "code_review": (
-        "Review the entire committed change in this worktree using `git diff <base> <revision>` with "
+        "On every code review, inspect the entire committed change using `git diff <base> <revision>` with "
         "task.base and turn.revision. Include all changed paths, including renames, deletions, build "
         "declarations, and tests. Check the change against the task requirements and acceptance "
         "criteria, and look for regressions. Report using these four passes in order.\n"
@@ -38,7 +38,13 @@ DIRECTIONS = {
         "and interactions, along with test cost and suite placement where relevant.\n"
         "Identify the reviewed revision, mark passes with no findings, and disclose coverage gaps. "
         "Report each finding in its most relevant pass, ordered by severity and then certainty. "
-        "Attribute reported checks to the author or experimenter as appropriate."
+        "Attribute reported checks to the author or experimenter as appropriate.\n\n"
+        "Make the first code review self-contained. On a re-review, compare each pass with prior code "
+        "reviews in the thread. Give current evidence and consequences for new findings, regressions, "
+        "and changes in impact. For verified fixes, cite the code or assertions that address the finding. "
+        "For unchanged nonblocking observations, give only a brief reference to the prior turn or "
+        "revision. If new evidence establishes a blocker for a previously settled concern, explain "
+        "what changed and open an issue unless one is already open for it."
     ),
     "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
                   "the pass condition. Report the commands and evidence, including any limitations.",
