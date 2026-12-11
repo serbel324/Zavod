@@ -545,6 +545,21 @@ class Store:
         self.db.execute("UPDATE jobs SET status='queued',retry_at=?,error=? WHERE id=? AND status='running'",
                         (retry_at, reason, job["id"]))
 
+    def has_open_issues(self, task, *, after_review=None):
+        closing = set()
+        if after_review is not None:
+            if after_review.get("open_issues"):
+                return True
+            closing.update(after_review.get("resolve_issues", ()))
+            closing.update(after_review.get("dismiss_issues", ()))
+        return any(issue["id"] not in closing
+                   for issue in self.rows("SELECT id FROM issues WHERE task=? AND state='open'", task))
+
+    def completed_reconciliations(self, task):
+        return self.rows("""SELECT revision, merge_target, result_revision FROM jobs
+                             WHERE task=? AND status='done' AND merge_target IS NOT NULL
+                               AND result_revision IS NOT NULL ORDER BY id DESC""", task)
+
     def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None):
         task = job["task"]
         turn = job["id"]
@@ -599,7 +614,7 @@ class Store:
         elif action == "changes":
             self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
         elif action == "approve":
-            if self.rows("SELECT id FROM issues WHERE task=? AND state='open'", task):
+            if self.has_open_issues(task):
                 # Includes findings a human opened while this review was running.
                 self.message(task, "scheduler", "Open issues require another review before approval.", revision, turn)
                 self.enqueue(task, "design" if stage == "design_review" else "implement", revision)

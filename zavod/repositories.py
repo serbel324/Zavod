@@ -975,7 +975,7 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def delivery_rebase_conflict(checkout, revision, run_git):
+def delivery_rebase_conflict(checkout, revision, run_git, *, reconciliations=()):
     """Return the local main commit if replaying the reviewed changes conflicts."""
     main_tip = partial(run_git, checkout, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}",
                        absent_status=1)
@@ -984,7 +984,8 @@ def delivery_rebase_conflict(checkout, revision, run_git):
     while target is not None:
         conflicts = False
         if run_git(checkout, "merge-base", "--is-ancestor", target, revision, absent_status=1) is None:
-            conflicts = has_delivery_rebase_conflicts(checkout, revision, target, run_git)
+            conflicts = has_delivery_rebase_conflicts(checkout, revision, target, run_git,
+                                                      reconciliations=reconciliations)
         current = main_tip()
         if current == target:
             return target if conflicts else None
@@ -993,7 +994,7 @@ def delivery_rebase_conflict(checkout, revision, run_git):
     return None
 
 
-def has_delivery_rebase_conflicts(checkout, revision, target, run_git):
+def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, reconciliations=()):
     # Replay the commits without changing the branch or the revision that was reviewed.
     with isolated_merge_checkout(checkout, "main", revision, run_git, run_hooks=False) as (_, scratch_git):
         # The probe creates disposable commits even when the checkout has no committer configured.
@@ -1001,20 +1002,36 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git):
                               "-c", "commit.gpgSign=false")
         rebase = partial(scratch_git, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false",
                          "rebase", "--merge", "--no-fork-point", "--no-autostash", "--no-autosquash",
-                         "--no-gpg-sign", "--no-rebase-merges")
-        merged = scratch_git("rev-list", "--first-parent", "--max-count=1", "--merges", f"{target}..{revision}")
-        try:
-            if merged:
-                # Preserve earlier merge resolutions as one change, then replay later commits individually.
-                base = scratch_git("merge-base", target, merged, absent_status=1)
+                         "--no-gpg-sign", "--rebase-merges=rebase-cousins")
+        is_ancestor = partial(scratch_git, "merge-base", "--is-ancestor", absent_status=1)
+
+        def replay(revision, reconciliations):
+            for index, reconciliation in enumerate(reconciliations):
+                base = reconciliation["merge_target"]
+                resolved = reconciliation["result_revision"]
+                if is_ancestor(resolved, revision) is None:
+                    continue
+                if is_ancestor(base, target) is None:
+                    # Check both histories against main before reusing a resolution
+                    # made against a different branch, such as a hosted PR target.
+                    replay(reconciliation["revision"], reconciliations[index + 1:])
+                    rebase(target, base)
+                    base = scratch_git("merge-base", target, resolved, absent_status=1)
+                # Preserve the reviewed resolution after its inputs have been checked.
                 parents = ("-p", base) if base is not None else ()
-                source = scratch_git("commit-tree", f"{merged}^{{tree}}", *parents, "-m", "Merged task changes")
+                source = scratch_git("commit-tree", f"{resolved}^{{tree}}", *parents, "-m", "Resolved task changes")
                 rebase(target, source)
-                if merged != revision:
+                if resolved != revision:
                     rebased = scratch_git("rev-parse", "HEAD")
-                    rebase("--onto", rebased, merged, revision)
-            else:
-                rebase(target, revision)
+                    # The remaining range excludes both histories already in rebased.
+                    upstream = scratch_git("commit-tree", f"{resolved}^{{tree}}", "-p", resolved, "-p", target,
+                                           "-m", "Checked task and main history")
+                    rebase("--onto", rebased, upstream, revision)
+                return
+            rebase(target, revision)
+
+        try:
+            replay(revision, reconciliations)
         except Invalid as error:
             if scratch_git("ls-files", "--unmerged"):
                 return True

@@ -248,7 +248,8 @@ class Workspace:
         temporary.replace(journal)
         try:
             run_git(path, "-c", "submodule.recurse=false", "merge", "--no-commit", "--no-ff", "--no-autostash",
-                    "--no-overwrite-ignore", "--no-squash", "--no-rerere-autoupdate", "--", target, absent_status=1)
+                    "--no-overwrite-ignore", "--no-squash", "--no-rerere-autoupdate",
+                    "--allow-unrelated-histories", "--", target, absent_status=1)
             if run_git(path, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", absent_status=1) != target:
                 raise Invalid("Git could not start the requested merge in the task worktree")
         except Invalid:
@@ -337,7 +338,8 @@ def parent_paths(names):
 
 def check_merge_overwrites(path, head, target, untracked, run_git):
     # Git's ort strategy can overwrite ignored files even with --no-overwrite-ignore.
-    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", head, target, ok_status=(0, 1))
+    preview = run_git(path, "merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories",
+                      head, target, ok_status=(0, 1))
     tree = preview.split("\n", 1)[0]
     check_tree_overwrites(path, head, tree, untracked, run_git)
 

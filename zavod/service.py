@@ -1,5 +1,5 @@
 from collections import defaultdict
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from functools import partial
 import json
 import logging
@@ -8,11 +8,12 @@ import threading
 from time import time
 import uuid
 
+from . import repositories
 from .build_hosts import BuildHostMonitor
 from .protocol import ROLES, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
-from .repositories import (GitHubError, MergePending, Repository, delivery_rebase_conflict, guarded_local_git,
-                           publication_branch, recover_local_publication)
+from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, publication_branch,
+                           recover_local_publication)
 from .runner import Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
@@ -483,23 +484,12 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.build_slots
             result, revision = self.runner.run(context, control, model=model)
-            approving = job["stage"] == "code_review" and result["action"] == "approve"
-            lock = nullcontext()
-            if approving:
-                with self.changed:
-                    lock = self.repository_locks[job["repository"]]
-            # Serialize the delivery decision with Zavod merges and their conflict scans.
-            with lock:
-                conflict_target = None
-                if approving:
-                    control.check()
-                    run_git = guarded_local_git(control)
-                    checkout = self.workspace.checkout(job["repository"], run_git)
-                    conflict_target = delivery_rebase_conflict(checkout, revision, run_git)
+            if job["stage"] == "code_review" and result["action"] == "approve":
+                self.finish_code_approval(job, result, revision, control)
+            else:
                 with self.changed, self.store.db:
                     control.check()
-                    self.store.finish(job, result, revision, draft_snapshot=context["task"],
-                                      delivery_conflict_target=conflict_target)
+                    self.store.finish(job, result, revision, draft_snapshot=context["task"])
         except Exception as error:
             with self.changed, self.store.db:
                 if job["task"] in self.deleting:
@@ -525,6 +515,40 @@ class Service:
             with self.changed:
                 del self.active[turn]
                 self.notify()
+
+    def finish_code_approval(self, job, result, revision, control):
+        task, path = job["task"], job["repository"]
+        with self.changed:
+            lock = self.repository_locks[path]
+        # Keep the checkout lock for post-merge scans, and take the shared target
+        # lock through delivery so publication from a linked checkout cannot interleave.
+        with lock, ExitStack() as locks:
+            with self.changed:
+                control.check()
+                if self.store.has_open_issues(task, after_review=result):
+                    with self.store.db:
+                        self.store.finish(job, result, revision)
+                    return
+                reconciliations = self.store.completed_reconciliations(task)
+
+            conflict_target = None
+            probe_error = None
+            try:
+                run_git = guarded_local_git(control)
+                checkout = self.workspace.checkout(path, run_git)
+                directory = repositories.publication_directory(checkout, run_git)
+                locks.enter_context(repositories.publication_lock(directory, control.check, name="target.lock"))
+                conflict_target = repositories.delivery_rebase_conflict(
+                    checkout, revision, run_git, reconciliations=reconciliations)
+            except Invalid as error:
+                probe_error = error
+
+            with self.changed, self.store.db:
+                control.check()
+                # A finding opened during the probe takes precedence even if Git failed.
+                if probe_error is not None and not self.store.has_open_issues(task, after_review=result):
+                    raise probe_error
+                self.store.finish(job, result, revision, delivery_conflict_target=conflict_target)
 
     @contextmanager
     def publish_local(self, path, task_id, control):
