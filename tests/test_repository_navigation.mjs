@@ -178,7 +178,7 @@ function mockWorkspace(repositories, tasks = [], {
     document, clickButton, submitForm, renderView};
 }
 
-test("Scheduler shows effective defaults and saves model, effort and fast overrides independently", async () => {
+test("Scheduler shows server defaults and saves model, effort and fast overrides independently", async () => {
   const modelCatalog = {defaults: {model: "alpha", reasoning_effort: "low", service_tier: "priority"}, models: [
     {id: "alpha", name: "Alpha", description: "Analysis <model>", reasoning_efforts: ["low", "high"],
       default_reasoning_effort: "high", supports_fast_mode: true},
@@ -194,7 +194,7 @@ test("Scheduler shows effective defaults and saves model, effort and fast overri
   assert.match(roles.innerHTML, /name="model-author"[^>]*><option value="" selected>Codex default \(alpha\)/);
   assert.match(roles.innerHTML, /value="beta">Beta \(beta\)/);
   assert.match(roles.innerHTML, /Analysis &lt;model&gt;/);
-  assert.match(roles.innerHTML, /name="effort-author"><option value="">Codex default \(low\).*?value="high" selected/s);
+  assert.match(roles.innerHTML, /name="effort-author" value="high" placeholder="Codex default \(low\)"/);
   assert.match(roles.innerHTML, /name="fast-author"><option value="">Codex default \(On\).*?value="off" selected/s);
   assert.match(roles.innerHTML, /name="custom-reviewer" value="private\/review" required/);
 
@@ -219,6 +219,25 @@ test("Scheduler shows effective defaults and saves model, effort and fast overri
     "fast-reviewer": "off"}, element("#save"));
   assert.deepEqual(configWrites, [{models: {author: "beta"}, reasoning_efforts: {author: "medium"},
     fast_modes: {author: null, reviewer: false}}]);
+});
+
+test("Scheduler allows effort and fast overrides beyond the server default model's capabilities", async () => {
+  const modelCatalog = {defaults: {model: "standard"}, models: [
+    {id: "standard", reasoning_efforts: ["low"], supports_fast_mode: false},
+    {id: "fast", reasoning_efforts: ["high"], supports_fast_mode: true},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: null},
+    reasoning_efforts: {helper: null}, fast_modes: {helper: null}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models").innerHTML;
+  assert.match(roles, /<input name="effort-helper"[^>]+list="catalog-efforts"/);
+  assert.match(roles, /<datalist id="catalog-efforts"><option value="low"><\/option><option value="high">/);
+  assert.match(roles, /value="on">On<\/option>/);
+  await submitForm({limit: "1", "model-helper": "", "effort-helper": "private-level", "fast-helper": "on"},
+    element("#save"));
+  assert.deepEqual(configWrites, [{reasoning_efforts: {helper: "private-level"}, fast_modes: {helper: true}}]);
 });
 
 test("Scheduler retains custom model settings when the catalog is unavailable", async () => {
@@ -363,19 +382,22 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
 
 test("Turns and Discussion show the model settings recorded for each run", async () => {
   const repository = "/checkouts/source";
-  const initial = {model: "provider/<first>", reasoning_effort: "high", fast_mode: true};
+  const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true};
   const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false};
-  const inherited = {model: null, reasoning_effort: null, fast_mode: null};
+  const inherited = {model: null, effective_model: "provider/reviewer", reasoning_effort: null, fast_mode: null};
+  const legacy = {model: null, reasoning_effort: null, fast_mode: null};
   const turns = [
     {id: 4, repository, stage: "implement", status: "done", model_info: resumed},
     {id: 5, repository, stage: "code_review", status: "running", model_info: inherited},
     {id: 6, repository, stage: "help", status: "queued", model_info: null},
+    {id: 7, repository, stage: "implement", status: "done", model_info: legacy},
   ];
   const created = "2026-12-10 10:00:00";
   const messages = [
     {id: 10, job: 4, speaker: "author", body: "[input] Which option?", model_info: initial, created},
     {id: 11, job: 4, speaker: "user", body: "Option two", created},
     {id: 12, job: 4, speaker: "author", body: "[submit] Applied", model_info: resumed, created},
+    {id: 13, job: 7, speaker: "author", body: "[submit] Older run", model_info: legacy, created},
   ];
   const task = {id: 1, title: "Record options", repository, state: "active", issues: [], turns};
   const {element, clickButton, renderView} = mockWorkspace([repository], [task], {
@@ -386,13 +408,15 @@ test("Turns and Discussion show the model settings recorded for each run", async
   await clickButton({tab: "discussion"});
   const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
   const discussion = new Map(entries.map(([, id, html]) => [id, html]));
-  assert.match(discussion.get("10"), /Model provider\/&lt;first&gt; · Reasoning high · Fast mode on/);
+  assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode on/);
   assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
   assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
+  assert.match(discussion.get("13"), /Model Codex default · Reasoning default · Fast mode default/);
   function checkTurns() {
     assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
+    assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning default · Fast mode default/);
     assert.match(content.innerHTML, /Model Codex default · Reasoning default · Fast mode default/);
-    assert.equal(content.innerHTML.match(/Fast mode/g).length, 2);
+    assert.equal(content.innerHTML.match(/Fast mode/g).length, 3);
   }
   await clickButton({tab: "turns"});
   checkTurns();

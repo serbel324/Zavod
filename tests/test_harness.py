@@ -5688,7 +5688,7 @@ signal.pause()
         release_experiment = threading.Event()
         run = self.runner.run
 
-        def wait_during_experiment(context, control):
+        def wait_during_experiment(context, control, record_model):
             if context["turn"]["stage"] == "implement":
                 self.assertIs(context["allow_local_builds"], False)
                 self.assertEqual(context["build_slots"], 0)
@@ -5697,7 +5697,7 @@ signal.pause()
                 self.assertEqual(context["build_slots"], 1)
                 experiment_started.set()
                 self.assertTrue(release_experiment.wait(15))
-            return run(context, control)
+            return run(context, control, record_model)
 
         def task_state():
             return self.cmd("show", task=task)
@@ -5796,7 +5796,7 @@ signal.pause()
             self.assertEqual(turn["model_info"], info)
             expected[turn["id"]] = flags
         expected[helper["id"]] = ["--model=--helper-test", 'model_reasoning_effort="low"', 'service_tier="default"']
-        expected[default_helper["id"]] = []
+        expected[default_helper["id"]] = ["--model=listed-fast"]
         actual = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(actual), len(expected))
         self.assertEqual(dict(actual), expected)
@@ -5804,7 +5804,7 @@ signal.pause()
         helper_replies = [msg for msg in self.service.view({"page": "helper"})["helper"] if msg["speaker"] == "helper"]
         self.assertEqual([msg["model_info"] for msg in helper_replies], [
             {"model": "--helper-test", "reasoning_effort": "low", "fast_mode": False},
-            {"model": None, "reasoning_effort": None, "fast_mode": None},
+            {"model": None, "effective_model": "listed-fast", "reasoning_effort": None, "fast_mode": None},
         ])
 
     def test_discussion_keeps_each_attempts_model_settings_after_a_resume_and_restart(self):
@@ -5815,10 +5815,10 @@ signal.pause()
         task = self.submit("question")["id"]
         run = self.runner.run
 
-        def reconfigure_while_running(context, control):
+        def reconfigure_while_running(context, control, record_model):
             self.cmd("config", models={"author": "second"}, reasoning_efforts={"author": None},
                      fast_modes={"author": False})
-            return run(context, control)
+            return run(context, control, record_model)
 
         with patch.object(self.runner, "run", side_effect=reconfigure_while_running):
             self.service.start()
@@ -5834,6 +5834,62 @@ signal.pause()
         history = self.service.view({"page": "tasks", "task": task})["thread"]
         self.assertEqual([msg["model_info"] for msg in history if msg["speaker"] == "author"], [first, second])
         self.assertTrue(all(msg["model_info"] is None for msg in history if msg["speaker"] in ("user", "scheduler")))
+
+    def test_inherited_model_is_pinned_for_each_attempt_and_preserved_on_replies(self):
+        (self.repo / ".fake-codex-model").write_text("checkout-first")
+        git(self.repo, "add", ".fake-codex-model")
+        git(self.repo, "commit", "-qm", "Configure the checkout model")
+        task = self.submit("question")["id"]
+        log = self.root / "launches.jsonl"
+        invoke = self.runner.invoke
+
+        def change_default_before_exec(path, temp, context, *args):
+            running, = self.cmd("show", task=task)["turns"]
+            self.assertEqual((running["status"], running["model_info"]["effective_model"]),
+                             ("running", "checkout-first"))
+            # Simulate a config edit between resolution and Codex opening its configuration.
+            (path / ".fake-codex-model").write_text("checkout-second")
+            return invoke(path, temp, context, *args)
+
+        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log)}):
+            with patch.object(self.runner, "invoke", side_effect=change_default_before_exec):
+                self.service.start()
+                self.wait_idle()
+            turn, = self.cmd("show", task=task)["turns"]
+            self.assertEqual(turn["status"], "waiting_input")
+            self.assertEqual(turn["model_info"]["effective_model"], "checkout-first")
+            self.close_store()
+            self.open_store()
+            self.cmd("reply", task=task, job=turn["id"], attempt=1, message="use blue")
+            self.service.start()
+            self.wait_idle()
+        author = self.cmd("show", task=task)["turns"][0]
+        self.assertEqual(author["attempts"], 2)
+        history = self.service.view({"page": "tasks", "task": task})["thread"]
+        model_info = [msg["model_info"] for msg in history if msg["speaker"] == "author"]
+        self.assertEqual([info["effective_model"] for info in model_info], ["checkout-first", "checkout-second"])
+        self.assertTrue(all(info["model"] is None for info in model_info))
+        self.assertEqual(author["model_info"], model_info[-1])
+        launches = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual([flags for job, flags in launches if job == turn["id"]],
+                         [["--model=checkout-first"], ["--model=checkout-second"]])
+        self.assertTrue(all("model_info" not in msg for msg in self.store.context(author)["thread"]))
+
+    def test_inherited_helper_uses_provider_default_and_runs_when_resolution_is_unavailable(self):
+        (self.repo / ".fake-codex-model").write_text("")
+        log = self.root / "launches.jsonl"
+        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log)}):
+            first = self.cmd("helper", message="Use the provider default")
+            self.service.start()
+            self.wait_idle()
+            with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LIST": "error"}):
+                second = self.cmd("helper", message="Use Codex when model lookup fails")
+                self.wait_idle()
+        info = [msg["model_info"] for msg in self.cmd("chat") if msg["speaker"] == "helper"]
+        self.assertEqual([item.get("effective_model") for item in info], ["listed-standard", None])
+        self.assertTrue(all(item["model"] is None for item in info))
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
+                         [[first["id"], ["--model=listed-standard"]], [second["id"], []]])
 
     def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
@@ -6470,12 +6526,12 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
         release = threading.Event()
         run = self.runner.run
 
-        def delayed_helper(context, control):
+        def delayed_helper(context, control, record_model):
             if context["turn"]["id"] == first["id"]:
                 entered.set()
                 release.wait()
                 control.check()
-            return run(context, control)
+            return run(context, control, record_model)
 
         with patch.object(self.runner, "run", delayed_helper):
             self.cmd("config", limit=3)
@@ -6513,7 +6569,7 @@ printf N > "$ZAVOD_TEST_NOTIFICATION" &
             def __init__(self):
                 self.gates = {title: threading.Event() for title in ("a", "b", "c")}
 
-            def run(self, context, control):
+            def run(self, context, control, record_model):
                 title = context["task"]["title"]
                 if not self.gates[title].wait(10):
                     raise RuntimeError("Gate timed out")

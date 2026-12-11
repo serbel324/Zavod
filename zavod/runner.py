@@ -9,6 +9,7 @@ import subprocess
 import threading
 
 from .guard import guarded_command
+from .models import inherited_model
 from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
@@ -288,7 +289,7 @@ class Runner:
         self.workspace = workspace
         self.codex = codex
 
-    def run(self, context, control):
+    def run(self, context, control, on_model_resolved=None):
         job = context["turn"]
         state = self.workspace.state
         # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
@@ -316,7 +317,12 @@ class Runner:
                     run_git(path, "checkout", "--detach", job["revision"])
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
-                result = self.invoke(path, temp, context, control, lock.fileno())
+                model = job["model_info"]["model"]
+                if model is None:
+                    model = inherited_model(self.codex, path)
+                    if model is not None and on_model_resolved:
+                        on_model_resolved(model)
+                result = self.invoke(path, temp, context, control, lock.fileno(), model)
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
@@ -331,7 +337,7 @@ class Runner:
             finally:
                 shutil.rmtree(temp)
 
-    def invoke(self, path, temp, context, control, lock_fd):
+    def invoke(self, path, temp, context, control, lock_fd, model):
         stage = context["turn"]["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
@@ -347,8 +353,9 @@ class Runner:
         command = [self.codex, "exec", "--json", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
         model_info = context["turn"]["model_info"]
-        if model_info["model"] is not None:
-            command.append(f"--model={model_info['model']}")
+        if model is not None:
+            # Pin the recorded default even if the checkout's config changes before exec reads it.
+            command.append(f"--model={model}")
         if model_info["reasoning_effort"] is not None:
             effort = json.dumps(model_info["reasoning_effort"], ensure_ascii=False)
             command.extend(("-c", f"model_reasoning_effort={effort}"))

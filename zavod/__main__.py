@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES
+from .protocol import AGENT_ROLES, MODEL_FIELDS
 
 
 def parser():
@@ -95,9 +95,12 @@ def parser():
     return cli
 
 
-def model_details(model, effort, fast):
-    speed = {True: "on", False: "off", None: "default"}[fast]
-    return f"{model or 'Codex default'} · Reasoning {effort or 'default'} · Fast mode {speed}"
+def model_details(info):
+    model = info["model"] or "Codex default"
+    if effective := info.get("effective_model"):
+        model = f"Codex default ({effective})"
+    speed = {True: "on", False: "off", None: "default"}[info["fast_mode"]]
+    return f"{model} · Reasoning {info['reasoning_effort'] or 'default'} · Fast mode {speed}"
 
 
 def display(command, result):
@@ -107,7 +110,7 @@ def display(command, result):
             header = f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}"
             info = row.get("model_info")
             if info:
-                header += "  Model " + model_details(info["model"], info["reasoning_effort"], info["fast_mode"])
+                header += "  Model " + model_details(info)
             print(f"{header}\n{row['body']}\n")
     elif command == "delete":
         print(f"Deleted task #{result['id']}.")
@@ -144,8 +147,8 @@ def display(command, result):
                           "Active turns can finish. Git hooks can still run local checks.")
             for role, model in result.get("models", {}).items():
                 details = model or "Codex default"
-                if "reasoning_efforts" in result and "fast_modes" in result:
-                    details = model_details(model, result["reasoning_efforts"][role], result["fast_modes"][role])
+                if MODEL_FIELDS.keys() <= result.keys():
+                    details = model_details({name: result[field][role] for field, name in MODEL_FIELDS.items()})
                 print(f"{role.capitalize()} model: {details}")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -179,8 +182,7 @@ def main(argv=None):
         body = {key: value for key, value in args.items() if value is not None}
         config_fields = {}
         if command == "config":
-            for option, field in (("model", "models"), ("reasoning_effort", "reasoning_efforts"),
-                                  ("fast_mode", "fast_modes")):
+            for field, option in MODEL_FIELDS.items():
                 edits = {}
                 for role in AGENT_ROLES:
                     key = f"{role}_{option}"

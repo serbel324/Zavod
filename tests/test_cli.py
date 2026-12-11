@@ -85,13 +85,19 @@ class CliTest(unittest.TestCase):
 
     def test_chat_shows_the_model_on_the_agent_message(self):
         created = "2026-12-10 10:00:00"
-        messages = [{"id": 8, "created": created, "speaker": "helper", "revision": None, "body": "Ready.",
-                     "model_info": {"model": "sample", "reasoning_effort": "low", "fast_mode": False}},
-                    {"id": 9, "created": created, "speaker": "user", "revision": None, "body": "Thanks."}]
-        code, stdout, stderr, bodies = self.run_cli("chat", responses=[messages])
-        self.assertEqual((code, stderr, bodies), (0, "", [{}]))
-        self.assertIn("helper  Model sample · Reasoning low · Fast mode off\nReady.", stdout)
-        self.assertIn("user\nThanks.", stdout)
+        helper = {"id": 8, "created": created, "speaker": "helper", "revision": None, "body": "Ready."}
+        user = {"id": 9, "created": created, "speaker": "user", "revision": None, "body": "Thanks."}
+        for model_info, expected in (
+            ({"model": "sample"}, "sample"),
+            ({"model": None}, "Codex default"),
+            ({"model": None, "effective_model": "sample"}, "Codex default (sample)"),
+        ):
+            with self.subTest(model_info=model_info):
+                info = {**model_info, "reasoning_effort": "low", "fast_mode": False}
+                code, stdout, stderr, bodies = self.run_cli("chat", responses=[[{**helper, "model_info": info}, user]])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertIn(f"helper  Model {expected} · Reasoning low · Fast mode off\nReady.", stdout)
+                self.assertIn("user\nThanks.", stdout)
 
     def test_cli_sends_and_displays_automatic_conflict_resolution_setting(self):
         for enabled, flag in ((True, "--auto-resolve-conflicts"), (False, "--no-auto-resolve-conflicts")):

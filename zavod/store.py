@@ -6,8 +6,8 @@ from pathlib import Path
 from time import time
 
 from .build_hosts import host_values
-from .models import MODEL_FIELDS, role_overrides
-from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
+from .models import role_overrides
+from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, draft_values, integer, nonempty
 
 
 GENERATED_TITLE_CHARS = 80
@@ -404,16 +404,17 @@ class Store:
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
 
-    def chat(self, task_id, *, helper_turn=None):
+    def chat(self, task_id, *, helper_turn=None, include_model_info=True):
         condition = "m.task IS ?"
         args = [task_id]
         if helper_turn is not None:
             # Share the helper's earlier conversation across requests, including draft consultations.
             condition += " OR (j.stage='help' AND j.id<=?)"
             args.append(helper_turn)
-        rows = self.rows(f"""SELECT m.*,j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
+        columns = "m.*" if include_model_info else "m.id,m.task,m.job,m.speaker,m.body,m.revision,m.created"
+        rows = self.rows(f"""SELECT {columns},j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
                              WHERE {condition} ORDER BY m.id""", *args)
-        return [load_model_info(row) for row in rows]
+        return [load_model_info(row) for row in rows] if include_model_info else rows
 
     def message(self, task_id, speaker, body, revision=None, job=None):
         # A resumed job can run with new settings. Keep the selection that produced each agent message.
@@ -619,6 +620,11 @@ class Store:
                            model_info=? WHERE id=?""", (model_info, row["id"]))
         return self.job(row["id"])
 
+    def record_launch_model(self, job, model):
+        info = {**job["model_info"], "effective_model": model}
+        self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
+                        (json.dumps(info), job["id"], job["attempts"]))
+
     def next_retry_at(self, *, deleting=()):
         return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
                             SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
@@ -627,7 +633,8 @@ class Store:
 
     def context(self, job):
         task_id = job["task"]
-        history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None)
+        history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None,
+                            include_model_info=False)
         if job["request_message"] is not None:
             # A blocking experiment's scenario is already in its requesting turn's message.
             job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}

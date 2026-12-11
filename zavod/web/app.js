@@ -232,7 +232,7 @@ function orderedList(kind, entries, render, buttons = "") {
 
 function modelDetails(info) {
   if (!info) return "";
-  const model = info.model || "Codex default";
+  const model = info.model || codexDefault(info.effective_model);
   const effort = info.reasoning_effort || "default";
   let fast = "default";
   if (info.fast_mode != null) fast = info.fast_mode ? "on" : "off";
@@ -932,14 +932,14 @@ function modelOptions(catalog, role, modelId, effort, fast, config, preserveSave
   if (config.reasoning_efforts) {
     const defaultEffort = defaults.reasoning_effort || model?.default_reasoning_effort;
     const inherited = codexDefault(levels.includes(defaultEffort) ? defaultEffort : null);
-    if (model) {
+    if (modelId && model) {
       const options = levels.map(level => modelOption(level, level, effort));
       if (preserveSaved && effort && !levels.includes(effort)) {
         options.push(modelOption(effort, `${effort} (saved)`, effort));
       }
       fields += `<label>Reasoning effort<select name="effort-${role}">${modelOption("", inherited, effort)}${options.join("")}</select></label>`;
     } else {
-      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}"></label>`;
+      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}" list="catalog-efforts"></label>`;
     }
   }
   if (config.fast_modes) {
@@ -947,7 +947,7 @@ function modelOptions(catalog, role, modelId, effort, fast, config, preserveSave
     let defaultFast;
     if (tier === "default") defaultFast = "Off";
     if (model?.supports_fast_mode && ["priority", "fast"].includes(tier)) defaultFast = "On";
-    const unavailable = model?.supports_fast_mode === false;
+    const unavailable = Boolean(modelId) && model?.supports_fast_mode === false;
     const savedFast = preserveSaved && fast === "on";
     if (unavailable && !savedFast && fast === "on") fast = "";
     fields += `<label>Fast mode<select name="fast-${role}">${modelOption("", codexDefault(defaultFast), fast)}
@@ -983,7 +983,9 @@ async function loadAgentModels(container, config) {
     </fieldset>`;
   });
   const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
-  container.innerHTML = availability + rows.join("");
+  const efforts = new Set(catalog.models.flatMap(model => model.reasoning_efforts || []));
+  const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
+  container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
   container.addEventListener("change", ({target}) => {
     if (!target.matches("[data-model-choice], [data-custom-model] input")) return;
     const row = target.closest(".agent-role");
@@ -1008,7 +1010,7 @@ function schedulerForm() {
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
     Automatically schedule conflict resolution after merges</label>` : "";
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
-    <p class="hint">These settings apply across repositories when a turn starts. Default values shown here come from Codex on the server.</p>
+    <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
     <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +

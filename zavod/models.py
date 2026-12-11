@@ -1,9 +1,6 @@
 """Discover the model choices offered by Codex and validate per-role overrides."""
 from .codex_rpc import CachedCodexQuery, query_codex
-from .protocol import AGENT_ROLES, Invalid
-
-
-MODEL_FIELDS = {"models": "model", "reasoning_efforts": "reasoning_effort", "fast_modes": "fast_mode"}
+from .protocol import AGENT_ROLES, MODEL_FIELDS, Invalid
 
 
 def printable_choice(value):
@@ -78,41 +75,66 @@ def read_catalog(request):
             value = config.get(key)
             if isinstance(value, str) and value:
                 defaults[field] = value
+    return read_model_pages(request, catalog)
+
+
+def read_model_pages(request, catalog, *, provider=None):
     params = {"includeHidden": False}
+    if provider:
+        params["modelProvider"] = provider
     cursors = set()
     seen = set()
     while True:
         page = request("model/list", params) or {}
         rows = page.get("data")
         if not isinstance(rows, list):
-            break
+            return None
         for row in rows:
             model = catalog_model(row)
             if model and model["id"] not in seen:
                 seen.add(model["id"])
                 catalog["models"].append(model)
-                if row.get("isDefault") and not defaults["model"]:
-                    defaults["model"] = model["id"]
+                if row.get("isDefault") and not catalog["defaults"]["model"]:
+                    catalog["defaults"]["model"] = model["id"]
         cursor = page.get("nextCursor")
-        if not isinstance(cursor, str) or not cursor or cursor in cursors:
-            break
+        if cursor is None or cursor == "":
+            return catalog
+        if not isinstance(cursor, str) or cursor in cursors:
+            return None
         cursors.add(cursor)
         params = {**params, "cursor": cursor}
-    return catalog
+
+
+def inherited_model(codex, path):
+    def resolve(request):
+        config = (request("config/read", {"cwd": str(path)}) or {}).get("config")
+        if not isinstance(config, dict):
+            return None
+        model = config.get("model")
+        if model is not None:
+            return model if valid_model_id(model) else None
+        # With no configured model, Codex marks the provider default in model/list.
+        catalog = read_model_pages(request, empty_catalog(), provider=config.get("model_provider"))
+        return catalog["defaults"]["model"] if catalog else None
+
+    return query_codex(codex, resolve, cwd=path)
 
 
 class ModelCatalog(CachedCodexQuery):
+    def __init__(self, codex):
+        super().__init__(codex, empty_catalog())
+
     def query(self):
-        return query_codex(self.codex, read_catalog) or empty_catalog()
+        return query_codex(self.codex, read_catalog)
 
 
 def validate_model_choices(data, config, catalog):
     models = {model["id"]: model for model in catalog["models"]}
     for role in AGENT_ROLES:
-        identifier = config["models"][role] or catalog["defaults"]["model"]
+        identifier = config["models"][role]
         model = models.get(identifier)
         if model is None:
-            # Private providers and existing custom model IDs may be absent from model/list.
+            # Each checkout resolves its own inherited model. Custom IDs may also be absent from model/list.
             continue
         model_changed = role in data.get("models", {})
         if model_changed or role in data.get("reasoning_efforts", {}):

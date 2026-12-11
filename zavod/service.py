@@ -9,8 +9,8 @@ from time import time
 import uuid
 
 from .build_hosts import BuildHostMonitor
-from .models import MODEL_FIELDS, ModelCatalog, validate_model_choices
-from .protocol import Invalid, draft_values, integer, nonempty
+from .models import ModelCatalog, validate_model_choices
+from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
@@ -625,6 +625,13 @@ class Service:
 
     def work(self, job, control, config):
         turn = job["id"]
+
+        def record_model(model):
+            with self.changed, self.store.db:
+                control.check()
+                self.store.record_launch_model(job, model)
+                self.notify()
+
         try:
             if job["stage"] == "auto_merge":
                 self.auto_merge(job, control)
@@ -634,7 +641,7 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-            result, revision = self.runner.run(context, control)
+            result, revision = self.runner.run(context, control, record_model)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])

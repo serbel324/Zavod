@@ -22,6 +22,12 @@ def app_server():
     if request["method"] == "config/read":
         config = {"model": "listed-fast", "model_reasoning_effort": "high", "service_tier": "priority",
                   "instructions": "private instructions"}
+        if "cwd" in request["params"]:
+            assert Path(request["params"]["cwd"]) == Path.cwd()
+            checkout_model = Path(".fake-codex-model")
+            if checkout_model.is_file():
+                config["model"] = checkout_model.read_text().strip() or None
+                config["model_provider"] = "checkout-provider"
         print(json.dumps({"id": request["id"], "result": {"config": config}}), flush=True)
         for cursor, next_cursor, model in (
             (None, "second-page", {"model": "listed-fast", "displayName": "Listed Fast",
@@ -36,6 +42,15 @@ def app_server():
             request = json.loads(sys.stdin.readline())
             assert request["method"] == "model/list" and request["params"].get("cursor") == cursor
             assert request["params"]["includeHidden"] is False
+            assert request["params"].get("modelProvider") == config.get("model_provider")
+            if cursor:
+                failure = os.environ.get("ZAVOD_TEST_MODEL_LIST")
+                if failure == "timeout":
+                    signal.pause()
+                if failure == "error":
+                    error = {"code": -32603, "message": "List failed"}
+                    print(json.dumps({"id": request["id"], "error": error}), flush=True)
+                    return 0
             result = {"data": [model], "nextCursor": next_cursor}
             print(json.dumps({"id": request["id"], "result": result}), flush=True)
         return 0

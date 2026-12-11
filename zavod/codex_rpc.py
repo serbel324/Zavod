@@ -26,11 +26,11 @@ def rpc_messages(selector, stream):
                 yield message
 
 
-def query_codex(codex, query):
+def query_codex(codex, query, *, cwd=None):
     env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
     try:
         with subprocess.Popen([codex, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env) as process:
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cwd) as process:
             try:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
@@ -62,15 +62,20 @@ def query_codex(codex, query):
 
 
 class CachedCodexQuery:
-    def __init__(self, codex):
+    """Keep the last result when a refresh returns None."""
+
+    def __init__(self, codex, initial_result=None):
         self.codex = codex
         self.lock = threading.Lock()
         self.expires = 0
+        self.result = initial_result
 
     def read(self):
         # Share the refresh across clients without holding the scheduler's lock.
         with self.lock:
             if time.monotonic() >= self.expires:
-                self.result = self.query()
+                result = self.query()
+                if result is not None:
+                    self.result = result
                 self.expires = time.monotonic() + CACHE_SECONDS
             return self.result

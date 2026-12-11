@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -30,7 +31,19 @@ class ModelSettingsTest(unittest.TestCase):
         self.assertEqual(second["id"], "listed-standard")
         self.assertIs(second["supports_fast_mode"], False)
 
-    def test_older_catalog_without_config_and_repeated_cursor(self):
+    def test_failed_continuation_preserves_last_complete_catalog(self):
+        catalog = ModelCatalog(FAKE)
+        with patch("zavod.codex_rpc.CACHE_SECONDS", 0):
+            with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LIST": "error"}):
+                self.assertEqual(catalog.read()["models"], [])
+            complete = catalog.read()
+            self.assertEqual([model["id"] for model in complete["models"]], ["listed-fast", "listed-standard"])
+            for failure in ("error", "timeout"):
+                with self.subTest(failure=failure), patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LIST": failure}), \
+                     patch("zavod.codex_rpc.QUERY_TIMEOUT", 0.25):
+                    self.assertEqual(catalog.read(), complete)
+
+    def test_older_catalog_without_config(self):
         calls = []
 
         def request(method, params):
@@ -40,15 +53,20 @@ class ModelSettingsTest(unittest.TestCase):
             return {"data": [None, {"model": "hidden", "hidden": True},
                              {"model": "visible", "isDefault": True, "additionalSpeedTiers": ["fast"],
                               "supportedReasoningEfforts": [{"reasoningEffort": 'Custom "Deep"'}]}],
-                    "nextCursor": "repeated"}
+                    "nextCursor": None}
 
         catalog = read_catalog(request)
-        self.assertEqual(calls, ["config/read", "model/list", "model/list"])
+        self.assertEqual(calls, ["config/read", "model/list"])
         self.assertEqual(catalog["defaults"], {"model": "visible", "reasoning_effort": None, "service_tier": None})
         model, = catalog["models"]
         self.assertTrue(model["supports_fast_mode"])
         self.assertEqual(model["name"], "visible")
         self.assertEqual(model["reasoning_efforts"], ['Custom "Deep"'])
+
+    def test_repeated_continuation_does_not_publish_partial_models(self):
+        pages = iter([None, {"data": [{"model": "visible"}], "nextCursor": "repeated"},
+                      {"data": [], "nextCursor": "repeated"}])
+        self.assertIsNone(read_catalog(lambda method, params: next(pages)))
 
     def test_model_capabilities_and_atomic_partial_updates(self):
         store = Store(":memory:")
@@ -56,8 +74,8 @@ class ModelSettingsTest(unittest.TestCase):
         service = Service(store, SimpleNamespace(codex=FAKE), None, 0)
         catalog = service.command("model-catalog", {})
         self.assertTrue(catalog["models"])
-        configured = service.command("config", {"reasoning_efforts": {"author": "high"}, "fast_modes": {"author": True}})
-        self.assertIsNone(configured["models"]["author"])
+        configured = service.command("config", {"models": {"author": "listed-fast"},
+                                                "reasoning_efforts": {"author": "high"}, "fast_modes": {"author": True}})
         for update in ({"models": {"author": "listed-standard"}}, {"reasoning_efforts": {"author": "medium"}},
                        {"reasoning_efforts": {"author": "two\nlevels"}}, {"fast_modes": {"author": 1}},
                        {"fast_modes": {"implement": False}}, {"reasoning_efforts": []}):
@@ -77,6 +95,24 @@ class ModelSettingsTest(unittest.TestCase):
         self.assertIsNone(config["reasoning_efforts"]["author"])
         self.assertIsNone(config["fast_modes"]["author"])
         self.assertEqual(config["models"]["author"], "listed-standard")
+
+    def test_inherited_model_allows_overrides_unsupported_by_the_server_default(self):
+        store = Store(":memory:")
+        self.addCleanup(store.db.close)
+        service = Service(store, SimpleNamespace(codex=FAKE), None, 0)
+        catalog = service.command("model-catalog", {})
+        catalog = {**catalog, "defaults": {**catalog["defaults"], "model": "listed-standard"}}
+        with patch.object(service.model_catalog, "read", return_value=catalog):
+            service.command("config", {"reasoning_efforts": {"author": "high"}})
+            settings = service.command("config", {"fast_modes": {"author": True}})
+            self.assertIsNone(settings["models"]["author"])
+            self.assertEqual(settings["reasoning_efforts"]["author"], "high")
+            self.assertIs(settings["fast_modes"]["author"], True)
+            with self.assertRaises(Invalid):
+                service.command("config", {"models": {"author": "listed-standard"}})
+            self.assertEqual(settings, service.command("config", {}))
+            service.command("config", {"models": {"author": "listed-fast"}})
+            self.assertEqual(settings, service.command("config", {"models": {"author": None}}))
 
     def test_legacy_models_migrate_and_custom_choices_survive_without_catalog(self):
         with tempfile.TemporaryDirectory() as directory:
