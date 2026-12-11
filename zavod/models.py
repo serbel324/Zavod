@@ -64,24 +64,43 @@ def empty_catalog():
     return {"models": [], "defaults": {"model": None, "reasoning_effort": None, "service_tier": None}}
 
 
+def read_config(request, cwd=None):
+    params = {} if cwd is None else {"cwd": str(cwd)}
+    config = (request("config/read", params) or {}).get("config")
+    return config if isinstance(config, dict) else {}
+
+
+def active_profile(config):
+    name = config.get("profile")
+    return name if isinstance(name, str) else None
+
+
 def read_catalog(request):
     catalog = empty_catalog()
     # config/read can include credentials and instructions. Only expose these display fields.
-    config = (request("config/read", {}) or {}).get("config")
+    config = read_config(request)
+    profiles = config.get("profiles")
+    profile = profiles.get(active_profile(config)) if isinstance(profiles, dict) else None
+    profile = profile if isinstance(profile, dict) else {}
     defaults = catalog["defaults"]
-    if isinstance(config, dict):
-        for field, key in (("model", "model"), ("reasoning_effort", "model_reasoning_effort"),
-                           ("service_tier", "service_tier")):
+    for field, key in (("model", "model"), ("reasoning_effort", "model_reasoning_effort"),
+                       ("service_tier", "service_tier")):
+        value = profile.get(key)
+        if value is None:
             value = config.get(key)
-            if isinstance(value, str) and value:
-                defaults[field] = value
+        if isinstance(value, str) and value:
+            defaults[field] = value
+    for layer in (profile, config):
+        features = layer.get("features")
+        if isinstance(features, dict) and "fast_mode" in features:
+            if features["fast_mode"] is False and defaults["service_tier"] in ("priority", "fast"):
+                defaults["service_tier"] = "default"
+            break
     return read_model_pages(request, catalog)
 
 
-def read_model_pages(request, catalog, *, provider=None):
+def read_model_pages(request, catalog):
     params = {"includeHidden": False}
-    if provider:
-        params["modelProvider"] = provider
     cursors = set()
     seen = set()
     while True:
@@ -103,21 +122,6 @@ def read_model_pages(request, catalog, *, provider=None):
             return None
         cursors.add(cursor)
         params = {**params, "cursor": cursor}
-
-
-def inherited_model(codex, path):
-    def resolve(request):
-        config = (request("config/read", {"cwd": str(path)}) or {}).get("config")
-        if not isinstance(config, dict):
-            return None
-        model = config.get("model")
-        if model is not None:
-            return model if valid_model_id(model) else None
-        # With no configured model, Codex marks the provider default in model/list.
-        catalog = read_model_pages(request, empty_catalog(), provider=config.get("model_provider"))
-        return catalog["defaults"]["model"] if catalog else None
-
-    return query_codex(codex, resolve, cwd=path)
 
 
 class ModelCatalog(CachedCodexQuery):

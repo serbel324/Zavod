@@ -626,10 +626,10 @@ class Service:
     def work(self, job, control, config):
         turn = job["id"]
 
-        def record_model(model):
+        def record_model_settings(settings):
             with self.changed, self.store.db:
                 control.check()
-                self.store.record_launch_model(job, model)
+                self.store.record_launch_settings(job, settings)
                 self.notify()
 
         try:
@@ -641,7 +641,7 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-            result, revision = self.runner.run(context, control, record_model)
+            result, revision = self.runner.run(context, control, record_model_settings)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])

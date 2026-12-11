@@ -1,4 +1,5 @@
 """Short-lived read-only queries against the configured Codex app-server."""
+from contextlib import nullcontext
 import json
 import os
 import selectors
@@ -26,11 +27,15 @@ def rpc_messages(selector, stream):
                 yield message
 
 
-def query_codex(codex, query, *, cwd=None):
+def query_codex(codex, query, *, cwd=None, guard=None):
     env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
+    args = [codex, "app-server", "--listen", "stdio://"]
+    command = guard(args) if guard else nullcontext((args, (), None))
     try:
-        with subprocess.Popen([codex, "app-server", "--listen", "stdio://"], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd=cwd) as process:
+        with command as (args, pass_fds, cancel), subprocess.Popen(
+            args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=env, cwd=cwd, pass_fds=pass_fds, start_new_session=cancel is not None,
+        ) as process:
             try:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
@@ -54,7 +59,10 @@ def query_codex(codex, query, *, cwd=None):
                         process.stdin.write(b'{"method":"initialized"}\n')
                         return query(request)
             finally:
-                process.kill()
+                if cancel is None:
+                    process.kill()
+                else:
+                    cancel.close()
     except (OSError, ValueError):
         # Older CLIs, unsupported sign-in modes and transient failures can lack provider data.
         pass

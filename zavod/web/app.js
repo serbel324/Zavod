@@ -232,11 +232,26 @@ function orderedList(kind, entries, render, buttons = "") {
 
 function modelDetails(info) {
   if (!info) return "";
-  const model = info.model || codexDefault(info.effective_model);
-  const effort = info.reasoning_effort || "default";
+  const model = info.model
+    ? reportedSetting(info.model, info.effective_model)
+    : codexDefault(info.effective_model);
+  const effort = info.reasoning_effort
+    ? reportedSetting(info.reasoning_effort, info.effective_reasoning_effort)
+    : codexDefault(info.effective_reasoning_effort);
   let fast = "default";
-  if (info.fast_mode != null) fast = info.fast_mode ? "on" : "off";
-  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${fast}</p>`;
+  if (info.effective_fast_mode != null) {
+    const effective = info.effective_fast_mode ? "on" : "off";
+    if (info.fast_mode == null) fast = codexDefault(effective);
+    else fast = reportedSetting(info.fast_mode ? "on" : "off", effective);
+  } else if (info.fast_mode != null) {
+    fast = info.fast_mode ? "on requested" : "off requested";
+  }
+  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${escapeHTML(fast)}</p>`;
+}
+
+function reportedSetting(requested, effective) {
+  if (!effective || effective === requested) return requested;
+  return `${effective} (${requested} requested)`;
 }
 
 function thread(messages) {

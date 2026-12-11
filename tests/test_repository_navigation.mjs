@@ -382,9 +382,11 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
 
 test("Turns and Discussion show the model settings recorded for each run", async () => {
   const repository = "/checkouts/source";
-  const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true};
-  const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false};
-  const inherited = {model: null, effective_model: "provider/reviewer", reasoning_effort: null, fast_mode: null};
+  const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true,
+    effective_reasoning_effort: "high", effective_fast_mode: false};
+  const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false, effective_fast_mode: false};
+  const inherited = {model: null, effective_model: "provider/reviewer", reasoning_effort: null, fast_mode: null,
+    effective_reasoning_effort: "medium", effective_fast_mode: true};
   const legacy = {model: null, reasoning_effort: null, fast_mode: null};
   const turns = [
     {id: 4, repository, stage: "implement", status: "done", model_info: resumed},
@@ -408,14 +410,14 @@ test("Turns and Discussion show the model settings recorded for each run", async
   await clickButton({tab: "discussion"});
   const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
   const discussion = new Map(entries.map(([, id, html]) => [id, html]));
-  assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode on/);
+  assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode off \(on requested\)/);
   assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
   assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
-  assert.match(discussion.get("13"), /Model Codex default · Reasoning default · Fast mode default/);
+  assert.match(discussion.get("13"), /Model Codex default · Reasoning Codex default · Fast mode default/);
   function checkTurns() {
     assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
-    assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning default · Fast mode default/);
-    assert.match(content.innerHTML, /Model Codex default · Reasoning default · Fast mode default/);
+    assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning Codex default \(medium\) · Fast mode Codex default \(on\)/);
+    assert.match(content.innerHTML, /Model Codex default · Reasoning Codex default · Fast mode default/);
     assert.equal(content.innerHTML.match(/Fast mode/g).length, 3);
   }
   await clickButton({tab: "turns"});

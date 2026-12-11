@@ -620,8 +620,8 @@ class Store:
                            model_info=? WHERE id=?""", (model_info, row["id"]))
         return self.job(row["id"])
 
-    def record_launch_model(self, job, model):
-        info = {**job["model_info"], "effective_model": model}
+    def record_launch_settings(self, job, settings):
+        info = {**job["model_info"], **settings}
         self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
                         (json.dumps(info), job["id"], job["attempts"]))
 

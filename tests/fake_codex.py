@@ -22,12 +22,14 @@ def app_server():
     if request["method"] == "config/read":
         config = {"model": "listed-fast", "model_reasoning_effort": "high", "service_tier": "priority",
                   "instructions": "private instructions"}
+        legacy = Path(".fake-codex-legacy-profile")
+        if legacy.is_file():
+            config.update(json.loads(legacy.read_text()))
         if "cwd" in request["params"]:
             assert Path(request["params"]["cwd"]) == Path.cwd()
-            checkout_model = Path(".fake-codex-model")
-            if checkout_model.is_file():
-                config["model"] = checkout_model.read_text().strip() or None
-                config["model_provider"] = "checkout-provider"
+            if started := os.environ.get("ZAVOD_TEST_STALLED_CONFIG"):
+                Path(started).write_text(str(os.getpid()))
+                signal.pause()
         print(json.dumps({"id": request["id"], "result": {"config": config}}), flush=True)
         for cursor, next_cursor, model in (
             (None, "second-page", {"model": "listed-fast", "displayName": "Listed Fast",
@@ -39,10 +41,13 @@ def app_server():
                                   "isDefault": True, "defaultReasoningEffort": "low",
                                   "supportedReasoningEfforts": [{"reasoningEffort": "low"}], "serviceTiers": []}),
         ):
-            request = json.loads(sys.stdin.readline())
+            line = sys.stdin.readline()
+            if not line:
+                return 0
+            request = json.loads(line)
             assert request["method"] == "model/list" and request["params"].get("cursor") == cursor
             assert request["params"]["includeHidden"] is False
-            assert request["params"].get("modelProvider") == config.get("model_provider")
+            assert set(request["params"]) <= {"includeHidden", "cursor"}
             if cursor:
                 failure = os.environ.get("ZAVOD_TEST_MODEL_LIST")
                 if failure == "timeout":
@@ -62,6 +67,59 @@ def app_server():
     response = {"rateLimits": limits, "rateLimitsByLimitId": {"extra": extra, "codex": limits}}
     print(json.dumps({"id": request["id"], "result": response}), flush=True)
     return 0
+
+
+def report_exec_settings(options):
+    legacy = Path(".fake-codex-legacy-profile")
+    checkout_model = Path(".fake-codex-model")
+    if os.environ.get("ZAVOD_TEST_NO_MODEL_REPORT"):
+        return
+    settings = {}
+    if legacy.is_file():
+        root = json.loads(legacy.read_text())
+        name = root["profile"]
+        profile = root["profiles"][name]
+        for arg in options:
+            if arg.startswith("--model="):
+                continue
+            key, value = arg.split("=", 1)
+            if key == "profiles":
+                # The fixture uses simple tokens for the role's override values.
+                prefix = "{ " + json.dumps(name) + "={ "
+                assert value.startswith(prefix) and value.endswith(" } }")
+                for field in value[len(prefix):-4].split(", "):
+                    field_name, field_value = field.split("=", 1)
+                    profile[field_name] = json.loads(field_value)
+            else:
+                root[key] = json.loads(value)
+        settings = {**root, **profile}
+        assert root["service_tier"] in ("fast", "flex")
+        assert settings["service_tier"] in ("fast", "flex")
+        # A profile-level feature flag takes precedence over the root flag.
+        root_features = root.get("features", {})
+        profile_features = profile.get("features", {})
+        fast_enabled = profile.get("features.fast_mode", profile_features.get(
+            "fast_mode", root.get("features.fast_mode", root_features.get("fast_mode", True))))
+        tier = settings["service_tier"].capitalize()
+        tier = f"Some({tier})" if tier != "Fast" or fast_enabled else "None"
+    else:
+        # The catalog uses a saved login. Exec can select another default with an API key.
+        model = "listed-fast"
+        if os.environ.get("CODEX_API_KEY") == "test-key":
+            model = "api-default"
+        if checkout_model.is_file():
+            model = checkout_model.read_text().strip() or "listed-standard"
+        settings["model"] = model
+        tier = 'Some("priority")' if 'service_tier="fast"' in options else "None"
+
+    model = next((arg.split("=", 1)[1] for arg in options if arg.startswith("--model=")), settings["model"])
+    effort = settings.get("model_reasoning_effort")
+    effort = f"Some({effort.capitalize()})" if effort else "None"
+    print("2026-01-01T10:00:00Z INFO codex.exec{}: codex_exec: Codex initialized with event: "
+          f"SessionConfiguredEvent {{ thread_name: None, model: {json.dumps(model)}, "
+          f'model_provider_id: "fixture", service_tier: {tier}, cwd: "/fixture", '
+          f"reasoning_effort: {effort}, rollout_path: None }}",
+          file=sys.stderr)
 
 
 def main():
@@ -102,11 +160,13 @@ def main():
                   "private command transcript", prompt, sep="\n", file=sys.stderr)
             return 1
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
+    options = [arg for arg in sys.argv[2:] if arg.startswith("--model=")]
+    options.extend(value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "-c")
     if model_log:
-        options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
-        options.extend(value for flag, value in zip(sys.argv, sys.argv[1:]) if flag == "-c")
         with open(model_log, "a") as log:
             print(json.dumps([job["id"], options]), file=log)
+    if job["model_info"]["model"] is None or Path(".fake-codex-legacy-profile").is_file():
+        report_exec_settings(options)
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
     fields = schema["properties"]
     result = {key: "" for key in ("pass_condition", "followup_scenario") if key in fields}

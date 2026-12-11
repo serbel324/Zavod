@@ -31,6 +31,16 @@ class ModelSettingsTest(unittest.TestCase):
         self.assertEqual(second["id"], "listed-standard")
         self.assertIs(second["supports_fast_mode"], False)
 
+    def test_catalog_hints_follow_the_selected_legacy_profile(self):
+        config = {"model": "root-model", "profile": "local", "service_tier": "fast",
+                  "model_reasoning_effort": "low", "features": {"fast_mode": True},
+                  "profiles": {"local": {"model": "checkout-model", "model_reasoning_effort": "high",
+                                         "features": {"fast_mode": False}}}}
+        replies = iter([{"config": config}, {"data": [{"model": "catalog-default", "isDefault": True}]}])
+        catalog = read_catalog(lambda method, params: next(replies))
+        self.assertEqual(catalog["defaults"], {"model": "checkout-model", "reasoning_effort": "high",
+                                              "service_tier": "default"})
+
     def test_failed_continuation_preserves_last_complete_catalog(self):
         catalog = ModelCatalog(FAKE)
         with patch("zavod.codex_rpc.CACHE_SECONDS", 0):

@@ -5795,8 +5795,8 @@ signal.pause()
                 info["reasoning_effort"] = "high"
             self.assertEqual(turn["model_info"], info)
             expected[turn["id"]] = flags
-        expected[helper["id"]] = ["--model=--helper-test", 'model_reasoning_effort="low"', 'service_tier="default"']
-        expected[default_helper["id"]] = ["--model=listed-fast"]
+        expected[helper["id"]] = ["--model=--helper-test", 'model_reasoning_effort="low"', 'features.fast_mode=false']
+        expected[default_helper["id"]] = []
         actual = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(len(actual), len(expected))
         self.assertEqual(dict(actual), expected)
@@ -5804,7 +5804,8 @@ signal.pause()
         helper_replies = [msg for msg in self.service.view({"page": "helper"})["helper"] if msg["speaker"] == "helper"]
         self.assertEqual([msg["model_info"] for msg in helper_replies], [
             {"model": "--helper-test", "reasoning_effort": "low", "fast_mode": False},
-            {"model": None, "effective_model": "listed-fast", "reasoning_effort": None, "fast_mode": None},
+            {"model": None, "effective_model": "listed-fast", "reasoning_effort": None, "fast_mode": None,
+             "effective_fast_mode": False},
         ])
 
     def test_discussion_keeps_each_attempts_model_settings_after_a_resume_and_restart(self):
@@ -5835,7 +5836,7 @@ signal.pause()
         self.assertEqual([msg["model_info"] for msg in history if msg["speaker"] == "author"], [first, second])
         self.assertTrue(all(msg["model_info"] is None for msg in history if msg["speaker"] in ("user", "scheduler")))
 
-    def test_inherited_model_is_pinned_for_each_attempt_and_preserved_on_replies(self):
+    def test_exec_reports_each_attempts_inherited_model_and_preserves_it_on_replies(self):
         (self.repo / ".fake-codex-model").write_text("checkout-first")
         git(self.repo, "add", ".fake-codex-model")
         git(self.repo, "commit", "-qm", "Configure the checkout model")
@@ -5845,9 +5846,9 @@ signal.pause()
 
         def change_default_before_exec(path, temp, context, *args):
             running, = self.cmd("show", task=task)["turns"]
-            self.assertEqual((running["status"], running["model_info"]["effective_model"]),
-                             ("running", "checkout-first"))
-            # Simulate a config edit between resolution and Codex opening its configuration.
+            self.assertEqual(running["status"], "running")
+            self.assertNotIn("effective_model", running["model_info"])
+            # The config can change before exec opens it. Attribute the actual launch.
             (path / ".fake-codex-model").write_text("checkout-second")
             return invoke(path, temp, context, *args)
 
@@ -5857,9 +5858,11 @@ signal.pause()
                 self.wait_idle()
             turn, = self.cmd("show", task=task)["turns"]
             self.assertEqual(turn["status"], "waiting_input")
-            self.assertEqual(turn["model_info"]["effective_model"], "checkout-first")
+            self.assertEqual(turn["model_info"]["effective_model"], "checkout-second")
             self.close_store()
             self.open_store()
+            path = self.ws.state / "worktrees" / str(task)
+            (path / ".fake-codex-model").write_text("checkout-third")
             self.cmd("reply", task=task, job=turn["id"], attempt=1, message="use blue")
             self.service.start()
             self.wait_idle()
@@ -5867,29 +5870,88 @@ signal.pause()
         self.assertEqual(author["attempts"], 2)
         history = self.service.view({"page": "tasks", "task": task})["thread"]
         model_info = [msg["model_info"] for msg in history if msg["speaker"] == "author"]
-        self.assertEqual([info["effective_model"] for info in model_info], ["checkout-first", "checkout-second"])
+        self.assertEqual([info["effective_model"] for info in model_info], ["checkout-second", "checkout-third"])
         self.assertTrue(all(info["model"] is None for info in model_info))
         self.assertEqual(author["model_info"], model_info[-1])
         launches = [json.loads(line) for line in log.read_text().splitlines()]
-        self.assertEqual([flags for job, flags in launches if job == turn["id"]],
-                         [["--model=checkout-first"], ["--model=checkout-second"]])
+        self.assertEqual([flags for job, flags in launches if job == turn["id"]], [[], []])
         self.assertTrue(all("model_info" not in msg for msg in self.store.context(author)["thread"]))
 
-    def test_inherited_helper_uses_provider_default_and_runs_when_resolution_is_unavailable(self):
-        (self.repo / ".fake-codex-model").write_text("")
+    def test_inherited_helper_uses_exec_identity_and_runs_without_a_startup_report(self):
         log = self.root / "launches.jsonl"
-        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log)}):
-            first = self.cmd("helper", message="Use the provider default")
+        with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LOG": str(log), "CODEX_API_KEY": "test-key"}):
+            self.assertEqual(self.cmd("model-catalog")["defaults"]["model"], "listed-fast")
+            first = self.cmd("helper", message="Use the execution credential's model")
             self.service.start()
             self.wait_idle()
-            with patch.dict(os.environ, {"ZAVOD_TEST_MODEL_LIST": "error"}):
-                second = self.cmd("helper", message="Use Codex when model lookup fails")
+            with patch.dict(os.environ, {"ZAVOD_TEST_NO_MODEL_REPORT": "1"}):
+                second = self.cmd("helper", message="Use Codex without model attribution")
                 self.wait_idle()
         info = [msg["model_info"] for msg in self.cmd("chat") if msg["speaker"] == "helper"]
-        self.assertEqual([item.get("effective_model") for item in info], ["listed-standard", None])
+        self.assertEqual([item.get("effective_model") for item in info], ["api-default", None])
         self.assertTrue(all(item["model"] is None for item in info))
         self.assertEqual([json.loads(line) for line in log.read_text().splitlines()],
-                         [[first["id"], ["--model=listed-standard"]], [second["id"], []]])
+                         [[first["id"], []], [second["id"], []]])
+
+    def test_role_settings_override_legacy_profile_and_keep_its_model(self):
+        profile = {"model": "profile-model", "model_reasoning_effort": "medium", "service_tier": "flex",
+                   "features": {"fast_mode": True}}
+        config = {"model": "root-model", "model_reasoning_effort": "low", "service_tier": "fast",
+                  "profile": "legacy.checkout", "profiles": {"legacy.checkout": profile}}
+        config_path = self.repo / ".fake-codex-legacy-profile"
+        config_path.write_text(json.dumps(config))
+        self.cmd("config", reasoning_efforts={"helper": "high"}, fast_modes={"helper": True})
+        first = self.cmd("helper", message="Apply the role's settings over the legacy profile")
+        self.service.start()
+        self.wait_idle()
+        self.assertEqual(self.store.job(first["id"])["model_info"], {
+            "model": None, "reasoning_effort": "high", "fast_mode": True,
+            "effective_model": "profile-model", "effective_reasoning_effort": "high", "effective_fast_mode": True,
+        })
+
+        profile["service_tier"] = "fast"
+        config_path.write_text(json.dumps(config))
+        self.cmd("config", fast_modes={"helper": False})
+        second = self.cmd("helper", message="Disable the profile's fast tier on a fast/flex-only CLI")
+        self.wait_idle()
+        self.assertEqual(self.store.job(second["id"])["model_info"], {
+            "model": None, "reasoning_effort": "high", "fast_mode": False,
+            "effective_model": "profile-model", "effective_reasoning_effort": "high", "effective_fast_mode": False,
+        })
+
+        profile["features"]["fast_mode"] = False
+        config_path.write_text(json.dumps(config))
+        self.cmd("config", fast_modes={"helper": True})
+        third = self.cmd("helper", message="Report the effective tier when the profile disables Fast mode")
+        self.wait_idle()
+        info = self.store.job(third["id"])["model_info"]
+        self.assertIs(info["fast_mode"], True)
+        self.assertIs(info["effective_fast_mode"], False)
+        self.assertTrue(all(turn["status"] == "done" for turn in self.cmd("jobs")))
+
+    def test_halt_reaps_a_stalled_profile_query_before_resuming_the_turn(self):
+        self.cmd("config", reasoning_efforts={"helper": "high"})
+        turn = self.cmd("helper", message="Apply the configured effort")
+        started = self.root / "profile-probe"
+        os.mkfifo(started)
+        with (
+            os.fdopen(os.open(started, os.O_RDWR), "rb", buffering=0) as reader,
+            selectors.DefaultSelector() as selector,
+            patch.dict(os.environ, {"ZAVOD_TEST_STALLED_CONFIG": str(started)}),
+            patch("zavod.codex_rpc.QUERY_TIMEOUT", 60),
+        ):
+            selector.register(reader, selectors.EVENT_READ)
+            self.service.start()
+            self.assertTrue(selector.select(5), "Codex did not start the profile query")
+            pid = int(reader.read(64))
+            self.cmd("halt")
+            self.wait(lambda: not self.service.active)
+            self.assertEqual(self.store.job(turn["id"])["status"], "queued")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+        self.cmd("resume")
+        self.wait_idle()
+        self.assertEqual((self.store.job(turn["id"])["status"], self.store.job(turn["id"])["attempts"]), ("done", 2))
 
     def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
