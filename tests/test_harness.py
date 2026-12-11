@@ -818,6 +818,9 @@ class Harness(unittest.TestCase):
         self.close_store()
         self.open_store()
         self.cmd("retry", job=merge["id"])
+        listed, = self.service.view({"repo": "source"})["tasks"]
+        self.assertEqual((listed["state"], listed["turn_summary"]),
+                         ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
         self.service.start()
         self.wait_idle()
         landed = self.cmd("show", task=task["id"])
@@ -5715,6 +5718,45 @@ signal.pause()
         self.assertEqual([turn["stage"] for turn in turns], ["implement", "code_review", "implement"])
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
+
+    def test_task_lists_summarize_all_outstanding_turns(self):
+        task = self.submit("Review a change")["id"]
+        with self.store.db:
+            author = self.store.claim(1)
+            self.store.finish(author, {"action": "submit", "message": "Ready"}, author["revision"])
+            review = self.store.claim(1)
+            self.store.finish(review, {"action": "input", "message": "Which format?", "input_options": ["A", "B"]},
+                              review["revision"])
+        failed = self.cmd("helper", task=task, message="Check a dependency")
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status='failed' WHERE id=?", (failed["id"],))
+        for message in ("Explain the change", "Inspect the result", "Summarize"):
+            self.cmd("helper", task=task, message=message)
+        with self.store.db:
+            self.store.claim(1)
+        self.cmd("helper", repo="source", message="General question")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        draft = self.cmd("draft", repo="other", title="Separate draft")
+
+        listed, other = self.service.view({"page": "tasks", "task": draft["id"]})["tasks"]
+        self.assertEqual((other["id"], other["turn_summary"]), (draft["id"], []))
+        self.assertEqual(self.service.view({"page": "tasks", "repo": "source"})["tasks"], [listed])
+        self.assertEqual((listed["id"], listed["state"], listed["waiting_input"]), (task, "active", 1))
+        self.assertEqual(listed["turn_summary"], [
+            {"stage": "code_review", "status": "waiting_input", "count": 1},
+            {"stage": "help", "status": "failed", "count": 1},
+            {"stage": "help", "status": "running", "count": 1},
+            {"stage": "help", "status": "queued", "count": 2},
+        ])
+        self.cmd("reply", task=task, job=review["id"], attempt=review["attempts"], message="A")
+        self.cmd("retry", job=failed["id"])
+        retried, = self.cmd("list", repo="source")
+        self.assertEqual(retried["waiting_input"], 0)
+        self.assertEqual(retried["turn_summary"], [
+            {"stage": "code_review", "status": "queued", "count": 1},
+            {"stage": "help", "status": "queued", "count": 3},
+            {"stage": "help", "status": "running", "count": 1},
+        ])
 
     def test_input_releases_slot_and_failure_requires_retry(self):
         question = self.submit("question", priority=2)["id"]

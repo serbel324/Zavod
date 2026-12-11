@@ -257,6 +257,35 @@ class Store:
                                   experiments,auto_merge
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
+    def list_tasks(self, selector, include_merged):
+        if type(include_merged) is not bool:
+            raise Invalid("include_merged must be a boolean")
+        conditions = []
+        args = []
+        if not include_merged:
+            conditions.append("state!='merged'")
+        if selector is not None:
+            conditions.append("repository=?")
+            args.append(self.select_repository(selector))
+        scope = " WHERE " + " AND ".join(conditions) if conditions else ""
+        tasks = self.rows(f"""SELECT id,title,state,priority,branch,revision,repository
+                              FROM tasks{scope} ORDER BY id""", *args)
+        if not tasks:
+            return tasks
+        groups = self.rows(f"""SELECT task,stage,status,count(*) AS count FROM jobs
+                               WHERE status IN ('queued','running','waiting_input','failed')
+                                 AND task IN (SELECT id FROM tasks{scope})
+                               GROUP BY task,stage,status ORDER BY min(id)""", *args)
+        by_task = {}
+        for group in groups:
+            task_id = group.pop("task")
+            by_task.setdefault(task_id, []).append(group)
+        for task in tasks:
+            summary = by_task.get(task["id"], [])
+            task["turn_summary"] = summary
+            task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
+        return tasks
+
     def delivered_tasks(self, repository):
         tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,
                                     publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
@@ -453,21 +482,7 @@ class Store:
             repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
             return self.turns(repository=repository)
         if cmd == "list":
-            query = """SELECT id,title,state,priority,branch,revision,repository,
-                        id IN (SELECT task FROM jobs WHERE status='waiting_input') AS waiting_input FROM tasks"""
-            conditions = []
-            args = []
-            include_merged = data.get("include_merged", False)
-            if type(include_merged) is not bool:
-                raise Invalid("include_merged must be a boolean")
-            if not include_merged:
-                conditions.append("state!='merged'")
-            if data.get("repo") is not None:
-                conditions.append("repository=?")
-                args.append(self.select_repository(data["repo"]))
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
-            return self.rows(query + " ORDER BY id", *args)
+            return self.list_tasks(data.get("repo"), data.get("include_merged", False))
         if cmd == "draft":
             repository = self.select_repository(data.get("repo"))
             values = {"description": "", "criteria": "", "design": False, **draft_values(data)}
