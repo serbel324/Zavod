@@ -80,6 +80,8 @@ class Store:
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
             if "merge_target" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS completed_task_reconciliations ON jobs(task,id)
+                               WHERE status='done' AND merge_target IS NOT NULL AND result_revision IS NOT NULL""")
             if "auto_merge_destination" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_destination TEXT")
             if "auto_merge_scan_revision" not in job_columns:

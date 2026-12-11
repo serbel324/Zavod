@@ -12,6 +12,7 @@ import selectors
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from time import monotonic, sleep, time
 from urllib.parse import quote, urlsplit
@@ -663,8 +664,7 @@ class Repository:
 
     @contextmanager
     def local_target(self, base, *, run_git, check=None, probe=False):
-        directory = publication_directory(self.path, run_git)
-        with publication_lock(directory, check, name="target.lock") as lock_fd:
+        with local_target_lock(self.path, run_git, check) as (directory, lock_fd):
             recover_target(self.path, directory, check, lock_fd)
             checkout = self.target_checkout(base)
             if checkout:
@@ -996,14 +996,27 @@ def delivery_rebase_conflict(checkout, revision, run_git, *, reconciliations=())
 
 def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, reconciliations=()):
     # Replay the commits without changing the branch or the revision that was reviewed.
-    with isolated_merge_checkout(checkout, "main", revision, run_git, run_hooks=False) as (_, scratch_git):
+    with isolated_merge_checkout(checkout, "main", revision, run_git, run_hooks=False) as (scratch, scratch_git):
         # The probe creates disposable commits even when the checkout has no committer configured.
         scratch_git = partial(scratch_git, "-c", "user.name=Zavod", "-c", "user.email=zavod@localhost",
-                              "-c", "commit.gpgSign=false")
-        rebase = partial(scratch_git, "-c", "rebase.updateRefs=false", "-c", "rerere.enabled=false",
-                         "rebase", "--merge", "--no-fork-point", "--no-autostash", "--no-autosquash",
-                         "--no-gpg-sign", "--rebase-merges=rebase-cousins")
+                              "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false")
         is_ancestor = partial(scratch_git, "merge-base", "--is-ancestor", absent_status=1)
+
+        def rebase(upstream, source, *, onto=None):
+            amendments = delivery_merge_amendments(scratch_git, upstream, source)
+            options = []
+            if onto is not None:
+                options.extend(("--onto", onto))
+            env = None
+            if amendments:
+                record = scratch / ".git" / "zavod-rebase-amendments"
+                record.write_text(json.dumps(amendments))
+                editor = shlex.join((sys.executable, "-c", DELIVERY_SEQUENCE_EDITOR, str(record)))
+                env = {"GIT_SEQUENCE_EDITOR": editor}
+                options.extend(("--interactive", "--empty=drop"))
+            scratch_git("-c", "rebase.updateRefs=false", "-c", "core.abbrev=no", "rebase",
+                        "--merge", "--no-fork-point", "--no-autostash", "--no-autosquash",
+                        "--no-gpg-sign", "--rebase-merges=rebase-cousins", *options, upstream, source, env=env)
 
         def replay(revision, reconciliations):
             for index, reconciliation in enumerate(reconciliations):
@@ -1026,7 +1039,7 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, reconc
                     # The remaining range excludes both histories already in rebased.
                     upstream = scratch_git("commit-tree", f"{resolved}^{{tree}}", "-p", resolved, "-p", target,
                                            "-m", "Checked task and main history")
-                    rebase("--onto", rebased, upstream, revision)
+                    rebase(upstream, revision, onto=rebased)
                 return
             rebase(target, revision)
 
@@ -1037,6 +1050,66 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, reconc
                 return True
             raise Invalid(f"Could not rebase the reviewed revision on local main. {error}") from error
     return False
+
+
+# Insert the original edits after Git recreates each merge, before any later
+# commits or branch labels use its tree. Git can also reduce a merge to a no-op
+# when its topic is already upstream.
+DELIVERY_SEQUENCE_EDITOR = """\
+import json
+from pathlib import Path
+import sys
+
+amendments = json.loads(Path(sys.argv[1]).read_text())
+todo = Path(sys.argv[2])
+lines = []
+for line in todo.read_bytes().splitlines(keepends=True):
+    lines.append(line)
+    words = line.split(maxsplit=3)
+    if len(words) >= 3 and words[0] in (b'merge', b'm') and words[1] == b'-C':
+        amendment = amendments.pop(words[2].decode('ascii'), None)
+        if amendment:
+            lines.append(f'pick {amendment}\\n'.encode('ascii'))
+if amendments:
+    sys.exit('Git omitted a merge whose edits must be replayed')
+todo.write_bytes(b''.join(lines))
+"""
+
+
+def delivery_merge_amendments(scratch_git, upstream, source):
+    amendments = {}
+    merges = scratch_git("rev-list", "--parents", "--merges", source, f"^{upstream}")
+    for line in merges.splitlines():
+        merge, first_parent, *other_parents = line.split()
+        natural_tree = natural_merge_tree(scratch_git, first_parent, other_parents)
+        reviewed_tree = scratch_git("rev-parse", f"{merge}^{{tree}}")
+        if natural_tree != reviewed_tree:
+            baseline = scratch_git("commit-tree", natural_tree, "-m", "Automatically merged tree")
+            amendments[merge] = scratch_git("commit-tree", reviewed_tree, "-p", baseline, "-m", "Recorded merge edits")
+    return amendments
+
+
+def natural_merge_tree(scratch_git, first_parent, other_parents):
+    scratch_git("switch", "--quiet", "--detach", "--no-recurse-submodules", first_parent)
+    if len(other_parents) == 1:
+        # merge-tree also supplies the tree with conflict markers for merges
+        # that needed a manual resolution.
+        output = scratch_git("merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories",
+                             first_parent, other_parents[0], ok_status=(0, 1))
+        return output.split("\n", 1)[0]
+
+    try:
+        # Rebase uses the octopus strategy for merges with multiple topic parents.
+        output = scratch_git("-c", "submodule.recurse=false", "merge", *MERGE_OPTIONS, "--no-commit",
+                             "--no-ff", "--no-verify-signatures", "-s", "octopus", "--allow-unrelated-histories", "--",
+                             *other_parents, absent_status=1)
+        if output is None:
+            # Octopus refuses conflicts and cannot produce a complete merge
+            # tree. Use the full first-parent delta for a hand-built octopus.
+            return scratch_git("rev-parse", f"{first_parent}^{{tree}}")
+        return scratch_git("write-tree")
+    finally:
+        scratch_git("reset", "--hard", "--quiet", "--no-recurse-submodules", first_parent)
 
 
 @contextmanager
@@ -1091,11 +1164,15 @@ def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True):
         config = run_git(checkout, "config", "--includes", "--null", "--list", preserve_output=True)
         with (metadata / "config").open("ab") as stream:
             stream.write(os.fsencode(scratch_merge_config(config, checkout, deferred, run_hooks=run_hooks)))
-        scratch_git = partial(scratch_git, scratch, "-c", f"core.hooksPath={wrappers}")
-        scratch_git("read-tree", "--reset", "-u", "HEAD")
-        mirror_submodules(checkout, scratch, run_git, scratch_git, partial(clone, *clone_args),
+
+        def checkout_git(*args, env=None, **options):
+            return run_git(scratch, "-c", f"core.hooksPath={wrappers}", *args,
+                           env={**scratch_env, **(env or {})}, **options)
+
+        checkout_git("read-tree", "--reset", "-u", "HEAD")
+        mirror_submodules(checkout, scratch, run_git, checkout_git, partial(clone, *clone_args),
                           configured_paths=configured_paths)
-        yield scratch, scratch_git
+        yield scratch, checkout_git
 
 
 def mirror_submodules(checkout, scratch, run_git, scratch_git, clone, *, configured_paths):
@@ -1268,12 +1345,23 @@ def publication_directory(checkout, run_git):
     return Path(common_dir) / "zavod-publication"
 
 
+def target_publication_lock(directory, check):
+    return publication_lock(directory, check, name="target.lock")
+
+
+@contextmanager
+def local_target_lock(checkout, run_git, check=None):
+    directory = publication_directory(checkout, run_git)
+    with target_publication_lock(directory, check) as lock_fd:
+        yield directory, lock_fd
+
+
 def recover_local_publication(path, *, run_git, check=None, temporary_only=False):
     directory = publication_directory(path, run_git)
     if temporary_only and not (directory / TEMPORARY_TARGET_RECORD).exists():
         return
     if directory.exists():
-        with publication_lock(directory, check, name="target.lock") as lock_fd:
+        with target_publication_lock(directory, check) as lock_fd:
             recover_target(path, directory, check, lock_fd)
 
 

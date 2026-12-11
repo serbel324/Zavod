@@ -536,11 +536,10 @@ class Service:
             try:
                 run_git = guarded_local_git(control)
                 checkout = self.workspace.checkout(path, run_git)
-                directory = repositories.publication_directory(checkout, run_git)
-                locks.enter_context(repositories.publication_lock(directory, control.check, name="target.lock"))
+                locks.enter_context(repositories.local_target_lock(checkout, run_git, control.check))
                 conflict_target = repositories.delivery_rebase_conflict(
                     checkout, revision, run_git, reconciliations=reconciliations)
-            except Invalid as error:
+            except (Invalid, OSError) as error:
                 probe_error = error
 
             with self.changed, self.store.db:

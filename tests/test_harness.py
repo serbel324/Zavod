@@ -861,6 +861,86 @@ class Harness(unittest.TestCase):
     def test_delivery_rebase_checks_intermediate_commits_before_a_topic_merge(self):
         self.check_delivery_rebase_intermediate_commits(topic_merge="after revert")
 
+    def test_delivery_rebase_checks_an_edit_made_in_a_merge_commit(self):
+        self.check_delivery_merge_edit(conflicting=True)
+
+    def test_delivery_rebase_preserves_a_merge_edit_for_later_task_commits(self):
+        self.check_delivery_merge_edit(conflicting=False)
+
+    def test_delivery_rebase_preserves_a_merge_edit_when_the_topic_is_upstream(self):
+        self.check_delivery_merge_edit(conflicting=False, upstream_topic=True)
+
+    def test_delivery_rebase_checks_an_edit_made_in_an_octopus_merge(self):
+        self.check_delivery_merge_edit(conflicting=True, octopus=True)
+
+    def check_delivery_merge_edit(self, *, conflicting, upstream_topic=False, octopus=False):
+        (self.repo / "shared").write_text("original\n")
+        git(self.repo, "add", "shared")
+        git(self.repo, "commit", "-qm", "Common starting contents")
+        task = self.submit("Edit a file during the topic merge")
+        git(self.repo, "switch", "-qc", "topic")
+        (self.repo / "topic-only").write_text("topic change\n")
+        git(self.repo, "add", "topic-only")
+        git(self.repo, "commit", "-qm", "Independent topic change")
+        git(self.repo, "switch", "main")
+        topics = ["topic"]
+        if octopus:
+            git(self.repo, "switch", "-qc", "another-topic")
+            (self.repo / "another-topic-only").write_text("another topic change\n")
+            git(self.repo, "add", "another-topic-only")
+            git(self.repo, "commit", "-qm", "Another independent topic change")
+            git(self.repo, "switch", "main")
+            topics.append("another-topic")
+        if conflicting:
+            (self.repo / "shared").write_text("main's change\n")
+            git(self.repo, "commit", "-qam", "Edit the same file on main")
+        elif upstream_topic:
+            # The merge can become redundant during rebase if its topic is
+            # already upstream. Its merge-only edit still needs to replay.
+            git(self.repo, "merge", "--ff-only", "topic")
+        else:
+            git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        target = git(self.repo, "rev-parse", "main")
+        invoke = self.runner.invoke
+
+        def edit_topic_merge(path, temp, context, control, lock_fd, *, model):
+            turn = context["turn"]
+            if turn["stage"] != "implement":
+                return invoke(path, temp, context, control, lock_fd, model=model)
+            if turn["merge_target"]:
+                self.assertIn("\tshared", git(path, "ls-files", "--unmerged"))
+                (path / "shared").write_text("resolved merge edit\n")
+                git(path, "add", "shared")
+                return invoke(path, temp, context, control, lock_fd, model=model)
+            (path / "task-only").write_text("task change\n")
+            git(path, "add", "task-only")
+            git(path, "commit", "-qm", "Independent task change")
+            git(path, "merge", "--no-ff", "--no-commit", *topics)
+            (path / "shared").write_text("task's merge edit\n")
+            git(path, "add", "shared")
+            git(path, "commit", "-qm", "Merge topic and edit the shared file")
+            if not conflicting:
+                (path / "shared").write_text("follow-up edit\n")
+                git(path, "commit", "-qam", "Update the merge edit")
+            return invoke(path, temp, context, control, lock_fd, model=model)
+
+        with patch.object(self.runner, "invoke", edit_topic_merge):
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        self.assertEqual(len(detail["turns"]), 4 if conflicting else 2, detail["turns"])
+        if conflicting:
+            _, initial_review, resolution, final_review = detail["turns"]
+            self.assertEqual((resolution["revision"], resolution["merge_target"]), (initial_review["revision"], target))
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:shared"), "resolved merge edit")
+        else:
+            author, final_review = detail["turns"]
+            self.assertEqual(detail["revision"], author["result_revision"])
+            self.assertEqual(git(self.repo, "show", f"{detail['revision']}:shared"), "follow-up edit")
+        self.assertEqual(detail["revision"], final_review["revision"])
+
     def check_delivery_rebase_intermediate_commits(self, *, topic_merge=None):
         (self.repo / "feature").write_text("original\n")
         git(self.repo, "add", "feature")
@@ -1057,11 +1137,20 @@ class Harness(unittest.TestCase):
     def test_delivery_checks_for_findings_after_a_failed_rebase(self):
         self.check_approval_with_finding(when="failed probe")
 
+    def test_delivery_checks_for_findings_after_a_scratch_checkout_failure(self):
+        self.check_approval_with_finding(when="scratch failure")
+
+    def test_delivery_checks_for_findings_after_a_target_lock_failure(self):
+        self.check_approval_with_finding(when="lock failure")
+
     def check_approval_with_finding(self, *, when):
         task = self.submit("Approval with a concurrent finding")
         task_id = task["id"]
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
         invoke = self.runner.invoke
         delivery_rebase_conflict = repositories.delivery_rebase_conflict
+        isolated_merge_checkout = repositories.isolated_merge_checkout
+        publication_lock = repositories.publication_lock
         reviews = []
         probed = []
 
@@ -1077,22 +1166,36 @@ class Harness(unittest.TestCase):
 
         def probe(path, revision, run_git, *, reconciliations):
             probed.append(revision)
-            if len(reviews) == 1:
-                # If eligibility was missed, a broken probe would fail the review.
+            if len(reviews) == 1 and when in ("probe", "review", "failed probe"):
                 if when != "review":
                     self.cmd("issue", task=task_id, message="Cover the boundary case.")
                 if when != "probe":
                     raise Invalid("Rebase failed")
             return delivery_rebase_conflict(path, revision, run_git, reconciliations=reconciliations)
 
+        def open_scratch(*args, **kwargs):
+            if len(reviews) == 1 and when == "scratch failure":
+                self.cmd("issue", task=task_id, message="Cover the boundary case.")
+                raise OSError("Unable to create the scratch checkout")
+            return isolated_merge_checkout(*args, **kwargs)
+
+        def open_lock(*args, **kwargs):
+            if len(reviews) == 1 and when == "lock failure":
+                self.cmd("issue", task=task_id, message="Cover the boundary case.")
+                raise PermissionError("Unable to open the target lock")
+            return publication_lock(*args, **kwargs)
+
         with (patch.object(self.runner, "invoke", review_with_finding),
+              patch.object(repositories, "isolated_merge_checkout", open_scratch),
+              patch.object(repositories, "publication_lock", open_lock),
               patch.object(repositories, "delivery_rebase_conflict", probe)):
             self.service.start()
             self.wait_idle()
 
         detail = self.cmd("show", task=task_id)
         self.assertEqual(detail["state"], "delivered", detail["turns"])
-        self.assertEqual(probed, reviews[1:] if when == "review" else reviews)
+        expected_probes = reviews[1:] if when in ("review", "lock failure") else reviews
+        self.assertEqual(probed, expected_probes)
         _, initial_review, author, final_review = detail["turns"]
         self.assertEqual((initial_review["status"], author["merge_target"]), ("done", None))
         self.assertEqual(detail["revision"], final_review["revision"])
