@@ -14,16 +14,23 @@ from .workspace import git
 DIRECTIONS = {
     "help": "Assist the human with the current request in turn.request.",
     "design": "Write the design proposal or revision directly in your message for the reviewer.",
-    "implement": "Implement the task and address feedback in this private worktree. Run relevant checks. "
-                 "If the work warrants a design review first, choose propose_design with the proposal "
-                 "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.",
+    "implement": (
+        "Implement the task and address feedback in this private worktree. Run relevant checks. "
+        "If the work warrants a design review first, choose propose_design with the proposal "
+        "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
+        "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
+        "the user acted on through to the write and its recorded result. Before handoff, walk through "
+        "one plausible intervening change. Check that the write respects the user's intent and the "
+        "record reflects what happened. Add a focused regression check when warranted. If local checks "
+        "are unavailable, state which outcome remains unverified and why."
+    ),
     "design_review": (
         "Review the author's latest design proposal in the task thread against the task and acceptance "
         "criteria. Inspect relevant repository interfaces and constraints to assess feasibility, scope, "
         "dependencies, alternatives, compatibility, failure modes, and the proposed verification."
     ),
     "code_review": (
-        "Review the entire committed change in this worktree using `git diff <base> <revision>` with "
+        "On every code review, inspect the entire committed change using `git diff <base> <revision>` with "
         "task.base and turn.revision. Include all changed paths, including renames, deletions, build "
         "declarations, and tests. Check the change against the task requirements and acceptance "
         "criteria, and look for regressions. Report using these four passes in order.\n"
@@ -38,10 +45,22 @@ DIRECTIONS = {
         "and interactions, along with test cost and suite placement where relevant.\n"
         "Identify the reviewed revision, mark passes with no findings, and disclose coverage gaps. "
         "Report each finding in its most relevant pass, ordered by severity and then certainty. "
-        "Attribute reported checks to the author or experimenter as appropriate."
+        "Attribute reported checks to the author or experimenter as appropriate.\n\n"
+        "Make the first code review self-contained. On a re-review, compare each pass with prior code "
+        "reviews in the thread. Give current evidence and consequences for new findings, regressions, "
+        "and changes in impact. For verified fixes, cite the code or assertions that address the finding. "
+        "For unchanged nonblocking observations, give only a brief reference to the prior turn or "
+        "revision. If new evidence establishes a blocker for a previously settled concern, explain "
+        "what changed and open an issue unless one is already open for it."
     ),
-    "experiment": "Run the requested scenario here at the assigned commit. Compare observations with "
-                  "the pass condition. Report the commands and evidence, including any limitations.",
+    "experiment": (
+        "Run the requested scenario at the assigned commit on the Zavod host. Use prior results in the "
+        "thread. You can check an unknown prerequisite directly. If setup is blocked, use an "
+        "alternative method when it can observe the requested behavior. Report the method, commands, "
+        "observations, and limits of what they establish. Choose pass when the observations meet the "
+        "pass condition and fail when they contradict it. If an unmet prerequisite prevents that "
+        "observation, choose inconclusive and identify the prerequisite and the assertion left untested."
+    ),
 }
 
 
@@ -159,11 +178,20 @@ def prompt(context):
             instructions += (
                 " Use experiment when evidence is needed: put the scenario in message and its pass condition "
                 "in pass_condition. Leave pass_condition empty for actions that request no testing. "
+                "Scheduled experiments run on the Zavod host, even when SSH build hosts are listed. "
+                "In the scenario, cite relevant prior results from the thread by turn and revision. "
+                "State what new evidence the run can establish and how the method can observe the "
+                "pass condition on this host. The run can first check an unknown prerequisite. "
+                "If an equivalent run was blocked by the environment, request a repeat only if you "
+                "identify a changed prerequisite, a revision change relevant to that failure, or a "
+                "different method available here that can observe the pass condition. "
+                "Otherwise report the remaining gap and omit the request. "
                 "When build_slots is zero, an experiment waits for a local build slot on the Zavod server."
             )
             if stage == "code_review":
                 instructions += (
                     " On approval you may nominate a nonblocking follow-up experiment on the delivered commit. "
+                    "Justify the follow-up against prior results and host capabilities as for a blocking request. "
                     "Supply followup_scenario and pass_condition together, or leave followup_scenario empty."
                 )
         else:

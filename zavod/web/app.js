@@ -10,7 +10,7 @@ const labels = {
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
-const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
+const badge = (state, text = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(text)}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
@@ -134,7 +134,8 @@ async function watch({deferHistory = false} = {}) {
   const controller = new AbortController();
   watching = controller;
   if (!deferHistory) saveLocation();
-  // The old controls stay visible until the response matches the new selection.
+  // Making the previous view inert can blur the task button that started this request.
+  let pendingTaskFocus = document.activeElement?.dataset?.task;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -165,7 +166,8 @@ async function watch({deferHistory = false} = {}) {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint();
+      paint(document.activeElement === document.body ? pendingTaskFocus : null);
+      pendingTaskFocus = null;
       saveLocation(!deferHistory);
       deferHistory = false;
     } catch (error) {
@@ -278,21 +280,32 @@ function thread(messages) {
     const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    return `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+    const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
+    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
 function issues(entries) {
   if (!entries.length) return '<p class="hint">No issues recorded.</p>';
+  const messages = new Map(view.thread.map(message => [message.id, message]));
   let html = "";
   for (const issue of entries) {
+    const decision = messages.get(issue.decision_message);
+    let attribution = `Opened by ${escapeHTML(issue.opener)}`;
+    if (decision) attribution += ` · ${escapeHTML(label(issue.state))} by ${escapeHTML(decision.speaker)}`;
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
-      <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
+      <p>${escapeHTML(issue.body)}</p><span class="meta">${attribution}</span>`;
     if (issue.state === "open") {
       html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
       if (issue.opener === "user") html += `<button data-issue="${issue.id}" data-decision="dismiss">Dismiss</button>`;
       html += "</div>";
+    } else if (decision) {
+      if (decision.speaker === "user") html += `<p>${escapeHTML(decision.body)}</p>`;
+      const link = decision.job ? `View review from turn #${escapeHTML(decision.job)}` : "View decision in Discussion";
+      html += `<div class="actions"><button data-tab="discussion" data-message="${escapeHTML(decision.id)}">${link}</button></div>`;
+    } else {
+      html += '<div class="actions"><button data-tab="discussion">View discussion</button></div>';
     }
     html += "</article>";
   }
@@ -380,19 +393,33 @@ function detail(task) {
     </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
 }
 
+const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
+
+function taskRow(task) {
+  const selected = task.id === taskRoute?.id;
+  const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
+    queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
+  const work = groups.map(({stage, status, count}) => {
+    const quantity = count > 1 ? ` ×${count}` : "";
+    return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
+  });
+  if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
+  return `<button type="button" data-task="${task.id}" class="${selected ? "selected" : ""}"
+    aria-pressed="${selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
+    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong>
+    ${work.length ? `<span class="task-work">${work.join(" ")}</span>` : ""}</button>`;
+}
+
 function taskBoard() {
   const tasks = [...view.tasks].reverse();
-  const selected = taskRoute?.id;
   const metrics = metric("Queued turns", view.counts.queued) +
     metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
-  const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
-    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.waiting_input ? "waiting_input" : task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
+  const rows = tasks.map(taskRow).join("");
   return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
     <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -694,7 +721,7 @@ function paintBuildHosts() {
   }
 }
 
-function paint() {
+function paint(pendingTaskFocus) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -745,7 +772,14 @@ function paint() {
   buildHostsMarkup = null;
   const content = $("#content");
   const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") content.innerHTML = taskBoard();
+  if (page === "tasks") {
+    const queue = content.querySelector(".queue");
+    const scrollTop = queue?.dataset.scope === selectedRepository ? queue.scrollTop : 0;
+    const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+    content.innerHTML = taskBoard();
+    if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
+    if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+  }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
@@ -1070,7 +1104,16 @@ document.addEventListener("click", async event => {
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
     else if (data.task) { selectTasks(selectedRepository, Number(data.task)); watch(); }
-    else if (data.tab) { taskRoute.tab = data.tab; saveLocation(); paint(); }
+    else if (data.tab) {
+      taskRoute.tab = data.tab;
+      saveLocation();
+      paint();
+      if (data.message) {
+        const message = $(`#message-${Number(data.message)}`);
+        message?.focus({preventScroll: true});
+        message?.scrollIntoView({block: "start"});
+      }
+    }
     else if (data.action === "submit") {
       const task = view.detail.id;
       control.disabled = true;
