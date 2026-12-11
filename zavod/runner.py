@@ -1,7 +1,9 @@
 import fcntl
 from functools import partial
+from itertools import pairwise
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -97,6 +99,15 @@ def diagnostic_line(message):
     return ""
 
 
+def config_diagnostic(lines):
+    # Codex prints path:line:column: cause after this heading, then quotes the TOML source.
+    for heading, location in pairwise(lines):
+        if heading == b"Error loading config.toml:" and re.fullmatch(rb".+:\d+:\d+: .+", location):
+            if detail := diagnostic_line(location.decode(errors="replace")):
+                return detail
+    return ""
+
+
 def agent_diagnostic(events, stderr):
     for line in reversed(log_tail_lines(events)):
         try:
@@ -115,8 +126,18 @@ def agent_diagnostic(events, stderr):
             return detail
 
     # Startup failures can reach stderr before Codex emits any events.
-    lines = [line for line in map(bytes.strip, log_tail_lines(stderr)) if line]
-    single_diagnostic = len(lines) == 1 and stderr.tell() <= DIAGNOSTIC_LIMIT
+    lines = log_tail_lines(stderr)
+    size = stderr.tell()
+    if detail := config_diagnostic(lines):
+        return detail
+    if size > LOG_TAIL_BYTES:
+        # A long source excerpt can push the location and cause out of the tail.
+        stderr.seek(0)
+        if detail := config_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
+            return detail
+
+    lines = [line for line in map(bytes.strip, lines) if line]
+    single_diagnostic = len(lines) == 1 and size <= DIAGNOSTIC_LIMIT
     for line in reversed(lines):
         if single_diagnostic or line.lower().startswith((b"error:", b"fatal:")):
             if detail := diagnostic_line(line.decode(errors="replace")):

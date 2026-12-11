@@ -22,7 +22,7 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
                                 GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
                                 retry_github_reads, submodule_check_refs)
-from zavod.runner import Control, Runner, prompt
+from zavod.runner import DIAGNOSTIC_LIMIT, Control, Runner, prompt
 from zavod.service import Service
 from zavod.store import Store
 from zavod.workspace import Workspace, alternate_task_branch, git
@@ -5743,13 +5743,17 @@ signal.pause()
     def test_codex_failure_keeps_echoed_prompts_out_of_discussion_and_retries(self):
         criterion = "Preserve the unique task-context marker"
         diagnostic = "Model temporarily unavailable"
+        config_location = "/test/codex/config.toml:23:7"
+        parse_error = "invalid type: integer, expected a string"
+        private_details = (diagnostic, "Error loading config.toml:", config_location, parse_error,
+                           "private config source")
         task = self.cmd("draft", title="echoing Codex", criteria=criterion)["id"]
         self.cmd("submit", task=task)
         prompts = self.root / "prompts"
         prompts.mkdir()
         with patch.dict(os.environ, {"ZAVOD_TEST_PROMPT_DIR": str(prompts)}):
             self.service.start()
-            for attempt, exit_code in ((1, 23), (2, 29)):
+            for attempt, exit_code in enumerate((23, 29, 1), start=1):
                 self.wait_idle()
                 snapshot = self.service.view({"task": task})
                 turn, = snapshot["detail"]["turns"]
@@ -5757,12 +5761,19 @@ signal.pause()
                 self.assertRegex(turn["error"], rf"\b{exit_code}\b")
                 if attempt == 1:
                     self.assertIn(diagnostic, turn["error"])
-                else:
+                elif attempt == 2:
                     self.assertEqual(turn["error"], f"Agent exited with code {exit_code}.")
+                else:
+                    self.assertIn(config_location, turn["error"])
+                    self.assertIn(parse_error, turn["error"])
+                    self.assertLessEqual(len(turn["error"]), len("Agent exited with code 1. ") + DIAGNOSTIC_LIMIT)
+                    self.assertNotIn("private config source", turn["error"])
                 event = snapshot["thread"][-1]
                 self.assertEqual((event["speaker"], event["job"]), ("scheduler", turn["id"]))
                 self.assertIn("fail", event["body"].lower())
                 self.assertRegex(event["body"], rf"\b{exit_code}\b")
+                for detail in private_details:
+                    self.assertNotIn(detail, event["body"])
                 for text in (turn["error"], event["body"]):
                     self.assertEqual(len(text.splitlines()), 1)
                     self.assertNotIn(criterion, text)
@@ -5772,12 +5783,13 @@ signal.pause()
             self.wait_idle()
 
         self.assertEqual(self.cmd("show", task=task)["state"], "delivered")
-        for name in ("implement-2", "implement-3", "code_review-1"):
+        for name in ("implement-2", "implement-3", "implement-4", "code_review-1"):
             with self.subTest(invocation=name):
                 request = (prompts / name).read_text()
                 self.assertEqual(request.count(criterion), 1)
                 self.assertNotIn("private command transcript", request)
-                self.assertNotIn(diagnostic, request)
+                for detail in private_details:
+                    self.assertNotIn(detail, request)
 
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")

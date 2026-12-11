@@ -43,6 +43,8 @@ def main():
         attempt = job["attempts"]
         (Path(os.environ["ZAVOD_TEST_PROMPT_DIR"]) / f"{stage}-{attempt}").write_text(prompt)
         if stage == "implement" and attempt <= 2:
+            if attempt == 2:
+                print("Error loading config.toml:", file=sys.stderr)
             print(prompt, file=sys.stderr)
             print(json.dumps({"type": "item.completed", "item": {
                 "type": "command_execution", "aggregated_output": "private command transcript",
@@ -52,6 +54,13 @@ def main():
                 print(json.dumps({"type": "turn.failed", "error": {"message": message}}))
                 return 23
             return 29
+        if stage == "implement" and attempt == 3:
+            # The quoted config line is larger than the runner's stderr tail.
+            print("Error loading config.toml:",
+                  "/test/codex/config.toml:23:7: invalid type: integer, expected a string",
+                  "   |", "23 | model=123 # private config source " + "x" * 70_000, "   |       ^^^",
+                  prompt, sep="\n", file=sys.stderr)
+            return 1
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
     if model_log:
         options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
