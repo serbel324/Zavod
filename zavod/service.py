@@ -564,6 +564,7 @@ class Service:
             scope = {"repo": repository}
             tasks = []
             detail = None
+            missing_task = None
             build_hosts = {}
             if page == "build-hosts":
                 build_hosts = {
@@ -583,12 +584,15 @@ class Service:
                     # A permalink identifies a task independently of the visible queue.
                     if task_id is not None and not self.store.rows(
                             "SELECT 1 FROM tasks WHERE id=?", integer(task_id, "task")):
+                        # Older servers can return empty detail just because the filtered queue is empty.
+                        missing_task = task_id
                         task_id = None
                 elif not any(task["id"] == task_id for task in tasks):
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
                     detail = self.store.command("show", {"task": task_id}, self.workspace)
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
+                    "missing_task": missing_task,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
                     "repository_versions": dict(self.repository_versions),

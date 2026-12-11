@@ -53,9 +53,10 @@ function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
   if (handoffToken) token = handoffToken;
   if ($("#dialog").open) $("#dialog").close();
-  taskRoute = readTaskRoute(location.search);
+  const linkedTask = readTaskRoute(location.search);
   const saved = history.state;
-  page = taskRoute ? "tasks" : saved?.page ?? "tasks";
+  page = linkedTask ? "tasks" : saved?.page ?? "tasks";
+  taskRoute = page === "tasks" ? linkedTask : saved?.taskRoute ?? null;
   selectedRepository = saved?.selectedRepository ?? "";
   turnsRepository = saved?.turnsRepository ?? "";
   $("#merged-filter").checked = saved?.showMerged ?? false;
@@ -68,6 +69,7 @@ function openLocation() {
 function saveLocation(replace = false) {
   // Only the task and tab travel with a shared URL. History also remembers the originating view and filters.
   const state = {page, selectedRepository, turnsRepository, showMerged: $("#merged-filter").checked};
+  if (page !== "tasks" && taskRoute) state.taskRoute = taskRoute;
   const path = page === "tasks" && taskRoute ? taskUrl(taskRoute.id, taskRoute.tab) : location.pathname;
   if (path === location.pathname + location.search + location.hash &&
       JSON.stringify(state) === JSON.stringify(history.state)) return;
@@ -126,12 +128,12 @@ function setViewPending(pending) {
   $("#content").inert = pending;
 }
 
-async function watch() {
+async function watch({deferHistory = false} = {}) {
   watching?.abort();
   if (!token) return;
   const controller = new AbortController();
   watching = controller;
-  saveLocation();
+  if (!deferHistory) saveLocation();
   // The old controls stay visible until the response matches the new selection.
   setViewPending(true);
   let after;
@@ -140,14 +142,19 @@ async function watch() {
       let repo = null;
       if (page === "tasks") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
-      const exactTask = page === "tasks" && taskRoute !== null;
-      const next = await api("view", {task: taskRoute?.id ?? null, exact_task: exactTask, repo, page, after,
+      const requestedTask = page === "tasks" ? taskRoute : null;
+      const next = await api("view", {task: requestedTask?.id ?? null, exact_task: requestedTask !== null, repo, page, after,
         include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
       after = next.version;
       if (!next.config) continue;
+      // Older servers can substitute a visible task for a bookmarked ID.
+      if (requestedTask && next.detail && next.detail.id !== requestedTask.id) {
+        next.detail = null;
+        next.thread = [];
+      }
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
@@ -159,7 +166,8 @@ async function watch() {
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
       paint();
-      saveLocation(true);
+      saveLocation(!deferHistory);
+      deferHistory = false;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -332,8 +340,10 @@ function turnList(turns) {
 function detail(task) {
   if (!task && taskRoute) {
     if (taskRoute.id === null) return '<section class="panel blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
+    const hint = view.missing_task === taskRoute.id ? "No task with this ID exists in this workspace." :
+      "Restart the Zavod server to open this task link.";
     return `<section class="panel blank"><h2>Task #${taskRoute.id} is unavailable</h2>
-      <p class="hint">No task with this ID exists in this workspace.</p></section>`;
+      <p class="hint">${hint}</p></section>`;
   }
   if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
   if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
@@ -613,9 +623,9 @@ function selectTasks(repository, task = null, detailTab = "overview") {
 
 function selectRepository(path) {
   page = "repositories";
+  if (selectedRepository !== path) taskRoute = null;
   selectedRepository = path;
   repositoryPanel = null;
-  taskRoute = null;
 }
 
 function paintRepositorySidebar(activeRepository) {
@@ -947,9 +957,13 @@ function handleAction(id) {
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "all-tasks") {
-    const alreadyInQueue = page === "tasks" && !selectedRepository && !$("#content").inert;
-    selectTasks("", alreadyInQueue ? view.tasks.at(-1)?.id : null);
-    return watch();
+    const inQueue = page === "tasks" && !selectedRepository;
+    if (inQueue && !taskRoute && $("#content").inert) return;
+    // Reselecting the visible default only adds a history entry if the server now chooses another task.
+    const refreshDefault = inQueue && !$("#content").inert &&
+      taskRoute?.tab === "overview" && taskRoute.id === view.tasks.at(-1)?.id;
+    selectTasks("");
+    return watch({deferHistory: refreshDefault});
   }
   if (id === "add-build-host") return buildHostForm();
   if (id === "local-build-settings") {
@@ -1030,9 +1044,11 @@ document.addEventListener("click", async event => {
       watch();
     } else if (data.page) {
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
-      if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
+      if (data.page === "helper" && page === "turns" && selectedRepository !== turnsRepository) {
+        taskRoute = null;
+        selectedRepository = turnsRepository;
+      }
       page = data.page;
-      if (page !== "repositories") taskRoute = null;
       watch();
     } else if (data.repositoryPage) {
       if (page !== data.repositoryPage) repositoryPanel = null;

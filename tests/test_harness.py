@@ -1764,6 +1764,7 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
         self.assertNotEqual(self.service.view({})["version"], before)
         snapshot = self.service.view({"after": before, "task": task["id"]})
+        self.assertIsNone(snapshot["missing_task"])
         self.assertEqual([row["id"] for row in snapshot["tasks"]], [draft["id"]])
         self.assertEqual(snapshot["detail"]["id"], draft["id"])
         self.assertEqual(self.cmd("list", repo="source"), [])
@@ -1786,6 +1787,7 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
 
         self.cmd("remove-repo", repo="source")
         linked = self.service.view({"task": task["id"], "exact_task": True, "repo": "other"})
+        self.assertIsNone(linked["missing_task"])
         self.assertEqual(linked["repositories"], [str(other)])
         self.assertEqual([row["id"] for row in linked["tasks"]], [draft["id"]])
         self.assertEqual(linked["detail"], self.cmd("show", task=task["id"]))
@@ -5525,6 +5527,7 @@ signal.pause()
         for missing_id in (task_id, task_id + 100):
             with self.subTest(missing_id=missing_id):
                 linked = self.service.view({"task": missing_id, "exact_task": True})
+                self.assertEqual(linked["missing_task"], missing_id)
                 self.assertEqual([row["id"] for row in linked["tasks"]], [keep["id"]])
                 self.assertIsNone(linked["detail"])
                 self.assertEqual(linked["thread"], [])

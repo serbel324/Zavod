@@ -40,7 +40,7 @@ function browserHistory(initialUrl) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], url = "http://localhost/", storedToken = "test-token",
+  mergeResult, threads = new Map(), jobs = [], url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
 } = {}) {
   const elements = new Map();
   const views = [];
@@ -185,11 +185,13 @@ function mockWorkspace(repositories, tasks = [], {
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
-    const detail = view.request.exact_task ? tasks.find(task => task.id === view.request.task) ?? null :
-      visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1);
+    const exactTask = !legacyTaskLookup && view.request.page === "tasks" && view.request.exact_task;
+    const detail = exactTask ? tasks.find(task => task.id === view.request.task) ?? null :
+      visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1) ?? null;
     view.resolve(response({
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
       config: {parallelism: 1, repository: registered[0]}, tasks: visibleTasks, helper: [], repo, detail,
+      ...(legacyTaskLookup ? {} : {missing_task: exactTask && !detail ? view.request.task : null}),
       thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
       jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
       counts: {queued: 0, waiting: 0}, active: 0, ...changes,
@@ -413,13 +415,133 @@ test("missing and malformed task links show unavailable while other tasks exist"
   await reload.renderView();
   const malformed = mockWorkspace([repository], tasks, {url: "http://localhost/?task=9oops&tab=issues"});
   await malformed.renderView();
-  for (const client of [workspace, reload, malformed]) {
+  for (const client of [workspace, reload]) {
     const html = client.element("#content").innerHTML;
-    assert.match(html, client === malformed ? /invalid task link/i : /unavailable/i);
+    assert.match(html, /Task #4 is unavailable/);
+    assert.match(html, /No task with this ID exists/);
     assert.doesNotMatch(html, /<h2>Another draft<\/h2>|data-action="delete"/);
+    assert.equal(client.location.href, url);
   }
-  assert.equal(workspace.location.href, url);
-  assert.equal(reload.location.href, url);
+  assert.match(malformed.element("#content").innerHTML, /invalid task link/i);
+  assert.doesNotMatch(malformed.element("#content").innerHTML, /<h2>Another draft<\/h2>|data-action="delete"/);
+});
+
+test("a bookmark shows a restart hint when a legacy server substitutes a task or returns no detail", async () => {
+  const repository = "/checkouts/source";
+  const hidden = {id: 4, title: "Merged change", state: "merged", repository, turns: []};
+  const other = {id: 9, title: "Another draft", state: "draft", repository, turns: []};
+  const tasks = [hidden, other];
+  const url = "http://localhost/?task=4&tab=discussion";
+  const workspace = mockWorkspace([repository], tasks, {url, legacyTaskLookup: true,
+    threads: new Map([[other.id, [{id: 1, body: "Message for another draft", speaker: "user", created: "2026-12-10"}]]])});
+  const content = workspace.element("#content");
+  function checkUnavailable() {
+    assert.match(content.innerHTML, /Task #4 is unavailable/);
+    assert.match(content.innerHTML, /Restart the Zavod server/);
+    assert.doesNotMatch(content.innerHTML, /No task with this ID exists|<h2>Another draft<\/h2>|Message for another draft/);
+    assert.doesNotMatch(content.innerHTML, /data-action="(?:edit|submit|delete|reply|task-helper)"/);
+    assert.equal(workspace.location.href, url);
+  }
+  await workspace.renderView();
+  assert.match(content.innerHTML, /data-task="9"/);
+  checkUnavailable();
+
+  tasks.pop();
+  await workspace.renderView();
+  assert.match(content.innerHTML, /No tasks in this view/);
+  checkUnavailable();
+});
+
+test("All tasks selects from the current queue after the last rendered task is deleted", async () => {
+  const repository = "/checkouts/source";
+  const remaining = {id: 1, title: "Remaining draft", state: "draft", repository, turns: []};
+  const deleted = {id: 2, title: "Deleted draft", state: "draft", repository, turns: []};
+  const tasks = [remaining, deleted];
+  const workspace = mockWorkspace([repository], tasks);
+  await workspace.renderView();
+  assertTaskDetail(workspace, deleted.title, "overview");
+  const deletedUrl = workspace.location.href;
+
+  tasks.pop();
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.renderView();
+  assertTaskDetail(workspace, remaining.title, "overview");
+  assert.equal(workspace.location.searchParams.get("task"), String(remaining.id));
+
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.renderView();
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.location.href, deletedUrl);
+  assert.match(workspace.element("#content").innerHTML, /Task #2 is unavailable/);
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, remaining.title, "overview");
+});
+
+test("Back during All tasks navigation restores the source tab and Forward retries the queue", async () => {
+  const repository = "/checkouts/source";
+  const older = {id: 1, title: "Earlier task", repository, state: "active", turns: []};
+  const newer = {id: 2, title: "Latest draft", repository, state: "draft", turns: []};
+  const workspace = mockWorkspace([repository], [older, newer]);
+  await workspace.renderView();
+  await workspace.clickButton({task: String(older.id)});
+  await workspace.renderView();
+  await workspace.clickButton({tab: "discussion"});
+  const sourceUrl = workspace.location.href;
+
+  await workspace.clickButton({action: "all-tasks"});
+  const pending = workspace.views.at(-1);
+  workspace.history.back();
+  assert.equal(pending.signal.aborted, true);
+  await workspace.renderView(pending);
+  await workspace.renderView();
+  assert.equal(workspace.location.href, sourceUrl);
+  assertTaskDetail(workspace, older.title, "discussion");
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, newer.title, "overview");
+});
+
+test("returning through Turns and Repositories restores the selected repository task and tab", async () => {
+  const repository = "/checkouts/source";
+  const secondRepository = "/checkouts/second";
+  const older = {id: 1, title: "Earlier task", state: "active", repository, turns: []};
+  const newer = {id: 2, title: "Latest draft", state: "draft", repository, turns: []};
+  const second = {id: 3, title: "Other checkout", state: "draft", repository: secondRepository, turns: []};
+  const workspace = mockWorkspace([repository, secondRepository], [older, newer, second]);
+  async function navigate(dataset) {
+    await workspace.clickButton(dataset);
+    await workspace.renderView();
+  }
+  await workspace.renderView();
+  await navigate({repository});
+  await navigate({repositoryPage: "tasks"});
+  await navigate({task: String(older.id)});
+  await workspace.clickButton({tab: "discussion"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  const discussionUrl = workspace.location.href;
+
+  await navigate({page: "turns"});
+  await navigate({page: "repositories"});
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  assert.equal(workspace.location.href, discussionUrl);
+
+  workspace.history.back();
+  await workspace.renderView();
+  await navigate({repository: secondRepository});
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, second.title, "overview");
+  workspace.history.back();
+  await workspace.renderView();
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.element("#page-title").textContent, "source");
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  assert.equal(workspace.location.href, discussionUrl);
 });
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
