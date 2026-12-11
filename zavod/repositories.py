@@ -351,15 +351,7 @@ class Repository:
                     scratch_git("clean", "-ffdx")
                 if not use_merge_command:
                     return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
-                # Let Git parse the target's options and choose its strategy.
-                # Stop before signing or running merge commit hooks.
-                result = scratch_git("merge", "--ff", *MERGE_OPTIONS, "--no-commit",
-                                     "--no-verify-signatures", "--", revision, absent_status=1)
-                if result is not None:
-                    return False
-                if scratch_git("ls-files", "--unmerged"):
-                    return True
-                raise Invalid("Git could not check for conflicts with the configured merge strategy.")
+                return worktree_merge_conflicts(scratch_git, revision)
 
             yield has_conflicts
 
@@ -666,45 +658,11 @@ class Repository:
     def local_target(self, base, *, run_git, check=None, probe=False):
         with local_target_lock(self.path, run_git, check) as (directory, lock_fd):
             recover_target(self.path, directory, check, lock_fd)
-            checkout = self.target_checkout(base)
-            if checkout:
-                yield checkout, False
-                return
-
-            checkout = Path(tempfile.mkdtemp(prefix="zavod-merge-")).resolve() / "checkout"
-            record = directory / TEMPORARY_TARGET_RECORD
-            # Leave enough information for a new server to release the branch
-            # even if this process stops before worktree add returns.
-            temporary = record.with_suffix(".tmp")
-            temporary.write_text(json.dumps(str(checkout)))
-            temporary.replace(record)
-            options = ("--no-checkout",) if probe else ()
-            try:
-                run_git(self.path, "worktree", "add", "--quiet", *options, "--", str(checkout), base,
-                        pass_fds=(lock_fd,))
-                tree_attributes = False
-                if probe:
-                    version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
-                    supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
-                    attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile",
-                                              absent_status=1)
-                    # Git 2.43 fixed merge-tree with --attr-source. A relative
-                    # attributes file can still need files from the checkout,
-                    # and an explicit attribute source takes precedence.
-                    tree_attributes = (supports_tree_attributes
-                                       and (not attributes_file or Path(attributes_file).is_absolute())
-                                       and "GIT_ATTR_SOURCE" not in os.environ
-                                       and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
-                    if not tree_attributes:
-                        run_git(checkout, "read-tree", "--reset", "-u", "HEAD", pass_fds=(lock_fd,))
-                yield checkout, tree_attributes
-            finally:
-                if not (directory / "transaction").exists():
-                    remove_temporary_target(self.path, directory, lock_fd)
+            with locked_local_target(self.path, base, run_git, directory, lock_fd, probe=probe) as target:
+                yield target
 
     def target_checkout(self, base):
-        checkout = git(self.path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}")
-        return Path(checkout) if checkout else None
+        return target_checkout(self.path, base, git)
 
     def remote_heads(self, *, run_git=None):
         if not self.project:
@@ -975,31 +933,70 @@ class Repository:
         return {"number": number, "revision": result["sha"]}, branch
 
 
-def delivery_rebase_conflict(checkout, revision, run_git, *, reconciliations=()):
-    """Return the local main commit if replaying the reviewed changes conflicts."""
-    main_tip = partial(run_git, checkout, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}",
-                       absent_status=1)
-    target = main_tip()
-    # An explicit starting revision can be used in a checkout without local main.
-    while target is not None:
-        conflicts = False
-        if run_git(checkout, "merge-base", "--is-ancestor", target, revision, absent_status=1) is None:
-            conflicts = has_delivery_rebase_conflicts(checkout, revision, target, run_git,
-                                                      reconciliations=reconciliations)
-        current = main_tip()
-        if current == target:
-            return target if conflicts else None
-        # A Git command outside Zavod can advance main while the rebase runs.
-        target = current
-    return None
+@contextmanager
+def verified_delivery_conflict(checkout, revision, run_git, *, reconciliations=(), check=None):
+    """Keep local main stable through delivery or the handoff of a conflicting commit."""
+    main = "refs/heads/main"
+
+    def target_ref():
+        # A branch such as main/topic also prevents main from existing. In that
+        # case Git can lock the existing branch, but not the directory named main.
+        entries = run_git(checkout, "for-each-ref", "--ignore-case", "--format=%(refname) %(objectname)",
+                          main, main + "/**", preserve_output=True)
+        candidates = [line.split(" ", 1) for line in entries.split("\n") if line]
+        # A loose Main or Main/topic can also resolve under the requested name
+        # on a case-insensitive filesystem, even shadowing a packed main.
+        # Prefer the literal spelling when both resolve to the same commit.
+        candidates.sort(key=lambda entry: not entry[0].startswith(main))
+        for ref, tip in candidates:
+            lookup = main + ref[len(main):]
+            if run_git(checkout, "rev-parse", "--verify", "--quiet", lookup, absent_status=1) == tip:
+                return ref, tip
+        return main, ""
+
+    is_ancestor = partial(run_git, checkout, "merge-base", "--is-ancestor", absent_status=1)
+    with local_target_lock(checkout, run_git, check) as (directory, lock_fd), ExitStack() as verified:
+        while True:
+            ref, tip = target_ref()
+            lookup = main + ref[len(main):]
+            conflict = None
+            try:
+                divergent = (lookup == main and tip and
+                             is_ancestor(tip, revision) is None and is_ancestor(revision, tip) is None)
+                if divergent:
+                    recover_target(checkout, directory, check, lock_fd)
+                    base = ref.removeprefix(BRANCH_REF_PREFIX)
+                    with locked_local_target(checkout, base, run_git, directory, lock_fd,
+                                             probe=True, delivery_tip=tip) as (target_checkout, _):
+                        if has_delivery_rebase_conflicts(target_checkout, revision, tip, run_git,
+                                                         base=base, reconciliations=reconciliations):
+                            conflict = tip
+                # External Git writers do not take Zavod's publication lock.
+                # Prepare a read-only Git transaction after the expensive replay.
+                command = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
+                           "update-ref")
+                verified.enter_context(prepared_ref_transaction(
+                    checkout, lookup, command, f"verify {lookup} {tip}\n", check, lock_fd, commit=False))
+            except Invalid:
+                if target_ref() != (ref, tip):
+                    continue
+                raise
+            break
+        yield conflict
 
 
-def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, reconciliations=()):
+def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, reconciliations=()):
     # Replay the commits without changing the branch or the revision that was reviewed.
-    with isolated_merge_checkout(checkout, "main", revision, run_git, run_hooks=False) as (scratch, scratch_git):
+    with isolated_merge_checkout(checkout, base, target, run_git, run_hooks=False) as (scratch, scratch_git):
         # The probe creates disposable commits even when the checkout has no committer configured.
         scratch_git = partial(scratch_git, "-c", "user.name=Zavod", "-c", "user.email=zavod@localhost",
                               "-c", "commit.gpgSign=false", "-c", "rerere.enabled=false")
+        # Rebase can skip a patch cherry-picked onto main even after another
+        # main commit supersedes it. The original tip must merge under main's strategy.
+        if worktree_merge_conflicts(scratch_git, revision, "--allow-unrelated-histories"):
+            return True
+        scratch_git("reset", "--hard", "--no-recurse-submodules", target)
+        scratch_git("clean", "-ffdx")
         is_ancestor = partial(scratch_git, "merge-base", "--is-ancestor", absent_status=1)
 
         def rebase(upstream, source, *, onto=None):
@@ -1098,18 +1095,21 @@ def natural_merge_tree(scratch_git, first_parent, other_parents):
                              first_parent, other_parents[0], ok_status=(0, 1))
         return output.split("\n", 1)[0]
 
-    try:
-        # Rebase uses the octopus strategy for merges with multiple topic parents.
-        output = scratch_git("-c", "submodule.recurse=false", "merge", *MERGE_OPTIONS, "--no-commit",
-                             "--no-ff", "--no-verify-signatures", "-s", "octopus", "--allow-unrelated-histories", "--",
-                             *other_parents, absent_status=1)
-        if output is None:
-            # Octopus refuses conflicts and cannot produce a complete merge
-            # tree. Use the full first-parent delta for a hand-built octopus.
-            return scratch_git("rev-parse", f"{first_parent}^{{tree}}")
-        return scratch_git("write-tree")
-    finally:
-        scratch_git("reset", "--hard", "--quiet", "--no-recurse-submodules", first_parent)
+    # Invoke Git's octopus strategy directly. When an early parent conflicts,
+    # git merge restores the index before returning status 2. The strategy
+    # leaves the unmerged stages for the caller to distinguish from Git errors.
+    result = scratch_git("-c", "submodule.recurse=false", "merge-octopus", "--",
+                         first_parent, *other_parents, absent_status=1)
+    if result is None:
+        if not scratch_git("ls-files", "--unmerged"):
+            raise Invalid("Git could not reconstruct the reviewed octopus merge.")
+        # A conflict on the last parent can be replayed if main already
+        # includes its resolution. Preserve the full first-parent delta.
+        tree = scratch_git("rev-parse", f"{first_parent}^{{tree}}")
+    else:
+        tree = scratch_git("write-tree")
+    scratch_git("reset", "--hard", "--quiet", "--no-recurse-submodules", first_parent)
+    return tree
 
 
 @contextmanager
@@ -1233,6 +1233,18 @@ def mirror_submodules(checkout, scratch, run_git, scratch_git, clone, *, configu
         scratch_git(f"--git-dir={destination}", "config", "--local", "--remove-section", "remote.origin")
 
 
+def worktree_merge_conflicts(scratch_git, revision, *options):
+    # Let Git apply the target's merge options and strategy. Stop before signing
+    # the commit or running its hooks.
+    result = scratch_git("merge", "--ff", *MERGE_OPTIONS, "--no-commit", "--no-verify-signatures",
+                         *options, "--", revision, absent_status=1)
+    if result is not None:
+        return False
+    if scratch_git("ls-files", "--unmerged"):
+        return True
+    raise Invalid("Git could not check for conflicts with the configured merge strategy.")
+
+
 def prepare_local_merge(checkout, base, head, revision, options, run_git):
     with isolated_merge_checkout(checkout, base, head, run_git) as (scratch, scratch_git):
         scratch_git("merge", *options, *MERGE_OPTIONS, "--commit", "--", revision)
@@ -1287,11 +1299,16 @@ def check_merge_checkout(checkout, base, *, run_git=git):
     return head, untracked_paths(checkout, run_git)
 
 
-@contextmanager
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
     # Keep Git's ref locks through the checkout update. Updating the current
     # branch also locks HEAD for its reflog, so recheck its identity after prepare.
-    args = ["git", "-C", str(checkout), "update-ref", "-m", message, "--stdin"]
+    updates = f"option no-deref\nupdate {ref} {revision} {head}\noption no-deref\nupdate ORIG_HEAD {head}\n"
+    return prepared_ref_transaction(checkout, ref, ("update-ref", "-m", message), updates, check, lock_fd, commit=True)
+
+
+@contextmanager
+def prepared_ref_transaction(checkout, ref, git_command, updates, check, lock_fd, *, commit):
+    args = ["git", "-C", str(checkout), *git_command, "--stdin"]
     # Keep the publication lock in the guard until Git exits, even if the
     # server dies while a reference-transaction hook delays acknowledgement.
     with (
@@ -1305,14 +1322,14 @@ def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
             process.stdin.write(b"start\n")
             process.stdin.flush()
             wait_for_ref_update(process, errors, ref, "start", check)
-            updates = f"option no-deref\nupdate {ref} {revision} {head}\noption no-deref\nupdate ORIG_HEAD {head}\n"
-            process.stdin.write((updates + "prepare\n").encode())
+            process.stdin.write(os.fsencode(updates + "prepare\n"))
             process.stdin.flush()
             wait_for_ref_update(process, errors, ref, "prepare", check)
             yield
-            process.stdin.write(b"commit\n")
-            process.stdin.close()
-            wait_for_ref_update(process, errors, ref, "commit", check)
+            if commit:
+                process.stdin.write(b"commit\n")
+                process.stdin.close()
+                wait_for_ref_update(process, errors, ref, "commit", check)
         finally:
             # EOF normally aborts the transaction. Stop the group if a hook
             # is preventing Git from reading EOF or exiting.
@@ -1412,6 +1429,65 @@ def remove_temporary_target(path, directory, lock_fd):
     if checkout.parent.exists():
         shutil.rmtree(checkout.parent)
     record.unlink()
+
+
+def target_checkout(path, base, run_git):
+    checkout = run_git(path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}",
+                       preserve_output=True).removesuffix("\n")
+    return Path(checkout) if checkout else None
+
+
+@contextmanager
+def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False, delivery_tip=None):
+    checkout = target_checkout(path, base, run_git)
+    if checkout:
+        yield checkout, False
+        if probe and run_git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != f"refs/heads/{base}":
+            raise Invalid(f"The {base} worktree changed during the conflict check.")
+        return
+
+    checkout = Path(tempfile.mkdtemp(prefix="zavod-merge-")).resolve() / "checkout"
+    record = directory / TEMPORARY_TARGET_RECORD
+    # Leave enough information for a new server to release the branch
+    # even if this process stops before worktree add returns.
+    temporary = record.with_suffix(".tmp")
+    temporary.write_text(json.dumps(str(checkout)))
+    temporary.replace(record)
+    options = ("--no-checkout",) if probe else ()
+    hook_options = ()
+    start = base
+    if delivery_tip is not None:
+        # A concurrent deletion must not make worktree add recreate main from
+        # origin/main. Attach only the temporary HEAD after opening the pinned object.
+        start = delivery_tip
+        options = ("--detach", "--no-checkout")
+        # Even --no-checkout fires reference-transaction hooks when Git sets HEAD.
+        hook_options = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
+                        "-c", "hook.post-checkout.enabled=false", "-c", "hook.post-index-change.enabled=false")
+    try:
+        run_git(path, *hook_options, "worktree", "add", "--quiet", *options, "--", str(checkout), start,
+                pass_fds=(lock_fd,))
+        if delivery_tip is not None:
+            run_git(checkout, *hook_options, "symbolic-ref", "HEAD", f"refs/heads/{base}", pass_fds=(lock_fd,))
+        tree_attributes = False
+        if probe:
+            version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
+            supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
+            attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile",
+                                      absent_status=1)
+            # Git 2.43 fixed merge-tree with --attr-source. A relative
+            # attributes file can still need files from the checkout,
+            # and an explicit attribute source takes precedence.
+            tree_attributes = (supports_tree_attributes
+                               and (not attributes_file or Path(attributes_file).is_absolute())
+                               and "GIT_ATTR_SOURCE" not in os.environ
+                               and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
+            if not tree_attributes:
+                run_git(checkout, *hook_options, "read-tree", "--reset", "-u", "HEAD", pass_fds=(lock_fd,))
+        yield checkout, tree_attributes
+    finally:
+        if not (directory / "transaction").exists():
+            remove_temporary_target(path, directory, lock_fd)
 
 
 @contextmanager

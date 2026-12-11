@@ -520,9 +520,11 @@ class Service:
         task, path = job["task"], job["repository"]
         with self.changed:
             lock = self.repository_locks[path]
-        # Keep the checkout lock for post-merge scans, and take the shared target
-        # lock through delivery so publication from a linked checkout cannot interleave.
-        with lock, ExitStack() as locks:
+        # A manual merge can hold the checkout lock while a user hook is running.
+        with ExitStack() as locks:
+            while not lock.acquire(timeout=0.1):
+                control.check()
+            locks.callback(lock.release)
             with self.changed:
                 control.check()
                 if self.store.has_open_issues(task, after_review=result):
@@ -536,9 +538,8 @@ class Service:
             try:
                 run_git = guarded_local_git(control)
                 checkout = self.workspace.checkout(path, run_git)
-                locks.enter_context(repositories.local_target_lock(checkout, run_git, control.check))
-                conflict_target = repositories.delivery_rebase_conflict(
-                    checkout, revision, run_git, reconciliations=reconciliations)
+                conflict_target = locks.enter_context(repositories.verified_delivery_conflict(
+                    checkout, revision, run_git, check=control.check, reconciliations=reconciliations))
             except (Invalid, OSError) as error:
                 probe_error = error
 
