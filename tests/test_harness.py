@@ -5740,6 +5740,45 @@ signal.pause()
         reply, = [message for message in self.cmd("chat", task=question) if message["speaker"] == "user"]
         self.assertEqual((reply["job"], reply["body"]), (turn["id"], "use blue"))
 
+    def test_codex_failure_keeps_echoed_prompts_out_of_discussion_and_retries(self):
+        criterion = "Preserve the unique task-context marker"
+        diagnostic = "Model temporarily unavailable"
+        task = self.cmd("draft", title="echoing Codex", criteria=criterion)["id"]
+        self.cmd("submit", task=task)
+        prompts = self.root / "prompts"
+        prompts.mkdir()
+        with patch.dict(os.environ, {"ZAVOD_TEST_PROMPT_DIR": str(prompts)}):
+            self.service.start()
+            for attempt, exit_code in ((1, 23), (2, 29)):
+                self.wait_idle()
+                snapshot = self.service.view({"task": task})
+                turn, = snapshot["detail"]["turns"]
+                self.assertEqual((turn["status"], turn["attempts"]), ("failed", attempt))
+                self.assertRegex(turn["error"], rf"\b{exit_code}\b")
+                if attempt == 1:
+                    self.assertIn(diagnostic, turn["error"])
+                else:
+                    self.assertEqual(turn["error"], f"Agent exited with code {exit_code}.")
+                event = snapshot["thread"][-1]
+                self.assertEqual((event["speaker"], event["job"]), ("scheduler", turn["id"]))
+                self.assertIn("fail", event["body"].lower())
+                self.assertRegex(event["body"], rf"\b{exit_code}\b")
+                for text in (turn["error"], event["body"]):
+                    self.assertEqual(len(text.splitlines()), 1)
+                    self.assertNotIn(criterion, text)
+                    self.assertNotIn("private command transcript", text)
+                    self.assertNotIn("Use the supplied response schema", text)
+                self.cmd("retry", job=turn["id"])
+            self.wait_idle()
+
+        self.assertEqual(self.cmd("show", task=task)["state"], "delivered")
+        for name in ("implement-2", "implement-3", "code_review-1"):
+            with self.subTest(invocation=name):
+                request = (prompts / name).read_text()
+                self.assertEqual(request.count(criterion), 1)
+                self.assertNotIn("private command transcript", request)
+                self.assertNotIn(diagnostic, request)
+
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")
         other = self.cmd("draft", title="Unrelated")

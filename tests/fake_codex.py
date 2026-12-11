@@ -32,11 +32,26 @@ def app_server():
 def main():
     if sys.argv[1] == "app-server":
         return app_server()
-    context = json.loads(sys.stdin.read().rsplit("\n", 1)[-1])
+    prompt = sys.stdin.read()
+    context = json.loads(prompt.rsplit("\n", 1)[-1])
     job = context["turn"]
     task = context["task"] or {}
     title = task.get("title", "")
     stage = job["stage"]
+    if title == "echoing Codex":
+        assert "--json" in sys.argv
+        attempt = job["attempts"]
+        (Path(os.environ["ZAVOD_TEST_PROMPT_DIR"]) / f"{stage}-{attempt}").write_text(prompt)
+        if stage == "implement" and attempt <= 2:
+            print(prompt, file=sys.stderr)
+            print(json.dumps({"type": "item.completed", "item": {
+                "type": "command_execution", "aggregated_output": "private command transcript",
+            }}))
+            if attempt == 1:
+                message = "Model temporarily unavailable\nprivate command transcript"
+                print(json.dumps({"type": "turn.failed", "error": {"message": message}}))
+                return 23
+            return 29
     model_log = os.environ.get("ZAVOD_TEST_MODEL_LOG")
     if model_log:
         options = [arg for arg in sys.argv[2:] if arg.startswith("--model")]
