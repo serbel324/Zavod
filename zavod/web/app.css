@@ -85,8 +85,11 @@ select { max-width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var
 .queue button:last-child { border-bottom: 0 }
 .queue button:hover { background: #f0f3ea }
 .queue button.selected { background: #eaf1e4; box-shadow: inset 3px 0 #638c5d }
+.queue button:focus-visible { outline-color: var(--pine); outline-offset: -3px }
+.queue .item-head { flex-wrap: wrap; gap: 4px 8px }
 .queue strong { font-size: .98rem; display: block; margin-top: 7px; overflow-wrap: anywhere }
-.queue .meta { font-family: var(--mono); font-size: .73rem }
+.queue .meta { font-family: var(--mono); font-size: .73rem; overflow-wrap: anywhere }
+.task-work { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; overflow-wrap: anywhere }
 .empty { padding: 26px 22px }
 .empty h2 { color: var(--ink); margin-bottom: 10px }
 .blank { min-height: 240px; display: grid; place-content: center; text-align: center; gap: 6px; padding: 32px }
