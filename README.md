@@ -26,8 +26,9 @@ From the Zavod source directory, build and start the service, then display the t
 
 ```sh
 ZAVOD_BUILD_REVISION="$(
-  if revision=$(git --git-dir=.git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) &&
-     [ "$(git --git-dir=.git cat-file -t "$revision:zavod/server.py" 2>/dev/null)" = blob ]; then
+  checkout_git() { env -i PATH="$PATH" HOME="$HOME" git --git-dir=.git "$@"; }
+  if revision=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) &&
+     [ "$(checkout_git cat-file -t "$revision:zavod/server.py" 2>/dev/null)" = blob ]; then
     printf '%s\n' "$revision"
   fi
 )" docker compose up -d --build --wait
@@ -94,7 +95,11 @@ Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default 
 
 After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** on the checkout’s **Overview**.
 
-Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helper** in **Scheduler**. The settings apply across repositories, persist after restart, and take effect when a turn starts. The author model covers design and implementation, and the reviewer model covers both kinds of review. A blank field uses the Codex default. In the CLI, run `python3 -m zavod config` to see the settings and use flags such as `--author-model MODEL` or `--author-model ''` to set or clear an override.
+In **Scheduler**, choose a model, reasoning effort and fast mode for each role. The model list and default hints come from the server’s Codex CLI. Choose **Custom model** to enter a model ID manually. With **Codex default**, Codex resolves the model in the checkout where the turn runs. You can still set reasoning effort and fast mode independently. These choices apply across repositories and persist after restart. The author settings cover design and implementation, and the reviewer settings cover both kinds of review.
+
+**Turns** shows the latest attempt’s settings, including the model Codex selected in the checkout when its startup output reports it. Each agent reply in **Discussion** keeps its own settings across retries and restarts. When Codex reports a different setting from the role’s selection, both are shown. Fast mode Off disables the fast tier and preserves a configured flex tier. Earlier history and Codex versions with different startup output can lack reported settings.
+
+In the CLI, run `python3 -m zavod model-catalog` to list models and their options, or `python3 -m zavod config` to see the saved role settings. For example, `python3 -m zavod config --author-model MODEL --author-reasoning-effort high --author-fast-mode on` configures the author. Use `--author-model ''`, `--author-reasoning-effort ''` or `--author-fast-mode default` to restore the corresponding Codex default.
 
 Before restarting, open **Scheduler** or run `python3 -m zavod config` to read the serving process's start time and source revision. A native server records its checkout's HEAD at startup, and a container reports the revision recorded in its image. The revision identifies the base commit even if the build includes uncommitted edits. For scripts, `python3 -m zavod --json config` returns `server_started_at` in UTC and `server_revision` as a full commit ID or `null` when unavailable. Older servers omit both fields.
 

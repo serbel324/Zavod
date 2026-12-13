@@ -10,6 +10,7 @@ ROLES = {
     "experiment": "experimenter", "help": "helper",
 }
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
+MODEL_FIELDS = {"models": "model", "reasoning_efforts": "reasoning_effort", "fast_modes": "fast_mode"}
 ACTIONS = {
     "design": ["submit", "input", "experiment"],
     "implement": ["submit", "propose_design", "input", "experiment"],
