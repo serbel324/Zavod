@@ -56,6 +56,7 @@ function mockWorkspace(repositories, tasks = [], {
   const edits = [];
   const submissions = [];
   const replies = [];
+  const designDecisions = [];
   const retries = [];
   const configWrites = [];
   const scheduleChanges = [];
@@ -193,12 +194,13 @@ function mockWorkspace(repositories, tasks = [], {
         }}));
       }
       if (path === "/api/submit") {
-        const {task: id} = JSON.parse(body);
+        const {task: id, human_design_review: expected} = JSON.parse(body);
         submissions.push(id);
         const error = submissions.length === 1 && firstSubmitError;
         return Promise.resolve(submissionGate).then(() => {
           if (error) return failure(error);
           const task = tasks.find(candidate => candidate.id === id);
+          if (expected !== undefined) assert.equal(expected, Boolean(task.human_design_review));
           task.state = "active";
           return response({...task, warning: submitWarning});
         });
@@ -212,6 +214,10 @@ function mockWorkspace(repositories, tasks = [], {
         turn.input_request = null;
         task.waiting_input = false;
         return Promise.resolve(response(task));
+      }
+      if (path === "/api/review-design") {
+        designDecisions.push(JSON.parse(body));
+        return Promise.resolve(response({}));
       }
       if (path === "/api/retry") {
         const request = JSON.parse(body);
@@ -261,7 +267,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, scheduleChanges,
+  return {element, requests, views, drafts, edits, submissions, replies, designDecisions, retries, configWrites, scheduleChanges,
     overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
@@ -1824,6 +1830,31 @@ test("All tasks and repository Tasks show current work and concurrent problems o
   assert.deepEqual(requests.slice(requestCount), ["/api/view"]);
 });
 
+test("design feedback targets the proposal shown when the editor opened", async () => {
+  const repository = "/checkouts/source";
+  const proposal = {id: 20, task: 3, stage: "human_design_review", status: "waiting_input", repository,
+    request_message: 18, proposal: "[submit] Keep the <old> input."};
+  const task = {id: 3, repository, title: "Handle old input", state: "active", human_design_review: true,
+    turns: [proposal]};
+  const {element, clickButton, submitForm, renderView, designDecisions} = mockWorkspace([repository], [task]);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Human design review/);
+  assert.match(content.innerHTML, /Keep the &lt;old&gt; input/);
+  assert.doesNotMatch(content.innerHTML, /Write a custom answer/);
+  await clickButton({reviewDesign: "20", designDecision: "changes"});
+  assert.equal(element("#dialog-title").textContent, "Request design changes");
+
+  task.turns = [{...proposal, id: 22, request_message: 21, proposal: "[submit] Revised proposal."}];
+  await renderView();
+  await submitForm({message: "Explain migration for existing callers."}, element("#save"));
+  await clickButton({reviewDesign: "22", designDecision: "approve"});
+  assert.deepEqual(designDecisions, [
+    {task: 3, job: 20, decision: "changes", message: "Explain migration for existing callers."},
+    {task: 3, job: 22, decision: "approve"},
+  ]);
+});
+
 test("empty task queues keep their scope-specific guidance", async () => {
   const repository = "/checkouts/empty";
   const {element, clickButton, renderView} = mockWorkspace([repository], [
@@ -2020,7 +2051,7 @@ test("submitting a new task with a generated title queues it in the chosen check
 
   const fields = {title: "", repo: second, description: "Submit immediately\nImplement the change",
     criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on",
-    auto_merge: "on"};
+    auto_merge: "on", human_design_review: "on"};
   const queued = submitForm(fields, element("#submit-task"));
   assert.equal(element("#fields").inert, true);
   assert.equal(element("#save").disabled, true);
@@ -2032,7 +2063,7 @@ test("submitting a new task with a generated title queues it in the chosen check
   assert.equal(drafts.length, 1);
   assert.deepEqual(submissions, []);
   assert.deepEqual(drafts[0].request, {...fields, priority: 7, revision: "main", branch: null,
-    design: true, experiments: true, auto_merge: true});
+    design: true, experiments: true, auto_merge: true, human_design_review: true});
   const draft = drafts[0].save("Submit immediately");
   await setImmediate();
   assert.deepEqual(submissions, [draft.id]);
@@ -2050,6 +2081,7 @@ test("submitting a new task with a generated title queues it in the chosen check
   assert.match(element("#content").innerHTML, /<h2>Submit immediately<\/h2>/);
   assert.match(element("#content").innerHTML, /class="badge active"/);
   assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  assert.match(element("#content").innerHTML, /Human approval required/);
   assert.ok(element("#content").innerHTML.includes(warning));
 });
 

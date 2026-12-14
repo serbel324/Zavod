@@ -88,7 +88,8 @@ class Store:
                 upstream_publication_branch TEXT, legacy_publication_branch TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
-                auto_merge INTEGER NOT NULL DEFAULT 0
+                auto_merge INTEGER NOT NULL DEFAULT 0,
+                human_design_review INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -138,8 +139,10 @@ class Store:
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
-            if "auto_merge" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+            if "auto_merge" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
+            if "human_design_review" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
             if "review_batch" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN review_batch TEXT")
@@ -276,7 +279,7 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments,auto_merge
+                                  experiments,auto_merge,human_design_review
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def list_tasks(self, selector, include_merged):
@@ -381,7 +384,7 @@ class Store:
         task_id = task["id"]
         self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?,auto_merge=?,
                            branch_reservation=NULL WHERE id=?""", (priority, revision, revision, branch, auto_merge, task_id))
-        self.enqueue(task_id, "design" if task["design"] else "implement", revision)
+        self.enqueue(task_id, "design" if task["design"] or task["human_design_review"] else "implement", revision)
         return self.task(task_id)
 
     def set_publication_branch(self, task, branch, *, target, head):
@@ -403,11 +406,14 @@ class Store:
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
     def turns(self, *, task=None, repository=None):
-        turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?)
-                             AND (? IS NULL OR repository=?) ORDER BY id""",
+        turns = self.rows("""SELECT j.*, m.body AS proposal FROM jobs j LEFT JOIN messages m
+                               ON m.id=j.request_message AND j.stage='human_design_review' AND j.status='waiting_input'
+                             WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) ORDER BY j.id""",
                           task, task, repository, repository)
         for turn in turns:
             load_turn(turn)
+            if turn["proposal"] is None:
+                del turn["proposal"]
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
@@ -497,11 +503,17 @@ class Store:
             repository = task["repository"]
         if job_id is None:
             job_id = self.next_id("jobs")
+        human_review = stage == "human_design_review"
+        status = "waiting_input" if human_review else "queued"
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
-                                            merge_target,request_message,review_batch) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                                            merge_target,request_message,review_batch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
-                         request_message, json.dumps(review_batch) if review_batch is not None else None))
-        self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
+                         request_message, json.dumps(review_batch) if review_batch is not None else None, status))
+        if human_review:
+            message = f"Waiting for human review of design proposal in message #{request_message}."
+        else:
+            message = f"Queued {stage} turn #{job_id}."
+        self.message(task_id, "scheduler", message, revision, job_id)
         return job_id
 
     def new_issue(self, task, opener, body, job=None, *, speaker=None):
@@ -526,6 +538,34 @@ class Store:
         if data.get("repo") is not None and self.select_repository(data["repo"]) != task["repository"]:
             raise Invalid("This task belongs to a different repository")
         return task
+
+    def review_design(self, task, data):
+        task_id = task["id"]
+        turn = self.job(integer(data.get("job"), "job"))
+        revision = turn["revision"]
+        # A revised proposal gets a new human review turn even when its Git revision stays the same.
+        if (turn["task"] != task_id or turn["stage"] != "human_design_review"
+                or turn["status"] != "waiting_input" or task["state"] != "active" or task["revision"] != revision):
+            raise Invalid("This design proposal is no longer awaiting review for this task.")
+        decision = data.get("decision")
+        proposal = f"design proposal in message #{turn['request_message']}"
+        if decision == "approve":
+            if self.has_open_issues(task_id):
+                raise Invalid("Open issues block design approval. Resolve them or request design changes.")
+            message = f"Approved {proposal}."
+            stage, request = "implement", f"Implement the approved {proposal}."
+        elif decision == "changes":
+            feedback = nonempty(data.get("message"), "design feedback")
+            message = f"Requested changes to {proposal}."
+            issue = self.new_issue(task_id, "user", feedback, turn["id"])
+            stage, request = "design", f"Address open issue #{issue} while revising the {proposal}."
+        else:
+            raise Invalid("Choose approve or changes for the design decision.")
+        self.message(task_id, "user", message, revision, turn["id"])
+        self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=? WHERE id=?",
+                        (decision, revision, turn["id"]))
+        self.enqueue(task_id, stage, revision, request)
+        return self.job(turn["id"])
 
     def delete_task(self, task_id):
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
@@ -625,13 +665,17 @@ class Store:
                 attempt = integer(data.get("attempt"), "attempt")
                 turn = self.job(turn_id)
                 # A resumed turn may ask again under the same ID. Only accept answers to this attempt.
-                if turn["task"] != task_id or turn["status"] != "waiting_input" or turn["attempts"] != attempt:
+                if (turn["task"] != task_id or turn["status"] != "waiting_input" or turn["attempts"] != attempt
+                        or turn["stage"] == "human_design_review"):
                     raise Invalid("This turn is no longer waiting for an answer to that question.")
                 revision = turn["revision"]
             self.message(task_id, "user", body, revision, turn_id)
             self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
-                               WHERE task=? AND status='waiting_input' AND (? IS NULL OR id=?)""",
+                               WHERE task=? AND status='waiting_input' AND stage!='human_design_review'
+                                 AND (? IS NULL OR id=?)""",
                             (task_id, turn_id, turn_id))
+        elif cmd == "review-design":
+            return self.review_design(task, data)
         elif cmd == "issue":
             if task["state"] in ("delivered", "merged"):
                 raise Invalid("Open a new task for findings after delivery")
@@ -710,7 +754,7 @@ class Store:
         task_id = job["task"]
         history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None,
                             include_model_info=False)
-        if job["request_message"] is not None:
+        if job["stage"] == "experiment" and job["request_message"] is not None:
             # A blocking experiment's scenario is already in its requesting turn's message.
             job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}
         return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
@@ -804,7 +848,12 @@ class Store:
             return
         if stage == "experiment":
             if job["resume_stage"]:
-                self.enqueue(task, job["resume_stage"], revision)
+                proposal = None
+                if job["resume_stage"] == "design_review" and job["request_message"] is not None:
+                    # The experiment points to the requesting review's reply, which in turn points to the proposal.
+                    proposal = self.one("""SELECT j.request_message FROM messages m JOIN jobs j ON j.id=m.job
+                                           WHERE m.id=?""", job["request_message"])["request_message"]
+                self.enqueue(task, job["resume_stage"], revision, request_message=proposal)
             return
         self.db.execute("UPDATE tasks SET revision=? WHERE id=?", (revision, task))
         if job["merge_target"] and action != "input":
@@ -821,11 +870,15 @@ class Store:
             self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage,
                          request_message=message_id)
         elif action == "submit":
-            self.enqueue(task, "design_review" if stage == "design" else "code_review", revision)
+            if stage == "design":
+                self.enqueue(task, "design_review", revision, request_message=message_id)
+            else:
+                self.enqueue(task, "code_review", revision)
         elif action == "propose_design":
-            self.enqueue(task, "design_review", revision)
+            self.enqueue(task, "design_review", revision, request_message=message_id)
         elif action == "changes" and result["open_issues"]:
             self.enqueue(task, "sceptic", revision, f"Assess the proposed blockers from review #{turn}.",
+                         request_message=job["request_message"],
                          review_batch={"stage": stage, "turn": turn, "candidates": result["open_issues"]})
         elif action in ("changes", "approve", "assess"):
             review_stage = job["review_batch"]["stage"] if stage == "sceptic" else stage
@@ -836,7 +889,10 @@ class Store:
                 self.enqueue(task, "design" if review_stage == "design_review" else "implement", revision,
                              f"Address open issues {issue_ids}.")
             elif review_stage == "design_review":
-                self.enqueue(task, "implement", revision)
+                if self.task(task)["human_design_review"]:
+                    self.enqueue(task, "human_design_review", revision, request_message=job["request_message"])
+                else:
+                    self.enqueue(task, "implement", revision)
             elif delivery_conflict_target is not None:
                 message = f"The delivery check requires reconciliation with local main at commit {delivery_conflict_target}."
                 self.message(task, "scheduler", message, revision, turn)

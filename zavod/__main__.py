@@ -45,6 +45,8 @@ def parser():
         sub.add_argument("--branch", help="Task branch as area/component/feature (blank generates a name)")
         sub.add_argument("--design", action=argparse.BooleanOptionalAction, default=None,
                          help="Require a design review before implementation")
+        sub.add_argument("--human-design-review", action=argparse.BooleanOptionalAction, default=None,
+                         help="Require a human to approve the design after automated review")
         sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
                          help="Allow scheduled experiments for this task (enabled by default)")
         sub.add_argument("--auto-merge", action=argparse.BooleanOptionalAction, default=None,
@@ -66,6 +68,10 @@ def parser():
     helper.add_argument("--task", type=int, help="Include this task in the conversation")
     helper.add_argument("--repo", help=repo_help)
     command("reply", "Add a message and wake a turn waiting for human input", True).add_argument("message")
+    review = command("review-design", "Decide a pending human design review", True)
+    review.add_argument("job", metavar="TURN_ID", type=int)
+    review.add_argument("decision", choices=("approve", "changes"))
+    review.add_argument("--message", help="Feedback required when requesting changes")
     command("issue", "Open a blocking issue as the human", True).add_argument("message")
     for name in ("resolve", "dismiss"):
         sub = command(name, f"Record a human decision to {name} an issue", True)
@@ -243,6 +249,9 @@ def main(argv=None):
         if command in ("draft", "edit", "submit") and "auto_merge" in body:
             if result.get("auto_merge") != body["auto_merge"]:
                 raise ValueError("The server did not apply the requested automatic merge setting.")
+        if command in ("draft", "edit") and "human_design_review" in body:
+            if result.get("human_design_review") != body["human_design_review"]:
+                raise ValueError("The server did not save the requested human design review setting.")
         if command in ("draft", "edit") and "experiments" in body:
             if "experiments" not in result:
                 raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")

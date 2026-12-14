@@ -6977,6 +6977,95 @@ signal.pause()
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
 
+    def test_human_design_review_waits_and_rejects_a_stale_approval(self):
+        task = self.cmd("draft", title="Review the design with a human", human_design_review=True, experiments=False)
+        task_id = task["id"]
+        revision = self.cmd("submit", task=task_id)["revision"]
+        self.service.start()
+        self.wait_idle()
+        turns = self.cmd("show", task=task_id)["turns"]
+        self.assertEqual([(turn["stage"], turn["status"]) for turn in turns], [
+            ("design", "done"), ("design_review", "done"), ("human_design_review", "waiting_input"),
+        ])
+        proposal = turns[-1]
+        self.assertEqual(proposal["revision"], revision)
+        self.assertIn("Proposed design", proposal["proposal"])
+        self.assertEqual(proposal["request_message"], turns[1]["request_message"])
+
+        self.close_store()
+        self.open_store()
+        self.cmd("reply", task=task_id, message="Thanks for the draft.")
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task_id, job=proposal["id"], attempt=0, message="Approve")
+        self.assertEqual(self.store.job(proposal["id"])["status"], "waiting_input")
+        self.cmd("issue", task=task_id, message="Preserve the public interface.")
+        with self.assertRaisesRegex(Invalid, "Open issues block"):
+            self.cmd("review-design", task=task_id, job=proposal["id"], decision="approve")
+        self.cmd("review-design", task=task_id, job=proposal["id"], decision="changes",
+                 message="Explain how clients migrate.")
+        self.assertEqual(self.store.job(proposal["id"])["outcome"], "changes")
+
+        self.service.start()
+        self.wait_idle()
+        revised = self.cmd("show", task=task_id)["turns"][-1]
+        self.assertEqual((revised["stage"], revised["status"], revised["revision"]),
+                         ("human_design_review", "waiting_input", revision))
+        self.assertNotEqual(proposal["request_message"], revised["request_message"])
+        before = self.cmd("chat", task=task_id)
+        with self.assertRaises(Invalid):
+            self.cmd("review-design", task=task_id, job=proposal["id"], decision="approve")
+        self.assertEqual(self.cmd("chat", task=task_id), before)
+        self.assertEqual(self.store.job(revised["id"])["status"], "waiting_input")
+        self.assertNotIn("implement", [turn["stage"] for turn in self.cmd("jobs")])
+
+        recorded = self.cmd("review-design", task=task_id, job=revised["id"], decision="approve")
+        self.assertEqual((recorded["outcome"], recorded["result_revision"]), ("approve", revision))
+        self.wait_idle()
+        detail = self.cmd("show", task=task_id)
+        implementation, = [turn for turn in detail["turns"] if turn["stage"] == "implement"]
+        self.assertEqual(implementation["revision"], revision)
+        self.assertIn(f"message #{revised['request_message']}", implementation["request"])
+        approval, = [msg for msg in self.cmd("chat", task=task_id) if msg["job"] == revised["id"] and msg["speaker"] == "user"]
+        self.assertIn(f"message #{revised['request_message']}", approval["body"])
+        self.assertEqual(approval["revision"], revision)
+        self.assertEqual(detail["state"], "delivered")
+
+    def test_human_design_review_keeps_proposal_through_experiment_and_sceptic(self):
+        task = self.cmd("draft", title="Review after more evidence", human_design_review=True)
+        self.cmd("submit", task=task["id"])
+        with self.store.db:
+            design = self.store.claim(1)
+            revision = design["revision"]
+            self.store.finish(design, dict(action="submit", message="Review this proposal"), revision)
+            review = self.store.claim(1)
+            self.store.finish(review, dict(action="experiment", message="Check a constraint", pass_condition="Passes"),
+                              revision)
+            experiment = self.store.claim(1)
+            self.store.finish(experiment, dict(action="pass", message="Constraint checked"), revision)
+            resumed = self.store.claim(1)
+            self.assertEqual(resumed["request_message"], review["request_message"])
+            self.store.finish(resumed, dict(action="changes", message="Consider this cleanup.",
+                                            open_issues=["Rename the parser module"]), revision)
+            sceptic = self.store.claim(1)
+            self.store.finish(sceptic, dict(action="assess", message="Cleanup is unrelated",
+                                           verdicts=[dict(decision="filter", reason="No effect on the task")]), revision)
+        gate = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((gate["stage"], gate["status"], gate["request_message"]),
+                         ("human_design_review", "waiting_input", review["request_message"]))
+        self.assertIn("Review this proposal", gate["proposal"])
+
+    def test_submit_checks_the_human_review_setting_the_client_saw(self):
+        draft = self.cmd("draft", title="Review the current draft", human_design_review=True)
+        task_id = draft["id"]
+        self.cmd("edit", task=task_id, human_design_review=False)
+        with self.assertRaisesRegex(Invalid, "review setting has changed"):
+            self.cmd("submit", task=task_id, human_design_review=True)
+        self.assertEqual(self.cmd("jobs"), [])
+        self.assertEqual(self.cmd("show", task=task_id)["state"], "draft")
+        self.cmd("submit", task=task_id, human_design_review=False)
+        turn, = self.cmd("jobs")
+        self.assertEqual(turn["stage"], "implement")
+
     def test_filtered_findings_after_restart_route_using_current_open_issues(self):
         candidate = "Rename the parser module"
         for design, human_issue, next_stage in ((True, False, "implement"), (True, True, "design"),

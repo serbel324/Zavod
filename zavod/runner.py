@@ -329,6 +329,9 @@ def prompt(context):
     stage = context["turn"]["stage"]
     task = context["task"]
     instructions = DIRECTIONS[stage]
+    proposal = context["turn"].get("request_message")
+    if proposal is not None and stage in ("design_review", "sceptic"):
+        instructions += f" The proposal under review is in message #{proposal}."
     if stage == "implement" and context["turn"].get("merge_target"):
         instructions += (
             " This author turn was requested to reconcile the task with a merge target. See turn.request for the target. "

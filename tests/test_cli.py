@@ -32,6 +32,16 @@ class CliTest(unittest.TestCase):
                 self.assertEqual((code, stderr, bodies), (0, "", [{"job": 8}]))
                 self.assertEqual(json.loads(stdout), queued)
 
+    def test_cli_enables_human_design_review_and_targets_a_pending_turn(self):
+        code, _, stderr, bodies = self.run_cli("draft", "Update the parser", "--human-design-review",
+                                              responses=[{"human_design_review": 1}], commands=["draft"])
+        self.assertEqual((code, stderr, bodies),
+                         (0, "", [{"title": "Update the parser", "human_design_review": True}]))
+        code, _, stderr, bodies = self.run_cli("review-design", "5", "12", "changes", "--message", "Cover old inputs",
+                                              responses=[{}], commands=["review-design"])
+        self.assertEqual((code, stderr, bodies),
+                         (0, "", [{"task": 5, "job": 12, "decision": "changes", "message": "Cover old inputs"}]))
+
     def test_retry_selected_turns_returns_each_result_in_both_output_modes(self):
         turns = [{"id": 5, "attempts": 2, "status": "failed"},
                  {"id": 3, "attempts": 1, "status": "running"},

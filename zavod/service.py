@@ -172,6 +172,10 @@ class Service:
                 raise ShuttingDown("Server is shutting down")
             task = self.store.draft_for_submission(data)
             path, task_id = task["repository"], task["id"]
+            if "human_design_review" in data:
+                expected = draft_values({"human_design_review": data["human_design_review"]})["human_design_review"]
+                if expected != bool(task["human_design_review"]):
+                    raise Invalid("The human design review setting has changed. Review the draft and submit it again.")
             if path in self.submissions:
                 raise Invalid("Another submission is in progress in this checkout. Retry shortly.")
             options = draft_values({

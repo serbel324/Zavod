@@ -6,6 +6,7 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
   design_review: "Design review", experiment: "Experiment", help: "Helper", auto_merge: "Automatic merge",
+  human_design_review: "Human design review",
   waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
@@ -261,10 +262,13 @@ function repoField(repository) {
 }
 
 function overview(task) {
+  let designReview = task.design ? "Requested" : "Author’s discretion";
+  if (task.human_design_review) designReview = "Human approval required";
   const refs = [
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
-    ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
+    ["Priority", task.priority],
+    ["Design review", designReview],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
   ].filter(([, value]) => value !== null);
@@ -447,7 +451,15 @@ function turnList(turns, retries = null) {
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
     }
-    if (turn.status === "waiting_input") {
+    if (turn.status === "waiting_input" && turn.stage === "human_design_review") {
+      const id = escapeHTML(turn.id);
+      html += `<p class="meta">Design proposal in message #${escapeHTML(turn.request_message)}</p>
+        <p class="prose">${escapeHTML(turn.proposal?.replace(/^\[(submit|propose_design)\] /, ""))}</p>
+        <div class="actions">
+          <button type="button" class="primary" data-review-design="${id}" data-design-decision="approve">Approve design</button>
+          <button type="button" data-review-design="${id}" data-design-decision="changes">Request design changes</button>
+        </div>`;
+    } else if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
       const choices = options.map((option, index) =>
@@ -1082,14 +1094,14 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
 }
 
-async function submitTask(task) {
+async function submitTask(task, humanDesignReview) {
   if (taskSubmissions.get(task)?.pending) return false;
   const pending = {pending: true};
   taskSubmissions.set(task, pending);
   if (page === "tasks" && view?.detail?.id === task) paint();
   let feedback;
   try {
-    const {warning} = await api("submit", {task});
+    const {warning} = await api("submit", {task, human_design_review: humanDesignReview});
     if (warning) feedback = {warning};
     return true;
   } catch (error) {
@@ -1118,19 +1130,21 @@ function taskForm(edit) {
     field("branch", "Branch name (optional)", task.branch) +
     '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
+    <label class="check"><input type="checkbox" name="human_design_review" ${task.human_design_review ? "checked" : ""}> Require human approval after automated design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
     <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
     <p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async (form, submitter, isCurrent) => {
     const submitNow = !edit && submitter === $("#submit-task");
     const values = {...Object.fromEntries(form), design: form.has("design"),
+      human_design_review: form.has("human_design_review"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
       branch: form.get("branch").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
       const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
-        branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
+        human_design_review: Boolean(task.human_design_review), branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
@@ -1139,8 +1153,11 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
+    if ("human_design_review" in values && Boolean(result.human_design_review) !== values.human_design_review) {
+      throw new Error("The server did not save the requested human design review setting.");
+    }
     if (submitNow) {
-      const submitted = await submitTask(result.id);
+      const submitted = await submitTask(result.id, values.human_design_review);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
         if (submitted) refreshView();
         else paint();
@@ -1201,6 +1218,27 @@ async function answerTurn(button) {
   button.disabled = true;
   try {
     await send(turn.input_request.options[Number(choice)]);
+  } catch (error) {
+    button.disabled = false;
+    throw error;
+  }
+}
+
+async function reviewDesign(button) {
+  const {reviewDesign: job, designDecision: decision} = button.dataset;
+  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turn = turns?.find(item => item.id === Number(job) && item.stage === "human_design_review"
+    && item.status === "waiting_input");
+  if (!turn) return;
+  const send = message => api("review-design", {task: turn.task, job: turn.id, decision, message});
+  if (decision === "changes") {
+    modal("Request design changes", field("message", `Feedback on proposal #${escapeHTML(turn.request_message)}`, "", "textarea", true),
+      "Request changes", form => send(form.get("message")));
+    return;
+  }
+  button.disabled = true;
+  try {
+    await send();
   } catch (error) {
     button.disabled = false;
     throw error;
@@ -1490,13 +1528,15 @@ document.addEventListener("click", async event => {
       }
     }
     else if (data.action === "submit") {
-      const task = view.detail.id;
+      const task = view.detail;
       control.disabled = true;
-      if (await submitTask(task)) refreshView();
+      const expected = task.human_design_review == null ? undefined : Boolean(task.human_design_review);
+      if (await submitTask(task.id, expected)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
+    else if (data.reviewDesign) await reviewDesign(control);
     else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
       const dialog = $("#dialog");
