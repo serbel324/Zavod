@@ -191,9 +191,9 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
             publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if publication_version < 3:
+            if publication_version < 4:
                 self.recover_retired_publications(publication_version)
-                self.db.execute("PRAGMA user_version=3")
+                self.db.execute("PRAGMA user_version=4")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -212,7 +212,7 @@ class Store:
         reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)?(?P<branch>[^/]+/[^/]+/[^/]+) "
                                  r"for publication because the previous name is unavailable\.")
         delivered = "Delivered reviewed revision on the local task branch."
-        targets = [("legacy", "legacy_publication_branch")]
+        targets = [("legacy", "legacy_publication_branch"), ("direct", PUBLICATION_COLUMNS["fork"])]
         if version < 2:
             targets.extend(PUBLICATION_COLUMNS.items())
         tasks = self.rows("""SELECT tasks.id, branch, publication_branch, upstream_publication_branch,
@@ -223,7 +223,8 @@ class Store:
         for task in tasks:
             host, _, source = (task["pr_fork"] or "").partition("/")
             fork = (host, int(source)) if host and source.isdecimal() else None
-            pins = {(pin["host"], pin["repository_id"]) for pin in json.loads(task["pull_pins"] or "[]")}
+            pull_pins = json.loads(task["pull_pins"] or "[]")
+            pins = {(pin["host"], pin["repository_id"]) for pin in pull_pins}
             messages = self.rows("""SELECT id, body, revision FROM messages
                                     WHERE task=? AND speaker='scheduler' AND revision IS NOT NULL
                                       AND (body=? OR (job IS NULL AND body GLOB 'Using *'))
@@ -236,9 +237,12 @@ class Store:
             recorded_heads = {(record["host"], record["repository_id"], record["source_id"], record["head"])
                               for record in records}
             recorded_names = {record["head"] for record in records}
-            new_records = []
+            record_count = len(records)
             for target, column in targets:
                 legacy = target == "legacy"
+                direct = target == "direct"
+                if direct and task["legacy_publication_branch"]:
+                    continue
                 if legacy:
                     # The legacy head was saved at fork migration, before any later Fork reservations.
                     terminal = next(((message_id, match) for message_id, match in replacements.items()
@@ -252,6 +256,18 @@ class Store:
                 last_id, last = terminal
                 if legacy:
                     host = repository_id = source_id = None
+                elif direct:
+                    # A standalone checkout also wrote unprefixed reservations. After
+                    # fork adoption, its replacement pin can still identify Original.
+                    reserved_revision = next(message["revision"] for message in messages if message["id"] == last_id)
+                    destinations = {(pin["host"], pin["repository_id"]) for pin in pull_pins
+                                    if pin["revision"] == reserved_revision
+                                    and (pin["host"], pin["repository_id"]) != fork
+                                    and task["pr_upstream"] in (None, pin["repository_id"])}
+                    if len(destinations) != 1:
+                        continue
+                    (host, repository_id), = destinations
+                    source_id = repository_id
                 elif target == "original":
                     repository_id = int(last["destination"])
                     if fork:
@@ -293,7 +309,7 @@ class Store:
                     if replacement and replacement["prefix"] == last["prefix"]:
                         # Keep existing history when replaying the backfill or when a failed
                         # Create PR left no identity pin to scope the recovered head.
-                        already_recorded = (head in recorded_names if version == 1 or host is None
+                        already_recorded = (head in recorded_names if (version == 1 and not direct) or host is None
                                             else (host, repository_id, source_id, head) in recorded_heads)
                         if legacy or not already_recorded:
                             retired.update((head, approved) for approved in revisions)
@@ -304,11 +320,14 @@ class Store:
                 scope = dict(host=host, source_id=source_id, repository_id=repository_id)
                 if legacy:
                     scope["legacy_original"] = True
-                new_records.extend(dict(scope, head=head, revision=revision) for head, revision in sorted(retired))
+                for head, revision in sorted(retired):
+                    record = dict(scope, head=head, revision=revision)
+                    if record not in records:
+                        records.append(record)
 
-            if new_records:
+            if len(records) != record_count:
                 self.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",
-                                (json.dumps([*records, *new_records]), task["id"]))
+                                (json.dumps(records), task["id"]))
 
     def rows(self, sql, *args):
         return [dict(row) for row in self.db.execute(sql, args)]

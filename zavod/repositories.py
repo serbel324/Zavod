@@ -803,8 +803,9 @@ class Repository:
                     recorded_source = source_id
                 elif recorded_source is None and self.original_target and self.fork_identity:
                     recorded_source = source_id
-                if recorded_destination == repository_id and recorded_source == source_id:
-                    key = (source_id, publication["head"])
+                # Direct publication to Original can predate the checkout's fork.
+                if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
+                    key = (recorded_source, publication["head"])
                     retired_revisions_by_head.setdefault(key, set()).add(revision)
 
         heads = sorted({head for _, head in revisions_by_head.keys() | retired_revisions_by_head.keys()})

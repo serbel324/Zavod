@@ -3352,6 +3352,62 @@ signal.pause()
         self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
                                                                direct_original=True, schema_version=2)
 
+    def test_overview_recovers_direct_original_release_pull_without_a_legacy_head(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
+                                                               direct_original=True, schema_version=3)
+
+    def test_overview_keeps_direct_original_release_pull_after_adopting_fork(self):
+        task = self.submit("Keep the direct Original release PR")
+        approved = git(self.repo, "commit-tree", task["base"] + "^{tree}", "-p", task["base"], "-m", "Approved")
+        reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Reapproved")
+        remotes, details, _ = self.configure_fork_remotes("workfork", "origin")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        git(self.repo, "remote", "remove", "workfork")
+        git(self.repo, "remote", "set-url", "origin", f"https://{original}.git")
+        head = task["branch"]
+        git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}")
+        git(self.repo, "update-ref", f"refs/heads/{head}", reworked)
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET state='delivered', revision=? WHERE id=?", (reworked, task["id"]))
+            self.store.enqueue(task["id"], "implement", approved, merge_target=task["base"])
+        release = dict(number=8, head=head, base="release", revision=approved, source_id=1, base_id=1, draft=False)
+        pulls = [release]
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            self.assertEqual(project, original)
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(map(json.dumps, pulls))
+            self.assertEqual(endpoint, "/pulls")
+            if "POST" not in args:
+                self.assertIn("state=closed", args)
+                return ""
+            self.assertIn("base=stable", args)
+            replacement, = (arg.removeprefix("head=") for arg in args if arg.startswith("head="))
+            self.assertNotEqual(replacement, head)
+            self.assertEqual(git(remotes["origin"], "rev-parse", replacement), reworked)
+            pulls.append(dict(release, number=10, head=replacement, base="stable", revision=reworked))
+            return "10"
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            result = self.cmd("create-pr", repo="source", project=original, base="stable",
+                              task=task["id"], revision=reworked)
+            self.assertEqual(result["number"], 10)
+            self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
+            git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
+            self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]], [(8, approved), (10, reworked)])
+
+        saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
+        self.assertIsNone(saved["legacy_publication_branch"])
+        self.assertEqual(saved["retired_publications"], [dict(host="github.com", repository_id=1, source_id=1,
+                                                             head=head, revision=approved)])
+        self.assertEqual(saved["pull_pins"], [dict(host="github.com", repository_id=1, number=10,
+                                                  base="stable", revision=reworked)])
+
     def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork,
                                                           create_failed=False, schema_version=0, direct_original=False):
         task = self.submit("Recover the release PR on upgrade")
@@ -3407,6 +3463,10 @@ signal.pause()
                                          VALUES (?, 'scheduler', ?, ?)""",
                                       (task["id"], f"Using {fork_head} for publication because the previous name is unavailable.",
                                        reworked))
+            if direct_original and schema_version == 3:
+                fork_record = dict(host="github.com", repository_id=2, source_id=2, head=head, revision=approved)
+                self.store.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",
+                                      (json.dumps([fork_record]), task["id"]))
             self.store.db.execute(f"PRAGMA user_version={schema_version}")
         self.close_store()
         self.open_store()
@@ -3447,9 +3507,14 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], remaining)
 
         saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
-        self.assertIn(approved, {record["revision"] for record in saved["retired_publications"]
-                                 if record["head"] == head and bool(record.get("legacy_original")) == direct_original})
-        if direct_original:
+        if direct_original and schema_version == 3:
+            self.assertIsNone(saved["legacy_publication_branch"])
+            self.assertIn(dict(host="github.com", repository_id=destination_id, source_id=destination_id,
+                               head=head, revision=approved), saved["retired_publications"])
+        else:
+            self.assertIn(approved, {record["revision"] for record in saved["retired_publications"]
+                                     if record["head"] == head and bool(record.get("legacy_original")) == direct_original})
+        if direct_original and schema_version < 3:
             self.assertEqual({record["head"] for record in saved["retired_publications"]
                               if record.get("legacy_original")}, {head})
         self.assertNotIn(unapproved, {record["revision"] for record in saved["retired_publications"]})
