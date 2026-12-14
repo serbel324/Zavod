@@ -3370,6 +3370,12 @@ signal.pause()
                                                                select_original_after_upgrade=True)
 
     def test_overview_keeps_direct_original_release_pull_after_fork_reserves_new_head(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(original_available=True)
+
+    def test_overview_keeps_direct_original_release_pull_when_fork_reserves_head_without_original(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(original_available=False)
+
+    def check_overview_keeps_direct_original_release_pull_after_fork_reservation(self, *, original_available):
         task = self.submit("Keep the unchanged direct Original release PR")
         base, head = task["base"], task["branch"]
         approved = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Approved")
@@ -3420,6 +3426,12 @@ signal.pause()
             self.assertEqual(status["pulls"], [before])
 
             git(self.repo, "push", str(remotes["workfork"]), f"{base}:refs/heads/{head}")
+            if not original_available:
+                original_url = git(self.repo, "remote", "get-url", "origin")
+                git(self.repo, "remote", "remove", "origin")
+                status = self.cmd("repository-status", repo="source")
+                self.assertIn("destination_error", status)
+                self.assertTrue(status["can_reset_to_fork"])
             self.cmd("set-pr-target", repo="source", project=fork, source_project=fork)
             created = self.cmd("create-pr", repo="source", project=fork, source_project=fork,
                                base="fork-main", task=task["id"], revision=approved)
@@ -3428,6 +3440,8 @@ signal.pause()
             self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
             self.close_store()
             self.open_store()
+            if not original_available:
+                git(self.repo, "remote", "add", "origin", original_url)
             self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
 

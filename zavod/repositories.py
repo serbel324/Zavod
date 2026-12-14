@@ -417,6 +417,7 @@ class Repository:
         self.fork = None
         self.source_details = None
         self.fork_identity = None
+        self.fork_original_id = None
         self.discovery_warning = None
         self.origin_confirmation = None
         self.verified_details = {}
@@ -558,6 +559,8 @@ class Repository:
         self.project = self.source_project
         self.connection = "network"
         self.fork_identity = selected
+        # The verified fork reports its Original even when no Original remote is available.
+        self.fork_original_id = original_ids.get(selected)
         return pairs.get(selected)
 
     def select_upstream(self):
@@ -1522,10 +1525,10 @@ class Repository:
             if previous_revision:
                 previous_publications.append(dict(host=self.host, repository_id=self.destination_details()["id"],
                                                   source_id=self.source_details["id"], head=head, revision=previous_revision))
-            if not original and self.fork and head != task["legacy_publication_branch"]:
+            if not original and self.fork_original_id is not None and head != task["legacy_publication_branch"]:
                 # This head was also a lookup candidate for direct Original PRs. The
                 # Fork ref's SHA says nothing about it. Overview checks the PR's SHA.
-                upstream_id = self.fork.upstream.details["id"]
+                upstream_id = self.fork_original_id
                 previous_publications.append(dict(host=self.host, repository_id=upstream_id, source_id=upstream_id,
                                                   head=head, revision=None))
             branch = reserve_publication_branch(task, occupied, self.publication_target, prefix,
