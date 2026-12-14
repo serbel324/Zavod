@@ -191,9 +191,9 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
             publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if publication_version < 5:
+            if publication_version < 6:
                 self.recover_retired_publications(publication_version)
-                self.db.execute("PRAGMA user_version=5")
+                self.db.execute("PRAGMA user_version=6")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -256,6 +256,7 @@ class Store:
                 if terminal is None or terminal[1]["branch"] != task[column]:
                     continue
                 last_id, last = terminal
+                legacy_original = legacy
                 if legacy:
                     host = repository_id = source_id = None
                 elif direct:
@@ -267,9 +268,17 @@ class Store:
                         reserved_revision = next(message["revision"] for message in messages if message["id"] == last_id)
                         destinations.intersection_update((pin["host"], pin["repository_id"]) for pin in pull_pins
                                                          if pin["revision"] == reserved_revision)
-                    if len(destinations) != 1:
-                        continue
-                    (host, repository_id), = destinations
+                        if len(destinations) != 1:
+                            continue
+                    if len(destinations) == 1:
+                        (host, repository_id), = destinations
+                    else:
+                        # The reservation committed before the push and PR creation.
+                        # With no direct pin, the saved preference or the verified Original
+                        # on refresh supplies the repository identity.
+                        host = fork[0] if fork else None
+                        repository_id = task["pr_upstream"]
+                        legacy_original = repository_id is None
                     source_id = repository_id
                 elif target == "original":
                     repository_id = int(last["destination"])
@@ -312,16 +321,16 @@ class Store:
                     if replacement and replacement["prefix"] == last["prefix"]:
                         # Keep existing history when replaying the backfill or when a failed
                         # Create PR left no identity pin to scope the recovered head.
-                        already_recorded = (head in recorded_names if (version == 1 and not direct) or host is None
+                        already_recorded = (head in recorded_names if not direct and (version == 1 or host is None)
                                             else (host, repository_id, source_id, head) in recorded_heads)
-                        if legacy or not already_recorded:
+                        if legacy_original or not already_recorded:
                             retired.update((head, approved) for approved in revisions)
                         if message["id"] == last_id:
                             break
                         head = prefix + replacement["branch"]
                         revisions = {revision}
                 scope = dict(host=host, source_id=source_id, repository_id=repository_id)
-                if legacy:
+                if legacy_original:
                     scope["legacy_original"] = True
                 for head, revision in sorted(retired):
                     record = dict(scope, head=head, revision=revision)
@@ -533,14 +542,14 @@ class Store:
         self.enqueue(task_id, "design" if task["design"] else "implement", revision)
         return self.task(task_id)
 
-    def set_publication_branch(self, task, branch, *, target, head, previous_publication=None):
+    def set_publication_branch(self, task, branch, *, target, head, previous_publications=()):
         column = PUBLICATION_COLUMNS[target]
         task_id = task["id"]
         saved = self.one("SELECT retired_publications FROM tasks WHERE id=?", task_id)["retired_publications"]
-        if previous_publication is not None:
+        if previous_publications:
             retired = json.loads(saved or "[]")
-            if previous_publication not in retired:
-                saved = json.dumps([*retired, previous_publication])
+            retired.extend(publication for publication in previous_publications if publication not in retired)
+            saved = json.dumps(retired)
         self.db.execute(f"UPDATE tasks SET {column}=?,retired_publications=? WHERE id=?", (branch, saved, task_id))
         self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])

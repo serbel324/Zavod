@@ -789,16 +789,17 @@ class Repository:
                 if direct_head != legacy_head:
                     additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
             for publication in task["retired_publications"]:
+                recorded_host = publication["host"]
+                if recorded_host is not None and recorded_host != self.host:
+                    continue
                 revision = publication["revision"]
-                if revision not in revisions:
+                matching_revisions = revisions if revision is None else revisions.intersection((revision,))
+                if not matching_revisions:
                     continue
                 if publication.get("legacy_original"):
                     if self.original_target:
                         key = (repository_id, publication["head"])
-                        additional_revisions_by_head.setdefault(key, set()).add(revision)
-                    continue
-                recorded_host = publication["host"]
-                if recorded_host is not None and recorded_host != self.host:
+                        additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
                     continue
                 recorded_destination = publication["repository_id"]
                 recorded_source = publication["source_id"]
@@ -811,7 +812,7 @@ class Repository:
                 # Direct publication to Original can predate the checkout's fork.
                 if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
                     key = (recorded_source, publication["head"])
-                    additional_revisions_by_head.setdefault(key, set()).add(revision)
+                    additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
 
         heads = sorted({head for _, head in revisions_by_head.keys() | additional_revisions_by_head.keys()})
         candidates = []
@@ -1517,12 +1518,18 @@ class Repository:
                 raise Invalid("An existing branch blocks the Original pull request branch namespace on the fork.")
             occupied = {name.removeprefix(prefix) for name in remote if name.startswith(prefix)}
             # Keep the observed old ref for Overview even if publishing the new ref fails.
-            previous_publication = None
+            previous_publications = []
             if previous_revision:
-                previous_publication = dict(host=self.host, repository_id=self.destination_details()["id"],
-                                            source_id=self.source_details["id"], head=head, revision=previous_revision)
+                previous_publications.append(dict(host=self.host, repository_id=self.destination_details()["id"],
+                                                  source_id=self.source_details["id"], head=head, revision=previous_revision))
+            if not original and self.fork and head != task["legacy_publication_branch"]:
+                # This head was also a lookup candidate for direct Original PRs. The
+                # Fork ref's SHA says nothing about it. Overview checks the PR's SHA.
+                upstream_id = self.fork.upstream.details["id"]
+                previous_publications.append(dict(host=self.host, repository_id=upstream_id, source_id=upstream_id,
+                                                  head=head, revision=None))
             branch = reserve_publication_branch(task, occupied, self.publication_target, prefix,
-                                                previous_publication=previous_publication)
+                                                previous_publications=previous_publications)
             head = prefix + branch
             previous_revision = ""
         # A new ref must still be absent, or already at the approved revision on retry.
