@@ -157,9 +157,20 @@ label { display: grid; font-size: .88rem; font-weight: 600; gap: 5px; margin-top
 input, textarea { max-width: 100%; width: 100%; padding: 9px 11px; border: 1px solid #8e887b; background: white; color: var(--ink) }
 textarea { min-height: 80px; resize: vertical }
 .draft-settings { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px }
-.agent-models { border: 0; padding: 0; margin: 18px 0; min-width: 0 }
+dialog:has(.agent-models) { width: min(760px, calc(100% - 28px)) }
+.agent-models, .agent-role { border: 0; padding: 0; margin: 18px 0; min-width: 0 }
 .agent-models legend { padding: 0; font-weight: 600 }
-.agent-models > div { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px }
+.agent-role { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr); gap: 8px 12px;
+  margin-bottom: 0; border-top: 1px solid var(--line) }
+.agent-role legend { padding-right: 8px }
+.agent-role label { margin-top: 4px; min-width: 0 }
+.model-options { display: contents }
+.model-description, [data-custom-model] { grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere }
+[data-custom-model] { grid-row: 2 }
+@media (max-width: 600px) {
+  .agent-role { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+  .agent-role > label { grid-column: 1 / -1 }
+}
 label.check { display: flex; align-items: center; gap: 9px }
 .check input { width: auto; accent-color: var(--ink) }
 .hint { margin-top: 9px }

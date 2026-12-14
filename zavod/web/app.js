@@ -98,7 +98,7 @@ function notice(message = "") {
 }
 
 function disconnect(message = "") {
-  watching?.abort();
+  watching?.controller.abort();
   quotaRequest?.abort();
   quotaRequest = null;
   quotaRefreshAt = 0;
@@ -129,14 +129,20 @@ function setViewPending(pending) {
   $("#content").inert = pending;
 }
 
+function refreshView() {
+  // Background completions can restart a poll while navigation is still awaiting its first snapshot.
+  return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
+}
+
 async function watch({deferHistory = false, focusTaskTab = false} = {}) {
-  watching?.abort();
+  watching?.controller.abort();
   if (!token) return;
   const controller = new AbortController();
-  watching = controller;
+  const navigation = {controller, deferHistory, focusTaskTab};
+  watching = navigation;
   if (!deferHistory) saveLocation();
-  // Making the previous view inert can blur the task button that started this request.
-  let pendingTaskFocus = document.activeElement?.dataset?.task;
+  // Making the previous view inert can blur the control that started this request.
+  let pendingFocus = document.activeElement?.dataset;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -167,14 +173,14 @@ async function watch({deferHistory = false, focusTaskTab = false} = {}) {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint(document.activeElement === document.body ? pendingTaskFocus : null);
-      pendingTaskFocus = null;
-      if (focusTaskTab && !$("#dialog").open) {
+      paint(pendingFocus);
+      pendingFocus = null;
+      if (navigation.focusTaskTab && !$("#dialog").open) {
         $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
       }
-      focusTaskTab = false;
-      saveLocation(!deferHistory);
-      deferHistory = false;
+      navigation.focusTaskTab = false;
+      saveLocation(!navigation.deferHistory);
+      navigation.deferHistory = false;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -279,6 +285,30 @@ function orderedList(kind, entries, render, buttons = "") {
     </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
+function modelDetails(info) {
+  if (!info) return "";
+  const model = info.model
+    ? reportedSetting(info.model, info.effective_model)
+    : codexDefault(info.effective_model);
+  const effort = info.reasoning_effort
+    ? reportedSetting(info.reasoning_effort, info.effective_reasoning_effort)
+    : codexDefault(info.effective_reasoning_effort);
+  let fast = "default";
+  if (info.effective_fast_mode != null) {
+    const effective = info.effective_fast_mode ? "on" : "off";
+    if (info.fast_mode == null) fast = codexDefault(effective);
+    else fast = reportedSetting(info.fast_mode ? "on" : "off", effective);
+  } else if (info.fast_mode != null) {
+    fast = info.fast_mode ? "on requested" : "off requested";
+  }
+  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${escapeHTML(fast)}</p>`;
+}
+
+function reportedSetting(requested, effective) {
+  if (!effective || effective === requested) return requested;
+  return `${effective} (${requested} requested)`;
+}
+
 function thread(messages) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
@@ -287,7 +317,7 @@ function thread(messages) {
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
     const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
     return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
@@ -329,12 +359,12 @@ function turnList(turns) {
   return turns.map(turn => {
     const refs = [`Turn #${escapeHTML(turn.id)}`];
     if (turn.task) {
-      refs.push(`<a data-task-link href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
+      refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
     }
     refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
     let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
-      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${refs.join(" · ")}</span></div>`;
+      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${refs.join(" · ")}</span></div>${modelDetails(turn.model_info)}`;
     if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
@@ -443,7 +473,8 @@ function repositoriesPage(path) {
   const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
-    const panel = {key, path};
+    const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
+    const panel = {key, path, focusedTaskLink};
     repositoryPanel = panel;
     api("repository-status", {repo: path}).then(result => { panel.result = result; })
       .catch(error => { panel.error = error.message; })
@@ -499,7 +530,7 @@ function branchPanel(title, branches, {error, empty, button}) {
   else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
   for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
-      <a data-task-link href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
+      <a data-task-link="branch-${escapeHTML(branch.id)}" href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
         ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
       ${button(branch)}</div></article>`;
@@ -656,7 +687,7 @@ function mergePull(number) {
 
 function selectTasks(repository, task = null, detailTab = "overview") {
   // A dialog callback can change the selection before its caller restarts the poll.
-  watching?.abort();
+  watching?.controller.abort();
   page = "tasks";
   selectedRepository = repository;
   taskRoute = task === null ? null : {id: task, tab: detailTab};
@@ -735,7 +766,7 @@ function paintBuildHosts() {
   }
 }
 
-function paint(pendingTaskFocus) {
+function paint(pendingFocus) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -787,13 +818,15 @@ function paint(pendingTaskFocus) {
   }
   buildHostsMarkup = null;
   const content = $("#content");
-  const focusedSort = document.activeElement?.dataset?.sortOrder;
+  const focusOnBody = document.activeElement === document.body;
+  const focusedControl = focusOnBody ? pendingFocus : document.activeElement?.dataset;
+  const focusedSort = focusedControl?.sortOrder;
+  let focusedTaskLink = focusedControl?.taskLink;
   if (page === "tasks") {
     const queue = content.querySelector(".queue");
     const sameScope = queue?.dataset.scope === selectedRepository;
     const scrollTop = sameScope ? queue.scrollTop : 0;
-    const focusedControl = document.activeElement?.dataset;
-    const focusedTask = focusedControl?.task || pendingTaskFocus;
+    const focusedTask = focusedControl?.task;
     const focusedNewTask = sameScope && focusedControl?.action === "new";
     content.innerHTML = taskBoard();
     if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
@@ -803,10 +836,22 @@ function paint(pendingTaskFocus) {
       content.querySelector('[data-tab][aria-current="true"]')?.focus({preventScroll: true});
     }
   }
-  if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
+  if (page === "repositories") {
+    content.innerHTML = repositoriesPage(selectedRepository);
+    if (repositoryPanel) {
+      if (focusOnBody) focusedTaskLink ??= repositoryPanel.focusedTaskLink;
+      // The branch list may be replaced briefly by a loading state.
+      repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
+    }
+  }
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
+  if (focusedTaskLink) {
+    const link = [...content.querySelectorAll("a[data-task-link]")]
+      .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
+    link?.focus({preventScroll: true});
+  }
   if (focusedSort) {
     const sort = content.querySelector("[data-sort-order]");
     if (sort?.dataset.sortOrder === focusedSort) sort.focus({preventScroll: true});
@@ -905,7 +950,7 @@ function taskForm(edit) {
     if (submitNow) {
       const submitted = await submitTask(result.id);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
-        if (submitted) watch();
+        if (submitted) refreshView();
         else paint();
       }
     }
@@ -970,16 +1015,103 @@ async function answerTurn(button) {
   }
 }
 
+function modelOption(value, text, selected, disabled = false) {
+  return `<option value="${escapeHTML(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(text)}</option>`;
+}
+
+function codexDefault(value) {
+  return value ? `Codex default (${value})` : "Codex default";
+}
+
+function modelOptions(catalog, role, modelId, effort, fast, config, preserveSaved) {
+  const {defaults} = catalog;
+  const model = catalog.models.find(item => item.id === (modelId || defaults.model));
+  const levels = model?.reasoning_efforts || [];
+  let fields = "";
+  if (config.reasoning_efforts) {
+    const defaultEffort = defaults.reasoning_effort || model?.default_reasoning_effort;
+    const inherited = codexDefault(levels.includes(defaultEffort) ? defaultEffort : null);
+    if (modelId && model) {
+      const options = levels.map(level => modelOption(level, level, effort));
+      if (preserveSaved && effort && !levels.includes(effort)) {
+        options.push(modelOption(effort, `${effort} (saved)`, effort));
+      }
+      fields += `<label>Reasoning effort<select name="effort-${role}">${modelOption("", inherited, effort)}${options.join("")}</select></label>`;
+    } else {
+      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}" list="catalog-efforts"></label>`;
+    }
+  }
+  if (config.fast_modes) {
+    const tier = defaults.service_tier || model?.default_service_tier;
+    let defaultFast;
+    if (tier === "default") defaultFast = "Off";
+    if (model?.supports_fast_mode && ["priority", "fast"].includes(tier)) defaultFast = "On";
+    const unavailable = Boolean(modelId) && model?.supports_fast_mode === false;
+    const savedFast = preserveSaved && fast === "on";
+    if (unavailable && !savedFast && fast === "on") fast = "";
+    fields += `<label>Fast mode<select name="fast-${role}">${modelOption("", codexDefault(defaultFast), fast)}
+      ${modelOption("off", "Off", fast)}
+      ${modelOption("on", unavailable ? "On (unavailable)" : "On", fast, unavailable && !savedFast)}</select></label>`;
+  }
+  if (model?.description) fields += `<p class="hint model-description">${escapeHTML(model.description)}</p>`;
+  return fields;
+}
+
+const customModelChoice = "custom model"; // Model IDs cannot contain whitespace.
+
+async function loadAgentModels(container, config) {
+  let catalog;
+  try {
+    catalog = await api("model-catalog", {});
+  } catch {
+    catalog = {models: [], defaults: {}};
+  }
+  const rows = Object.entries(config.models).map(([role, savedModel]) => {
+    const custom = savedModel && !catalog.models.some(model => model.id === savedModel);
+    const choice = custom ? customModelChoice : savedModel || "";
+    const effort = config.reasoning_efforts?.[role] ?? "";
+    let fast = "";
+    if (config.fast_modes?.[role] != null) fast = config.fast_modes[role] ? "on" : "off";
+    const options = catalog.models.map(({id, name}) => modelOption(id, name && id !== name ? `${name} (${id})` : id, choice));
+    const key = escapeHTML(role);
+    return `<fieldset class="agent-role" data-role="${key}"><legend>${escapeHTML(label(role))}</legend>
+      <label>Model<select name="model-${key}" data-model-choice>${modelOption("", codexDefault(catalog.defaults.model), choice)}
+        ${options.join("")}${modelOption(customModelChoice, "Custom model…", choice)}</select></label>
+      <label data-custom-model${custom ? "" : " hidden"}>Model ID<input name="custom-${key}" value="${escapeHTML(custom ? savedModel : "")}"${custom ? " required" : ""}></label>
+      <div class="model-options">${modelOptions(catalog, key, savedModel, effort, fast, config, true)}</div>
+    </fieldset>`;
+  });
+  const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
+  const efforts = new Set([...(catalog.reasoning_efforts || []),
+    ...catalog.models.flatMap(model => model.reasoning_efforts || [])]);
+  const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
+  container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
+  container.addEventListener("change", ({target}) => {
+    if (!target.matches("[data-model-choice], [data-custom-model] input")) return;
+    const row = target.closest(".agent-role");
+    const role = row.dataset.role;
+    const choice = row.querySelector("[data-model-choice]").value;
+    const custom = row.querySelector("[data-custom-model]");
+    const input = custom.querySelector("input");
+    input.required = choice === customModelChoice;
+    custom.hidden = !input.required;
+    const modelId = input.required ? (input.value.trim() || customModelChoice) : choice;
+    const effort = row.querySelector(`[name="effort-${role}"]`)?.value || "";
+    const fast = row.querySelector(`[name="fast-${role}"]`)?.value || "";
+    row.querySelector(".model-options").innerHTML = modelOptions(catalog, escapeHTML(role), modelId, effort, fast, config, false);
+  });
+}
+
 function schedulerForm() {
-  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const config = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = config;
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
     Automatically schedule conflict resolution after merges</label>` : "";
-  const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
-    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
-    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
+    <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
@@ -995,18 +1127,26 @@ function schedulerForm() {
       if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
         settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
       }
-      const edits = {};
-      for (const [role, model] of modelEntries) {
-        const value = form.get(role).trim() || null;
-        if (value !== model) edits[role] = value;
+      for (const role of Object.keys(models ?? {})) {
+        const choice = form.get(`model-${role}`);
+        if (choice == null) continue;
+        const model = choice === customModelChoice ? form.get(`custom-${role}`).trim() : choice;
+        if (choice === customModelChoice && !model) throw new Error(`Enter a model ID for the ${role}.`);
+        const fast = form.get(`fast-${role}`);
+        const values = {models: model || null, reasoning_efforts: form.get(`effort-${role}`)?.trim() || null,
+          fast_modes: fast ? fast === "on" : null};
+        for (const [key, value] of Object.entries(values)) {
+          if (config[key] && config[key][role] !== value) (settings[key] ??= {})[role] = value;
+        }
       }
-      if (Object.keys(edits).length) settings.models = edits;
+      if (!Object.keys(settings).length) return;
       const result = await api("config", settings);
-      if (settings.models && !result.models) {
-        throw new Error("Restart the server to enable agent model settings.");
+      for (const key of ["models", "reasoning_efforts", "fast_modes"]) {
+        if (settings[key] && !result[key]) throw new Error("Restart the server to enable agent model settings.");
       }
     });
   $('#fields input[name="limit"]').min = "1";
+  if (models) loadAgentModels($("#role-models"), config);
 }
 
 function handleAction(id) {
@@ -1146,7 +1286,7 @@ document.addEventListener("click", async event => {
     else if (data.action === "submit") {
       const task = view.detail.id;
       control.disabled = true;
-      if (await submitTask(task)) watch();
+      if (await submitTask(task)) refreshView();
       else paint();
     } else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
@@ -1157,7 +1297,7 @@ document.addEventListener("click", async event => {
       try {
         await api(data.schedule, {});
         if (dialog.open && submitEditor === editor) dialog.close();
-        watch();
+        refreshView();
       } catch (error) {
         if (dialog.open && submitEditor === editor) $("#form-error").textContent = error.message;
         else notice(error.message);
@@ -1222,7 +1362,7 @@ $("#editor").addEventListener("submit", async event => {
     await editor(form, event.submitter, isCurrent);
     const current = isCurrent();
     if (current) dialog.close();
-    if (current || !isNewTask) watch();
+    if (current || !isNewTask) refreshView();
   } catch (error) {
     if (isCurrent()) $("#form-error").textContent = error.message;
     else notice(error.message);

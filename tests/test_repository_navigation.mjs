@@ -46,7 +46,8 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
+  mergeResult, threads = new Map(), jobs = [], modelCatalog,
+  url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -74,13 +75,24 @@ function mockWorkspace(repositories, tasks = [], {
         get innerHTML() { return html; },
         set innerHTML(markup) {
           html = markup;
+          if (selector === "#content" && document.activeElement?.dataset?.taskLink !== undefined) {
+            document.activeElement = document.body;
+          }
           if (selector === "#page-actions") {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
         },
         querySelector: () => null,
-        querySelectorAll: () => [],
+        querySelectorAll(query) {
+          if (selector !== "#content" || query !== "a[data-task-link]") return [];
+          return taskAnchors(html, browser.location).map(anchor => ({
+            ...anchor, focus(options) {
+              this.focusOptions = options;
+              document.activeElement = this;
+            },
+          }));
+        },
         listeners: new Map(),
         addEventListener(type, handler) { this.listeners.set(type, handler); },
         classList: {toggle() {}},
@@ -97,10 +109,12 @@ function mockWorkspace(repositories, tasks = [], {
   login.elements = {token: {value: "", focus() {}}};
   login.reset = () => { login.elements.token.value = ""; };
   const document = {
+    body: {},
     querySelector: element,
     querySelectorAll: () => [],
     addEventListener: (type, handler) => { if (type === "click") click = handler; },
   };
+  document.activeElement = document.body;
   runInNewContext(source, {
     document,
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
@@ -114,6 +128,9 @@ function mockWorkspace(repositories, tasks = [], {
     fetch(path, {body, signal, headers}) {
       requests.push(path);
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (path === "/api/model-catalog") {
+        return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
+      }
       if (path === "/api/config") {
         const request = JSON.parse(body);
         configWrites.push(request);
@@ -224,18 +241,24 @@ function mockWorkspace(repositories, tasks = [], {
     followFragment: browser.followFragment};
 }
 
-function taskLink(workspace, taskId) {
-  const links = workspace.element("#content").innerHTML.matchAll(/<a\b([^>]*)>(.*?)<\/a>/gs);
-  for (const [, attributes, label] of links) {
+function taskAnchors(html, location) {
+  const links = [];
+  for (const [, attributes, label] of html.matchAll(/<a\b([^>]*)>(.*?)<\/a>/gs)) {
+    const taskLink = attributes.match(/\sdata-task-link="([^"]+)"/)?.[1];
     const href = attributes.match(/\bhref="([^"]+)"/)?.[1]?.replaceAll("&amp;", "&");
-    if (!href) continue;
-    const url = new URL(href, workspace.location);
-    if (url.searchParams.get("task") !== String(taskId)) continue;
-    assert.equal(url.origin, workspace.location.origin);
-    const dataset = /(?:^|\s)data-task-link(?=\s|=|$)/.test(attributes) ? {taskLink: ""} : {};
-    return {href: url.href, search: url.search, label, dataset, tagName: "A"};
+    if (!taskLink || !href) continue;
+    const url = new URL(href, location);
+    links.push({href: url.href, search: url.search, label, dataset: {taskLink}, tagName: "A"});
   }
-  assert.fail(`No task link to #${taskId}`);
+  return links;
+}
+
+function taskLink(workspace, taskId) {
+  const links = workspace.element("#content").querySelectorAll("a[data-task-link]");
+  const link = links.find(anchor => new URL(anchor.href).searchParams.get("task") === String(taskId));
+  assert.ok(link, `No task link to #${taskId}`);
+  assert.equal(new URL(link.href).origin, workspace.location.origin);
+  return link;
 }
 
 async function clickLink(workspace, anchor, options = {}) {
@@ -265,7 +288,8 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   const repository = "/checkouts/source";
   const task = {id: 4, title: "Repair storage", state: "active", repository, turns: [], issues: []};
   const other = {id: 5, title: "Different draft", state: "draft", repository, turns: []};
-  const turn = {id: 20, task: task.id, stage: "implement", status: "running", repository};
+  const turn = {id: 20, task: task.id, stage: "implement", status: "running", repository,
+    model_info: {model: "provider/model", reasoning_effort: "high", fast_mode: false, effective_fast_mode: false}};
   task.turns.push(turn);
   const helper = {id: 21, task: null, stage: "help", status: "running", repository};
   const workspace = mockWorkspace([repository], [task, other], {jobs: [turn, helper]});
@@ -278,6 +302,9 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   assert.match(link.label, /Task #4/);
   assert.equal(new URL(link.href).searchParams.get("tab"), "turns");
   const entries = workspace.element("#content").innerHTML.match(/<article\b.*?<\/article>/gs);
+  const taskEntry = entries.find(entry => entry.includes("Turn #20"));
+  assert.match(taskEntry, /data-task-link="turn-20"/);
+  assert.match(taskEntry, /Model provider\/model · Reasoning high · Fast mode off/);
   const helperEntry = entries.find(entry => entry.includes("Turn #21"));
   assert.doesNotMatch(helperEntry, /<a\b/);
   const tabFocus = [];
@@ -373,6 +400,39 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   assertTaskDetail(workspace, updatedTitle, "overview");
 });
 
+test("a draft edit finishing during a redundant All tasks refresh keeps Forward available", async () => {
+  const repository = "/checkouts/source";
+  const draft = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
+  const workspace = mockWorkspace([repository], [draft]);
+  await workspace.renderView();
+  const overviewUrl = workspace.location.href;
+  await workspace.clickButton({tab: "discussion"});
+  const discussionUrl = workspace.location.href;
+  await workspace.clickButton({action: "edit"});
+  const updatedTitle = "Renamed draft";
+  const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
+    workspace.element("#save"));
+
+  workspace.history.back();
+  await workspace.renderView();
+  await workspace.clickButton({action: "all-tasks"});
+  const refreshing = workspace.views.at(-1);
+  assert.equal(workspace.location.href, overviewUrl);
+  assert.equal(refreshing.request.exact_task, false);
+
+  workspace.edits[0].save(updatedTitle);
+  await saving;
+  assert.equal(refreshing.signal.aborted, true);
+  assert.equal(workspace.location.href, overviewUrl);
+  await workspace.renderView();
+  assertTaskDetail(workspace, updatedTitle, "overview");
+
+  workspace.history.forward();
+  await workspace.renderView();
+  assert.equal(workspace.location.href, discussionUrl);
+  assertTaskDetail(workspace, updatedTitle, "discussion");
+});
+
 test("Halt finishing after Back keeps the replacement draft editor open", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
@@ -427,6 +487,53 @@ test("ready and conflicted branch links open the associated task Overview in a n
   assert.equal(workspace.element("#page-title").textContent, "source");
   assert.match(workspace.element("#content").innerHTML, /data-integrate="2"/);
   assert.match(workspace.element("#content").innerHTML, /data-resolve-conflicts="3"/);
+});
+
+test("live Turns and Overview refreshes restore focus to the same task link", async () => {
+  const repository = "/checkouts/source";
+  const branch = {id: 4, title: "Ready branch", branch: "topic", revision: "approved-sha"};
+  const jobs = [20, 21].map(id => ({id, task: branch.id, stage: "implement", status: "running", repository}));
+  const overview = {connection: "local", base: "main", remotes: [], branches: [branch]};
+  const workspace = mockWorkspace([repository], [], {jobs, overview, deferRepositoryStatus: true});
+  const {document, element, clickButton, renderView, repositoryStatuses} = workspace;
+  const content = element("#content");
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  const turnLink = content.querySelectorAll("a[data-task-link]").at(-1);
+  assert.equal(turnLink.dataset.taskLink, "turn-20");
+  turnLink.focus();
+  jobs[0].status = "done";
+  await renderView();
+  assert.notEqual(document.activeElement, turnLink);
+  assert.equal(document.activeElement.dataset.taskLink, "turn-20");
+  assert.equal(document.activeElement.focusOptions.preventScroll, true);
+
+  await clickButton({repository});
+  await renderView();
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  const branchLink = taskLink(workspace, branch.id);
+  branchLink.focus();
+  await renderView(undefined, [repository], {repository_version: 1});
+  assert.equal(document.activeElement, document.body);
+  const superseded = repositoryStatuses.at(-1);
+  await renderView(undefined, [repository], {repository_version: 2});
+  superseded();
+  await setImmediate();
+  assert.equal(document.activeElement, document.body);
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  assert.notEqual(document.activeElement, branchLink);
+  assert.equal(document.activeElement.dataset.taskLink, "branch-4");
+  assert.equal(document.activeElement.focusOptions.preventScroll, true);
+
+  await renderView(undefined, [repository], {repository_version: 3});
+  const actions = element("#page-actions");
+  document.activeElement = actions;
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  assert.equal(document.activeElement, actions);
 });
 
 test("auth handoff preserves linked discussion for a merged task from a removed repository", async () => {
@@ -619,6 +726,84 @@ test("returning through Turns and Repositories restores the selected repository 
   assert.equal(workspace.location.href, discussionUrl);
 });
 
+test("Scheduler shows server defaults and saves model, effort and fast overrides independently", async () => {
+  const modelCatalog = {defaults: {model: "alpha", reasoning_effort: "low", service_tier: "priority"}, models: [
+    {id: "alpha", name: "Alpha", description: "Analysis <model>", reasoning_efforts: ["low", "high"],
+      default_reasoning_effort: "high", supports_fast_mode: true},
+    {id: "beta", name: "Beta", reasoning_efforts: ["medium"], default_reasoning_effort: "medium", supports_fast_mode: false},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  const config = {parallelism: 2, models: {author: null, reviewer: "private/review"},
+    reasoning_efforts: {author: "high", reviewer: "high"}, fast_modes: {author: false, reviewer: null}};
+  await renderView(undefined, [], {config});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /name="model-author"[^>]*><option value="" selected>Codex default \(alpha\)/);
+  assert.match(roles.innerHTML, /value="beta">Beta \(beta\)/);
+  assert.match(roles.innerHTML, /Analysis &lt;model&gt;/);
+  assert.match(roles.innerHTML, /name="effort-author" value="high" placeholder="Codex default \(low\)"/);
+  assert.match(roles.innerHTML, /name="fast-author"><option value="">Codex default \(On\).*?value="off" selected/s);
+  assert.match(roles.innerHTML, /name="custom-reviewer" value="private\/review" required/);
+
+  const choice = {value: "beta"};
+  const customInput = {value: ""};
+  const overrides = {};
+  const roleControls = {"[data-model-choice]": choice, "[data-custom-model]": {querySelector: () => customInput},
+    '[name="effort-author"]': {value: "high"}, '[name="fast-author"]': {value: "on"}, ".model-options": overrides};
+  const row = {dataset: {role: "author"}, querySelector: key => roleControls[key]};
+  roles.listeners.get("change")({target: {matches: () => true, closest: () => row}});
+  assert.match(overrides.innerHTML, /name="effort-author"><option value="">Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /name="fast-author"><option value="" selected>Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /<option value="medium">/);
+  assert.doesNotMatch(overrides.innerHTML, /value="high"/);
+  assert.match(overrides.innerHTML, /value="on" disabled>On \(unavailable\)/);
+  assert.equal(customInput.required, false);
+
+  // The dialog stays open during live updates. Keep untouched overrides from the newer configuration.
+  await renderView(undefined, [], {config: {...config, models: {author: null, reviewer: "new-reviewer"}}});
+  await submitForm({limit: "2", "model-author": "beta", "effort-author": "medium", "fast-author": "",
+    "model-reviewer": "custom model", "custom-reviewer": "private/review", "effort-reviewer": "high",
+    "fast-reviewer": "off"}, element("#save"));
+  assert.deepEqual(configWrites, [{models: {author: "beta"}, reasoning_efforts: {author: "medium"},
+    fast_modes: {author: null, reviewer: false}}]);
+});
+
+test("Scheduler suggests independent efforts and fast mode for inherited models", async () => {
+  const modelCatalog = {defaults: {model: "standard"}, reasoning_efforts: ["low", "high", "xhigh"], models: [
+    {id: "standard", reasoning_efforts: ["low"], supports_fast_mode: false},
+    {id: "fast", reasoning_efforts: ["high"], supports_fast_mode: true},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: null},
+    reasoning_efforts: {helper: null}, fast_modes: {helper: null}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models").innerHTML;
+  assert.match(roles, /<input name="effort-helper"[^>]+list="catalog-efforts"/);
+  assert.match(roles, /<datalist id="catalog-efforts">.*<option value="xhigh">/);
+  assert.match(roles, /value="on">On<\/option>/);
+  await submitForm({limit: "1", "model-helper": "", "effort-helper": "xhigh", "fast-helper": "on"},
+    element("#save"));
+  assert.deepEqual(configWrites, [{reasoning_efforts: {helper: "xhigh"}, fast_modes: {helper: true}}]);
+});
+
+test("Scheduler retains custom model settings when the catalog is unavailable", async () => {
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([]);
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: "custom/helper"},
+    reasoning_efforts: {helper: "future"}, fast_modes: {helper: true}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /Model list unavailable/);
+  assert.match(roles.innerHTML, /name="custom-helper" value="custom\/helper" required/);
+  assert.match(roles.innerHTML, /name="effort-helper" value="future"/);
+  assert.match(roles.innerHTML, /value="on" selected>On</);
+  await submitForm({limit: "1", "model-helper": "custom model", "custom-helper": "custom/helper",
+    "effort-helper": "future", "fast-helper": "on"}, element("#save"));
+  assert.deepEqual(configWrites, []);
+});
+
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
   const repository = "/checkouts/source";
   const jobs = [{id: 3, repository, stage: "experiment", status: "queued"}];
@@ -741,6 +926,53 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   await renderView();
   checkSort("turns", "oldest", "Turn #12", "Turn #18");
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
+});
+
+test("Turns and Discussion show the model settings recorded for each run", async () => {
+  const repository = "/checkouts/source";
+  const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true,
+    effective_reasoning_effort: "high", effective_fast_mode: false};
+  const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false, effective_fast_mode: false};
+  const inherited = {model: null, effective_model: "provider/reviewer", reasoning_effort: null, fast_mode: null,
+    effective_reasoning_effort: "medium", effective_fast_mode: true};
+  const legacy = {model: null, reasoning_effort: null, fast_mode: null};
+  const turns = [
+    {id: 4, repository, stage: "implement", status: "done", model_info: resumed},
+    {id: 5, repository, stage: "code_review", status: "running", model_info: inherited},
+    {id: 6, repository, stage: "help", status: "queued", model_info: null},
+    {id: 7, repository, stage: "implement", status: "done", model_info: legacy},
+  ];
+  const created = "2026-12-10 10:00:00";
+  const messages = [
+    {id: 10, job: 4, speaker: "author", body: "[input] Which option?", model_info: initial, created},
+    {id: 11, job: 4, speaker: "user", body: "Option two", created},
+    {id: 12, job: 4, speaker: "author", body: "[submit] Applied", model_info: resumed, created},
+    {id: 13, job: 7, speaker: "author", body: "[submit] Older run", model_info: legacy, created},
+  ];
+  const task = {id: 1, title: "Record options", repository, state: "active", issues: [], turns};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {
+    threads: new Map([[task.id, messages]]), jobs: turns,
+  });
+  const content = element("#content");
+  await renderView();
+  await clickButton({tab: "discussion"});
+  const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
+  const discussion = new Map(entries.map(([, id, html]) => [id, html]));
+  assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode off \(on requested\)/);
+  assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
+  assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
+  assert.match(discussion.get("13"), /Model Codex default · Reasoning Codex default · Fast mode default/);
+  function checkTurns() {
+    assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
+    assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning Codex default \(medium\) · Fast mode Codex default \(on\)/);
+    assert.match(content.innerHTML, /Model Codex default · Reasoning Codex default · Fast mode default/);
+    assert.equal(content.innerHTML.match(/Fast mode/g).length, 3);
+  }
+  await clickButton({tab: "turns"});
+  checkTurns();
+  await clickButton({page: "turns"});
+  await renderView();
+  checkTurns();
 });
 
 test("Issues shows each decision maker and opens the exact review or human reason in Discussion", async () => {
