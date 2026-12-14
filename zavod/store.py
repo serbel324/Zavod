@@ -190,10 +190,10 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
-            # The Original-only backfill may already have added the column.
-            if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
-                self.recover_retired_publications()
-                self.db.execute("PRAGMA user_version=1")
+            publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
+            if publication_version < 2:
+                self.recover_retired_publications(only_unrecorded_heads=publication_version == 1)
+                self.db.execute("PRAGMA user_version=2")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -207,7 +207,7 @@ class Store:
                                WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
-    def recover_retired_publications(self):
+    def recover_retired_publications(self, *, only_unrecorded_heads):
         # Older stores logged each new reservation but kept only the current head in tasks.
         reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)?(?P<branch>[^/]+/[^/]+/[^/]+) "
                                  r"for publication because the previous name is unavailable\.")
@@ -232,6 +232,7 @@ class Store:
             records = json.loads(task["retired_publications"] or "[]")
             recorded_heads = {(record["host"], record["repository_id"], record["source_id"], record["head"])
                               for record in records}
+            recorded_names = {record["head"] for record in records}
             new_records = []
             for target, column in PUBLICATION_COLUMNS.items():
                 # The last reservation for this destination must agree with the saved head.
@@ -246,11 +247,11 @@ class Store:
                         host, source_id = fork
                     else:
                         hosts = {host for host, destination in pins if destination == repository_id}
-                        if task["pr_upstream"] != repository_id or len(hosts) != 1:
+                        if len(hosts) > 1 or (hosts and task["pr_upstream"] != repository_id):
                             continue
-                        host, = hosts
-                        # The legacy preference only identified the Original. Overview
-                        # uses the fork verified for that Original to check the PR source.
+                        host = next(iter(hosts), None)
+                        # The reservation identifies the Original. Overview checks the
+                        # PR source against the fork it verifies for that Original.
                         source_id = None
                 else:
                     # Checkouts can publish to their origin without setting a fork preference.
@@ -260,6 +261,9 @@ class Store:
                         host, repository_id = fork
                     elif len(destinations) == 1:
                         (host, repository_id), = destinations
+                    elif not destinations:
+                        host = None
+                        repository_id = None
                     else:
                         continue
                     source_id = repository_id
@@ -276,7 +280,11 @@ class Store:
                         continue
                     replacement = replacements.get(message["id"])
                     if replacement and replacement["prefix"] == last["prefix"]:
-                        if (host, repository_id, source_id, head) not in recorded_heads:
+                        # Keep existing history when replaying the backfill or when a failed
+                        # Create PR left no identity pin to scope the recovered head.
+                        already_recorded = (head in recorded_names if only_unrecorded_heads or host is None
+                                            else (host, repository_id, source_id, head) in recorded_heads)
+                        if not already_recorded:
                             retired.update((head, approved) for approved in revisions)
                         head = prefix + replacement["branch"]
                         revisions = {revision}
