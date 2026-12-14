@@ -167,12 +167,14 @@ def guarded_local_git(control=None, *, run_git=git, timeout=None, **kwargs):
     return partial(run_git, run=partial(run_guarded_local, control, timeout=timeout), **kwargs)
 
 
-def run_post_merge_hook(checkout, run_git, control):
+def run_worktree_hook(checkout, run_git, control, name, *args, pass_fds=()):
+    if pass_fds:
+        run_git = partial(run_git, pass_fds=pass_fds)
     if "hook" in run_git(checkout, "--list-cmds=builtins").splitlines():
-        run_git(checkout, "hook", "run", "--ignore-missing", "post-merge", "--", "0", preserve_output=True)
+        run_git(checkout, "hook", "run", "--ignore-missing", name, "--", *args, preserve_output=True)
         return
     # Git 2.35 runs executable hook files but has no hook subcommand.
-    hook = checkout / run_git(checkout, "rev-parse", "--git-path", "hooks/post-merge",
+    hook = checkout / run_git(checkout, "rev-parse", "--git-path", f"hooks/{name}",
                               preserve_output=True).removesuffix("\n")
     if not os.access(hook, os.X_OK):
         return
@@ -182,11 +184,13 @@ def run_post_merge_hook(checkout, run_git, control):
         # Git exports the actual metadata directory for a linked worktree.
         env["GIT_DIR"] = git_dir
     # The shell also handles executable hook files that omit an interpreter line.
-    result = run_guarded_local(control, ["sh", "-c", 'exec "$@"', "sh", str(hook), "0"], cwd=checkout,
+    if control is None:
+        control = Control()
+    result = run_guarded_local(control, ["sh", "-c", 'exec "$@"', "sh", str(hook), *args], cwd=checkout,
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               pass_fds=(), env=env)
+                               pass_fds=pass_fds, env=env)
     if result.returncode:
-        raise Invalid(os.fsdecode(result.stdout).strip() or f"post-merge exited with status {result.returncode}.")
+        raise Invalid(os.fsdecode(result.stdout).strip() or f"{name} exited with status {result.returncode}.")
 
 
 def release_temporary_refs(checkout, *args, **options):
@@ -1239,10 +1243,11 @@ class Repository:
                            automatic=automatic)
 
     @contextmanager
-    def local_target(self, base, *, run_git, check=None, probe=False):
+    def local_target(self, base, *, run_git, check=None, probe=False, control=None):
         with local_target_lock(self.path, run_git, check) as (directory, lock_fd):
             recover_target(self.path, directory, check, lock_fd)
-            with locked_local_target(self.path, base, run_git, directory, lock_fd, probe=probe) as target:
+            with locked_local_target(self.path, base, run_git, directory, lock_fd,
+                                     probe=probe, control=control) as target:
                 yield target
 
     def target_checkout(self, base):
@@ -1265,7 +1270,7 @@ class Repository:
         run_git = run_git or (guarded_local_git(control) if automatic else git)
         target_git = run_git if automatic else guarded_local_git(control)
         check = control.check if automatic else None
-        with self.local_target(base, run_git=target_git, check=check) as (checkout, _):
+        with self.local_target(base, run_git=target_git, check=check, control=control) as (checkout, _):
             return self.merge_in_checkout(checkout, task, base, run_git=run_git, publish=publish, automatic=automatic,
                                           control=control)
 
@@ -1292,7 +1297,7 @@ class Repository:
             # Notification runs after the ref, index and worktree agree. A stopped
             # notification leaves a landed revision that the next turn can confirm.
             try:
-                run_post_merge_hook(checkout, run_git, control)
+                run_worktree_hook(checkout, run_git, control, "post-merge", "0")
             except Invalid as error:
                 hook_error = str(error)
         tip = git(checkout, "rev-parse", "--verify", "--quiet", f"refs/heads/{base}^{{commit}}", absent_status=1)
@@ -1642,7 +1647,8 @@ def has_delivery_rebase_conflicts(checkout, revision, target, run_git, *, base, 
             if amendments:
                 record = scratch / ".git" / "zavod-rebase-amendments"
                 record.write_text(json.dumps(amendments))
-                editor = shlex.join((sys.executable, "-c", DELIVERY_SEQUENCE_EDITOR, str(record)))
+                # Git starts the editor in the checkout, which may contain a project module named json.
+                editor = shlex.join((sys.executable, "-I", "-c", DELIVERY_SEQUENCE_EDITOR, str(record)))
                 env = {"GIT_SEQUENCE_EDITOR": editor}
                 options.extend(("--interactive", "--empty=drop"))
             scratch_git("-c", "rebase.updateRefs=false", "-c", "core.abbrev=no", "rebase",
@@ -1781,17 +1787,20 @@ todo.write_bytes(b''.join(lines))
 
 def delivery_merge_amendments(scratch_git, upstream, source, *, onto):
     amendments = {}
-    merges = scratch_git("rev-list", "--parents", "--merges", source, f"^{upstream}")
+    merges = scratch_git("rev-list", "--merges", "--format=%H %T %P", "--no-commit-header", source, f"^{upstream}")
     onto_tree = scratch_git("rev-parse", f"{onto}^{{tree}}") if merges else None
     for line in merges.splitlines():
-        merge, first_parent, *other_parents = line.split()
-        reviewed_tree = scratch_git("rev-parse", f"{merge}^{{tree}}")
-        if reviewed_tree == onto_tree and all(
-                scratch_git("merge-base", "--is-ancestor", parent, onto, absent_status=1) is not None
-                for parent in (first_parent, *other_parents)):
-            # The replay already starts with the parents and their recorded resolution.
-            continue
-        natural_tree = natural_merge_tree(scratch_git, first_parent, other_parents)
+        merge, reviewed_tree, *parents = line.split()
+        if not scratch_git("rev-list", "-1", *parents, f"^{onto}"):
+            if reviewed_tree == onto_tree:
+                continue
+            # The same parents can have different resolutions. Match their order and the
+            # recorded tree, including when further commits have since advanced the target.
+            resolutions = scratch_git("rev-list", "--merges", "--ancestry-path", "--format=%T %P",
+                                      "--no-commit-header", onto, "--not", *parents)
+            if " ".join([reviewed_tree, *parents]) in resolutions.splitlines():
+                continue
+        natural_tree = natural_merge_tree(scratch_git, parents[0], parents[1:])
         if natural_tree != reviewed_tree:
             baseline = scratch_git("commit-tree", natural_tree, "-m", "Automatically merged tree")
             amendments[merge] = scratch_git("commit-tree", reviewed_tree, "-p", baseline, "-m", "Recorded merge edits")
@@ -2178,7 +2187,7 @@ def target_checkout(path, base, run_git):
 
 
 @contextmanager
-def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False, delivery_tip=None):
+def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False, delivery_tip=None, control=None):
     checkout = target_checkout(path, base, run_git)
     if checkout:
         yield checkout, False
@@ -2193,42 +2202,47 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
     temporary = record.with_suffix(".tmp")
     temporary.write_text(json.dumps(str(checkout)))
     temporary.replace(record)
-    options = ("--no-checkout",) if probe else ()
+    options = ()
     hook_options = ()
     start = base
     if delivery_tip is not None:
         # A concurrent deletion must not make worktree add recreate main from
         # origin/main. Attach only the temporary HEAD after opening the pinned object.
         start = delivery_tip
-        options = ("--detach", "--no-checkout")
+        options = ("--detach",)
         # Even --no-checkout fires reference-transaction hooks when Git sets HEAD.
         hook_options = ("-c", f"core.hooksPath={os.devnull}", "-c", "hook.reference-transaction.enabled=false",
                         "-c", "hook.post-checkout.enabled=false", "-c", "hook.post-index-change.enabled=false")
     try:
-        run_git(path, *hook_options, "worktree", "add", "--quiet", *options, "--", str(checkout), start,
+        run_git(path, *hook_options, "worktree", "add", "--quiet", "--no-checkout", *options, "--", str(checkout), start,
                 pass_fds=(lock_fd,))
+        # A newly allocated target has no overrides of its own. Discard Git's copy
+        # of the source worktree configuration before populating the checkout.
+        git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir", preserve_output=True).removesuffix("\n"))
+        (git_dir / "config.worktree").unlink(missing_ok=True)
         if delivery_tip is not None:
-            # Git can copy the source checkout's worktree configuration. This
-            # temporary target represents an unchecked branch and has no overrides.
-            git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir",
-                                   preserve_output=True).removesuffix("\n"))
-            (git_dir / "config.worktree").unlink(missing_ok=True)
             run_git(checkout, *hook_options, "symbolic-ref", "HEAD", f"refs/heads/{base}", pass_fds=(lock_fd,))
         tree_attributes = False
+        needs_checkout = not probe
         if probe:
-            version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
-            supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
-            attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile",
-                                      absent_status=1)
-            # Git 2.43 fixed merge-tree with --attr-source. A relative
-            # attributes file can still need files from the checkout,
-            # and an explicit attribute source takes precedence.
-            tree_attributes = (supports_tree_attributes
-                               and (not attributes_file or Path(attributes_file).is_absolute())
-                               and "GIT_ATTR_SOURCE" not in os.environ
-                               and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
-            if not tree_attributes:
-                run_git(checkout, *hook_options, "read-tree", "--reset", "-u", "HEAD", pass_fds=(lock_fd,))
+            # The delivery mirror checks out the pinned tree itself, but resolves a
+            # relative attributes file against this target's working directory.
+            attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile", absent_status=1)
+            needs_checkout = bool(attributes_file and not Path(attributes_file).is_absolute())
+            if not needs_checkout and delivery_tip is None:
+                version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
+                supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
+                # Git 2.43 fixed merge-tree with --attr-source. An explicit source takes precedence.
+                tree_attributes = (supports_tree_attributes and "GIT_ATTR_SOURCE" not in os.environ
+                                   and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
+                needs_checkout = not tree_attributes
+        if needs_checkout:
+            head = delivery_tip or run_git(checkout, "rev-parse", "HEAD")
+            run_git(checkout, *hook_options, "read-tree", "--reset", "-u", head, pass_fds=(lock_fd,))
+            if not probe:
+                # Match worktree add's initial post-checkout notification for the populated tree.
+                run_worktree_hook(checkout, run_git, control, "post-checkout", "0" * len(head), head, "1",
+                                  pass_fds=(lock_fd,))
         yield checkout, tree_attributes
     finally:
         if not (directory / "transaction").exists():

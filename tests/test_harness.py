@@ -1173,6 +1173,37 @@ class Harness(unittest.TestCase):
     def test_delivery_ignores_release_worktree_config_when_main_has_no_checkout(self):
         self.check_delivery_from_release(linked_main=False, release_worktree_policy=True)
 
+    def test_delivery_only_populates_an_unchecked_target_for_a_relative_attributes_file(self):
+        (self.repo / "merge-policy").write_text("feature merge=union\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", "merge-policy", "feature")
+        git(self.repo, "commit", "-qm", "Common contents")
+        git(self.repo, "switch", "-qc", "task")
+        (self.repo / "feature").write_text("task edit\n")
+        git(self.repo, "commit", "-qam", "Edit the task")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "main")
+        (self.repo / "feature").write_text("main edit\n")
+        git(self.repo, "commit", "-qam", "Edit main")
+        target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "-qc", "release")
+
+        def legacy_git(checkout, *args, **kwargs):
+            if args == ("version",):
+                return "git version 2.38.0"
+            if "read-tree" in args and (checkout / ".git").is_file():
+                populated.append(checkout)
+            return git(checkout, *args, **kwargs)
+
+        for attributes, expected in ((None, target), ("merge-policy", None)):
+            with self.subTest(attributes=attributes):
+                populated = []
+                if attributes:
+                    git(self.repo, "config", "core.attributesFile", attributes)
+                with repositories.verified_delivery_conflict(self.repo, "task", revision, legacy_git) as conflict:
+                    self.assertEqual(conflict, expected)
+                self.assertEqual(len(populated), int(attributes is not None))
+
     def test_delivery_checks_the_reviewed_tip_with_mains_merge_strategy(self):
         self.check_delivery_uses_branch_strategy("main")
 
@@ -1301,18 +1332,34 @@ class Harness(unittest.TestCase):
                          git(self.repo, "rev-parse", "main"))
 
     def test_delivery_rebase_checks_an_edit_made_in_a_merge_commit(self):
-        self.check_delivery_merge_edit(conflicting=True)
+        revision = self.make_task_merge_edit(conflicting=True)
+        self.assertEqual(self.delivery_conflict(revision), git(self.repo, "rev-parse", "main"))
 
     def test_delivery_rebase_preserves_a_merge_edit_for_later_task_commits(self):
-        self.check_delivery_merge_edit(conflicting=False)
+        (self.repo / "json.py").touch()
+        git(self.repo, "add", "json.py")
+        git(self.repo, "commit", "-qm", "Add the project's JSON module")
+        revision = self.make_task_merge_edit(conflicting=False)
+        draft = self.cmd("draft", title="Deliver the merge and its follow-up edit", revision=revision)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        author, review = detail["turns"]
+        self.assertEqual(detail["revision"], author["result_revision"])
+        self.assertEqual(detail["revision"], review["revision"])
 
     def test_delivery_rebase_preserves_a_merge_edit_when_the_topic_is_upstream(self):
-        self.check_delivery_merge_edit(conflicting=False, upstream_topic=True)
+        revision = self.make_task_merge_edit(conflicting=False, upstream_topic=True)
+        self.assertIsNone(self.delivery_conflict(revision))
 
     def test_delivery_rebase_checks_an_edit_made_in_an_octopus_merge(self):
-        self.check_delivery_merge_edit(conflicting=True, octopus=True)
+        revision = self.make_task_merge_edit(conflicting=True, octopus=True)
+        self.assertEqual(self.delivery_conflict(revision), git(self.repo, "rev-parse", "main"))
 
-    def check_delivery_merge_edit(self, *, conflicting, upstream_topic=False, octopus=False):
+    def make_task_merge_edit(self, *, conflicting, upstream_topic=False, octopus=False):
         (self.repo / "shared").write_text("original\n")
         git(self.repo, "add", "shared")
         git(self.repo, "commit", "-qm", "Common starting contents")
@@ -1354,8 +1401,7 @@ class Harness(unittest.TestCase):
             git(self.repo, "merge", "--ff-only", "topic")
         else:
             git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
-        expected = git(self.repo, "rev-parse", "main") if conflicting else None
-        self.assertEqual(self.delivery_conflict(revision), expected)
+        return revision
 
     def test_delivery_resolves_a_cherry_pick_superseded_on_main(self):
         task = self.submit("Resolve a superseded cherry-pick")
@@ -1499,6 +1545,12 @@ class Harness(unittest.TestCase):
         self.assertNotEqual(git(self.repo, "rev-parse", "main"), revision)
         self.assertEqual(git(self.repo, "rev-parse", "main^{tree}"), git(self.repo, "rev-parse", f"{revision}^{{tree}}"))
         self.assertIsNone(self.delivery_conflict(revision))
+        (self.repo / "main-only").write_text("later independent change\n")
+        git(self.repo, "add", "main-only")
+        git(self.repo, "commit", "-qm", "Advance main past the shared resolution")
+        with patch.object(repositories, "natural_merge_tree", wraps=repositories.natural_merge_tree) as reconstruct:
+            self.assertIsNone(self.delivery_conflict(revision))
+            reconstruct.assert_not_called()
 
     def check_refused_octopus_replay(self, *, unrelated):
         (self.repo / "shared").write_text("initial contents\n")
@@ -2379,6 +2431,41 @@ class Harness(unittest.TestCase):
 
     def test_auto_merge_probes_with_the_driver_for_an_unchecked_out_target(self):
         self.check_target_branch_merge_driver(checkout_target=False)
+
+    def test_delivery_scan_and_publication_share_the_unchecked_targets_merge_policy(self):
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Common contents")
+        draft = self.cmd("draft", title="Use main's union driver through publication", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        (self.repo / "feature").write_text("main edit\n")
+        git(self.repo, "commit", "-qam", "Change the same line on main")
+        target = git(self.repo, "rev-parse", "main")
+        git(self.repo, "switch", "-qc", "release")
+        policy = self.root / "main.gitconfig"
+        git(self.repo, "config", "--file", str(policy), "merge.default", "union")
+        git(self.repo, "config", "includeIf.onbranch:main.path", str(policy))
+        git(self.repo, "config", "extensions.worktreeConfig", "true")
+        git(self.repo, "config", "--worktree", "merge.default", "text")
+        notification = self.root / "checkout-notification"
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.write_text('#!/bin/sh\nif test "$(git symbolic-ref --short HEAD)" = main; then\n'
+                        '    test -f feature && echo "$(git config merge.default)" "$@" '
+                        f'>> {shlex.quote(str(notification))}\nfi\n')
+        hook.chmod(0o700)
+
+        self.service.start()
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "merged", detail["turns"])
+        author, review, publication = detail["turns"]
+        self.assertEqual(author["result_revision"], review["revision"])
+        self.assertEqual(publication["revision"], review["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [target, review["revision"]])
+        self.assertCountEqual(git(self.repo, "show", "main:feature").splitlines(), ["main edit", "implemented"])
+        self.assertEqual(notification.read_text().split(), ["union", "0" * len(target), target, "1"])
+        self.assertEqual(git(self.repo, "config", "--worktree", "--get", "merge.default"), "text")
 
     def test_auto_merge_probes_with_the_target_branch_strategy_options(self):
         feature = self.repo / "feature"
