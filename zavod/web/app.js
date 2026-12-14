@@ -248,7 +248,7 @@ function thread(messages, inDiscussion = false) {
 
 function discussionDisclosure(kind, id, heading, body, messages) {
   const excerpt = body.trim().replace(/\s+/g, " ").replace(/^(.{140}).+$/u, "$1…");
-  return `<details class="discussion-entry" data-discussion-${kind}="${escapeHTML(id)}">
+  return `<details class="discussion-entry">
     <summary id="discussion-${kind}-${escapeHTML(id)}"><span class="discussion-heading">${heading}</span>
       <span class="discussion-excerpt">${escapeHTML(excerpt)}</span></summary>
     <div class="discussion-messages">${thread(messages, true)}</div></details>`;
@@ -741,7 +741,9 @@ function discussionAnchor(discussion) {
   const insideHistory = discussion.getBoundingClientRect().top <= 0;
   const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
   const focused = document.activeElement;
+  const focusedDisclosure = focused?.closest("details[open]");
   let focusedSummary;
+  let messageInFocusedDisclosure;
   let firstMessage;
   let firstSummary;
   for (const row of rows) {
@@ -751,6 +753,7 @@ function discussionAnchor(discussion) {
     const anchor = {id: row.id, top};
     if (row.hasAttribute("data-discussion-message")) {
       if (row === focused) return anchor;
+      if (focusedDisclosure?.contains(row)) messageInFocusedDisclosure ??= anchor;
       firstMessage ??= anchor;
     } else if (row === focused) {
       focusedSummary = anchor;
@@ -758,8 +761,8 @@ function discussionAnchor(discussion) {
       firstSummary ??= anchor;
     }
   }
-  // Replies can reorder turns or insert messages below a summary. Keep the visible passage in place.
-  return firstMessage ?? focusedSummary ?? firstSummary;
+  // When open turns share the viewport, focus identifies which visible passage to keep in place.
+  return messageInFocusedDisclosure ?? firstMessage ?? focusedSummary ?? firstSummary;
 }
 
 function discussionFocusSelector(content, sameTask) {

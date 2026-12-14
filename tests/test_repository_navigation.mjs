@@ -323,17 +323,17 @@ test("Discussion groups interleaved turns and preserves each original message in
   const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
   const content = element("#content");
   function checkRows(expected) {
-    const disclosures = /<details\b([^>]*)>\s*<summary\b[^>]*>(.*?)<\/summary>(.*?)<\/details>/gs;
+    const disclosures = /<details\b([^>]*)>\s*<summary\b[^>]*\sid="([^"]+)"[^>]*>(.*?)<\/summary>(.*?)<\/details>/gs;
     const groups = [];
     const summaries = new Map();
-    for (const [, attributes, summary, contents] of content.innerHTML.matchAll(disclosures)) {
+    for (const [, attributes, summaryId, summary, contents] of content.innerHTML.matchAll(disclosures)) {
       assert.doesNotMatch(attributes, /\bopen\b/);
       assert.doesNotMatch(summary, /Original ending|Opened issue #7/);
-      const turnId = attributes.match(/data-discussion-turn="(\d+)"/)?.[1];
-      if (turnId) summaries.set(turnId, summary);
+      summaries.set(summaryId, summary);
       const ids = [];
       for (const [, messageId, article] of contents.matchAll(/data-discussion-message="(\d+)"[^>]*>(.*?)<\/article>/gs)) {
-        const {id, body, speaker} = messages[Number(messageId) - 1];
+        const {id, job, body, speaker} = messages[Number(messageId) - 1];
+        assert.equal(summaryId, job == null ? `discussion-standalone-${id}` : `discussion-turn-${job}`);
         assert.ok(article.includes(`<p>${body.replace("<change>", "&lt;change&gt;")}</p>`));
         assert.ok(article.includes(`<strong>${speaker[0].toUpperCase() + speaker.slice(1)}</strong>`));
         assert.ok(article.includes("abcdef0123"));
@@ -342,10 +342,10 @@ test("Discussion groups interleaved turns and preserves each original message in
       groups.push(ids);
     }
     assert.deepEqual(groups, expected);
-    assert.match(summaries.get("12"), /Turn #12.*?Implementation.*?Submitted.*?Implemented &lt;change&gt;/s);
-    assert.match(summaries.get("17"), /Turn #17.*?Code review.*?Changes requested.*?Fix the boundary case/s);
-    assert.match(summaries.get("19"), /Turn #19.*?Code review.*?Approved.*?Boundary case covered/s);
-    assert.match(summaries.get("26"), /Turn #26.*?Helper.*?Historical turn without metadata/s);
+    assert.match(summaries.get("discussion-turn-12"), /Turn #12.*?Implementation.*?Submitted.*?Implemented &lt;change&gt;/s);
+    assert.match(summaries.get("discussion-turn-17"), /Turn #17.*?Code review.*?Changes requested.*?Fix the boundary case/s);
+    assert.match(summaries.get("discussion-turn-19"), /Turn #19.*?Code review.*?Approved.*?Boundary case covered/s);
+    assert.match(summaries.get("discussion-turn-26"), /Turn #26.*?Helper.*?Historical turn without metadata/s);
   }
 
   await renderView();
