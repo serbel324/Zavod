@@ -3379,8 +3379,16 @@ signal.pause()
         self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
             original_available=False, saved_preference=False)
 
+    def test_overview_recovers_direct_original_release_pull_after_pre_upgrade_fork_reservation(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
+            original_available=False, saved_preference=False, schema_version=0)
+
+    def test_overview_recovers_direct_original_release_pull_after_prior_fork_only_recovery(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
+            original_available=False, saved_preference=False, schema_version=6)
+
     def check_overview_keeps_direct_original_release_pull_after_fork_reservation(self, *, original_available,
-                                                                                saved_preference=True):
+                                                                                saved_preference=True, schema_version=None):
         task = self.submit("Keep the unchanged direct Original release PR")
         base, head = task["base"], task["branch"]
         approved = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Approved")
@@ -3391,6 +3399,7 @@ signal.pause()
         git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}")
         with self.store.db:
             self.store.db.execute("UPDATE tasks SET state='delivered', revision=? WHERE id=?", (approved, task["id"]))
+        fork_pin = dict(number=12, base="fork-main", revision=approved, host="github.com", repository_id=2)
 
         def github(repository, endpoint="", *args, timeout=None, project=None):
             project = (project or repository.project).casefold()
@@ -3447,11 +3456,33 @@ signal.pause()
             else:
                 status = self.cmd("repository-status", repo="source")
                 self.assertEqual((status["project"], status["base"]), (fork, "fork-main"))
-            created = self.cmd("create-pr", repo="source", project=fork, source_project=fork,
-                               base="fork-main", task=task["id"], revision=approved)
+            if schema_version is None:
+                created = self.cmd("create-pr", repo="source", project=fork, source_project=fork,
+                                   base="fork-main", task=task["id"], revision=approved)
+                self.assertEqual(created["number"], 12)
+                replacement = created["branch"]
+            else:
+                # The old writer saved the replacement and Fork pin, with no Original preference.
+                replacement = head + "-2"
+                git(self.repo, "push", str(remotes["workfork"]), f"{approved}:refs/heads/{replacement}")
+                with self.store.db:
+                    self.store.db.execute("UPDATE tasks SET publication_branch=?,pull_pins=? WHERE id=?",
+                                          (replacement, json.dumps([fork_pin]), task["id"]))
+                    self.store.message(task["id"], "scheduler", "Delivered reviewed revision on the local task branch.",
+                                       approved)
+                    self.store.message(task["id"], "scheduler",
+                                       f"Using {replacement} for publication because the previous name is unavailable.",
+                                       approved)
+                    if schema_version == 0:
+                        self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
+                    else:
+                        recovered = dict(host="github.com", repository_id=2, source_id=2, head=head, revision=approved)
+                        self.store.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",
+                                              (json.dumps([recovered]), task["id"]))
+                    self.store.db.execute(f"PRAGMA user_version={schema_version}")
             if not saved_preference:
                 self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
-            self.assertEqual(created["number"], 12)
+            self.assertEqual(git(remotes["workfork"], "rev-parse", replacement), approved)
             self.assertEqual(git(remotes["workfork"], "rev-parse", head), base)
             self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
             self.close_store()
@@ -3473,13 +3504,16 @@ signal.pause()
         self.assertEqual(self.store.pr_target(str(self.repo)), (1, "github.com/2"))
         self.assertEqual(saved["revision"], approved)
         self.assertIsNone(saved["legacy_publication_branch"])
-        self.assertEqual(saved["publication_branches"]["fork"], created["branch"])
-        self.assertEqual(saved["pull_pins"], [dict(number=12, base="fork-main", revision=approved,
-                                                  host="github.com", repository_id=2)])
-        self.assertEqual(saved["retired_publications"], [
-            dict(host="github.com", repository_id=2, source_id=2, head=head, revision=base),
-            dict(host="github.com", repository_id=1, source_id=1, head=head, revision=None),
-        ])
+        self.assertEqual(saved["publication_branches"]["fork"], replacement)
+        self.assertEqual(saved["pull_pins"], [fork_pin])
+        if schema_version is None:
+            self.assertEqual(saved["retired_publications"], [
+                dict(host="github.com", repository_id=2, source_id=2, head=head, revision=base),
+                dict(host="github.com", repository_id=1, source_id=1, head=head, revision=None),
+            ])
+        else:
+            self.assertIn(dict(host="github.com", repository_id=None, source_id=None, head=head, revision=approved,
+                               legacy_original=True, fork_id=2), saved["retired_publications"])
 
     def test_overview_keeps_direct_original_release_pull_after_adopting_fork(self):
         task = self.submit("Keep the direct Original release PR")

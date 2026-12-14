@@ -191,9 +191,9 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
             publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if publication_version < 6:
+            if publication_version < 7:
                 self.recover_retired_publications(publication_version)
-                self.db.execute("PRAGMA user_version=6")
+                self.db.execute("PRAGMA user_version=7")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -257,6 +257,7 @@ class Store:
                     continue
                 last_id, last = terminal
                 legacy_original = legacy
+                original_fork_id = None
                 if legacy:
                     host = repository_id = source_id = None
                 elif direct:
@@ -272,6 +273,10 @@ class Store:
                             continue
                     if len(destinations) == 1:
                         (host, repository_id), = destinations
+                        if fork is None and task["pr_upstream"] is None and len(pins) == 1:
+                            # The sole pin may be from an automatically selected Fork.
+                            # Its verified Original can still have a PR on the displaced head.
+                            original_fork_id = repository_id
                     else:
                         # The reservation committed before the push and PR creation.
                         # With no direct pin, the saved preference or the verified Original
@@ -306,9 +311,11 @@ class Store:
                     else:
                         continue
                     source_id = repository_id
+                if version >= 6 and original_fork_id is None:
+                    continue
                 prefix = last["prefix"] or ""
                 # The first reservation displaces the default head. Later ones displace
-                # the preceding reservation, unless its displaced SHA was already recorded.
+                # the preceding reservation. Delivery messages identify approved revisions for each head.
                 head = prefix + task["branch"]
                 revisions = set()
                 retired = set()
@@ -319,12 +326,7 @@ class Store:
                         continue
                     replacement = replacements.get(message["id"])
                     if replacement and replacement["prefix"] == last["prefix"]:
-                        # Keep existing history when replaying the backfill or when a failed
-                        # Create PR left no identity pin to scope the recovered head.
-                        already_recorded = (head in recorded_names if not direct and (version == 1 or host is None)
-                                            else (host, repository_id, source_id, head) in recorded_heads)
-                        if legacy_original or not already_recorded:
-                            retired.update((head, approved) for approved in revisions)
+                        retired.update((head, approved) for approved in revisions)
                         if message["id"] == last_id:
                             break
                         head = prefix + replacement["branch"]
@@ -332,10 +334,20 @@ class Store:
                 scope = dict(host=host, source_id=source_id, repository_id=repository_id)
                 if legacy_original:
                     scope["legacy_original"] = True
+                original_scope = dict(host=host, source_id=None, repository_id=None,
+                                      legacy_original=True, fork_id=original_fork_id)
                 for head, revision in sorted(retired):
-                    record = dict(scope, head=head, revision=revision)
-                    if record not in records:
-                        records.append(record)
+                    # Preserve existing scoped history when replaying an older backfill.
+                    already_recorded = (head in recorded_names if not direct and (version == 1 or host is None)
+                                        else (host, repository_id, source_id, head) in recorded_heads)
+                    if version < 6 and (legacy_original or not already_recorded):
+                        record = dict(scope, head=head, revision=revision)
+                        if record not in records:
+                            records.append(record)
+                    if original_fork_id is not None:
+                        record = dict(original_scope, head=head, revision=revision)
+                        if record not in records:
+                            records.append(record)
 
             if len(records) != record_count:
                 self.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",

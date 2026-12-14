@@ -797,7 +797,7 @@ class Repository:
                 if not matching_revisions:
                     continue
                 if publication.get("legacy_original"):
-                    if self.original_target:
+                    if self.original_target and publication.get("fork_id", source_id) == source_id:
                         key = (repository_id, publication["head"])
                         additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
                     continue
