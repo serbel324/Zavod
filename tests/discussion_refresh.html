@@ -141,6 +141,10 @@ async function exercise(width, markup) {
   turns.push(secondHelper);
   add(secondHelper.id, "scheduler", "Queued helper turn.");
   const secondRequestId = add(secondHelper.id, "user", "Please explain the remaining findings.");
+  const thirdHelper = {id: 43, stage: "help", status: "queued"};
+  turns.push(thirdHelper);
+  add(thirdHelper.id, "scheduler", "Queued helper turn.");
+  add(thirdHelper.id, "user", "Please confirm the next step.");
   await refresh();
   const secondSummary = () => doc.getElementById(`discussion-turn-${secondHelper.id}`);
   const secondRequest = () => doc.getElementById(`message-${secondRequestId}`);
@@ -153,16 +157,39 @@ async function exercise(width, markup) {
     secondRequestTop < win.innerHeight, "Focused summary and original request should both be visible");
   secondHelper.status = "done";
   secondHelper.outcome = "reply";
+  thirdHelper.status = "running";
   const replyId = add(secondHelper.id, "helper", "[reply] Here are the details.\n" + "A line of original text.\n".repeat(75));
   await refresh();
-  const reply = doc.getElementById(`message-${replyId}`);
-  check(reply.nextElementSibling === secondRequest() && reply.getBoundingClientRect().height > win.innerHeight,
+  const reply = () => doc.getElementById(`message-${replyId}`);
+  check(reply().nextElementSibling === secondRequest() && reply().getBoundingClientRect().height > win.innerHeight,
     "A reply taller than the viewport should appear ahead of the original request");
   check(secondSummary().parentElement.open, "Helper turn closed on refresh");
   check(doc.activeElement === secondSummary(), "Helper summary lost focus on refresh");
   const secondUpdatedTop = secondRequest().getBoundingClientRect().top;
   check(Math.abs(secondUpdatedTop - secondRequestTop) <= 1,
     `Request below the focused summary moved from ${secondRequestTop} to ${secondUpdatedTop}`);
+
+  // Read the tail of the completed helper's reply with focus on the next helper's collapsed summary.
+  const thirdSummary = () => doc.getElementById(`discussion-turn-${thirdHelper.id}`);
+  check(secondSummary().parentElement.nextElementSibling === thirdSummary().parentElement,
+    "The completed helper should be above the running helper");
+  thirdSummary().focus({preventScroll: true});
+  thirdSummary().scrollIntoView();
+  win.scrollBy(0, 80 - win.innerHeight);
+  const replyRect = reply().getBoundingClientRect();
+  const thirdSummaryRect = thirdSummary().getBoundingClientRect();
+  check(replyRect.top < 0 && replyRect.bottom > 0 && replyRect.bottom < thirdSummaryRect.top &&
+    thirdSummaryRect.top < win.innerHeight, "The reply's tail and the next summary should both be visible");
+  thirdHelper.status = "done";
+  thirdHelper.outcome = "reply";
+  add(thirdHelper.id, "helper", "[reply] Retest the updated branch.");
+  await refresh();
+  check(thirdSummary().parentElement.nextElementSibling === secondSummary().parentElement,
+    "The latest reply should move its turn above the previous helper");
+  check(secondSummary().parentElement.open && !thirdSummary().parentElement.open, "Helper turn expansion changed");
+  check(doc.activeElement === thirdSummary(), "The reordered summary lost focus on refresh");
+  const replyTop = reply().getBoundingClientRect().top;
+  check(Math.abs(replyTop - replyRect.top) <= 1, `Previous helper reply moved from ${replyRect.top} to ${replyTop}`);
 
   summary().focus();
   // Answering the waiting review moves its collapsed summary ahead of the visible summaries above it.
@@ -175,7 +202,7 @@ async function exercise(width, markup) {
   await refresh();
   await openSummary(summary(), " ", "Press Space to open the resumed review.");
   // The resumed review adds a result ahead of the partly visible original question.
-  const nextTurn = {id: 43, stage: "implement", status: "queued"};
+  const nextTurn = {id: 44, stage: "implement", status: "queued"};
   let reviewMessage;
   await checkPosition(original, -170, () => {
     review.status = "done";

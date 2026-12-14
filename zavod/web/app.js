@@ -750,8 +750,7 @@ function discussionAnchor(discussion) {
     if (bottom <= 0) continue;
     const anchor = {id: row.id, top};
     if (row.hasAttribute("data-discussion-message")) {
-      // An expanded turn can gain a reply between the focused summary and the visible message.
-      if (row === focused || (focusedSummary && focused.parentElement.contains(row))) return anchor;
+      if (row === focused) return anchor;
       firstMessage ??= anchor;
     } else if (row === focused) {
       focusedSummary = anchor;
@@ -759,8 +758,8 @@ function discussionAnchor(discussion) {
       firstSummary ??= anchor;
     }
   }
-  // An incoming reply can move the passage being read past a collapsed summary.
-  return focusedSummary ?? firstMessage ?? firstSummary;
+  // Replies can reorder turns or insert messages below a summary. Keep the visible passage in place.
+  return firstMessage ?? focusedSummary ?? firstSummary;
 }
 
 function discussionFocusSelector(content, sameTask) {
