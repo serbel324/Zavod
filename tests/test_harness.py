@@ -3387,8 +3387,17 @@ signal.pause()
         self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
             original_available=False, saved_preference=False, schema_version=6)
 
+    def test_overview_recovers_fork_only_history_after_selecting_original_before_upgrade(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
+            original_available=False, saved_preference=False, schema_version=6, select_original_before_upgrade=True)
+
+    def test_overview_finds_release_pull_after_an_earlier_upgrade_skipped_original_history(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
+            original_available=False, saved_preference=False, schema_version=7, select_original_before_upgrade=True)
+
     def check_overview_keeps_direct_original_release_pull_after_fork_reservation(self, *, original_available,
-                                                                                saved_preference=True, schema_version=None):
+                                                                                saved_preference=True, schema_version=None,
+                                                                                select_original_before_upgrade=False):
         task = self.submit("Keep the unchanged direct Original release PR")
         base, head = task["base"], task["branch"]
         approved = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Approved")
@@ -3485,11 +3494,16 @@ signal.pause()
             self.assertEqual(git(remotes["workfork"], "rev-parse", replacement), approved)
             self.assertEqual(git(remotes["workfork"], "rev-parse", head), base)
             self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
+            if select_original_before_upgrade:
+                git(self.repo, "remote", "add", "origin", original_url)
+                self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+                self.assertEqual(self.store.pr_target(str(self.repo)), (1, "github.com/2"))
             self.close_store()
             self.open_store()
-            if not original_available:
-                git(self.repo, "remote", "add", "origin", original_url)
-            self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+            if not select_original_before_upgrade:
+                if not original_available:
+                    git(self.repo, "remote", "add", "origin", original_url)
+                self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
 
             advanced = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Advance release PR")
@@ -3510,6 +3524,10 @@ signal.pause()
             self.assertEqual(saved["retired_publications"], [
                 dict(host="github.com", repository_id=2, source_id=2, head=head, revision=base),
                 dict(host="github.com", repository_id=1, source_id=1, head=head, revision=None),
+            ])
+        elif select_original_before_upgrade:
+            self.assertEqual(saved["retired_publications"], [
+                dict(host="github.com", repository_id=2, source_id=2, head=head, revision=approved),
             ])
         else:
             self.assertIn(dict(host="github.com", repository_id=None, source_id=None, head=head, revision=approved,

@@ -803,7 +803,12 @@ class Repository:
                     continue
                 recorded_destination = publication["repository_id"]
                 recorded_source = publication["source_id"]
-                if recorded_destination is None and not self.original_target:
+                if (self.original_target and recorded_host == self.host
+                        and recorded_destination == recorded_source == source_id):
+                    # Older reservations kept the displaced name only under Fork.
+                    # The verified Original may still have a direct PR on that head.
+                    recorded_destination = recorded_source = repository_id
+                elif recorded_destination is None and not self.original_target:
                     # An unprefixed reservation without a pin can only match within the publishing repository.
                     recorded_destination = source_id
                     recorded_source = source_id
