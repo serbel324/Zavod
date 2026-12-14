@@ -11,15 +11,55 @@ LEGACY_CONFIG = {"parallelism": 1, "halted": 0}
 
 
 class CliTest(unittest.TestCase):
-    def run_cli(self, *args, responses):
+    def run_cli(self, *args, responses, commands=None):
         stdout, stderr = StringIO(), StringIO()
         with (patch.dict("os.environ", {"ZAVOD_TOKEN": "test-token"}),
               patch("zavod.__main__.urllib.request.urlopen",
                     side_effect=[StringIO(json.dumps(result)) for result in responses]) as urlopen,
               redirect_stdout(stdout), redirect_stderr(stderr)):
             code = main(args)
+        if commands is not None:
+            self.assertEqual([call.args[0].selector for call in urlopen.call_args_list],
+                             [f"/api/{name}" for name in commands])
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
+
+    def test_retry_one_turn_preserves_existing_request_and_response(self):
+        queued = {"id": 8, "status": "queued", "attempts": 2}
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                code, stdout, stderr, bodies = self.run_cli(*options, "retry", "8", responses=[queued])
+                self.assertEqual((code, stderr, bodies), (0, "", [{"job": 8}]))
+                self.assertEqual(json.loads(stdout), queued)
+
+    def test_retry_selected_turns_returns_each_result_in_both_output_modes(self):
+        turns = [{"id": 5, "attempts": 2, "status": "failed"},
+                 {"id": 3, "attempts": 1, "status": "running"},
+                 {"id": 1, "attempts": 3, "status": "failed"}]
+        results = {"results": [{"id": 1, "outcome": "queued"}, {"id": 4, "outcome": "not_found"},
+                               {"id": 3, "outcome": "not_failed"}, {"id": 5, "outcome": "turn_changed"}]}
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "retry", "1", "4", "1", "3", "5", responses=[turns, results], commands=["jobs", "retry"])
+                self.assertEqual((code, stderr), (1, ""))
+                self.assertEqual(bodies, [
+                    {"ids": [1, 4, 3, 5]},
+                    {"jobs": [{"id": 1, "attempt": 3}, {"id": 4, "attempt": None},
+                              {"id": 3, "attempt": None}, {"id": 5, "attempt": 2}]},
+                ])
+                if options:
+                    self.assertEqual(json.loads(stdout), results)
+                else:
+                    self.assertEqual(stdout.splitlines(),
+                                     ["#1  queued", "#4  not found", "#3  not failed", "#5  turn changed"])
+
+    def test_retry_selected_turns_succeeds_when_all_are_queued(self):
+        turns = [{"id": job_id, "status": "failed", "attempts": 1} for job_id in (2, 8)]
+        results = {"results": [{"id": job_id, "outcome": "queued"} for job_id in (2, 8)]}
+        code, stdout, stderr, _ = self.run_cli("--json", "retry", "2", "8", responses=[turns, results])
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout), results)
 
     def test_legacy_config_read_and_limit_update(self):
         code, stdout, stderr, bodies = self.run_cli("config", responses=[LEGACY_CONFIG])
