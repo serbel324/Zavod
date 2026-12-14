@@ -3244,6 +3244,67 @@ signal.pause()
     def test_overview_keeps_unpinned_current_original_release_pull_after_task_merges(self):
         self.check_overview_keeps_unpinned_release_pull_after_task_merges(original_target=True)
 
+    def test_overview_keeps_unpinned_release_pull_during_conflict_rework(self):
+        task = self.submit("Keep the release PR visible during rework")
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        approved = self.store.task(task["id"])["revision"]
+        head = task["branch"]
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        (self.repo / "feature").write_text("replacement on stable\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflict on stable")
+        target = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "push", str(remote), "main:stable", f"{task['base']}:refs/heads/release",
+            f"{approved}:refs/heads/{head}")
+        project = "github.com/team/project"
+        git(self.repo, "remote", "add", "origin", f"https://{project}.git")
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", merge=True))
+            if endpoint.startswith("/pulls?") or endpoint == "/pulls/8":
+                pull = dict(head=head, revision=git(remote, "rev-parse", head), draft=False, source_id=1, base_id=1)
+                release = dict(pull, number=8, base="release")
+                if endpoint == "/pulls/8":
+                    return json.dumps(dict(release, state="open", mergeable=True))
+                return "\n".join(map(json.dumps, [dict(pull, number=7, base="stable"), release]))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            return ""
+
+        request = dict(repo="source", project=project)
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github) as gh):
+            before = self.cmd("repository-status", repo="source")
+            self.assertEqual([(pr["number"], pr["base"], pr["revision"]) for pr in before["pulls"]],
+                             [(7, "stable", approved), (8, "release", approved)])
+            job = self.cmd("resolve-conflicts", **request, task=task["id"], base="stable", revision=approved)
+            self.assertEqual((job["revision"], job["merge_target"], job["status"]), (approved, target, "queued"))
+            self.assertEqual(git(self.repo, "rev-parse", self.service.merge_target_ref(job)), target)
+            after = self.cmd("repository-status", repo="source")
+            self.assertEqual(after["pulls"], before["pulls"])
+            self.assertEqual((after["branches"], after["conflicts"]), ([], []))
+
+            reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-p", target,
+                           "-m", "Resolve the conflict")
+            with self.store.db:
+                self.store.finish(job, dict(action="submit", message="Ready for review"), reworked)
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], before["pulls"])
+
+            git(self.repo, "push", str(remote), f"{reworked}:refs/heads/{head}")
+            with self.assertRaises(Invalid):
+                self.cmd("merge-pr", **request, number=8, base="release", revision=approved)
+            self.assertEqual(gh.call_args.args[0], "/pulls/8")
+            pulls = self.cmd("repository-status", repo="source")["pulls"]
+            self.assertEqual([(pr["number"], pr["revision"]) for pr in pulls], [(7, reworked)])
+            saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
+            self.assertEqual((saved["state"], saved["revision"]), ("active", reworked))
+            self.assertEqual(saved["pull_pins"], [dict(number=7, base="stable", revision=approved,
+                                                       host="github.com", repository_id=1)])
+
     def check_overview_keeps_unpinned_release_pull_after_task_merges(self, *, original_target, legacy=False):
         task = self.submit("Keep the release PR visible")
         self.service.start()

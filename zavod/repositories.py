@@ -754,21 +754,29 @@ class Repository:
         pinned_numbers = set()
         deadline = monotonic() + GITHUB_TIMEOUT
         for task in tasks:
-            # A release PR can stay open after its approved revision lands on the default branch.
-            if task["state"] in ("delivered", "merged"):
-                head = self.delivery_head(task)
-                revisions_by_head.setdefault((self.source_details["id"], head), set()).add(task["revision"])
-                legacy_head = task["legacy_publication_branch"]
-                if self.original_target and legacy_head:
-                    revisions_by_head.setdefault((repository_id, legacy_head), set()).add(task["revision"])
+            pin = None
             if task["pull_pins"] or task["conflict_pull"]:
                 try:
                     pin = self.destination_pin(task, repository_id, timeout=history_time_remaining(deadline, monotonic()))
                 except Invalid:
                     # The branch check reports an unverified legacy destination for delivered tasks.
-                    continue
-                if pin:
-                    pinned_numbers.add(pin["number"])
+                    pass
+            if pin:
+                pinned_numbers.add(pin["number"])
+
+            # A release PR can stay open after its approved revision lands on the default branch.
+            if task["state"] in ("delivered", "merged"):
+                revision = task["revision"]
+            elif task["state"] == "active" and pin:
+                # The default PR pin retains the approved SHA while conflict rework can advance the task revision.
+                revision = pin["revision"]
+            else:
+                continue
+            head = self.delivery_head(task)
+            revisions_by_head.setdefault((self.source_details["id"], head), set()).add(revision)
+            legacy_head = task["legacy_publication_branch"]
+            if self.original_target and legacy_head:
+                revisions_by_head.setdefault((repository_id, legacy_head), set()).add(revision)
 
         heads = sorted({head for _, head in revisions_by_head})
         candidates = []
