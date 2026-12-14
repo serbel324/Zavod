@@ -3375,7 +3375,12 @@ signal.pause()
     def test_overview_keeps_direct_original_release_pull_when_fork_reserves_head_without_original(self):
         self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(original_available=False)
 
-    def check_overview_keeps_direct_original_release_pull_after_fork_reservation(self, *, original_available):
+    def test_overview_keeps_direct_original_release_pull_when_automatic_fork_reserves_head_without_original(self):
+        self.check_overview_keeps_direct_original_release_pull_after_fork_reservation(
+            original_available=False, saved_preference=False)
+
+    def check_overview_keeps_direct_original_release_pull_after_fork_reservation(self, *, original_available,
+                                                                                saved_preference=True):
         task = self.submit("Keep the unchanged direct Original release PR")
         base, head = task["base"], task["branch"]
         approved = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Approved")
@@ -3420,21 +3425,32 @@ signal.pause()
             before, = self.cmd("repository-status", repo="source")["pulls"]
             self.assertEqual((before["number"], before["revision"]), (8, approved))
             git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
-            self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
-            status = self.cmd("repository-status", repo="source")
-            self.assertEqual((status["project"], status["source_project"]), (original, fork))
-            self.assertEqual(status["pulls"], [before])
+            if saved_preference:
+                self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+                status = self.cmd("repository-status", repo="source")
+                self.assertEqual((status["project"], status["source_project"]), (original, fork))
+                self.assertEqual(status["pulls"], [before])
+            else:
+                status = self.cmd("repository-status", repo="source")
+                self.assertEqual((status["project"], status["upstream_project"]), (fork, original))
 
             git(self.repo, "push", str(remotes["workfork"]), f"{base}:refs/heads/{head}")
             if not original_available:
                 original_url = git(self.repo, "remote", "get-url", "origin")
                 git(self.repo, "remote", "remove", "origin")
+            if saved_preference:
+                if not original_available:
+                    status = self.cmd("repository-status", repo="source")
+                    self.assertIn("destination_error", status)
+                    self.assertTrue(status["can_reset_to_fork"])
+                self.cmd("set-pr-target", repo="source", project=fork, source_project=fork)
+            else:
                 status = self.cmd("repository-status", repo="source")
-                self.assertIn("destination_error", status)
-                self.assertTrue(status["can_reset_to_fork"])
-            self.cmd("set-pr-target", repo="source", project=fork, source_project=fork)
+                self.assertEqual((status["project"], status["base"]), (fork, "fork-main"))
             created = self.cmd("create-pr", repo="source", project=fork, source_project=fork,
                                base="fork-main", task=task["id"], revision=approved)
+            if not saved_preference:
+                self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
             self.assertEqual(created["number"], 12)
             self.assertEqual(git(remotes["workfork"], "rev-parse", head), base)
             self.assertEqual(git(remotes["origin"], "rev-parse", head), approved)
