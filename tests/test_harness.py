@@ -3227,6 +3227,55 @@ signal.pause()
         self.close_store()
         self.open_store()
 
+    def test_overview_keeps_unpinned_legacy_release_pull_after_task_merges(self):
+        task = self.submit("Keep the legacy release PR visible")
+        self.service.start()
+        self.wait_idle()
+        task = self.store.task(task["id"])
+        revision = task["revision"]
+        head = task["branch"] + "-2"
+        with self.store.db:
+            self.store.set_publication_branch(task, head, target="fork", head=head)
+        self.reopen_pre_fork_store()
+        remotes, details, _ = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        upstream = remotes["canonical"]
+        git(self.repo, "push", str(upstream), f"{revision}:refs/heads/{head}", "main:release")
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            self.assertEqual(project, original)
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(dict(number=7, head=head, base="release", source_id=1, base_id=1,
+                                       revision=git(upstream, "rev-parse", head), draft=False))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            return ""
+
+        def refresh(expected_state):
+            status = self.cmd("repository-status", repo="source")
+            self.assertNotIn("pull_error", status)
+            self.assertNotIn("branch_error", status)
+            saved = self.store.delivered_task(task["id"], str(self.repo), revision, allow_merged=True)
+            self.assertEqual((saved["state"], saved["pull_pins"]), (expected_state, []))
+            return status
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            before, = refresh("delivered")["pulls"]
+            self.assertEqual((before["number"], before["base"], before["revision"]), (7, "release", revision))
+            git(self.repo, "push", str(upstream), f"{revision}:stable")
+            self.assertEqual(refresh("merged")["pulls"], [before])
+            after = refresh("merged")
+            self.assertEqual(after["pulls"], [before])
+            self.assertEqual((after["branches"], after["conflicts"]), ([], []))
+
+            advanced = git(self.repo, "commit-tree", revision + "^{tree}", "-p", revision, "-m", "Advance the PR head")
+            git(self.repo, "push", str(upstream), f"{advanced}:refs/heads/{head}")
+            self.assertEqual(refresh("merged")["pulls"], [])
+
     def test_refresh_reconciles_an_unpinned_pre_upgrade_original_squash_merge(self):
         self.check_pre_upgrade_original_squash_merge(manual=False)
 

@@ -757,9 +757,10 @@ class Repository:
             if task["state"] == "delivered":
                 head = self.delivery_head(task)
                 revisions_by_head.setdefault((self.source_details["id"], head), set()).add(task["revision"])
-                if self.original_target and task["legacy_publication_branch"]:
-                    key = (repository_id, task["legacy_publication_branch"])
-                    revisions_by_head.setdefault(key, set()).add(task["revision"])
+            # A legacy PR can remain open against a release branch after the task lands on the default branch.
+            legacy_head = task["legacy_publication_branch"]
+            if self.original_target and legacy_head and task["state"] in ("delivered", "merged"):
+                revisions_by_head.setdefault((repository_id, legacy_head), set()).add(task["revision"])
             if task["pull_pins"] or task["conflict_pull"]:
                 try:
                     pin = self.destination_pin(task, repository_id, timeout=history_time_remaining(deadline, monotonic()))

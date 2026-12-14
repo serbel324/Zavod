@@ -306,8 +306,11 @@ class Store:
             task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
         return tasks
 
-    def delivered_tasks(self, repository, *, include_pinned=False):
-        publication_filter = "OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL" if include_pinned else ""
+    def delivered_tasks(self, repository, *, include_publications=False):
+        publication_filter = ""
+        if include_publications:
+            publication_filter = """OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL
+                                    OR (state='merged' AND legacy_publication_branch IS NOT NULL)"""
         tasks = self.rows(f"""SELECT id,title,state,branch,revision,conflict_pull,pull_pins,
                                     publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
                              WHERE repository=? AND (state='delivered' {publication_filter}) ORDER BY id DESC""", repository)
