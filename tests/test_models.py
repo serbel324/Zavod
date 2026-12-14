@@ -167,10 +167,12 @@ class ModelSettingsTest(unittest.TestCase):
                 configured = service.command("config", {"reasoning_efforts": {"author": "high"},
                                                         "fast_modes": {"author": True}})
                 self.assertEqual(configured["reasoning_efforts"]["author"], "high")
+                settings = store.config()
+                self.assertEqual(configured, settings | service.server_info)
             finally:
                 store.db.close()
             reopened = Store(path)
             try:
-                self.assertEqual(reopened.config(), configured)
+                self.assertEqual(reopened.config(), settings)
             finally:
                 reopened.db.close()

@@ -61,6 +61,7 @@ function mockWorkspace(repositories, tasks = [], {
   const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
+  const timers = [];
   const browser = browserHistory(url);
   const storage = new Map([["zavod.token", storedToken]]);
   let click;
@@ -78,12 +79,18 @@ function mockWorkspace(repositories, tasks = [], {
           if (selector === "#content" && document.activeElement?.dataset?.taskLink !== undefined) {
             document.activeElement = document.body;
           }
+          for (const key of elements.keys()) {
+            if (key.startsWith(`${selector} `)) elements.delete(key);
+          }
           if (selector === "#page-actions") {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
         },
-        querySelector: () => null,
+        querySelector(child) {
+          if (child.startsWith("#") && html.includes(`id="${child.slice(1)}"`)) return element(`${selector} ${child}`);
+          return null;
+        },
         querySelectorAll(query) {
           if (selector !== "#content" || query !== "a[data-task-link]") return [];
           return taskAnchors(html, browser.location).map(anchor => ({
@@ -120,7 +127,7 @@ function mockWorkspace(repositories, tasks = [], {
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, performance,
+    AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
       assert.equal(element("#fields").inert, false);
       return form;
@@ -236,7 +243,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, scheduleChanges,
-    overviews, repositoryStatuses,
+    overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -628,6 +635,13 @@ test("a bookmark shows a restart hint when a legacy server substitutes a task or
   assert.match(content.innerHTML, /data-task="9"/);
   checkUnavailable();
 
+  await workspace.clickButton({action: "config"});
+  const config = {parallelism: 1, server_started_at: "2026-03-10T09:30:45+00:00", server_revision: "a".repeat(40)};
+  await workspace.renderView(undefined, [repository], {config});
+  assert.ok(workspace.element("#fields").querySelector("#server-identity").innerHTML.includes(config.server_revision));
+  checkUnavailable();
+  await workspace.clickButton({action: "close"});
+
   tasks.pop();
   await workspace.renderView();
   assert.match(content.innerHTML, /No tasks in this view/);
@@ -724,6 +738,59 @@ test("returning through Turns and Repositories restores the selected repository 
   await navigate({repositoryPage: "tasks"});
   assertTaskDetail(workspace, older.title, "discussion");
   assert.equal(workspace.location.href, discussionUrl);
+});
+
+test("Opening Scheduler reports server identity without updating settings", async () => {
+  const {element, requests, clickButton, configWrites, renderView} = mockWorkspace([]);
+  await renderView();
+  await clickButton({action: "config"});
+  const fields = element("#fields");
+  assert.match(fields.querySelector("#server-identity").innerHTML, /This server does not report its start time or revision/);
+  await clickButton({action: "close"});
+
+  const started = "2026-03-10T09:30:45.123456+00:00";
+  const revision = "1234567890abcdef1234567890abcdef12345678";
+  for (const value of [revision, null]) {
+    await renderView(undefined, [], {config: {parallelism: 1, server_started_at: started, server_revision: value}});
+    await clickButton({action: "config"});
+    const identity = fields.querySelector("#server-identity").innerHTML;
+    const visibleTime = new Date(started).toLocaleString(undefined, {timeZoneName: "short"});
+    assert.ok(identity.includes(`<time datetime="${started}">${visibleTime}</time>`));
+    assert.match(identity, /Server revision/);
+    assert.ok(identity.includes(value ?? "Unavailable"));
+    await clickButton({action: "close"});
+  }
+  assert.deepEqual(configWrites, []);
+  assert.equal(requests.includes("/api/restart"), false);
+});
+
+test("Scheduler refreshes the running server after reconnect and preserves an unsaved limit", async () => {
+  const {element, views, timers, clickButton, configWrites, submitForm, renderView} = mockWorkspace([]);
+  const first = {parallelism: 1, server_started_at: "2026-03-10T09:30:45+00:00", server_revision: "a".repeat(40)};
+  const next = {parallelism: 2, server_started_at: "2026-03-11T12:15:00+00:00", server_revision: "b".repeat(40)};
+  await renderView(undefined, [], {config: first});
+  await clickButton({action: "config"});
+  const identity = () => element("#fields").querySelector("#server-identity").innerHTML;
+  assert.ok(identity().includes(first.server_revision));
+  const limit = () => element('#fields input[name="limit"]');
+  limit().value = "7";
+
+  views.at(-1).resolve({ok: false, status: 503, json: async () => ({error: "Restarting"})});
+  await setImmediate();
+  assert.match(element("#notice").textContent, /Reconnecting/);
+  timers.shift()();
+  await setImmediate();
+  await renderView(undefined, [], {config: next});
+
+  const visibleTime = new Date(next.server_started_at).toLocaleString(undefined, {timeZoneName: "short"});
+  assert.ok(identity().includes(`<time datetime="${next.server_started_at}">${visibleTime}</time>`));
+  assert.ok(identity().includes(next.server_revision));
+  assert.ok(!identity().includes(first.server_revision));
+  assert.equal(element("#dialog").open, true);
+  assert.equal(limit().value, "7");
+  assert.deepEqual(configWrites, []);
+  await submitForm({limit: limit().value}, element("#save"));
+  assert.deepEqual(configWrites, [{limit: 7}]);
 });
 
 test("Scheduler shows server defaults and saves model, effort and fast overrides independently", async () => {

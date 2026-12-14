@@ -1,6 +1,9 @@
 services:
   zavod:
-    build: .
+    build:
+      context: .
+      args:
+        ZAVOD_BUILD_REVISION: "${ZAVOD_BUILD_REVISION:-}"
     init: true
     restart: unless-stopped
     cap_drop: [ALL]

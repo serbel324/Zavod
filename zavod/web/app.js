@@ -163,6 +163,10 @@ async function watch({deferHistory = false, focusTaskTab = false} = {}) {
         next.detail = null;
         next.thread = [];
       }
+      if (next.config.server_started_at !== view?.config.server_started_at ||
+          next.config.server_revision !== view?.config.server_revision) {
+        paintServerIdentity(next.config);
+      }
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
@@ -1015,6 +1019,16 @@ async function answerTurn(button) {
   }
 }
 
+function paintServerIdentity({server_started_at, server_revision}) {
+  const identity = $("#fields").querySelector("#server-identity");
+  if (!identity) return;
+  identity.innerHTML = server_started_at ? `<dl class="refs">
+    <dt>Server started</dt><dd><time datetime="${escapeHTML(server_started_at)}">${escapeHTML(
+      new Date(server_started_at).toLocaleString(undefined, {timeZoneName: "short"}))}</time></dd>
+    <dt>Server revision</dt><dd class="mono">${escapeHTML(server_revision || "Unavailable")}</dd></dl>`
+    : '<p class="hint">This server does not report its start time or revision.</p>';
+}
+
 function modelOption(value, text, selected, disabled = false) {
   return `<option value="${escapeHTML(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(text)}</option>`;
 }
@@ -1113,7 +1127,7 @@ function schedulerForm() {
     <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
     <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
-  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+  modal("Scheduler", '<div id="server-identity"></div>' + field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
     ${conflictSetting}
     ${modelSettings}
@@ -1145,6 +1159,7 @@ function schedulerForm() {
         if (settings[key] && !result[key]) throw new Error("Restart the server to enable agent model settings.");
       }
     });
+  paintServerIdentity(view.config);
   $('#fields input[name="limit"]').min = "1";
   if (models) loadAgentModels($("#role-models"), config);
 }
