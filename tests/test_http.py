@@ -153,12 +153,13 @@ class HttpClientTest(unittest.TestCase):
         self.assertIsNone(self.view()["detail"])
 
     def test_browser_api_cli_and_restart_during_active_author(self):
-        for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+        for path, mime in (("/", "text/html"), ("/app.css", "text/css"), ("/app.js", "text/javascript"),
+                           ("/mark.svg", "image/svg+xml"), ("/fonts/barlow-condensed-800.woff2", "font/woff2")):
             with urlopen(self.url + path) as response:
                 self.assertEqual(response.headers.get_content_type(), mime)
         for command in ("list", "delete", "restart", "repository-status", "merge-branch", "create-pr", "merge-pr",
-                        "resolve-conflicts", "update-pr", "provider-quotas", "add-build-host", "edit-build-host",
-                        "remove-build-host", "check-build-host"):
+                        "resolve-conflicts", "update-pr", "provider-quotas", "model-catalog", "add-build-host",
+                        "edit-build-host", "remove-build-host", "check-build-host"):
             with self.assertRaises(HTTPError) as rejected:
                 urlopen(Request(self.url + "/api/" + command, data=b"{}"))
             self.assertEqual(rejected.exception.code, 401)
@@ -173,19 +174,26 @@ class HttpClientTest(unittest.TestCase):
 
     def test_cli_and_browser_share_role_model_settings(self):
         before = self.view()
+        self.assertEqual(self.api("model-catalog")["models"][0]["id"], "listed-fast")
         self.assertEqual(before["config"]["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
         configured = self.cli("config", "--limit", "2", "--author-model", "author-test",
                               "--reviewer-model", "review-test", "--experimenter-model", "build-test",
-                              "--helper-model", "helper-test")
+                              "--helper-model", "helper-test", "--author-reasoning-effort", "high",
+                              "--author-fast-mode", "on")
+        self.assertEqual(configured["reasoning_efforts"]["author"], "high")
+        self.assertIs(configured["fast_modes"]["author"], True)
         self.assertEqual(configured["models"], {"author": "author-test", "reviewer": "review-test",
                                                 "experimenter": "build-test", "helper": "helper-test"})
         self.assertEqual(self.view(after=before["version"])["config"], configured)
         self.restart_from_client()
-        self.assertEqual(self.view()["config"], configured)
+        restarted = self.view()["config"]
+        self.assertNotEqual(restarted["server_started_at"], configured["server_started_at"])
+        self.assertEqual(restarted, {**configured, "server_started_at": restarted["server_started_at"]})
         browser = self.api("config", models={"author": "new-author"})
         self.assertEqual(browser["models"], {**configured["models"], "author": "new-author"})
-        self.cli("config", "--reviewer-model", "")
+        self.cli("config", "--reviewer-model", "", "--author-fast-mode", "default")
         self.assertEqual(self.view()["config"]["models"], {**browser["models"], "reviewer": None})
+        self.assertIsNone(self.view()["config"]["fast_modes"]["author"])
 
     def test_automatic_conflict_setting_defaults_on_and_persists_across_restart(self):
         before = self.view()
@@ -194,12 +202,13 @@ class HttpClientTest(unittest.TestCase):
         self.assertIs(configured["auto_resolve_conflicts"], False)
         self.assertEqual(self.view(after=before["version"])["config"], configured)
         self.restart_from_client()
-        self.assertEqual(self.view()["config"], configured)
+        restarted = self.view()["config"]
+        self.assertEqual(restarted, {**configured, "server_started_at": restarted["server_started_at"]})
         with self.assertRaises(HTTPError) as rejected:
             self.api("config", limit=2, auto_resolve_conflicts="true")
         self.assertEqual(rejected.exception.code, 400)
         rejected.exception.close()
-        self.assertEqual(self.view()["config"], configured)
+        self.assertEqual(self.view()["config"], restarted)
         self.assertIs(self.api("config", auto_resolve_conflicts=True)["auto_resolve_conflicts"], True)
         self.assertIs(self.cli("config")["auto_resolve_conflicts"], True)
 

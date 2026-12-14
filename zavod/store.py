@@ -1,11 +1,47 @@
 import json
+import re
 import sqlite3
 import uuid
 from pathlib import Path
 from time import time
 
 from .build_hosts import host_values
-from .protocol import AGENT_ROLES, Invalid, ROLES, draft_values, integer, nonempty
+from .models import role_overrides
+from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, draft_values, integer, nonempty
+
+
+GENERATED_TITLE_CHARS = 80
+PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publication_branch"}
+
+
+def load_delivery(task):
+    task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+    task["pull_pins"] = json.loads(task["pull_pins"] or "[]")
+    task["publication_branches"] = {target: task.pop(column) for target, column in PUBLICATION_COLUMNS.items()}
+    return task
+
+
+def load_model_info(record):
+    if record["model_info"] is not None:
+        record["model_info"] = json.loads(record["model_info"])
+    return record
+
+
+def title_from_description(description):
+    for line in description.splitlines():
+        # Generated titles appear in terminal output and Git commit subjects.
+        title = " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", line).split())
+        if title:
+            break
+    else:
+        raise Invalid("Enter a title or a description.")
+    if len(title) > GENERATED_TITLE_CHARS:
+        boundary = title.rfind(" ", 0, GENERATED_TITLE_CHARS + 1)
+        # Keep part of a long second word if the cutoff would leave only the first.
+        if boundary == -1 or boundary == title.find(" "):
+            boundary = GENERATED_TITLE_CHARS
+        title = title[:boundary]
+    return title
 
 
 class Store:
@@ -18,15 +54,17 @@ class Store:
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS repositories (
-                path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1
+                path TEXT PRIMARY KEY NOT NULL, registered INTEGER NOT NULL DEFAULT 1,
+                pr_upstream INTEGER, pr_fork TEXT
             );
             CREATE TABLE IF NOT EXISTS settings (
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL,
-                auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1
+                auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1,
+                allow_local_builds INTEGER NOT NULL DEFAULT 1
             );
-            CREATE TABLE IF NOT EXISTS agent_models (
-                role TEXT PRIMARY KEY NOT NULL, model TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS agent_settings (
+                role TEXT PRIMARY KEY NOT NULL, model TEXT, reasoning_effort TEXT, fast_mode INTEGER
             );
             CREATE TABLE IF NOT EXISTS build_hosts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
@@ -39,7 +77,8 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
-                conflict_pull TEXT, branch_reservation TEXT, publication_branch TEXT,
+                conflict_pull TEXT, pull_pins TEXT, branch_reservation TEXT, publication_branch TEXT,
+                upstream_publication_branch TEXT, legacy_publication_branch TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
                 auto_merge INTEGER NOT NULL DEFAULT 0
@@ -50,34 +89,55 @@ class Store:
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
-                retry_at REAL NOT NULL DEFAULT 0, input_request TEXT,
+                retry_at REAL NOT NULL DEFAULT 0, input_request TEXT, model_info TEXT,
+                request_message INTEGER REFERENCES messages(id) ON DELETE SET NULL,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
             CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, id);
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, job INTEGER REFERENCES jobs,
-                speaker TEXT NOT NULL, body TEXT NOT NULL, revision TEXT,
+                speaker TEXT NOT NULL, body TEXT NOT NULL, revision TEXT, model_info TEXT,
                 created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS task_messages ON messages(task,id);
             CREATE INDEX IF NOT EXISTS job_messages ON messages(job);
             CREATE TABLE IF NOT EXISTS issues (
                 id INTEGER PRIMARY KEY, task INTEGER NOT NULL REFERENCES tasks,
-                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open'
+                opener TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open',
+                decision_message INTEGER REFERENCES messages(id)
             );
         """)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
-            if "auto_resolve_conflicts" not in {row["name"] for row in self.rows("PRAGMA table_info(settings)")}:
-                self.db.execute("ALTER TABLE settings ADD COLUMN auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1")
-            if "registered" not in {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}:
+            if self.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_models'"):
+                self.db.execute("INSERT INTO agent_settings(role,model) SELECT role,model FROM agent_models")
+                self.db.execute("DROP TABLE agent_models")
+            setting_columns = {row["name"] for row in self.rows("PRAGMA table_info(settings)")}
+            for name in ("auto_resolve_conflicts", "allow_local_builds"):
+                if name not in setting_columns:
+                    self.db.execute(f"ALTER TABLE settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
+            repository_columns = {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}
+            if "registered" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
-            if "experiments" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
+            if "pr_upstream" not in repository_columns:
+                self.db.execute("ALTER TABLE repositories ADD COLUMN pr_upstream INTEGER")
+            if "pr_fork" not in repository_columns:
+                self.db.execute("ALTER TABLE repositories ADD COLUMN pr_fork TEXT")
+            if "decision_message" not in {row["name"] for row in self.rows("PRAGMA table_info(issues)")}:
+                self.db.execute("ALTER TABLE issues ADD COLUMN decision_message INTEGER REFERENCES messages(id)")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
+                               WHERE decision_message IS NOT NULL""")
+            task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
+            if "model_info" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN model_info TEXT")
+            if "model_info" not in {row["name"] for row in self.rows("PRAGMA table_info(messages)")}:
+                self.db.execute("ALTER TABLE messages ADD COLUMN model_info TEXT")
             if "merge_target" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN merge_target TEXT")
             self.db.execute("""CREATE INDEX IF NOT EXISTS completed_task_reconciliations ON jobs(task,id)
@@ -88,6 +148,11 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN auto_merge_scan_revision TEXT")
             if "retry_at" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            if "request_message" not in job_columns:
+                self.db.execute("""ALTER TABLE jobs ADD COLUMN request_message INTEGER
+                                   REFERENCES messages(id) ON DELETE SET NULL""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS job_requests ON jobs(request_message)
+                               WHERE request_message IS NOT NULL""")
             if "input_request" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN input_request TEXT")
                 # Older turns kept the question only in their [input] thread message.
@@ -98,10 +163,14 @@ class Store:
                     if turn["question"]:
                         request = json.dumps({"question": turn["question"], "options": []})
                         self.db.execute("UPDATE jobs SET input_request=? WHERE id=?", (request, turn["id"]))
-            task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
-            for name in ("conflict_pull", "branch_reservation", "publication_branch"):
+            for name in ("conflict_pull", "branch_reservation", "publication_branch", "pull_pins", "upstream_publication_branch"):
                 if name not in task_columns:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
+            if "legacy_publication_branch" not in task_columns:
+                # Preserve the old same-repository head before Fork can reserve a new name.
+                self.db.execute("ALTER TABLE tasks ADD COLUMN legacy_publication_branch TEXT")
+                self.db.execute("""UPDATE tasks SET legacy_publication_branch=coalesce(publication_branch, branch)
+                                   WHERE state!='draft' AND branch IS NOT NULL""")
             for table in ("tasks", "jobs"):
                 # Task branches, worktrees and turn handles outlive deleted rows.
                 self.db.execute(f"""INSERT INTO id_sequences(name,last_id)
@@ -119,7 +188,11 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_publication_branches
                                ON tasks(repository, coalesce(publication_branch, branch), revision)
                                WHERE state='delivered'""")
-            self.db.execute("DROP INDEX IF EXISTS delivered_task_branches")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_task_branches
+                               ON tasks(repository, branch, revision) WHERE state='delivered'""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_upstream_branches
+                               ON tasks(repository, coalesce(upstream_publication_branch, branch), revision)
+                               WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def rows(self, sql, *args):
@@ -132,30 +205,17 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,
+        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,allow_local_builds,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
-        models = dict(self.db.execute("SELECT role,model FROM agent_models"))
-        config["models"] = {role: models.get(role) for role in AGENT_ROLES}
+        settings = {row["role"]: row for row in self.rows("SELECT * FROM agent_settings")}
+        for field, column in MODEL_FIELDS.items():
+            config[field] = {role: settings.get(role, {}).get(column) for role in AGENT_ROLES}
+        config["fast_modes"] = {role: bool(value) if value is not None else None
+                                for role, value in config["fast_modes"].items()}
         config["auto_resolve_conflicts"] = bool(config["auto_resolve_conflicts"])
+        config["allow_local_builds"] = bool(config["allow_local_builds"])
         return config
-
-    def update_models(self, models):
-        if not isinstance(models, dict):
-            raise Invalid("models must be an object keyed by agent role")
-        for role, model in models.items():
-            if role not in AGENT_ROLES:
-                raise Invalid("Choose an agent role: " + ", ".join(AGENT_ROLES))
-            if model is not None and not isinstance(model, str):
-                raise Invalid(f"Model for {role} must be a model ID or null")
-            model = (model or "").strip()
-            if not model:
-                self.db.execute("DELETE FROM agent_models WHERE role=?", (role,))
-                continue
-            if not model.isprintable() or any(char.isspace() for char in model):
-                raise Invalid(f"Model for {role} must be a single model ID")
-            self.db.execute("""INSERT INTO agent_models(role,model) VALUES(?,?)
-                               ON CONFLICT(role) DO UPDATE SET model=excluded.model""", (role, model))
 
     def register(self, repository):
         self.db.execute("""INSERT INTO repositories(path) VALUES(?)
@@ -165,6 +225,13 @@ class Store:
     def repositories(self, *, include_unregistered=False):
         return [row["path"] for row in self.rows(
             "SELECT path FROM repositories WHERE registered=1 OR ? ORDER BY path", include_unregistered)]
+
+    def pr_target(self, repository):
+        row = self.one("SELECT pr_upstream,pr_fork FROM repositories WHERE path=?", repository)
+        return row["pr_upstream"], row["pr_fork"]
+
+    def set_pr_target(self, repository, upstream, fork):
+        self.db.execute("UPDATE repositories SET pr_upstream=?,pr_fork=? WHERE path=?", (upstream, fork, repository))
 
     def build_hosts(self):
         return self.rows("SELECT * FROM build_hosts ORDER BY id")
@@ -203,30 +270,65 @@ class Store:
                                   experiments,auto_merge
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
-    def delivered_tasks(self, repository):
-        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,publication_branch FROM tasks
-                             WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
+    def list_tasks(self, selector, include_merged):
+        if type(include_merged) is not bool:
+            raise Invalid("include_merged must be a boolean")
+        conditions = []
+        args = []
+        if not include_merged:
+            conditions.append("state!='merged'")
+        if selector is not None:
+            conditions.append("repository=?")
+            args.append(self.select_repository(selector))
+        scope = " WHERE " + " AND ".join(conditions) if conditions else ""
+        tasks = self.rows(f"""SELECT id,title,state,priority,branch,revision,repository
+                              FROM tasks{scope} ORDER BY id""", *args)
+        if not tasks:
+            return tasks
+        groups = self.rows(f"""SELECT task,stage,status,count(*) AS count FROM jobs
+                               WHERE status IN ('queued','running','waiting_input','failed')
+                                 AND task IN (SELECT id FROM tasks{scope})
+                               GROUP BY task,stage,status ORDER BY min(id)""", *args)
+        by_task = {}
+        for group in groups:
+            task_id = group.pop("task")
+            by_task.setdefault(task_id, []).append(group)
         for task in tasks:
-            task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+            summary = by_task.get(task["id"], [])
+            task["turn_summary"] = summary
+            task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
         return tasks
 
+    def delivered_tasks(self, repository):
+        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,
+                                    publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
+                             WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
+        return [load_delivery(task) for task in tasks]
+
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,publication_branch
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,
+                                  publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)
         if task["repository"] != repository or task["state"] not in states or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
-        task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
-        return task
+        return load_delivery(task)
 
-    def queue_conflict_resolution(self, task, project, base, target, pull, *, repository_id, automatic=False):
+    def remember_pull(self, task, pull_pin):
+        if pull_pin is None:
+            return
+        destination = (pull_pin["host"], pull_pin["repository_id"])
+        pins = [pin for pin in task["pull_pins"] if (pin["host"], pin["repository_id"]) != destination]
+        self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=? AND revision=? AND state='delivered'",
+                        (json.dumps([*pins, pull_pin]), task["id"], task["revision"]))
+
+    def queue_conflict_resolution(self, task, base, target, pull_pin, *, job_id, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
-        if pull:
-            pull = {**pull, "project": project, "base": base, "repository_id": repository_id}
-        self.db.execute("UPDATE tasks SET state='active',conflict_pull=? WHERE id=?",
-                        (json.dumps(pull) if pull else None, task_id))
-        job_id = self.enqueue(task_id, "implement", task["revision"], request, merge_target=target)
+        # Older deliveries may still rely on conflict_pull for another destination.
+        self.remember_pull(task, pull_pin)
+        self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
+        self.enqueue(task_id, "implement", task["revision"], request, merge_target=target, job_id=job_id)
         if automatic:
             self.message(task_id, "scheduler", f"Automatically scheduled conflict resolution against {base} at commit {target}.",
                          task["revision"], job_id)
@@ -234,14 +336,18 @@ class Store:
             self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
-    def mark_merged(self, repository, branch, revision):
-        return self.db.execute("""UPDATE tasks SET state='merged'
-                                  WHERE repository=? AND coalesce(publication_branch, branch)=?
-                                  AND revision=? AND state='delivered'""",
+    def mark_merged(self, repository, branch, revision, *, publication_target=None):
+        branch_field = "branch"
+        if publication_target == "legacy":
+            branch_field = "legacy_publication_branch"
+        elif publication_target is not None:
+            branch_field = f"coalesce({PUBLICATION_COLUMNS[publication_target]}, branch)"
+        return self.db.execute(f"""UPDATE tasks SET state='merged'
+                                   WHERE repository=? AND {branch_field}=? AND revision=? AND state='delivered'""",
                                (repository, branch, revision)).rowcount
 
     def reserved_branches(self, repository):
-        branches = self.rows("""SELECT branch,publication_branch FROM tasks
+        branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
                                 WHERE repository=? AND state!='draft' AND branch IS NOT NULL""", repository)
         return {name for row in branches for name in row.values() if name is not None}
 
@@ -269,29 +375,30 @@ class Store:
         self.enqueue(task_id, "design" if task["design"] else "implement", revision)
         return self.task(task_id)
 
-    def set_publication_branch(self, task, branch):
-        self.db.execute("UPDATE tasks SET publication_branch=?,conflict_pull=NULL WHERE id=?", (branch, task["id"]))
-        self.message(task["id"], "scheduler", f"Using {branch} for publication because the previous name is unavailable.",
+    def set_publication_branch(self, task, branch, *, target, head):
+        column = PUBLICATION_COLUMNS[target]
+        self.db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (branch, task["id"]))
+        self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])
-
-    def clear_conflict_pull(self, task):
-        self.db.execute("""UPDATE tasks SET conflict_pull=NULL
-                           WHERE id=? AND revision=? AND state='delivered'""", (task["id"], task["revision"]))
 
     def update_draft(self, task, values):
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
-        for key, value in draft_values(values).items():
+        values = draft_values(values)
+        if "title" in values and not values["title"].strip():
+            values["title"] = title_from_description(values.get("description", task["description"]))
+        for key, value in values.items():
             self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
 
     def job(self, job_id):
-        return self.one("SELECT * FROM jobs WHERE id=?", job_id)
+        return load_model_info(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
     def turns(self, *, task=None, repository=None):
         turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?)
                              AND (? IS NULL OR repository=?) ORDER BY id""",
                           task, task, repository, repository)
         for turn in turns:
+            load_model_info(turn)
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
@@ -299,20 +406,31 @@ class Store:
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
 
-    def chat(self, task_id):
-        return self.rows("""SELECT m.*,j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
-                            WHERE m.task IS ? ORDER BY m.id""", task_id)
+    def chat(self, task_id, *, helper_turn=None, include_model_info=True):
+        condition = "m.task IS ?"
+        args = [task_id]
+        if helper_turn is not None:
+            # Share the helper's earlier conversation across requests, including draft consultations.
+            condition += " OR (j.stage='help' AND j.id<=?)"
+            args.append(helper_turn)
+        columns = "m.*" if include_model_info else "m.id,m.task,m.job,m.speaker,m.body,m.revision,m.created"
+        rows = self.rows(f"""SELECT {columns},j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
+                             WHERE {condition} ORDER BY m.id""", *args)
+        return [load_model_info(row) for row in rows] if include_model_info else rows
 
     def message(self, task_id, speaker, body, revision=None, job=None):
-        self.db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(?,?,?,?,?)",
-                        (task_id, job, speaker, body, revision))
+        # A resumed job can run with new settings. Keep the selection that produced each agent message.
+        agent_job = job if speaker in AGENT_ROLES else None
+        return self.db.execute("""INSERT INTO messages(task,job,speaker,body,revision,model_info)
+                                  VALUES(?,?,?,?,?,(SELECT model_info FROM jobs WHERE id=?))""",
+                               (task_id, job, speaker, body, revision, agent_job)).lastrowid
 
     def next_id(self, name):
         self.db.execute("UPDATE id_sequences SET last_id=last_id+1 WHERE name=?", (name,))
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None):
+                repository=None, merge_target=None, job_id=None, request_message=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
@@ -321,8 +439,9 @@ class Store:
         if job_id is None:
             job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
-                                            merge_target) VALUES(?,?,?,?,?,?,?,?,?)""",
-                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target))
+                                            merge_target,request_message) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                        (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
+                         request_message))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
@@ -333,14 +452,15 @@ class Store:
         self.message(task, opener, f"Opened issue #{issue}: {body}", job=job)
         return issue
 
-    def close_issue(self, task, issue, speaker, state, reason, job=None):
+    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
         row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
         if row["state"] != "open":
             raise Invalid(f"Issue #{issue} is already {row['state']}")
         if state == "dismissed" and row["opener"] != speaker:
             raise Invalid(f"Only the {row['opener']} who opened issue #{issue} can dismiss it")
-        self.db.execute("UPDATE issues SET state=? WHERE id=?", (state, issue))
-        self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
+        closure = self.message(task, speaker, f"Issue #{issue} {state}: {reason}", job=job)
+        self.db.execute("UPDATE issues SET state=?,decision_message=? WHERE id=?",
+                        (state, decision_message if decision_message is not None else closure, issue))
 
     def command_task(self, data):
         task = self.task(data.get("task"))
@@ -349,8 +469,8 @@ class Store:
         return task
 
     def delete_task(self, task_id):
-        self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
+        self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
         return {"id": task_id}
@@ -373,13 +493,15 @@ class Store:
                 if limit < 1:
                     raise Invalid("limit must be positive")
                 self.db.execute("UPDATE settings SET parallelism=?", (limit,))
-            if "models" in data:
-                self.update_models(data["models"])
-            if "auto_resolve_conflicts" in data:
-                enabled = data["auto_resolve_conflicts"]
-                if type(enabled) is not bool:
-                    raise Invalid("auto_resolve_conflicts must be a boolean")
-                self.db.execute("UPDATE settings SET auto_resolve_conflicts=?", (enabled,))
+            for role, column, value in role_overrides(data):
+                self.db.execute(f"""INSERT INTO agent_settings(role,{column}) VALUES(?,?)
+                                    ON CONFLICT(role) DO UPDATE SET {column}=excluded.{column}""", (role, value))
+            for name in ("auto_resolve_conflicts", "allow_local_builds"):
+                if name in data:
+                    enabled = data[name]
+                    if type(enabled) is not bool:
+                        raise Invalid(f"{name} must be a boolean")
+                    self.db.execute(f"UPDATE settings SET {name}=?", (enabled,))
             return self.config()
         if cmd in ("halt", "resume"):
             self.db.execute("UPDATE settings SET halted=?", (cmd == "halt",))
@@ -388,28 +510,18 @@ class Store:
             repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
             return self.turns(repository=repository)
         if cmd == "list":
-            query = """SELECT id,title,state,priority,branch,revision,repository,
-                        id IN (SELECT task FROM jobs WHERE status='waiting_input') AS waiting_input FROM tasks"""
-            conditions = []
-            args = []
-            include_merged = data.get("include_merged", False)
-            if type(include_merged) is not bool:
-                raise Invalid("include_merged must be a boolean")
-            if not include_merged:
-                conditions.append("state!='merged'")
-            if data.get("repo") is not None:
-                conditions.append("repository=?")
-                args.append(self.select_repository(data["repo"]))
-            if conditions:
-                query += " WHERE " + " AND ".join(conditions)
-            return self.rows(query + " ORDER BY id", *args)
+            return self.list_tasks(data.get("repo"), data.get("include_merged", False))
         if cmd == "draft":
-            title = nonempty(data.get("title"), "title")
             repository = self.select_repository(data.get("repo"))
+            values = {"description": "", "criteria": "", "design": False, **draft_values(data)}
+            if not values.get("title", "").strip():
+                values["title"] = title_from_description(values["description"])
             task = self.next_id("tasks")
-            self.db.execute("INSERT INTO tasks(id,title,description,criteria,design,repository) VALUES(?,?,?,?,?,?)",
-                            (task, title, "", "", False, repository))
-            return self.command("edit", {**data, "task": task}, workspace)
+            columns = ",".join(values)
+            placeholders = ",".join("?" for _ in values)
+            self.db.execute(f"INSERT INTO tasks(id,repository,{columns}) VALUES(?,?,{placeholders})",
+                            (task, repository, *values.values()))
+            return self.task(task)
         if cmd in ("helper", "chat") and data.get("task") is None:
             if cmd == "chat":
                 return self.chat(None)
@@ -457,7 +569,8 @@ class Store:
                 raise Invalid("Open a new task for findings after delivery")
             self.new_issue(task_id, "user", data.get("message"))
         elif cmd in ("dismiss", "resolve"):
-            reason = nonempty(data.get("reason"), "reason")
+            reason = data.get("reason")
+            nonempty(reason, "reason")
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
         elif cmd == "experiment":
@@ -480,7 +593,7 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=()):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), config=None):
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
         # Queued helpers in unregistered repositories yield their place to eligible requests.
@@ -499,9 +612,20 @@ class Store:
         """, (*deleting, time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
-        self.db.execute("UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL WHERE id=?",
-                        (row["id"],))
+        model_info = None
+        if row["stage"] != "auto_merge":
+            if config is None:
+                config = self.config()
+            role = ROLES[row["stage"]]
+            model_info = json.dumps({name: config[field][role] for field, name in MODEL_FIELDS.items()})
+        self.db.execute("""UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL,
+                           model_info=? WHERE id=?""", (model_info, row["id"]))
         return self.job(row["id"])
+
+    def record_launch_settings(self, job, settings):
+        info = {**job["model_info"], **settings}
+        self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
+                        (json.dumps(info), job["id"], job["attempts"]))
 
     def next_retry_at(self, *, deleting=()):
         return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
@@ -511,13 +635,11 @@ class Store:
 
     def context(self, job):
         task_id = job["task"]
-        history = self.chat(task_id)
-        if job["stage"] == "help":
-            # Share the helper's earlier conversation across requests, including draft consultations.
-            history = self.rows("""
-                SELECT m.*,j.repository FROM messages m LEFT JOIN jobs j ON m.job=j.id
-                WHERE m.task IS ? OR (j.stage='help' AND j.id<=?) ORDER BY m.id
-            """, task_id, job["id"])
+        history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None,
+                            include_model_info=False)
+        if job["request_message"] is not None:
+            # A blocking experiment's scenario is already in its requesting turn's message.
+            job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}
         return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
                 "thread": history, "issues": self.issues(task_id)}
 
@@ -528,11 +650,12 @@ class Store:
         if updated.rowcount and message is not None:
             self.message(job["task"], "scheduler", message, job["revision"], job["id"])
 
-    def record_auto_merge(self, job, branch, merged_revision, message):
+    def record_auto_merge(self, job, merged_revision, message):
         updated = self.db.execute("UPDATE jobs SET auto_merge_scan_revision=? WHERE id=?", (merged_revision, job["id"]))
         if not updated.rowcount:
             return
-        self.mark_merged(job["repository"], branch, job["revision"])
+        self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
+                        (job["task"], job["revision"]))
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
 
     def pin_auto_merge_destination(self, job, destination):
@@ -589,7 +712,7 @@ class Store:
             options = [option.strip() for option in result["input_options"]]
             request = json.dumps({"question": message, "options": options})
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
-        self.message(task, role, f"[{action}] {thread_message}", revision, turn)
+        message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
         self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
                         (action, revision, turn))
         if stage == "help":
@@ -606,12 +729,14 @@ class Store:
             self.new_issue(task, role, body, turn)
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
-                self.close_issue(task, issue, role, state, message, turn)
+                self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
+                                 turn, decision_message=message_id)
         if action == "input":
             self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
                             (revision, request, turn))
         elif action == "experiment":
-            self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage)
+            self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage,
+                         request_message=message_id)
         elif action == "submit":
             self.enqueue(task, "design_review" if stage == "design" else "code_review", revision)
         elif action == "propose_design":

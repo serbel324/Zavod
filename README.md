@@ -25,9 +25,17 @@ The server listens on loopback. For a remote server, run `ssh -L 8765:127.0.0.1:
 From the Zavod source directory, build and start the service, then display the token to paste into [the local workspace](http://127.0.0.1:8765/).
 
 ```sh
-docker compose up -d --build --wait
+ZAVOD_BUILD_REVISION="$(
+  checkout_git() { env -i PATH="$PATH" HOME="$HOME" git --git-dir=.git "$@"; }
+  if revision=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) &&
+     [ "$(checkout_git cat-file -t "$revision:zavod/server.py" 2>/dev/null)" = blob ]; then
+    printf '%s\n' "$revision"
+  fi
+)" docker compose up -d --build --wait
 docker compose exec zavod cat /home/node/.local/state/zavod/token
 ```
+
+The optional `ZAVOD_BUILD_REVISION` build argument records the full source commit in the image. The command stamps the image only when the checkout's commit contains `zavod/server.py`. A source archive without Git metadata builds with the revision unavailable.
 
 Compose publishes the service on host loopback and enables one experiment slot. Set `ZAVOD_PORT` before starting Compose to use another host port. To run CLI commands against this instance, use `docker compose exec zavod python3 -m zavod` followed by the command.
 
@@ -51,21 +59,23 @@ The container runs as a non-root user with all capabilities dropped. Codex uses 
 
 ## Work across repositories
 
-Use **Add repository** in the left sidebar or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
+Use **Add repository** in the menu beside the page title or `python3 -m zavod add-repo /path/to/checkout` to register a Git checkout on the server host. A fresh server starts with an empty list. The server saves changes in its SQLite database and loads the list on restart. Existing installations retain their registered checkouts.
 
 Use **Remove repository** on the checkout’s **Overview** or `python3 -m zavod remove-repo /path/to/checkout` to unregister it. Active turns finish and queued work waits until you register the same path again. Task history, branches and worktrees are preserved. You can remove the last checkout.
 
-Select a checkout in the sidebar and use **New task** in its repository bar to create a task there. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
+Select a checkout in that menu and use **New task** on its **Overview** or beside **Task queue** to create a task there. The CLI accepts the registered path or a unique checkout name. Run `python3 -m zavod repos` to see the paths. Tasks keep their repository through review, retries, experiments and delivery. A standalone helper request can specify its checkout with `--repo`. The CLI defaults to the first registered checkout for these requests.
 
-Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the sidebar includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
+Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the repository menu includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
 
-Select a checkout in the sidebar to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
+Select a checkout in the repository menu to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
 
 For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.
 
 For a GitHub checkout, the tab lists open pull requests with their source and target branches. Use **Merge** on a PR to confirm the head revision and merge through GitHub. Repository rules and permissions apply. Repositories that require a merge queue use the GitHub interface for queueing.
 
-**Create PR** pushes the approved commit and opens a PR against the remote’s default branch using the task title and description. Zavod uses `origin` or the sole configured remote. Authenticate GitHub CLI on the server with `gh auth login` and configure Git push access. For HTTPS you can use `gh auth setup-git`. With Compose, run these commands inside the `zavod` container. When supplying an enterprise token through the environment, set `GH_HOST` to its intended GitHub Enterprise host.
+**Create PR** pushes the approved commit and opens a PR against the remote’s default branch using the task title and description. For ordinary checkouts, Zavod uses `origin` or the sole configured remote. Authenticate GitHub CLI on the server with `gh auth login` and configure Git push access. For HTTPS you can use `gh auth setup-git`. With Compose, run these commands inside the `zavod` container. When supplying an enterprise token through the environment, set `GH_HOST` to its intended GitHub Enterprise host.
+
+When Zavod detects a GitHub fork and its original among a checkout’s remotes, **Pull request target** selects which repository receives PRs. Before a choice is saved, Zavod prefers a pair whose fork is `origin`. It can also use a unique verified pair among named remotes, including in a checkout with an unrelated `origin`. Zavod saves the choice per checkout and pushes a separate head branch to the fork for each target, so updating one PR leaves the other PR’s revision intact. If a saved original becomes unavailable, **Use fork for pull requests** switches back to the verified fork. **Sync fork** fast-forwards the fork’s remote default branch from the original’s default branch.
 
 ## Use the clients
 
@@ -73,9 +83,9 @@ In **Tasks**, save a draft with its acceptance criteria. Use **Ask helper** on t
 
 Set an optional **Priority** while drafting. Higher numbers run first and a blank priority defaults to 0. Choose **Submit task** in the **New task** form to queue it immediately, or **Save draft** to submit it later from the task details. A blank **Starting revision** uses the latest commit on the checkout’s local `main` branch at the moment you submit. You can also enter a branch, tag or commit. If the repository has no usable commit, the task stays a draft. Set **Require a design review** to review a proposal first.
 
-Set **Branch name** to `area/component/feature`, for example `storage/disk/improve-trim-admission`. Use `--branch` with `draft` or `edit` in the CLI. A blank name generates `<checkout>/tasks/<short-feature>` with Git-safe segments. Zavod derives the feature from the title, skips common English connecting words, and caps it at 40 characters before adding any numeric suffix for a conflict. When you submit the draft, Zavod checks local names and the GitHub remote, then reserves the local branch. If the remote name is taken later, **Create PR** can publish the approved commit under a free name.
+Set **Branch name** to `area/component/feature`, for example `storage/disk/improve-trim-admission`. Use `--branch` with `draft` or `edit` in the CLI. A blank name generates `<checkout>/tasks/<short-feature>` with Git-safe segments. Zavod derives the feature from the title, skips common English connecting words, and caps it at 40 characters before adding any numeric suffix for a conflict. At submission, Zavod checks local names and checks remote availability if it already knows where to publish. It then reserves the local branch. If Zavod needs fork discovery to identify the publishing remote or the remote check fails, it checks availability when you create a pull request. **Create PR** can publish the approved commit under a free name if the requested name is taken.
 
-When a task is **Waiting for input**, open it and find the decision under **Needs attention** on its **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
+When a task is **Waiting for input**, select its queue row to see the agent’s question at the top of the work order’s **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
 
 The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 
@@ -85,13 +95,21 @@ Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default 
 
 After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** on the checkout’s **Overview**.
 
-Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helper** in **Scheduler**. The settings apply across repositories, persist after restart, and take effect when a turn starts. The author model covers design and implementation, and the reviewer model covers both kinds of review. A blank field uses the Codex default. In the CLI, run `python3 -m zavod config` to see the settings and use flags such as `--author-model MODEL` or `--author-model ''` to set or clear an override.
+In **Scheduler**, choose a model, reasoning effort and fast mode for each role. The model list and default hints come from the server’s Codex CLI. Choose **Custom model** to enter a model ID manually. With **Codex default**, Codex resolves the model in the checkout where the turn runs. You can still set reasoning effort and fast mode independently. These choices apply across repositories and persist after restart. The author settings cover design and implementation, and the reviewer settings cover both kinds of review.
+
+**Turns** shows the latest attempt’s settings, including the model Codex selected in the checkout when its startup output reports it. Each agent reply in **Discussion** keeps its own settings across retries and restarts. When Codex reports a different setting from the role’s selection, both are shown. Fast mode Off disables the fast tier and preserves a configured flex tier. Earlier history and Codex versions with different startup output can lack reported settings.
+
+In the CLI, run `python3 -m zavod model-catalog` to list models and their options, or `python3 -m zavod config` to see the saved role settings. For example, `python3 -m zavod config --author-model MODEL --author-reasoning-effort high --author-fast-mode on` configures the author. Use `--author-model ''`, `--author-reasoning-effort ''` or `--author-fast-mode default` to restore the corresponding Codex default.
+
+Before restarting, open **Scheduler** or run `python3 -m zavod config` to read the serving process's start time and source revision. A native server records its checkout's HEAD at startup, and a container reports the revision recorded in its image. The revision identifies the base commit even if the build includes uncommitted edits. For scripts, `python3 -m zavod --json config` returns `server_started_at` in UTC and `server_revision` as a full commit ID or `null` when unavailable. Older servers omit both fields.
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 
 Open **Build Hosts** to save and monitor SSH connections across repositories. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.
 
 Zavod checks saved hosts about once a minute and displays the last connection result, uptime and load, and disk usage for the SSH login directory. Use **Check now** to check a host after changing its SSH setup. The tab also shows local experiment capacity, active experiments, and queued experiments.
+
+Open **Local build settings** in **Build Hosts** to manage local experiment scheduling and build instructions across all repositories. Local builds are allowed by default. Turning off the setting keeps experiments queued and instructs new author and helper turns to skip builds and tests on the Zavod server. Active turns can finish, and Git commit hooks can still run local checks. The setting persists across restarts. In the CLI, use `python3 -m zavod config` with `--allow-local-builds` or `--no-allow-local-builds`.
 
 Monitoring requires `python3` on the remote account's PATH and a lock directory on a local filesystem. By default Zavod creates `~/.zavod-build-hosts` in the SSH account's home directory. If the home is on network storage or writable by other accounts, set `ZAVOD_BUILD_HOST_LOCK_DIR` in the remote SSH environment to the absolute path of an existing directory on a local filesystem, owned by the SSH account with mode `0700`. Use the same directory for every session and keep its lock file in place while probes may still be running.
 
@@ -120,9 +138,9 @@ The author edits a dedicated worktree based on the commit pinned at submission. 
 
 Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout’s **Overview** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. Use **Show merged** in **Tasks** or **All tasks**, or run `python3 -m zavod list --include-merged` to see them again.
 
-With `--build-slots N`, the server host provides N experiment slots, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
+With `--build-slots N`, the server host provides N experiment slots when local builds are allowed, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
 
-To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. Authors can still run checks in their worktree.
+To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. When local builds are allowed, authors can still run checks in their worktree.
 
 ## Verification
 

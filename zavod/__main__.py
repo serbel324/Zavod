@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES
+from .protocol import AGENT_ROLES, MODEL_FIELDS
 
 
 def parser():
@@ -34,10 +34,10 @@ def parser():
     for name in ("draft", "edit"):
         sub = command(name, "Create a draft" if name == "draft" else "Update a draft", name == "edit")
         if name == "draft":
-            sub.add_argument("title")
+            sub.add_argument("title", nargs="?", help="Derived from the description if omitted or blank")
             sub.add_argument("--repo", help=repo_help)
         else:
-            sub.add_argument("--title")
+            sub.add_argument("--title", help="Set a title or pass an empty string to derive it from the description")
         sub.add_argument("--description")
         sub.add_argument("--criteria", help="Acceptance criteria")
         sub.add_argument("--priority", type=int, help="Higher priorities run first (default 0)")
@@ -74,13 +74,20 @@ def parser():
     experiment = command("experiment", "Test a delivered revision on a configured build slot", True)
     experiment.add_argument("scenario")
     experiment.add_argument("--pass-condition", required=True)
-    config = command("config", "View or update the shared scheduler and agent model settings")
+    command("model-catalog", "List Codex models, reasoning levels and fast mode support")
+    config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically schedule conflict resolution after merges")
+    config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
+                        help="Control local experiment scheduling and build instructions for new author and helper turns")
     for role in AGENT_ROLES:
         config.add_argument(f"--{role}-model", metavar="MODEL",
                             help=f"Codex model for the {role} (empty uses the Codex default)")
+        config.add_argument(f"--{role}-reasoning-effort", metavar="LEVEL",
+                            help=f"Reasoning level for the {role} (empty uses the Codex default)")
+        config.add_argument(f"--{role}-fast-mode", choices=("on", "off", "default"),
+                            help=f"Fast mode for the {role} (default inherits the Codex setting)")
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
@@ -88,11 +95,38 @@ def parser():
     return cli
 
 
+def reported_setting(requested, effective):
+    if requested is None:
+        return f"Codex default ({effective})" if effective is not None else "Codex default"
+    if effective is not None and effective != requested:
+        return f"{effective} ({requested} requested)"
+    return requested
+
+
+def model_details(info, *, attempt=False):
+    model = reported_setting(info["model"], info.get("effective_model"))
+    effort = reported_setting(info["reasoning_effort"], info.get("effective_reasoning_effort"))
+    speeds = {True: "on", False: "off", None: None}
+    requested = speeds[info["fast_mode"]]
+    effective = speeds[info.get("effective_fast_mode")]
+    if requested is None and effective is None:
+        speed = "default"
+    elif attempt and effective is None:
+        speed = f"{requested} requested"
+    else:
+        speed = reported_setting(requested, effective)
+    return f"{model} · Reasoning {effort} · Fast mode {speed}"
+
+
 def display(command, result):
     if command == "chat":
         for row in result:
             revision = f" @{row['revision'][:12]}" if row['revision'] else ""
-            print(f"{row['created']}  {row['speaker']}{revision}\n{row['body']}\n")
+            header = f"Message #{row['id']}  {row['created']}  {row['speaker']}{revision}"
+            info = row.get("model_info")
+            if info:
+                header += "  Model " + model_details(info, attempt=True)
+            print(f"{header}\n{row['body']}\n")
     elif command == "delete":
         print(f"Deleted task #{result['id']}.")
     elif command == "restart":
@@ -103,14 +137,39 @@ def display(command, result):
     elif command == "list":
         for row in result:
             print(f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})")
+    elif command == "model-catalog":
+        if not result["models"]:
+            print("No model list available from Codex.")
+        for model in result["models"]:
+            title = model["id"]
+            if model["name"] != title:
+                title += f" ({model['name']})"
+            levels = ", ".join(model["reasoning_efforts"]) or "default"
+            fast = "supported" if model["supports_fast_mode"] else "unavailable"
+            print(f"{title} · Reasoning {levels} · Fast mode {fast}")
     elif command in ("config", "halt", "resume"):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
+            if "server_started_at" in result:
+                print(f"Server started: {result['server_started_at']}")
+                print(f"Server revision: {result.get('server_revision') or 'Unavailable'}")
+            else:
+                print("This server does not report its start time or revision.")
             if "auto_resolve_conflicts" in result:
                 print(f"Automatic conflict resolution after merges {'enabled' if result['auto_resolve_conflicts'] else 'disabled'}")
+            if "allow_local_builds" in result:
+                if result["allow_local_builds"]:
+                    print("Local builds and tests allowed.")
+                else:
+                    print("Local experiment scheduling paused. "
+                          "New author and helper turns are instructed to skip local builds and tests. "
+                          "Active turns can finish. Git hooks can still run local checks.")
             for role, model in result.get("models", {}).items():
-                print(f"{role.capitalize()} model: {model or 'Codex default'}")
+                details = model or "Codex default"
+                if MODEL_FIELDS.keys() <= result.keys():
+                    details = model_details({name: result[field][role] for field, name in MODEL_FIELDS.items()})
+                print(f"{role.capitalize()} model: {details}")
     else:
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
@@ -143,12 +202,22 @@ def main(argv=None):
         body = {key: value for key, value in args.items() if value is not None}
         config_fields = {}
         if command == "config":
-            models = {role: body.pop(f"{role}_model") for role in AGENT_ROLES if f"{role}_model" in body}
-            if models:
-                body["models"] = models
-                config_fields["models"] = "agent model settings"
+            for field, option in MODEL_FIELDS.items():
+                edits = {}
+                for role in AGENT_ROLES:
+                    key = f"{role}_{option}"
+                    if key in body:
+                        value = body.pop(key)
+                        if field == "fast_modes":
+                            value = {"on": True, "off": False, "default": None}[value]
+                        edits[role] = value
+                if edits:
+                    body[field] = edits
+                    config_fields[field] = "agent model settings"
             if "auto_resolve_conflicts" in body:
                 config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
+            if "allow_local_builds" in body:
+                config_fields["allow_local_builds"] = "local build settings"
             if config_fields and len(body) > 1:
                 # Older servers ignore unknown settings and would apply only part of the update.
                 require_config_fields(request_json(url, command, token, {}), config_fields)

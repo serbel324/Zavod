@@ -24,12 +24,29 @@ class CliTest(unittest.TestCase):
     def test_legacy_config_read_and_limit_update(self):
         code, stdout, stderr, bodies = self.run_cli("config", responses=[LEGACY_CONFIG])
         self.assertEqual((code, stderr, bodies), (0, "", [{}]))
-        self.assertEqual(stdout, "Parallel agent limit 1, scheduling enabled\n")
+        self.assertEqual(stdout.splitlines(), [
+            "Parallel agent limit 1, scheduling enabled",
+            "This server does not report its start time or revision.",
+        ])
 
         updated = {**LEGACY_CONFIG, "parallelism": 2}
         code, stdout, stderr, bodies = self.run_cli("--json", "config", "--limit", "2", responses=[updated])
         self.assertEqual((code, stderr, bodies), (0, "", [{"limit": 2}]))
         self.assertEqual(json.loads(stdout), updated)
+
+    def test_config_reports_the_running_server(self):
+        started = "2026-03-10T09:30:45.123456+00:00"
+        for revision in ("1234567890abcdef1234567890abcdef12345678", None):
+            with self.subTest(revision=revision):
+                config = {**LEGACY_CONFIG, "server_started_at": started, "server_revision": revision}
+                code, stdout, stderr, bodies = self.run_cli("config", responses=[config])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertIn(f"Server started: {started}", stdout.splitlines())
+                self.assertIn(f"Server revision: {revision or 'Unavailable'}", stdout.splitlines())
+
+                code, stdout, stderr, bodies = self.run_cli("--json", "config", responses=[config])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertEqual(json.loads(stdout), config)
 
     def test_cli_reports_unsupported_model_writes_in_both_output_modes(self):
         for options, model in (([], "test-model"), (["--json"], "test-model"), (["--json"], "")):
@@ -55,6 +72,58 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, stderr, bodies), (0, "", [{}, {"limit": 2, "models": {"author": "test-model"}}]))
         self.assertEqual(json.loads(stdout), after)
 
+    def test_role_options_are_partial_and_fast_mode_can_be_reset(self):
+        config = {**LEGACY_CONFIG, "models": {"author": "sample"}, "reasoning_efforts": {"author": "high"},
+                  "fast_modes": {"author": False}}
+        code, stdout, stderr, bodies = self.run_cli(
+            "config", "--author-reasoning-effort", "high", "--author-fast-mode", "off", responses=[config, config])
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(bodies, [{}, {"reasoning_efforts": {"author": "high"}, "fast_modes": {"author": False}}])
+        self.assertIn("Author model: sample · Reasoning high · Fast mode off", stdout)
+        for flag, value in (("on", True), ("default", None)):
+            changed = {**config, "fast_modes": {"author": value}}
+            code, _, stderr, bodies = self.run_cli(
+                "config", "--author-fast-mode", flag, responses=[changed])
+            self.assertEqual((code, stderr, bodies), (0, "", [{"fast_modes": {"author": value}}]))
+
+    def test_old_server_keeps_model_if_it_cannot_apply_reasoning_level(self):
+        config = {**LEGACY_CONFIG, "models": {"author": "old"}}
+        code, _, stderr, bodies = self.run_cli("config", "--author-model", "new", "--author-reasoning-effort",
+                                              "high", responses=[config])
+        self.assertEqual((code, bodies), (1, [{}]))
+        self.assertIn("Restart the Zavod server", stderr)
+
+    def test_model_catalog_displays_selectable_options(self):
+        catalog = {"models": [{"id": "sample", "name": "Sample Model",
+                               "reasoning_efforts": ["low", "high"], "supports_fast_mode": True}]}
+        code, stdout, stderr, bodies = self.run_cli("model-catalog", responses=[catalog])
+        self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+        self.assertIn("sample (Sample Model) · Reasoning low, high · Fast mode supported", stdout)
+
+    def test_chat_shows_the_model_on_the_agent_message(self):
+        created = "2026-12-10 10:00:00"
+        helper = {"id": 8, "created": created, "speaker": "helper", "revision": None, "body": "Ready."}
+        user = {"id": 9, "created": created, "speaker": "user", "revision": None, "body": "Thanks."}
+        for info, expected in (
+            ({"model": "sample", "reasoning_effort": "low", "fast_mode": False},
+             "sample · Reasoning low · Fast mode off requested"),
+            ({"model": None, "reasoning_effort": None, "fast_mode": None},
+             "Codex default · Reasoning Codex default · Fast mode default"),
+            ({"model": None, "effective_model": "sample", "reasoning_effort": None,
+              "effective_reasoning_effort": "Deep", "fast_mode": None, "effective_fast_mode": True},
+             "Codex default (sample) · Reasoning Codex default (Deep) · Fast mode Codex default (on)"),
+            ({"model": "sample", "effective_model": "sample", "reasoning_effort": "low",
+              "effective_reasoning_effort": "high", "fast_mode": True, "effective_fast_mode": False},
+             "sample · Reasoning high (low requested) · Fast mode off (on requested)"),
+            ({"model": "requested", "effective_model": "sample", "reasoning_effort": "low", "fast_mode": None},
+             "sample (requested requested) · Reasoning low · Fast mode default"),
+        ):
+            with self.subTest(info=info):
+                code, stdout, stderr, bodies = self.run_cli("chat", responses=[[{**helper, "model_info": info}, user]])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertIn(f"helper  Model {expected}\nReady.", stdout)
+                self.assertIn("user\nThanks.", stdout)
+
     def test_cli_sends_and_displays_automatic_conflict_resolution_setting(self):
         for enabled, flag in ((True, "--auto-resolve-conflicts"), (False, "--no-auto-resolve-conflicts")):
             with self.subTest(enabled=enabled):
@@ -62,6 +131,19 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
                 self.assertIn(f"Automatic conflict resolution after merges {'enabled' if enabled else 'disabled'}", stdout)
+
+    def test_cli_sends_and_displays_local_build_setting(self):
+        for enabled, flag, status in (
+            (True, "--allow-local-builds", "Local builds and tests allowed."),
+            (False, "--no-allow-local-builds", "Local experiment scheduling paused. "
+             "New author and helper turns are instructed to skip local builds and tests. "
+             "Active turns can finish. Git hooks can still run local checks."),
+        ):
+            with self.subTest(enabled=enabled):
+                settings = {"allow_local_builds": enabled}
+                code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
+                self.assertEqual((code, stderr, bodies), (0, "", [settings]))
+                self.assertIn(status, stdout.splitlines())
 
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
@@ -120,3 +202,16 @@ class CliTest(unittest.TestCase):
         code, stdout, stderr, bodies = self.run_cli("--json", "edit", "1", "--branch", "", responses=[cleared])
         self.assertEqual((code, stderr, bodies), (0, "", [{"task": 1, "branch": ""}]))
         self.assertEqual(json.loads(stdout), cleared)
+
+    def test_title_can_be_omitted_on_draft_and_cleared_on_edit(self):
+        created = {"id": 1, "title": "Handle empty input"}
+        description = "Handle empty input\nReturn an empty result."
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "draft", "--description", description, responses=[created])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"description": description}]))
+        self.assertEqual(json.loads(stdout), created)
+
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "edit", "1", "--title", "", responses=[created])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 1, "title": ""}]))
+        self.assertEqual(json.loads(stdout), created)

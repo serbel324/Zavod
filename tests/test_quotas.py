@@ -38,6 +38,6 @@ class ProviderQuotasTest(unittest.TestCase):
     def test_incomplete_response_times_out_and_next_refresh_recovers(self):
         quotas = ProviderQuotas(FAKE)
         with patch.dict(os.environ, {"ZAVOD_TEST_QUOTA": "timeout"}), \
-             patch("zavod.quotas.QUERY_TIMEOUT", 0.25), patch("zavod.quotas.CACHE_SECONDS", 0):
+             patch("zavod.codex_rpc.QUERY_TIMEOUT", 0.25), patch("zavod.codex_rpc.CACHE_SECONDS", 0):
             self.assertEqual(quotas.read(), {"providers": [{"name": "Codex", "buckets": []}]})
         self.assertTrue(quotas.read()["providers"][0]["buckets"])

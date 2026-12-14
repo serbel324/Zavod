@@ -10,7 +10,7 @@ const labels = {
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
-const badge = state => `<span class="badge ${escapeHTML(state)}">${escapeHTML(label(state))}</span>`;
+const badge = (state, text = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(text)}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
@@ -81,6 +81,7 @@ function disconnect(message = "") {
   tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
+  $("#repository-picker").open = false;
   $("#connect").hidden = false;
   $("#login-error").textContent = message;
   if ($("#dialog").open) $("#dialog").close();
@@ -97,7 +98,8 @@ async function watch() {
   watching?.abort();
   const controller = new AbortController();
   watching = controller;
-  // The old controls stay visible until the response matches the new selection.
+  // Making the previous view inert can blur the task button that started this request.
+  let pendingTaskFocus = document.activeElement?.dataset?.task;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -112,6 +114,10 @@ async function watch() {
       refreshQuotas();
       after = next.version;
       if (!next.config) continue;
+      if (next.config.server_started_at !== view?.config.server_started_at ||
+          next.config.server_revision !== view?.config.server_revision) {
+        paintServerIdentity(next.config);
+      }
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
@@ -122,7 +128,8 @@ async function watch() {
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint();
+      paint(document.activeElement === document.body ? pendingTaskFocus : null);
+      pendingTaskFocus = null;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -197,16 +204,16 @@ function repoField(repository) {
 
 function overview(task) {
   const refs = [
+    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
-    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
-    ${pending.length ? `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>` : ""}
+    ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse())}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
@@ -227,27 +234,62 @@ function orderedList(kind, entries, render, buttons = "") {
     </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
+function modelDetails(info) {
+  if (!info) return "";
+  const model = info.model
+    ? reportedSetting(info.model, info.effective_model)
+    : codexDefault(info.effective_model);
+  const effort = info.reasoning_effort
+    ? reportedSetting(info.reasoning_effort, info.effective_reasoning_effort)
+    : codexDefault(info.effective_reasoning_effort);
+  let fast = "default";
+  if (info.effective_fast_mode != null) {
+    const effective = info.effective_fast_mode ? "on" : "off";
+    if (info.fast_mode == null) fast = codexDefault(effective);
+    else fast = reportedSetting(info.fast_mode ? "on" : "off", effective);
+  } else if (info.fast_mode != null) {
+    fast = info.fast_mode ? "on requested" : "off requested";
+  }
+  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${escapeHTML(fast)}</p>`;
+}
+
+function reportedSetting(requested, effective) {
+  if (!effective || effective === requested) return requested;
+  return `${effective} (${requested} requested)`;
+}
+
 function thread(messages) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
     const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    return `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+    const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
+    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
 function issues(entries) {
   if (!entries.length) return '<p class="hint">No issues recorded.</p>';
+  const messages = new Map(view.thread.map(message => [message.id, message]));
   let html = "";
   for (const issue of entries) {
+    const decision = messages.get(issue.decision_message);
+    let attribution = `Opened by ${escapeHTML(issue.opener)}`;
+    if (decision) attribution += ` · ${escapeHTML(label(issue.state))} by ${escapeHTML(decision.speaker)}`;
     html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
-      <p>${escapeHTML(issue.body)}</p><span class="meta">Opened by ${escapeHTML(issue.opener)}</span>`;
+      <p>${escapeHTML(issue.body)}</p><span class="meta">${attribution}</span>`;
     if (issue.state === "open") {
       html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
       if (issue.opener === "user") html += `<button data-issue="${issue.id}" data-decision="dismiss">Dismiss</button>`;
       html += "</div>";
+    } else if (decision) {
+      if (decision.speaker === "user") html += `<p>${escapeHTML(decision.body)}</p>`;
+      const link = decision.job ? `View review from turn #${escapeHTML(decision.job)}` : "View decision in Discussion";
+      html += `<div class="actions"><button data-tab="discussion" data-message="${escapeHTML(decision.id)}">${link}</button></div>`;
+    } else {
+      html += '<div class="actions"><button data-tab="discussion">View discussion</button></div>';
     }
     html += "</article>";
   }
@@ -256,34 +298,45 @@ function issues(entries) {
 
 function turnList(turns) {
   if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
+  const experimentInstructions = [];
+  if (view.config.allow_local_builds === false) {
+    experimentInstructions.push("Allow local builds and tests in Build Hosts.");
+  }
+  if (!view.build_slots) {
+    experimentInstructions.push("Start the server with --build-slots to enable experiments.");
+  }
   return turns.map(turn => {
     const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
       repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
-    let html = `<article class="entry"><div class="item-head"><strong>${escapeHTML(label(turn.stage))}</strong>
-      ${badge(turn.status)}</div><span class="meta">${escapeHTML(refs.join(" · "))}</span>`;
+    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${escapeHTML(refs.join(" · "))}</span></div>${modelDetails(turn.model_info)}`;
+    if (turn.status === "waiting_input") {
+      const {question, options} = turn.input_request ?? {options: []};
+      if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
+      const choices = options.map((option, index) =>
+        `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("");
+      html += `<div class="input-answers" role="group" aria-label="Answer the agent">
+        ${choices ? `<div class="answer-options">${choices}</div>` : ""}
+        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
+    }
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
       html += '<p class="hint">Paused until the repository is added again.</p>';
-    else if (turn.stage === "experiment" && turn.status === "queued" && !view.build_slots)
-      html += '<p class="hint">Waiting for a build slot. Start the server with --build-slots to enable experiments.</p>';
+    else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
+      html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
+    }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
-    if (turn.status === "waiting_input") {
-      const {question, options} = turn.input_request ?? {options: []};
-      if (question) html += `<p>${escapeHTML(question)}</p>`;
-      html += `<div class="actions input-answers" role="group" aria-label="Answer the agent">
-        ${options.map((option, index) => `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("")}
-        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
-    }
     return html + "</article>";
   }).join("");
 }
 
 function detail(task) {
-  if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
-  if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
+  if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
+    <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
+  if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
+  if (!task) return `<section class="work-order blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
@@ -306,14 +359,33 @@ function detail(task) {
     body = orderedList("discussion", view.thread, thread,
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
   }
-  return `<section class="panel"><div class="detail-head"><div class="item-head">
-    <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
+  return `<section class="work-order"><header class="detail-head"><div class="order-meta">
+    ${badge(task.state)}<span class="order-id">Task #${task.id}</span></div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
-    <div class="actions">${draft ? action("edit", "Edit draft") : ""}
-      ${submit}${action("delete", "Delete task")}</div>
+    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     ${draft && submission?.error ? `<p class="error" role="alert">${escapeHTML(submission.error)}</p>` : ""}
     ${!draft && submission?.warning ? `<p class="hint" role="status">${escapeHTML(submission.warning)}</p>` : ""}
-    </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
+    </header><nav class="tabs" aria-label="Task details">${names}</nav><div class="order-body">${body}</div>
+    <footer class="order-actions">${action("delete", "Delete task")}</footer></section>`;
+}
+
+const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
+
+function taskRow(task) {
+  const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
+    queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
+  const work = groups.map(({stage, status, count}) => {
+    const quantity = count > 1 ? ` ×${count}` : "";
+    return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
+  });
+  if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
+  const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
+  return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
+    aria-pressed="${task.id === selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+      ${work.length ? badge(task.state) : ""}</span>
+    <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
+    <strong>${escapeHTML(task.title)}</strong>
+    ${selectedRepository ? "" : `<span class="queue-repo">${escapeHTML(repoName(task.repository))}</span>`}</span></button>`;
 }
 
 function taskBoard() {
@@ -322,12 +394,13 @@ function taskBoard() {
     metric(selectedRepository ? "Agents across repos" : "Active agents", `${view.active} <small>/ ${view.config.parallelism}</small>`) +
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
-  const rows = tasks.map(task => `<button data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
-    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.waiting_input ? "waiting_input" : task.state)}</span><strong>${escapeHTML(task.title)}</strong></button>`).join("");
-  return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
-    <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+  const rows = tasks.map(taskRow).join("");
+  return `<div class="board"><section class="dispatch-roster" aria-label="Task queue">
+    <header class="roster-head"><div class="roster-title"><h2>Task queue</h2>
+      <span class="roster-count" aria-label="${tasks.length} tasks">${tasks.length}</span></div>
+      ${selectedRepository ? action("new", "+ New task") : ""}</header>
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div>
+    <div class="metrics">${metrics}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -354,14 +427,26 @@ function repositoriesPage(path) {
   const connection = {
     local: "Local only", filesystem: "Filesystem remote", network: "Network remote", multiple: "Multiple remotes",
   }[result.connection];
-  const remote = [result.remote, result.project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const {project, source_project: source, upstream_project: upstream} = result;
+  const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
+  const destinationError = result.destination_error;
+  const resetTarget = result.can_reset_to_fork ? action("reset-pr-target", "Use fork for pull requests") : "";
+  const forkActions = upstream ? `<div class="actions fork-actions">
+    <label for="pr-target">Pull request target</label>
+    <select id="pr-target">
+      <option value="${escapeHTML(source)}"${project === source ? " selected" : ""}>Fork · ${escapeHTML(source)}</option>
+      <option value="${escapeHTML(upstream)}"${project === upstream ? " selected" : ""}>Original · ${escapeHTML(upstream)}</option>
+    </select>${action("sync-fork", "Sync fork")}</div>` : "";
   const summary = head + `<dl class="repository-facts">
     <div><dt>Connection</dt><dd>${escapeHTML(connection)}${remote ? `<small class="mono">${escapeHTML(remote)}</small>` : ""}</dd></div>
     <div><dt>Checkout</dt><dd>${escapeHTML(result.checkout_branch || "Detached HEAD")}
       <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
     <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
       ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl></div></section>`;
+    </dl>${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
+    ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}
+    ${result.merge_confirmation_required ? action("confirm-merged-tasks", "Confirm merged tasks") : ""}</div></section>`;
+  if (destinationError) return summary;
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",
@@ -439,12 +524,54 @@ function integrationAction(result, branch) {
   return {command: "merge-branch", label: "Merge"};
 }
 
+async function setPrTarget(project) {
+  const {path, result} = repositoryPanel;
+  try {
+    await repositoryAction(path, "set-pr-target", {project, source_project: result.source_project},
+      () => `Pull request target set to ${project}.`);
+  } catch (error) {
+    notice(error.message);
+  }
+}
+
+function syncFork() {
+  const {path, result} = repositoryPanel;
+  const {source_project, upstream_project} = result;
+  modal("Sync fork?", `<p>Fast-forward the default branch of <code>${escapeHTML(source_project)}</code>
+    from <code>${escapeHTML(upstream_project)}</code>.</p>`, "Sync fork", () =>
+    repositoryAction(path, "sync-fork", {source_project, upstream_project}, outcome =>
+      outcome.updated ? `Synced the fork’s ${outcome.base} branch.` : `The fork’s ${outcome.base} branch is up to date.`));
+}
+
+function repositoryDestination(result) {
+  const {project, source_project, origin_confirmation} = result;
+  return {
+    destination: {project, source_project, origin_confirmation},
+    confirmation: origin_confirmation ?
+      '<p class="hint">This action uses the verified <code>origin</code> while other remotes are unavailable.</p>' : "",
+  };
+}
+
+function confirmMergedTasks() {
+  const panel = repositoryPanel;
+  const {path, result: {project, origin_confirmation}} = panel;
+  modal("Confirm merged tasks?", `<p>Use the verified <code>origin</code> (<code>${escapeHTML(project)}</code>)
+    to mark tasks whose approved revisions have already been merged.</p>`, "Confirm merged tasks", async () => {
+    const refreshed = await api("repository-status", {repo: path, origin_confirmation});
+    if (repositoryPanel === panel) {
+      panel.result = refreshed;
+      paint();
+    }
+  });
+}
+
 function integrateBranch(id) {
   const {path, result} = repositoryPanel;
   const branch = result.branches.find(item => item.id === id);
   if (!branch) return;
   const {project, base} = result;
-  const request = {task: id, revision: branch.revision, project, base};
+  const {destination, confirmation} = repositoryDestination(result);
+  const request = {task: id, revision: branch.revision, base, ...destination};
   const refs = `<p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>`;
   const {command, label} = integrationAction(result, branch);
@@ -454,7 +581,7 @@ function integrateBranch(id) {
     request.pull_revision = branch.pull.revision;
     title = `Update PR #${request.number}`;
   }
-  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}`, project ? label : title, () =>
+  modal(`${title}?`, `<p>${escapeHTML(branch.title)}</p>${refs}${confirmation}`, project ? label : title, () =>
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
       if (project) {
@@ -469,12 +596,14 @@ function resolveConflicts(id) {
   const branch = result.conflicts.find(item => item.id === id);
   if (!branch) return;
   const {project, base} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   modal("Resolve conflicts?", `<p>${escapeHTML(branch.title)}</p>
     <p class="hint"><code>${escapeHTML(branch.branch)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project || repoName(path))}</p>
-    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>`,
+    <p class="hint">The author will resolve the conflicts and send the task for another review.</p>${confirmation}`,
     "Resolve conflicts", () => repositoryAction(path, "resolve-conflicts",
-      {task: id, revision: branch.revision, project, base}, () => `Queued conflict resolution for task #${id}.`));
+      {task: id, revision: branch.revision, base, ...destination},
+      () => `Queued conflict resolution for task #${id}.`));
 }
 
 function mergePull(number) {
@@ -482,12 +611,13 @@ function mergePull(number) {
   const pr = result.pulls.find(item => item.number === number);
   if (!pr || pr.draft) return;
   const {project} = result;
+  const {destination, confirmation} = repositoryDestination(result);
   const {base, revision} = pr;
   modal(`Merge pull request #${number}?`, `<p>${escapeHTML(pr.title)}</p>
     <p class="hint"><code>${escapeHTML(pr.head)}</code> → <code>${escapeHTML(base)}</code>
     in ${escapeHTML(project)}</p>
-    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>`, "Merge pull request", () =>
-    repositoryAction(path, "merge-pr", {number, project, base, revision},
+    <p class="hint">Head commit <code>${escapeHTML(revision)}</code></p>${confirmation}`, "Merge pull request", () =>
+    repositoryAction(path, "merge-pr", {number, base, revision, ...destination},
       () => `Merged PR #${number} into ${base}.`));
 }
 
@@ -508,7 +638,7 @@ function selectRepository(path) {
   tab = "overview";
 }
 
-function paintRepositorySidebar(activeRepository) {
+function paintRepositoryMenu(activeRepository) {
   const paths = view.repositories;
   const list = $("#repository-list");
   const existing = list.querySelectorAll("button");
@@ -547,9 +677,16 @@ function buildHostCard(host) {
 
 function paintBuildHosts() {
   const hosts = view.build_hosts ?? [];
+  const allowed = view.config.allow_local_builds;
+  const slots = view.build_slots;
+  const localBuildStatus = allowed ? "Local builds and tests allowed."
+    : "Local experiment scheduling paused. New author and helper turns are instructed to skip local builds and tests. " +
+      "Git hooks can still run local checks.";
   const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
-    <p>${view.active_experiments ?? 0} / ${view.build_slots} in use · ${view.queued_experiments ?? 0} queued</p>
-    ${view.build_slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to run experiments locally.</p>'}
+    <p>${view.active_experiments ?? 0} active · ${view.queued_experiments ?? 0} queued · ${slots} configured slots</p>
+    ${typeof allowed === "boolean" ? `<p>${localBuildStatus}</p>
+      <div class="actions">${action("local-build-settings", "Local build settings")}</div>` : ""}
+    ${slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to configure experiment slots.</p>'}
     </section>
     <section class="host-section"><h2>SSH connections</h2>
     ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
@@ -557,15 +694,17 @@ function paintBuildHosts() {
     </section>`;
   if (html === buildHostsMarkup) return;
   const content = $("#content");
-  const {host, hostAction} = document.activeElement?.dataset ?? {};
+  const {host, hostAction, action: focusedAction} = document.activeElement?.dataset ?? {};
   content.innerHTML = html;
   buildHostsMarkup = html;
   if (host && hostAction) {
     content.querySelector(`[data-host="${host}"][data-host-action="${hostAction}"]`)?.focus({preventScroll: true});
+  } else if (focusedAction === "local-build-settings") {
+    content.querySelector('[data-action="local-build-settings"]')?.focus({preventScroll: true});
   }
 }
 
-function paint() {
+function paint(pendingTaskFocus) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -576,6 +715,8 @@ function paint() {
   if (activeRepository) title = repoName(activeRepository);
   if (allTasks) title = "All tasks";
   $("#page-title").textContent = title;
+  $(".page-head").classList.toggle("task-context", page === "tasks");
+  $("#repository-picker summary").textContent = activeRepository || allTasks ? "Repositories" : "Workspace";
   $("#repository-nav").hidden = !activeRepository;
   const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
   const showMergedFilter = page === "tasks";
@@ -583,7 +724,7 @@ function paint() {
   $("#scope-label").hidden = !showRepositoryFilter;
   $("#merged-label").hidden = !showMergedFilter;
   if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
-  paintRepositorySidebar(activeRepository);
+  paintRepositoryMenu(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
   for (const button of document.querySelectorAll("[data-page], [data-repository-page], [data-action=all-tasks]")) {
@@ -594,7 +735,7 @@ function paint() {
   }
   let headerAction;
   let headerLabel;
-  if (activeRepository) {
+  if (activeRepository && page === "repositories") {
     headerAction = "new";
     headerLabel = "+ New task";
   } else if (page === "helper" && view.repositories.length) {
@@ -616,7 +757,17 @@ function paint() {
   buildHostsMarkup = null;
   const content = $("#content");
   const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") content.innerHTML = taskBoard();
+  if (page === "tasks") {
+    const queue = content.querySelector(".queue");
+    const sameScope = queue?.dataset.scope === selectedRepository;
+    const scrollTop = sameScope ? queue.scrollTop : 0;
+    const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+    const focusedNewTask = sameScope && document.activeElement?.dataset?.action === "new";
+    content.innerHTML = taskBoard();
+    if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
+    if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+    else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
+  }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
@@ -684,7 +835,8 @@ async function submitTask(task) {
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
   const repository = selectedRepository;
-  const fields = field("title", "Title", task.title, "text", true) +
+  const fields = field("title", "Title (optional)", task.title) +
+    '<p class="hint">Leave blank to use a short title from the description.</p>' +
     (edit ? "" : repoField(repository)) +
     field("description", "Description", task.description, "textarea") +
     field("criteria", "Acceptance criteria", task.criteria, "textarea") +
@@ -783,18 +935,115 @@ async function answerTurn(button) {
   }
 }
 
+function paintServerIdentity({server_started_at, server_revision}) {
+  const identity = $("#fields").querySelector("#server-identity");
+  if (!identity) return;
+  identity.innerHTML = server_started_at ? `<dl class="refs">
+    <dt>Server started</dt><dd><time datetime="${escapeHTML(server_started_at)}">${escapeHTML(
+      new Date(server_started_at).toLocaleString(undefined, {timeZoneName: "short"}))}</time></dd>
+    <dt>Server revision</dt><dd class="mono">${escapeHTML(server_revision || "Unavailable")}</dd></dl>`
+    : '<p class="hint">This server does not report its start time or revision.</p>';
+}
+
+function modelOption(value, text, selected, disabled = false) {
+  return `<option value="${escapeHTML(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(text)}</option>`;
+}
+
+function codexDefault(value) {
+  return value ? `Codex default (${value})` : "Codex default";
+}
+
+function modelOptions(catalog, role, modelId, effort, fast, config, preserveSaved) {
+  const {defaults} = catalog;
+  const model = catalog.models.find(item => item.id === (modelId || defaults.model));
+  const levels = model?.reasoning_efforts || [];
+  let fields = "";
+  if (config.reasoning_efforts) {
+    const defaultEffort = defaults.reasoning_effort || model?.default_reasoning_effort;
+    const inherited = codexDefault(levels.includes(defaultEffort) ? defaultEffort : null);
+    if (modelId && model) {
+      const options = levels.map(level => modelOption(level, level, effort));
+      if (preserveSaved && effort && !levels.includes(effort)) {
+        options.push(modelOption(effort, `${effort} (saved)`, effort));
+      }
+      fields += `<label>Reasoning effort<select name="effort-${role}">${modelOption("", inherited, effort)}${options.join("")}</select></label>`;
+    } else {
+      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}" list="catalog-efforts"></label>`;
+    }
+  }
+  if (config.fast_modes) {
+    const tier = defaults.service_tier || model?.default_service_tier;
+    let defaultFast;
+    if (tier === "default") defaultFast = "Off";
+    if (model?.supports_fast_mode && ["priority", "fast"].includes(tier)) defaultFast = "On";
+    const unavailable = Boolean(modelId) && model?.supports_fast_mode === false;
+    const savedFast = preserveSaved && fast === "on";
+    if (unavailable && !savedFast && fast === "on") fast = "";
+    fields += `<label>Fast mode<select name="fast-${role}">${modelOption("", codexDefault(defaultFast), fast)}
+      ${modelOption("off", "Off", fast)}
+      ${modelOption("on", unavailable ? "On (unavailable)" : "On", fast, unavailable && !savedFast)}</select></label>`;
+  }
+  if (model?.description) fields += `<p class="hint model-description">${escapeHTML(model.description)}</p>`;
+  return fields;
+}
+
+const customModelChoice = "custom model"; // Model IDs cannot contain whitespace.
+
+async function loadAgentModels(container, config) {
+  let catalog;
+  try {
+    catalog = await api("model-catalog", {});
+  } catch {
+    catalog = {models: [], defaults: {}};
+  }
+  const rows = Object.entries(config.models).map(([role, savedModel]) => {
+    const custom = savedModel && !catalog.models.some(model => model.id === savedModel);
+    const choice = custom ? customModelChoice : savedModel || "";
+    const effort = config.reasoning_efforts?.[role] ?? "";
+    let fast = "";
+    if (config.fast_modes?.[role] != null) fast = config.fast_modes[role] ? "on" : "off";
+    const options = catalog.models.map(({id, name}) => modelOption(id, name && id !== name ? `${name} (${id})` : id, choice));
+    const key = escapeHTML(role);
+    return `<fieldset class="agent-role" data-role="${key}"><legend>${escapeHTML(label(role))}</legend>
+      <label>Model<select name="model-${key}" data-model-choice>${modelOption("", codexDefault(catalog.defaults.model), choice)}
+        ${options.join("")}${modelOption(customModelChoice, "Custom model…", choice)}</select></label>
+      <label data-custom-model${custom ? "" : " hidden"}>Model ID<input name="custom-${key}" value="${escapeHTML(custom ? savedModel : "")}"${custom ? " required" : ""}></label>
+      <div class="model-options">${modelOptions(catalog, key, savedModel, effort, fast, config, true)}</div>
+    </fieldset>`;
+  });
+  const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
+  const efforts = new Set([...(catalog.reasoning_efforts || []),
+    ...catalog.models.flatMap(model => model.reasoning_efforts || [])]);
+  const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
+  container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
+  container.addEventListener("change", ({target}) => {
+    if (!target.matches("[data-model-choice], [data-custom-model] input")) return;
+    const row = target.closest(".agent-role");
+    const role = row.dataset.role;
+    const choice = row.querySelector("[data-model-choice]").value;
+    const custom = row.querySelector("[data-custom-model]");
+    const input = custom.querySelector("input");
+    input.required = choice === customModelChoice;
+    custom.hidden = !input.required;
+    const modelId = input.required ? (input.value.trim() || customModelChoice) : choice;
+    const effort = row.querySelector(`[name="effort-${role}"]`)?.value || "";
+    const fast = row.querySelector(`[name="fast-${role}"]`)?.value || "";
+    row.querySelector(".model-options").innerHTML = modelOptions(catalog, escapeHTML(role), modelId, effort, fast, config, false);
+  });
+}
+
 function schedulerForm() {
-  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const config = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = config;
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
     Automatically schedule conflict resolution after merges</label>` : "";
-  const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
-    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
-    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
+    <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
-  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+  modal("Scheduler", '<div id="server-identity"></div>' + field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
     ${conflictSetting}
     ${modelSettings}
@@ -808,18 +1057,27 @@ function schedulerForm() {
       if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
         settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
       }
-      const edits = {};
-      for (const [role, model] of modelEntries) {
-        const value = form.get(role).trim() || null;
-        if (value !== model) edits[role] = value;
+      for (const role of Object.keys(models ?? {})) {
+        const choice = form.get(`model-${role}`);
+        if (choice == null) continue;
+        const model = choice === customModelChoice ? form.get(`custom-${role}`).trim() : choice;
+        if (choice === customModelChoice && !model) throw new Error(`Enter a model ID for the ${role}.`);
+        const fast = form.get(`fast-${role}`);
+        const values = {models: model || null, reasoning_efforts: form.get(`effort-${role}`)?.trim() || null,
+          fast_modes: fast ? fast === "on" : null};
+        for (const [key, value] of Object.entries(values)) {
+          if (config[key] && config[key][role] !== value) (settings[key] ??= {})[role] = value;
+        }
       }
-      if (Object.keys(edits).length) settings.models = edits;
+      if (!Object.keys(settings).length) return;
       const result = await api("config", settings);
-      if (settings.models && !result.models) {
-        throw new Error("Restart the server to enable agent model settings.");
+      for (const key of ["models", "reasoning_efforts", "fast_modes"]) {
+        if (settings[key] && !result[key]) throw new Error("Restart the server to enable agent model settings.");
       }
     });
+  paintServerIdentity(view.config);
   $('#fields input[name="limit"]').min = "1";
+  if (models) loadAgentModels($("#role-models"), config);
 }
 
 function handleAction(id) {
@@ -831,6 +1089,22 @@ function handleAction(id) {
     return watch();
   }
   if (id === "add-build-host") return buildHostForm();
+  if (id === "local-build-settings") {
+    const initiallyAllowed = view.config.allow_local_builds;
+    return modal("Local build settings", `<label class="check">
+      <input type="checkbox" name="allow_local_builds" ${initiallyAllowed ? "checked" : ""}>
+      Allow local builds and tests</label>
+      <p class="hint">When disabled, queued experiments wait and new agent turns are instructed to skip local builds
+      and tests. Running turns can finish.</p>`, "Save settings",
+      form => {
+        const allowed = form.has("allow_local_builds");
+        if (allowed === initiallyAllowed) return;
+        return api("config", {allow_local_builds: allowed});
+      });
+  }
+  if (id === "reset-pr-target") return setPrTarget(repositoryPanel.result.source_project);
+  if (id === "sync-fork") return syncFork();
+  if (id === "confirm-merged-tasks") return confirmMergedTasks();
   if (id === "refresh-repository") {
     repositoryMessages.delete(selectedRepository);
     repositoryPanel = null;
@@ -883,6 +1157,11 @@ function handleAction(id) {
 
 document.addEventListener("click", async event => {
   const button = event.target.closest("button");
+  const picker = $("#repository-picker");
+  if (picker.open && (button || !picker.contains(event.target))) {
+    if (button && picker.contains(button)) picker.querySelector("summary").focus();
+    picker.open = false;
+  }
   if (!button || !view) return;
   const data = button.dataset;
   try {
@@ -911,7 +1190,15 @@ document.addEventListener("click", async event => {
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
     else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
-    else if (data.tab) { tab = data.tab; paint(); }
+    else if (data.tab) {
+      tab = data.tab;
+      paint();
+      if (data.message) {
+        const message = $(`#message-${Number(data.message)}`);
+        message?.focus({preventScroll: true});
+        message?.scrollIntoView({block: "start"});
+      }
+    }
     else if (data.action === "submit") {
       const task = view.detail.id;
       button.disabled = true;
@@ -935,15 +1222,32 @@ document.addEventListener("click", async event => {
   }
 });
 
+$("#repository-picker").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.currentTarget.open) {
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary").focus();
+  }
+});
+
+$("#repository-picker").addEventListener("focusout", event => {
+  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+});
+
 $("#repo-filter").addEventListener("change", event => {
   turnsRepository = event.target.value;
   watch();
 });
 
-$("#content").addEventListener("change", event => {
-  const sortOrder = event.target.dataset?.sortOrder;
+$("#content").addEventListener("change", async event => {
+  const {target} = event;
+  if (target.id === "pr-target") {
+    target.disabled = true;
+    await setPrTarget(target.value);
+    return;
+  }
+  const sortOrder = target.dataset?.sortOrder;
   if (!sortOrder) return;
-  sortOrders[sortOrder] = event.target.value;
+  sortOrders[sortOrder] = target.value;
   paint();
 });
 

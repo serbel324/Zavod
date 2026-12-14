@@ -16,11 +16,13 @@ FEATURE_FILLER_WORDS = frozenset(("a", "an", "and", "for", "from", "in", "of", "
 
 
 def git(cwd, *args, run=subprocess.run, pass_fds=(), absent_status=None, ok_status=(0,), preserve_output=False,
-        env=None):
+        input_text=None, env=None):
     environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})}
-    result = run(["git", "-C", str(cwd), *args], stdin=subprocess.DEVNULL,
-                 capture_output=True, text=not preserve_output, pass_fds=pass_fds,
-                 env={name: value for name, value in environment.items() if value is not None})
+    stdin_options = {"stdin": subprocess.DEVNULL}
+    if input_text is not None:
+        stdin_options = {"input": os.fsencode(input_text) if preserve_output else input_text}
+    result = run(["git", "-C", str(cwd), *args], capture_output=True, text=not preserve_output, pass_fds=pass_fds,
+                 env={name: value for name, value in environment.items() if value is not None}, **stdin_options)
     if result.returncode == absent_status:
         return None
     if result.returncode not in ok_status:

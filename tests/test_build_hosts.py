@@ -211,9 +211,9 @@ class BuildHostsTest(unittest.TestCase):
         self.open_service()
         self.addCleanup(self.close_service)
 
-    def open_service(self):
+    def open_service(self, build_slots=0):
         self.store = Store(self.workspace.state / "state.db")
-        self.service = Service(self.store, Runner(self.workspace, "unused"), self.workspace, 0)
+        self.service = Service(self.store, Runner(self.workspace, "unused"), self.workspace, build_slots)
 
     def close_service(self):
         if self.service.scheduler.is_alive():
@@ -229,6 +229,30 @@ class BuildHostsTest(unittest.TestCase):
     def wait(self, predicate):
         with self.service.build_hosts_changed:
             self.assertTrue(self.service.build_hosts_changed.wait_for(predicate, timeout=5), self.snapshot())
+
+    def test_local_build_setting_persists_without_changing_configured_capacity(self):
+        self.assertIs(self.snapshot()["config"]["allow_local_builds"], True)
+        configured = self.command("config", allow_local_builds=False)
+        self.assertIs(configured["allow_local_builds"], False)
+        self.close_service()
+        self.open_service(build_slots=2)
+
+        paused = self.snapshot()
+        self.assertEqual(paused["config"], {**configured, "server_started_at": paused["config"]["server_started_at"]})
+        self.assertEqual(paused["build_slots"], 2)
+        turns = self.service.view({"page": "turns"})
+        self.assertIs(turns["config"]["allow_local_builds"], False)
+        for invalid in ("false", 0, None):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.command("config", limit=2, allow_local_builds=invalid)
+            self.assertEqual(self.snapshot(), paused)
+
+        self.command("config", allow_local_builds=True)
+        enabled = self.service.view({"page": "build-hosts", "after": paused["version"]})
+        self.assertIs(enabled["config"]["allow_local_builds"], True)
+        self.assertEqual(enabled["build_slots"], 2)
+        refreshed_turns = self.service.view({"page": "turns", "after": turns["version"]})
+        self.assertIs(refreshed_turns["config"]["allow_local_builds"], True)
 
     def test_persists_connections_and_rejects_invalid_or_stale_edits(self):
         host = self.command("add-build-host", name="Builder", hostname="build-alias")
