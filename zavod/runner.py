@@ -18,9 +18,13 @@ from .workspace import git
 
 DIRECTIONS = {
     "help": "Assist the human with the current request in turn.request.",
-    "design": "Write the design proposal or revision directly in your message for the reviewer.",
+    "design": (
+        "Write the design proposal or revision directly in your message for the reviewer. "
+        "Limit review-driven rework to the task's currently open issues."
+    ),
     "implement": (
-        "Implement the task and address feedback in this private worktree. Run relevant checks. "
+        "Implement the smallest change that satisfies the acceptance criteria and preserves supported behavior. "
+        "Limit review-driven rework to the task's currently open issues. Run relevant checks. "
         "If the work warrants a design review first, choose propose_design with the proposal "
         "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
         "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
@@ -58,6 +62,17 @@ DIRECTIONS = {
         "revision. If new evidence establishes a blocker for a previously settled concern, explain "
         "what changed and open an issue unless one is already open for it."
     ),
+    "sceptic": (
+        "Assess only the proposed blockers in turn.review_batch.candidates, numbered from 1. "
+        "Read the task, acceptance criteria, user clarifications and applicable repository instructions. "
+        "Check each claim against the reviewed design in the thread or the pinned diff from task.base "
+        "to turn.revision. Work read-only, without builds or tests. Keep a finding only when concrete "
+        "evidence shows an unmet requirement or a material regression caused or exposed by the change. "
+        "Filter optional improvements, unrelated defects, duplicates and speculation. Return one verdict "
+        "per candidate in order. For keep, the reason becomes the issue. State the specific failure, "
+        "location and consequence in one sentence, leaving the remedy to the author. For filter, give "
+        "one sentence explaining why the finding can be dropped."
+    ),
     "experiment": (
         "Run the requested scenario at the assigned commit on the Zavod host. Use prior results in the "
         "thread. You can check an unknown prerequisite directly. If setup is blocked, use an "
@@ -79,12 +94,15 @@ REVIEW_DIRECTIONS = (
     "are optional improvements. Use Certain when evidence establishes the finding, Possible when "
     "evidence favors it but a specific premise remains unproved, and Unsure for a hypothesis with "
     "limited or mixed evidence. Name any unresolved premise.\n\n"
-    "Put only new, established blockers in open_issues, one self-contained entry per finding. Summarize "
+    "Propose only new, established blockers in open_issues, one self-contained entry per finding. Summarize "
     "blockers and report nonblocking observations in message. Reassess existing open findings using "
     "their IDs. Use resolve_issues only for verified fixes and dismiss_issues only for findings opened "
     "by the reviewer that you explicitly agree to dismiss. Explain each disposition in message and "
-    "leave unused issue arrays empty. Choose changes when the author must revise. Approve only when "
-    "the requirements are satisfied and no open issues will remain after your dispositions."
+    "leave unused issue arrays empty. Choose changes when the listed blockers are the only obstacles "
+    "to approval. Cite existing blockers by ID in blocking_issues. The sceptic will assess new candidates. "
+    "If all are filtered and no issues remain open, this review authorizes approval at this revision. "
+    "For input or experiment, describe outstanding concerns in message and defer new proposals until "
+    "the completed review. Approve when the requirements are satisfied and no open issues remain."
 )
 
 
@@ -415,28 +433,29 @@ class Runner:
                         revision = self.workspace.checkpoint(
                             path, context["task"], job, run_git, resolved_conflicts=result.get("resolved_conflicts", ())
                         )
-                elif stage in ("code_review", "design_review", "design"):
+                elif stage in ("code_review", "design_review", "design", "sceptic"):
                     self.workspace.check(path, context["task"], job, run_git)
                 return result, revision
             finally:
                 shutil.rmtree(temp)
 
     def invoke(self, path, temp, context, control, lock_fd, on_model_settings):
-        stage = context["turn"]["stage"]
+        job = context["turn"]
+        stage = job["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
         output = temp / "answer.json"
         task = context["task"]
         editable = stage == "help" and task is not None and task["state"] == "draft"
         experiments = task is None or bool(task["experiments"])
-        resolving = stage == "implement" and bool(context["turn"]["merge_target"])
+        resolving = stage == "implement" and bool(job["merge_target"])
         schema.write_text(json.dumps(result_schema(stage, editable_draft=editable, experiments=experiments,
                                                    resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
         command = [self.codex, "exec", "--json", "--color", "never", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
-        model_info = context["turn"]["model_info"]
+        model_info = job["model_info"]
         profile = None
         if model_info["reasoning_effort"] is not None or model_info["fast_mode"] is not None:
             guard = partial(control.command, "probe", pass_fds=(lock_fd,))
@@ -461,5 +480,6 @@ class Runner:
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
-        validate_result(stage, result, editable_draft=editable, experiments=experiments, resolve_conflicts=resolving)
+        validate_result(stage, result, editable_draft=editable, experiments=experiments, resolve_conflicts=resolving,
+                        issues=context["issues"], candidates=job["review_batch"]["candidates"] if stage == "sceptic" else ())
         return result

@@ -198,6 +198,16 @@ def main():
                 result["draft_changes"] = changes
     elif stage == "design":
         action, message = "submit", "Proposed design covering repository interfaces"
+    elif stage == "sceptic":
+        assert sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip() == job["revision"]
+        action, message = "assess", "Assessed the review findings."
+        result["verdicts"] = []
+        for number, candidate in enumerate(job["review_batch"]["candidates"], 1):
+            decision, reason = "filter", "The requested behavior is independent of this cleanup."
+            if candidate == "Boundary case":
+                decision, reason = "keep", "The changed parser rejects the required empty input."
+            result["verdicts"].append({"candidate": number, "decision": decision, "reason": reason})
     elif stage == "experiment":
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         assert revision == job["revision"]
@@ -243,10 +253,10 @@ def main():
             Path("feature").write_text("revised\n" if findings else "implemented\n")
             action, message = "submit", "Implementation ready for review"
     else:
-        result.update(open_issues=[], resolve_issues=[], dismiss_issues=[])
+        result.update(open_issues=[], blocking_issues=[], resolve_issues=[], dismiss_issues=[])
         if stage == "code_review" and title == "cycle" and not context["issues"]:
             action, message = "changes", "Please cover the boundary case."
-            result["open_issues"] = ["Boundary case"]
+            result["open_issues"] = ["Rename the parser module", "Boundary case"]
         elif "experiment" in fields["action"]["enum"] and stage == "code_review" and title == "cycle" and not any(
             msg["speaker"] == "experimenter" for msg in context["thread"]
         ):

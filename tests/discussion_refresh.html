@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Discussion refresh regression</title>
+<h1>Discussion refresh regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/discussion_refresh.html</code>.</p>
+<p>To exercise native keyboard activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts at each width.</p>
+<pre id="result">Running…</pre>
+<script>
+const keyboardCheck = new URLSearchParams(location.search).has("keyboard");
+
+async function exercise(width, markup) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 640;
+  frame.title = `Task board at ${width} px`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  async function pressKey(key, prompt) {
+    result.textContent = `${width} px: ${prompt}`;
+    result.scrollIntoView();
+    win.focus();
+    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
+      if (event.key !== key || !event.isTrusted) return;
+      doc.removeEventListener("keyup", onKey);
+      resolve();
+    }));
+    // Let the browser finish the key's default action before checking its effects.
+    await new Promise(resolve => win.setTimeout(resolve, 0));
+  }
+  async function openSummary(summary, key, prompt) {
+    summary.focus();
+    if (keyboardCheck) await pressKey(key, prompt);
+    else summary.click();
+    check(summary.parentElement.open, "Summary did not open");
+    check(doc.activeElement === summary, "Summary lost focus on opening");
+  }
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  let poll = Promise.withResolvers();
+  let respond;
+  let viewRequest;
+  let submittedTask;
+  win.fetch = (path, options) => {
+    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/submit") {
+      submittedTask = JSON.parse(options.body).task;
+      return Promise.resolve({ok: true, json: () => ({})});
+    }
+    check(path === "/api/view", `Unexpected request ${path}`);
+    viewRequest = JSON.parse(options.body);
+    const response = Promise.withResolvers();
+    respond = response.resolve;
+    poll.resolve();
+    return response.promise;
+  };
+  doc.write(markup);
+  doc.close();
+
+  const stages = [["implement", "author", "submit"], ["code_review", "reviewer", "changes"],
+    ["code_review", "reviewer", "approve"], ["help", "helper", "reply"], ["experiment", "experimenter", "pass"]];
+  const task = {id: 1, title: "Long discussion", repository: "/repo", state: "active", turns: [], issues: []};
+  const {turns} = task;
+  const thread = [];
+  function add(job, speaker, body) {
+    thread.push({id: thread.length + 1, job, speaker, body, revision: "abcdef0123456789", created: "2026-12-10 10:00:00"});
+    return thread.length;
+  }
+  for (let id = 1; id <= 40; id++) {
+    const [stage, speaker, outcome] = stages[(id - 1) % stages.length];
+    const waiting = id === 17;
+    const turn = {id, stage, repository: task.repository, status: waiting ? "waiting_input" : "done",
+      outcome: waiting ? "input" : outcome};
+    if (waiting) turn.input_request = {question: "Which trace should the review use?", options: []};
+    turns.push(turn);
+    add(id, "scheduler", `Queued turn ${id}.`);
+    add(id, speaker, `[${turn.outcome}] ${turn.input_request?.question ?? `Turn ${id}`}\n` +
+      "A line of original text.\n".repeat(75));
+    if (id % 4 === 0) add(null, "user", `Standalone note after turn ${id}.`);
+  }
+  let version = 0;
+  async function refresh(tasks = [task], messages = thread) {
+    await poll.promise;
+    poll = Promise.withResolvers();
+    const detail = viewRequest.exact_task ? tasks.find(item => item.id === viewRequest.task) : tasks.at(-1);
+    respond({ok: true, json: () => ({version: String(++version), tasks, detail: detail ?? null,
+      missing_task: detail ? null : viewRequest.task, thread: detail ? messages : [],
+      repositories: [task.repository], active: 0, counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})});
+    await poll.promise;
+  }
+  const review = turns.find(turn => turn.id === 17);
+  const summary = () => doc.getElementById(`discussion-turn-${review.id}`);
+  const originalId = thread.find(msg => msg.job === review.id && msg.speaker === "reviewer").id;
+  const original = () => doc.getElementById(`message-${originalId}`);
+  async function checkPosition(element, offset, update) {
+    const open = summary().parentElement.open;
+    element().scrollIntoView();
+    win.scrollBy(0, -offset);
+    const top = () => element().getBoundingClientRect().top;
+    check(Math.abs(top() - offset) <= 1, `Could not position reader at ${offset}`);
+    update();
+    await refresh();
+    check(summary().parentElement.open === open, "Turn expansion changed on refresh");
+    check(doc.activeElement === summary(), "Focused summary lost on refresh");
+    check(Math.abs(top() - offset) <= 1, `Reader moved from ${offset} to ${top()}`);
+  }
+
+  await refresh();
+  const displayFonts = await doc.fonts.load('800 1rem "Barlow Condensed"');
+  check(displayFonts.length > 0, "Board display font should load before measuring positions");
+  check(win.innerWidth === width, `Expected viewport width ${width}, got ${win.innerWidth}`);
+  const discussionTab = () => doc.querySelector('[data-tab="discussion"]');
+  discussionTab().click();
+
+  // The note crosses the top edge while the reader is looking at the helper request below it.
+  for (const openNote of [false, true]) {
+    const helper = {id: turns.length + 1, stage: "help", status: "running"};
+    turns.push(helper);
+    add(helper.id, "scheduler", "Queued helper turn.");
+    const requestId = add(helper.id, "user", "Please review these details.\n" + "A line of original text.\n".repeat(75));
+    const noteId = add(null, "user", "Another note while the helper is working.");
+    await refresh();
+    const helperSummary = () => doc.getElementById(`discussion-turn-${helper.id}`);
+    const note = () => doc.getElementById(`discussion-standalone-${noteId}`);
+    const request = () => doc.getElementById(`message-${requestId}`);
+    if (openNote) {
+      note().click();
+      await openSummary(helperSummary(), "Enter", "Press Enter to open the helper below the expanded note.");
+    } else {
+      helperSummary().click();
+      discussionTab().focus();
+    }
+    const noteRow = openNote ? doc.getElementById(`message-${noteId}`) : note();
+    win.scrollBy(0, noteRow.getBoundingClientRect().bottom - 8);
+    const noteRect = noteRow.getBoundingClientRect();
+    const requestTop = request().getBoundingClientRect().top;
+    check(note().parentElement.nextElementSibling === helperSummary().parentElement, "The note should precede the helper");
+    check(noteRect.top < 0 && noteRect.bottom > 0, "The bottom of the note should be visible");
+    check(requestTop > noteRect.bottom && requestTop < win.innerHeight, "Original helper request should be visible below the note");
+    helper.status = "done";
+    helper.outcome = "reply";
+    add(helper.id, "helper", "[reply] Here is the review.");
+    await refresh();
+    check(helperSummary().parentElement.nextElementSibling === note().parentElement, "Helper reply should move the turn above the note");
+    check(helperSummary().parentElement.open && note().parentElement.open === openNote, "Helper or note expansion changed");
+    check(doc.activeElement === (openNote ? helperSummary() : discussionTab()), "Focus moved on refresh");
+    const updatedTop = request().getBoundingClientRect().top;
+    check(Math.abs(updatedTop - requestTop) <= 1, `Helper request moved from ${requestTop} to ${updatedTop}`);
+  }
+
+  const secondHelper = {id: turns.length + 1, stage: "help", status: "running"};
+  turns.push(secondHelper);
+  add(secondHelper.id, "scheduler", "Queued helper turn.");
+  const secondRequestId = add(secondHelper.id, "user", "Please explain the remaining findings.");
+  const thirdHelper = {id: turns.length + 1, stage: "help", status: "queued"};
+  turns.push(thirdHelper);
+  add(thirdHelper.id, "scheduler", "Queued helper turn.");
+  add(thirdHelper.id, "user", "Please confirm the next step.");
+  await refresh();
+  const secondSummary = () => doc.getElementById(`discussion-turn-${secondHelper.id}`);
+  const secondRequest = () => doc.getElementById(`message-${secondRequestId}`);
+  await openSummary(secondSummary(), "Enter", "Press Enter to open the running helper turn.");
+  secondSummary().scrollIntoView();
+  win.scrollBy(0, -40);
+  const secondSummaryRect = secondSummary().getBoundingClientRect();
+  const secondRequestTop = secondRequest().getBoundingClientRect().top;
+  check(secondSummaryRect.top >= 0 && secondSummaryRect.bottom < secondRequestTop &&
+    secondRequestTop < win.innerHeight, "Focused summary and original request should both be visible");
+  secondHelper.status = "done";
+  secondHelper.outcome = "reply";
+  thirdHelper.status = "running";
+  const replyId = add(secondHelper.id, "helper", "[reply] Here are the details.\n" + "A line of original text.\n".repeat(75));
+  await refresh();
+  const reply = () => doc.getElementById(`message-${replyId}`);
+  check(reply().nextElementSibling === secondRequest() && reply().getBoundingClientRect().height > win.innerHeight,
+    "A reply taller than the viewport should appear ahead of the original request");
+  check(secondSummary().parentElement.open, "Helper turn closed on refresh");
+  check(doc.activeElement === secondSummary(), "Helper summary lost focus on refresh");
+  const secondUpdatedTop = secondRequest().getBoundingClientRect().top;
+  check(Math.abs(secondUpdatedTop - secondRequestTop) <= 1,
+    `Request below the focused summary moved from ${secondRequestTop} to ${secondUpdatedTop}`);
+
+  // Read the tail of the completed helper's reply with focus on the next helper's collapsed summary.
+  const thirdSummary = () => doc.getElementById(`discussion-turn-${thirdHelper.id}`);
+  check(secondSummary().parentElement.nextElementSibling === thirdSummary().parentElement,
+    "The completed helper should be above the running helper");
+  thirdSummary().focus({preventScroll: true});
+  thirdSummary().scrollIntoView();
+  win.scrollBy(0, 80 - win.innerHeight);
+  const replyRect = reply().getBoundingClientRect();
+  const thirdSummaryRect = thirdSummary().getBoundingClientRect();
+  check(replyRect.top < 0 && replyRect.bottom > 0 && replyRect.bottom < thirdSummaryRect.top &&
+    thirdSummaryRect.top < win.innerHeight, "The reply's tail and the next summary should both be visible");
+  thirdHelper.status = "done";
+  thirdHelper.outcome = "reply";
+  add(thirdHelper.id, "helper", "[reply] Retest the updated branch.");
+  await refresh();
+  check(thirdSummary().parentElement.nextElementSibling === secondSummary().parentElement,
+    "The latest reply should move its turn above the previous helper");
+  check(secondSummary().parentElement.open && !thirdSummary().parentElement.open, "Helper turn expansion changed");
+  check(doc.activeElement === thirdSummary(), "The reordered summary lost focus on refresh");
+  const replyTop = reply().getBoundingClientRect().top;
+  check(Math.abs(replyTop - replyRect.top) <= 1, `Previous helper reply moved from ${replyRect.top} to ${replyTop}`);
+
+  summary().focus();
+  // Answering the waiting review moves its collapsed summary ahead of the visible summaries above it.
+  await checkPosition(summary, 160, () => {
+    add(review.id, "user", "Use the captured trace.");
+    review.status = "queued";
+    review.input_request = null;
+  });
+  review.status = "running";
+  await refresh();
+  await openSummary(summary(), " ", "Press Space to open the resumed review.");
+  // The resumed review adds a result ahead of the partly visible original question.
+  const nextTurn = {id: turns.length + 1, stage: "implement", status: "queued"};
+  let reviewMessage;
+  await checkPosition(original, -170, () => {
+    review.status = "done";
+    review.outcome = "changes";
+    reviewMessage = add(review.id, "reviewer", "[changes] The trace confirms the issue. One finding remains.");
+    task.issues.push({id: 1, body: "Trace checked", opener: "user", state: "resolved", decision_message: reviewMessage});
+    turns.push(nextTurn);
+    add(nextTurn.id, "scheduler", "Queued implementation turn.");
+  });
+  const sort = doc.querySelector('[data-sort-order="discussion"]');
+  sort.focus();
+  sort.value = "oldest";
+  sort.dispatchEvent(new win.Event("change", {bubbles: true}));
+  check(doc.activeElement.dataset.sortOrder === "discussion", "Lost sort focus");
+  summary().focus();
+  let humanMessage;
+  await checkPosition(original, -170, () => {
+    humanMessage = add(null, "user", "Issue #2 dismissed: The trace covers this case.");
+    task.issues.push({id: 2, body: "Trace coverage", opener: "user", state: "dismissed", decision_message: humanMessage});
+  });
+  check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
+
+  for (const id of [reviewMessage, humanMessage]) {
+    doc.querySelector('[data-tab="issues"]').click();
+    doc.querySelector(`[data-message="${id}"]`).click();
+    const target = () => doc.getElementById(`message-${id}`);
+    check(target().closest("details").open, "Issue link left its message collapsed");
+    check(doc.activeElement === target(), "Issue link did not focus the original message");
+    const top = target().getBoundingClientRect().top;
+    check(top >= 0 && top < win.innerHeight, "Issue link did not scroll the message into view");
+    await refresh();
+    check(target().closest("details").open && doc.activeElement === target(), "Linked message lost expansion or focus on refresh");
+  }
+
+  const queueTasks = Array.from({length: 24}, (_, index) => ({...task, id: index + 10, title: `Queued task ${index + 10}`}));
+  queueTasks.push(task);
+  await refresh(queueTasks);
+  const queue = () => doc.querySelector(".queue");
+  const queueRow = () => queue().querySelector('[data-task="10"]');
+  queueRow().scrollIntoView({block: "nearest"});
+  queueRow().focus({preventScroll: true});
+  const queueTop = queue().scrollTop;
+  check(queueTop > 0, "The last queue row should require scrolling");
+  await refresh(queueTasks);
+  check(doc.activeElement === queueRow() && queue().scrollTop === queueTop, "Queue lost focus or scroll position on refresh");
+
+  const draftB = {id: 2, title: "Draft B", repository: task.repository, state: "draft", turns: []};
+  const draftA = {...draftB, id: 3, title: "Draft A"};
+  const drafts = [draftB, draftA];
+  const submitButton = () => doc.querySelector('#content [data-action="submit"]');
+  await refresh([...drafts, task]);
+  doc.querySelector(`[data-task="${draftA.id}"]`).click();
+  await refresh(drafts, []);
+  discussionTab().click();
+  check(doc.querySelector(`[data-discussion-task="${draftA.id}"]`), "Expected draft A's discussion");
+  submitButton().focus();
+  draftA.title = "Updated draft A";
+  await refresh(drafts, []);
+  check(doc.activeElement === submitButton(), "Submit lost focus on the same draft");
+
+  // Another client deletes A. Its permalink should stay selected even with draft B in the queue.
+  await refresh([draftB], []);
+  const route = new URLSearchParams(win.location.search);
+  check(route.get("task") === String(draftA.id) && route.get("tab") === "discussion", "Lost the deleted draft's URL");
+  check(doc.querySelector(".work-order h2").textContent === `Task #${draftA.id} is unavailable`,
+    "Expected the missing draft's work order");
+  check(doc.querySelector(`[data-task="${draftB.id}"][aria-pressed="false"]`) && !submitButton(),
+    "The remaining draft should be listed without exposing its Submit action");
+  if (keyboardCheck) {
+    await pressKey("Enter", "Draft A was removed. Press Enter now.");
+  }
+  check(submittedTask === undefined, `Unexpected submission of task #${submittedTask}`);
+}
+
+async function run() {
+  const board = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", board));
+  if (!response.ok) throw Error(`Could not load the board (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${board.href}`);
+  const reports = [];
+  for (const width of [360, 1280]) {
+    result.textContent = [...reports, `Running at ${width} px…`].join("\n");
+    await exercise(width, markup);
+    reports.push(`PASS at ${width} px`);
+  }
+  result.textContent = reports.join("\n");
+}
+const result = document.getElementById("result");
+let timer;
+const timeout = new Promise((_, reject) => {
+  timer = setTimeout(() => reject(Error("Timed out waiting for the board")), keyboardCheck ? 120000 : 15000);
+});
+Promise.race([run(), timeout]).catch(error => { result.textContent += `\nFAIL ${error.message}`; })
+  .finally(() => clearTimeout(timer));
+</script>
+</html>

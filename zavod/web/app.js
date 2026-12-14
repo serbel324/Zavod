@@ -10,16 +10,17 @@ const labels = {
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
 const label = key => labels[key] ?? (key.charAt(0).toUpperCase() + key.slice(1));
-const badge = (state, text = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(text)}</span>`;
+const badge = (state, caption = label(state)) => `<span class="badge ${escapeHTML(state)}">${escapeHTML(caption)}</span>`;
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
+const detailTabs = ["overview", "discussion", "issues", "turns"];
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
-let tab = "overview";
-let selected = null;
+let taskRoute = null;
 let turnsRepository = "";
+let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
@@ -35,10 +36,46 @@ const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
 });
 
-const fragment = new URLSearchParams(location.hash.slice(1));
-if (fragment.has("token")) {
-  token = fragment.get("token");
-  history.replaceState(null, "", location.pathname + location.search);
+function taskUrl(id, tab) {
+  return location.pathname + "?" + new URLSearchParams({task: id ?? "", tab});
+}
+
+function readTaskRoute(search) {
+  const params = new URLSearchParams(search);
+  if (!params.has("task")) return null;
+  const rawId = params.get("task");
+  const parsed = Number(rawId);
+  const id = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(parsed) ? parsed : null;
+  const tab = params.get("tab");
+  return {id, tab: detailTabs.includes(tab) ? tab : "overview"};
+}
+
+function openLocation() {
+  const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (handoffToken) token = handoffToken;
+  if ($("#dialog").open) $("#dialog").close();
+  const linkedTask = readTaskRoute(location.search);
+  const saved = history.state;
+  page = linkedTask ? "tasks" : saved?.page ?? "tasks";
+  taskRoute = page === "tasks" ? linkedTask : saved?.taskRoute ?? null;
+  selectedRepository = saved?.selectedRepository ?? "";
+  turnsRepository = saved?.turnsRepository ?? "";
+  $("#merged-filter").checked = saved?.showMerged ?? false;
+  repositoryPanel = null;
+  // Consume the authentication fragment in this entry before making a request or accepting navigation.
+  saveLocation(true);
+  watch();
+}
+
+function saveLocation(replace = false) {
+  // Only the task and tab travel with a shared URL. History also remembers the originating view and filters.
+  const state = {page, selectedRepository, turnsRepository, showMerged: $("#merged-filter").checked};
+  if (page !== "tasks" && taskRoute) state.taskRoute = taskRoute;
+  const path = page === "tasks" && taskRoute ? taskUrl(taskRoute.id, taskRoute.tab) : location.pathname;
+  if (path === location.pathname + location.search + location.hash &&
+      JSON.stringify(state) === JSON.stringify(history.state)) return;
+  if (replace) history.replaceState(state, "", path);
+  else history.pushState(state, "", path);
 }
 
 async function api(command, data, signal) {
@@ -62,23 +99,23 @@ function notice(message = "") {
 }
 
 function disconnect(message = "") {
-  watching?.abort();
+  watching?.controller.abort();
   quotaRequest?.abort();
   quotaRequest = null;
   quotaRefreshAt = 0;
   $("#provider-quotas").textContent = "Loading…";
   token = "";
   view = null;
-  selected = null;
+  taskRoute = null;
   taskSubmissions.clear();
   selectedRepository = "";
   repositoryPanel = null;
   buildHostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
+  turnRetries = null;
   $("#merged-filter").checked = false;
   page = "tasks";
-  tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
   $("#repository-picker").open = false;
@@ -94,12 +131,21 @@ function setViewPending(pending) {
   $("#content").inert = pending;
 }
 
-async function watch() {
-  watching?.abort();
+function refreshView() {
+  // Background completions can restart a poll while navigation is still awaiting its first snapshot.
+  return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
+}
+
+async function watch({deferHistory = false, focusTaskTab = false} = {}) {
+  watching?.controller.abort();
+  if (page !== "turns" || turnRetries?.repository !== turnsRepository) turnRetries = null;
+  if (!token) return;
   const controller = new AbortController();
-  watching = controller;
-  // Making the previous view inert can blur the task button that started this request.
-  let pendingTaskFocus = document.activeElement?.dataset?.task;
+  const navigation = {controller, deferHistory, focusTaskTab};
+  watching = navigation;
+  if (!deferHistory) saveLocation();
+  // Making the previous view inert can blur the control that started this request.
+  let pendingFocus = document.activeElement;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -107,13 +153,19 @@ async function watch() {
       let repo = null;
       if (page === "tasks") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
-      const next = await api("view", {task: selected, repo, page, after,
+      const requestedTask = page === "tasks" ? taskRoute : null;
+      const next = await api("view", {task: requestedTask?.id ?? null, exact_task: requestedTask !== null, repo, page, after,
         include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
       after = next.version;
       if (!next.config) continue;
+      // Older servers can substitute a visible task for a bookmarked ID.
+      if (requestedTask && next.detail && next.detail.id !== requestedTask.id) {
+        next.detail = null;
+        next.thread = [];
+      }
       if (next.config.server_started_at !== view?.config.server_started_at ||
           next.config.server_revision !== view?.config.server_revision) {
         paintServerIdentity(next.config);
@@ -121,15 +173,21 @@ async function watch() {
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
-        selected = next.detail?.id ?? null;
+        if (!taskRoute && next.detail) taskRoute = {id: next.detail.id, tab: "overview"};
       }
       if (page === "turns") turnsRepository = next.repo || "";
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint(document.activeElement === document.body ? pendingTaskFocus : null);
-      pendingTaskFocus = null;
+      paint({liveUpdate: true, pendingFocus});
+      pendingFocus = null;
+      if (navigation.focusTaskTab && !$("#dialog").open) {
+        $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
+      }
+      navigation.focusTaskTab = false;
+      saveLocation(!navigation.deferHistory);
+      navigation.deferHistory = false;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -258,15 +316,75 @@ function reportedSetting(requested, effective) {
   return `${effective} (${requested} requested)`;
 }
 
-function thread(messages) {
+function messageTime(msg) {
+  return new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
+}
+
+function thread(messages, inDiscussion = false) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
-    const time = new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
+    const anchor = inDiscussion ? ` data-discussion-message="${escapeHTML(msg.id)}"` : "";
+    const message = inDiscussion ? `Message #${escapeHTML(msg.id)} · ` : "";
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
-    const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
-    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
+    return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"${anchor}><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
+      <span class="meta">${message}${escapeHTML(messageTime(msg))}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
+  }).join("");
+}
+
+function discussionDisclosure(kind, id, heading, body, messages) {
+  const excerpt = body.trim().replace(/\s+/g, " ").replace(/^(.{140}).+$/u, "$1…");
+  return `<details class="discussion-entry">
+    <summary id="discussion-${kind}-${escapeHTML(id)}"><span class="discussion-heading">${heading}</span>
+      <span class="discussion-excerpt">${escapeHTML(excerpt)}</span></summary>
+    <div class="discussion-messages">${thread(messages, true)}</div></details>`;
+}
+
+const outcomeLabels = {
+  submit: "Submitted", changes: "Changes requested", approve: "Approved", propose_design: "Design proposed",
+  input: "Input requested", experiment: "Experiment requested", pass: "Passed", fail: "Failed",
+  edit_draft: "Draft edited", reply: "Replied",
+};
+
+function discussionTurn(messages, turn) {
+  const job = messages[0].job;
+  const newestFirst = sortOrders.discussion === "newest" ? messages : [...messages].reverse();
+  const agentMessages = newestFirst.filter(msg => msg.speaker !== "scheduler" && msg.speaker !== "user");
+  // A turn may have several replies across attempts and issue events after its final reply.
+  const prefix = turn?.outcome && `[${turn.outcome}] `;
+  const result = prefix && agentMessages.find(msg => msg.body.startsWith(prefix));
+  const representative = result || agentMessages[0] || newestFirst[0];
+  const stage = label(turn?.stage || representative.speaker);
+  let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
+  if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
+  if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
+  let body = result ? result.body.slice(prefix.length) : representative.body;
+  if (turn?.status === "failed") {
+    body = turn.error || newestFirst[0].body;
+  } else if (turn?.outcome === "input" && result && ["queued", "running"].includes(turn.status)) {
+    // Targeted answers carry the question's revision. A later manual retry has no revision.
+    const answer = newestFirst.find(msg =>
+      msg.speaker === "user" && msg.id > result.id && msg.revision === result.revision);
+    if (answer) body = answer.body;
+  }
+  return discussionDisclosure("turn", job, heading, body, messages);
+}
+
+function discussion(messages, turns) {
+  if (!messages.length) return '<p class="hint">No messages yet.</p>';
+  const groups = new Map();
+  // The first encounter positions a turn by its newest or oldest message in the chosen order.
+  for (const msg of messages) {
+    const key = msg.job == null ? `message-${msg.id}` : `turn-${msg.job}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(msg);
+  }
+  const jobs = new Map(turns.map(turn => [turn.id, turn]));
+  return [...groups.values()].map(group => {
+    const msg = group[0];
+    if (msg.job != null) return discussionTurn(group, jobs.get(msg.job));
+    const heading = `<strong>${escapeHTML(label(msg.speaker))}</strong><span class="meta">${escapeHTML(messageTime(msg))}</span>`;
+    return discussionDisclosure("standalone", msg.id, heading, msg.body, group);
   }).join("");
 }
 
@@ -296,7 +414,14 @@ function issues(entries) {
   return html;
 }
 
-function turnList(turns) {
+function retryCheckbox(id, title, {selected, pending}) {
+  const checked = selected.has(id) ? " checked" : "";
+  const disabled = pending ? " disabled" : "";
+  return `<label class="check turn-choice"><input type="checkbox" data-select-turn="${id}"
+    aria-label="Select turn #${id} for retry"${checked}${disabled}>${title}</label>`;
+}
+
+function turnList(turns, retries = null) {
   if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
   const experimentInstructions = [];
   if (view.config.allow_local_builds === false) {
@@ -306,10 +431,22 @@ function turnList(turns) {
     experimentInstructions.push("Start the server with --build-slots to enable experiments.");
   }
   return turns.map(turn => {
-    const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
-      repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
+    const refs = [`Turn #${escapeHTML(turn.id)}`];
+    if (turn.task) {
+      refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
+    }
+    refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+      .filter(Boolean).map(escapeHTML));
+    let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
+    const selectedAttempt = retries?.selected.get(turn.id);
+    if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
+      title = retryCheckbox(turn.id, title, retries);
+    }
     let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
-      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${escapeHTML(refs.join(" · "))}</span></div>${modelDetails(turn.model_info)}`;
+      ${title}<span class="meta">${refs.join(" · ")}</span></div>${modelDetails(turn.model_info)}`;
+    if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
+      html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
+    }
     if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
@@ -327,12 +464,71 @@ function turnList(turns) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
-    if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
+    if (turn.status === "failed") {
+      const disabled = retries?.pending ? " disabled" : "";
+      html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
+    }
     return html + "</article>";
   }).join("");
 }
 
+function turnsPage() {
+  if (turnRetries?.repository !== turnsRepository) {
+    turnRetries = {repository: turnsRepository, selected: new Map(), pending: false, results: [], error: ""};
+  }
+  const {selected, pending, results, error} = turnRetries;
+  const outcomes = {
+    queued: "Queued", not_failed: "Skipped · no longer failed", turn_changed: "Skipped · turn changed since selection",
+    not_found: "Skipped · turn no longer exists", outside_repository: "Skipped · outside the selected repository",
+  };
+  const feedback = results.length ? `<div data-retry-feedback tabindex="-1" role="status"><h3>Retry results</h3><ul>${results.map(result =>
+    `<li>Turn #${escapeHTML(result.id)} · ${escapeHTML(outcomes[result.outcome] ?? result.outcome)}</li>`).join("")}</ul></div>` : "";
+  const visible = new Set(view.jobs.map(turn => turn.id));
+  const missing = [...selected.keys()].filter(id => !visible.has(id)).map(id =>
+    retryCheckbox(id, `Turn #${id} is no longer listed`, turnRetries)).join("");
+  let button = "";
+  if (selected.size || view.jobs.some(turn => turn.status === "failed")) {
+    button = `<button type="button" data-action="retry-selected"${selected.size ? "" : " disabled"}${pending ? ' aria-disabled="true"' : ""}>
+      ${pending ? "Retrying…" : `Retry selected (${selected.size})`}</button>`;
+  }
+  const failure = error ? `<p class="error" data-retry-feedback tabindex="-1" role="alert">${escapeHTML(error)}</p>` : "";
+  return `<section class="panel panel-pad">${feedback}${failure}
+    ${missing}${orderedList("turns", view.jobs, turns => turnList(turns, turnRetries), button)}</section>`;
+}
+
+async function retrySelectedTurns() {
+  const state = turnRetries;
+  if (page !== "turns" || $("#content").inert || !state?.selected.size || state.pending) return;
+  // Retry exactly the attempts that were checked, even if a live update has replaced one.
+  const jobs = [...state.selected].map(([id, attempt]) => ({id, attempt}));
+  state.pending = true;
+  state.error = "";
+  state.results = [];
+  paint();
+  try {
+    const {results} = await api("retry", {jobs, repo: state.repository || null});
+    state.results = results;
+    state.selected.clear();
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.pending = false;
+    if (state === turnRetries) {
+      const focusFeedback = document.activeElement?.dataset?.action === "retry-selected";
+      paint();
+      if (focusFeedback) $("[data-retry-feedback]")?.focus();
+    }
+  }
+}
+
 function detail(task) {
+  if (!task && taskRoute) {
+    if (taskRoute.id === null) return '<section class="work-order blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
+    const hint = view.missing_task === taskRoute.id ? "No task with this ID exists in this workspace." :
+      "Restart the Zavod server to open this task link.";
+    return `<section class="work-order blank"><h2>Task #${taskRoute.id} is unavailable</h2>
+      <p class="hint">${hint}</p></section>`;
+  }
   if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
     <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
   if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
@@ -346,9 +542,9 @@ function detail(task) {
     submit = submission?.pending ? '<button type="button" class="primary" disabled>Submitting…</button>' :
       action("submit", "Submit task", true);
   }
-  const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
-  const names = tabs.map(([key, name]) =>
-    `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
+  const tab = taskRoute.tab;
+  const names = detailTabs.map(key =>
+    `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
   if (tab === "issues") {
@@ -356,8 +552,9 @@ function detail(task) {
   }
   if (tab === "turns") body = orderedList("turns", task.turns, turnList);
   if (tab === "discussion") {
-    body = orderedList("discussion", view.thread, thread,
+    const list = orderedList("discussion", view.thread, messages => discussion(messages, task.turns),
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
+    body = `<div data-discussion-task="${escapeHTML(task.id)}">${list}</div>`;
   }
   return `<section class="work-order"><header class="detail-head"><div class="order-meta">
     ${badge(task.state)}<span class="order-id">Task #${task.id}</span></div><h2>${escapeHTML(task.title)}</h2>
@@ -372,6 +569,7 @@ function detail(task) {
 const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
 
 function taskRow(task) {
+  const selected = task.id === taskRoute?.id;
   const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
     queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
   const work = groups.map(({stage, status, count}) => {
@@ -381,7 +579,7 @@ function taskRow(task) {
   if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
   const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
   return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
-    aria-pressed="${task.id === selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+    aria-pressed="${selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
       ${work.length ? badge(task.state) : ""}</span>
     <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
     <strong>${escapeHTML(task.title)}</strong>
@@ -410,7 +608,8 @@ function repositoriesPage(path) {
   const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
-    const panel = {key, path};
+    const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
+    const panel = {key, path, focusedTaskLink};
     repositoryPanel = panel;
     api("repository-status", {repo: path}).then(result => { panel.result = result; })
       .catch(error => { panel.error = error.message; })
@@ -466,7 +665,7 @@ function branchPanel(title, branches, {error, empty, button}) {
   else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
   for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
-      <strong>${escapeHTML(branch.title)}</strong>
+      <a data-task-link="branch-${escapeHTML(branch.id)}" href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
         ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
       ${button(branch)}</div></article>`;
@@ -623,19 +822,17 @@ function mergePull(number) {
 
 function selectTasks(repository, task = null, detailTab = "overview") {
   // A dialog callback can change the selection before its caller restarts the poll.
-  watching?.abort();
+  watching?.controller.abort();
   page = "tasks";
   selectedRepository = repository;
-  selected = task;
-  tab = detailTab;
+  taskRoute = task === null ? null : {id: task, tab: detailTab};
 }
 
 function selectRepository(path) {
   page = "repositories";
+  if (selectedRepository !== path) taskRoute = null;
   selectedRepository = path;
   repositoryPanel = null;
-  selected = null;
-  tab = "overview";
 }
 
 function paintRepositoryMenu(activeRepository) {
@@ -704,7 +901,71 @@ function paintBuildHosts() {
   }
 }
 
-function paint(pendingTaskFocus) {
+function discussionAnchor(discussion, focused) {
+  const insideHistory = discussion.getBoundingClientRect().top <= 0;
+  const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
+  const focusedDisclosure = focused?.closest("details[open]");
+  let focusedSummary;
+  let messageInFocusedDisclosure;
+  let firstMessage;
+  let firstSummary;
+  for (const row of rows) {
+    const {top, bottom} = row.getBoundingClientRect();
+    if (top >= window.innerHeight) break;
+    if (bottom <= 0) continue;
+    const anchor = {id: row.id, top};
+    if (row.hasAttribute("data-discussion-message")) {
+      if (row === focused) return anchor;
+      if (focusedDisclosure?.contains(row)) messageInFocusedDisclosure ??= anchor;
+      firstMessage ??= anchor;
+    } else if (row === focused) {
+      focusedSummary = anchor;
+    } else if (insideHistory) {
+      firstSummary ??= anchor;
+    }
+  }
+  // When open turns share the viewport, focus identifies which visible passage to keep in place.
+  return messageInFocusedDisclosure ?? firstMessage ?? focusedSummary ?? firstSummary;
+}
+
+function discussionFocusSelector(discussion, focused) {
+  if (!focused || !discussion.closest(".work-order").contains(focused)) return;
+  if (focused.id) return `#${CSS.escape(focused.id)}`;
+  for (const attribute of ["data-tab", "data-action"]) {
+    if (focused.hasAttribute(attribute)) {
+      return `[${attribute}="${CSS.escape(focused.getAttribute(attribute))}"]`;
+    }
+  }
+}
+
+function paintTaskBoard(content, liveUpdate, focused) {
+  const queue = content.querySelector(".queue");
+  const sameScope = queue?.dataset.scope === selectedRepository;
+  const scrollTop = sameScope ? queue.scrollTop : 0;
+  const control = focused?.dataset;
+  const focusedNewTask = sameScope && control?.action === "new";
+  const onDiscussion = taskRoute?.tab === "discussion" && view.detail;
+  const discussion = onDiscussion && content.querySelector(`[data-discussion-task="${view.detail.id}"]`);
+  const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
+  const focusSelector = discussion && discussionFocusSelector(discussion, focused);
+  const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
+  content.innerHTML = taskBoard();
+  if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
+  for (const id of opened) {
+    const summary = document.getElementById(id);
+    if (summary) summary.parentElement.open = true;
+  }
+  if (control?.task) content.querySelector(`[data-task="${control.task}"]`)?.focus({preventScroll: true});
+  else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
+  else if (focusSelector) content.querySelector(focusSelector)?.focus({preventScroll: true});
+  else if (control?.tab && control.tab === taskRoute?.tab) {
+    content.querySelector('[data-tab][aria-current="true"]')?.focus({preventScroll: true});
+  }
+  const row = anchor && document.getElementById(anchor.id);
+  if (row) window.scrollBy(0, row.getBoundingClientRect().top - anchor.top);
+}
+
+function paint({liveUpdate = false, pendingFocus} = {}) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -756,25 +1017,36 @@ function paint(pendingTaskFocus) {
   }
   buildHostsMarkup = null;
   const content = $("#content");
-  const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") {
-    const queue = content.querySelector(".queue");
-    const sameScope = queue?.dataset.scope === selectedRepository;
-    const scrollTop = sameScope ? queue.scrollTop : 0;
-    const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
-    const focusedNewTask = sameScope && document.activeElement?.dataset?.action === "new";
-    content.innerHTML = taskBoard();
-    if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
-    if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
-    else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
+  const focusOnBody = document.activeElement === document.body;
+  const focused = focusOnBody ? pendingFocus : document.activeElement;
+  const focusedControl = focused?.dataset;
+  let focusedTaskLink = focusedControl?.taskLink;
+  if (page === "tasks") paintTaskBoard(content, liveUpdate, focused);
+  if (page === "repositories") {
+    content.innerHTML = repositoriesPage(selectedRepository);
+    if (repositoryPanel) {
+      if (focusOnBody) focusedTaskLink ??= repositoryPanel.focusedTaskLink;
+      // The branch list may be replaced briefly by a loading state.
+      repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
+    }
   }
-  if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
-  if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
+  if (page === "turns") content.innerHTML = turnsPage();
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
-  if (focusedSort) {
+  if (focusedTaskLink) {
+    const link = [...content.querySelectorAll("a[data-task-link]")]
+      .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
+    link?.focus({preventScroll: true});
+  }
+  if (focusedControl?.sortOrder) {
     const sort = content.querySelector("[data-sort-order]");
-    if (sort?.dataset.sortOrder === focusedSort) sort.focus({preventScroll: true});
+    if (sort?.dataset.sortOrder === focusedControl.sortOrder) sort.focus({preventScroll: true});
+  } else if (focusedControl?.selectTurn) {
+    content.querySelector(`[data-select-turn="${Number(focusedControl.selectTurn)}"]`)?.focus({preventScroll: true});
+  } else if (focusedControl?.action === "retry-selected") {
+    content.querySelector('[data-action="retry-selected"]')?.focus({preventScroll: true});
+  } else if (focusedControl?.retryFeedback !== undefined) {
+    content.querySelector("[data-retry-feedback]")?.focus({preventScroll: true});
   }
 }
 
@@ -870,12 +1142,12 @@ function taskForm(edit) {
     if (submitNow) {
       const submitted = await submitTask(result.id);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
-        if (submitted) watch();
+        if (submitted) refreshView();
         else paint();
       }
     }
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
-    if (edit || isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
+    if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
 }
 
@@ -908,9 +1180,9 @@ function messageForm(kind, task) {
   const fields = (kind === "helper" && !task ? repoField(repository) : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
-  modal(title, fields, submit, async form => {
+  modal(title, fields, submit, async (form, submitter, isCurrent) => {
     await api(kind, {task, ...Object.fromEntries(form)});
-    if (task) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
+    if (task && isCurrent()) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
   });
 }
 
@@ -1085,8 +1357,13 @@ function handleAction(id) {
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "all-tasks") {
+    const inQueue = page === "tasks" && !selectedRepository;
+    if (inQueue && !taskRoute && $("#content").inert) return;
+    // Reselecting the visible default only adds a history entry if the server now chooses another task.
+    const refreshDefault = inQueue && !$("#content").inert &&
+      taskRoute?.tab === "overview" && taskRoute.id === view.tasks.at(-1)?.id;
     selectTasks("");
-    return watch();
+    return watch({deferHistory: refreshDefault});
   }
   if (id === "add-build-host") return buildHostForm();
   if (id === "local-build-settings") {
@@ -1122,9 +1399,9 @@ function handleAction(id) {
   }
   if (id === "add-repo") {
     return modal("Add repository", field("path", "Checkout path on the server", "", "text", true),
-      "Add repository", async form => {
+      "Add repository", async (form, submitter, isCurrent) => {
         const result = await api("add-repo", {path: form.get("path")});
-        selectRepository(result.repository);
+        if (isCurrent()) selectRepository(result.repository);
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
@@ -1133,8 +1410,6 @@ function handleAction(id) {
       <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
       You can still access any Git branch and worktree on the server.</p>`, "Delete task", async () => {
         await api("delete", {task});
-        selected = null;
-        tab = "overview";
         taskSubmissions.delete(task);
       });
   }
@@ -1156,18 +1431,29 @@ function handleAction(id) {
 }
 
 document.addEventListener("click", async event => {
-  const button = event.target.closest("button");
+  const control = event.target.closest("button, a[data-task-link]");
+  const button = control?.tagName === "BUTTON" ? control : null;
   const picker = $("#repository-picker");
   if (picker.open && (button || !picker.contains(event.target))) {
     if (button && picker.contains(button)) picker.querySelector("summary").focus();
     picker.open = false;
   }
-  if (!button || !view) return;
-  const data = button.dataset;
+  if (!control || !view) return;
+  const data = control.dataset;
   try {
-    if (data.page) {
+    if (data.taskLink !== undefined) {
+      const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+      if (event.defaultPrevented || event.button !== 0 || modified) return;
+      event.preventDefault();
+      const {id, tab} = readTaskRoute(control.search);
+      selectTasks(page === "turns" ? turnsRepository : selectedRepository, id, tab);
+      watch({focusTaskTab: true});
+    } else if (data.page) {
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
-      if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
+      if (data.page === "helper" && page === "turns" && selectedRepository !== turnsRepository) {
+        taskRoute = null;
+        selectedRepository = turnsRepository;
+      }
       page = data.page;
       watch();
     } else if (data.repositoryPage) {
@@ -1189,28 +1475,40 @@ document.addEventListener("click", async event => {
       }
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
-    else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
+    else if (data.task) { selectTasks(selectedRepository, Number(data.task)); watch(); }
     else if (data.tab) {
-      tab = data.tab;
+      taskRoute.tab = data.tab;
+      saveLocation();
       paint();
       if (data.message) {
         const message = $(`#message-${Number(data.message)}`);
-        message?.focus({preventScroll: true});
-        message?.scrollIntoView({block: "start"});
+        if (message) {
+          message.closest(".discussion-entry").open = true;
+          message.focus({preventScroll: true});
+          message.scrollIntoView({block: "start"});
+        }
       }
     }
     else if (data.action === "submit") {
       const task = view.detail.id;
-      button.disabled = true;
-      if (await submitTask(task)) watch();
+      control.disabled = true;
+      if (await submitTask(task)) refreshView();
       else paint();
-    } else if (data.action) handleAction(data.action);
-    else if (data.answer) await answerTurn(button);
-    else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
+    } else if (data.action === "retry-selected") await retrySelectedTurns();
+    else if (data.action) handleAction(data.action);
+    else if (data.answer) await answerTurn(control);
+    else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
-      await api(data.schedule, {});
-      $("#dialog").close();
-      watch();
+      const dialog = $("#dialog");
+      const editor = submitEditor;
+      try {
+        await api(data.schedule, {});
+        if (dialog.open && submitEditor === editor) dialog.close();
+        refreshView();
+      } catch (error) {
+        if (dialog.open && submitEditor === editor) $("#form-error").textContent = error.message;
+        else notice(error.message);
+      }
     } else if (data.decision) {
       const task = view.detail.id;
       modal(`${label(data.decision)} issue #${data.issue}`, field("reason", "Reason", "", "textarea", true),
@@ -1240,6 +1538,29 @@ $("#repo-filter").addEventListener("change", event => {
 
 $("#content").addEventListener("change", async event => {
   const {target} = event;
+  if (target.dataset?.selectTurn) {
+    if (page !== "turns" || $("#content").inert || turnRetries.pending) return;
+    const id = Number(target.dataset.selectTurn);
+    const turn = view.jobs.find(item => item.id === id);
+    const {selected} = turnRetries;
+    if (target.checked) {
+      if (turn?.status === "failed" && !selected.has(id)) selected.set(id, turn.attempts);
+    } else {
+      selected.delete(id);
+      const choice = target.closest("label");
+      choice?.closest(".entry")?.querySelector("[data-retry-attempt]")?.remove();
+      if (!turn) choice?.remove();
+      else if (turn.status !== "failed" && choice) {
+        target.remove();
+        choice.replaceWith(...choice.childNodes);
+      }
+    }
+    const button = $('[data-action="retry-selected"]');
+    button.textContent = `Retry selected (${selected.size})`;
+    button.disabled = !selected.size;
+    button.hidden = !selected.size && !view.jobs.some(item => item.status === "failed");
+    return;
+  }
   if (target.id === "pr-target") {
     target.disabled = true;
     await setPrTarget(target.value);
@@ -1252,7 +1573,8 @@ $("#content").addEventListener("change", async event => {
 });
 
 $("#merged-filter").addEventListener("change", () => {
-  tab = "overview";
+  if (!$("#merged-filter").checked && view.detail?.state === "merged") taskRoute = null;
+  else if (taskRoute) taskRoute.tab = "overview";
   watch();
 });
 
@@ -1270,7 +1592,7 @@ $("#editor").addEventListener("submit", async event => {
     await editor(form, event.submitter, isCurrent);
     const current = isCurrent();
     if (current) dialog.close();
-    if (current || !isNewTask) watch();
+    if (current || !isNewTask) refreshView();
   } catch (error) {
     if (isCurrent()) $("#form-error").textContent = error.message;
     else notice(error.message);
@@ -1281,8 +1603,20 @@ $("#editor").addEventListener("submit", async event => {
 
 $("#login").addEventListener("submit", event => {
   event.preventDefault();
-  token = event.currentTarget.elements.token.value.trim();
-  event.currentTarget.reset();
-  watch();
+  const form = event.currentTarget;
+  const enteredToken = form.elements.token.value.trim();
+  if (!enteredToken) {
+    $("#login-error").textContent = "Enter a token to connect.";
+    form.elements.token.focus();
+    return;
+  }
+  token = enteredToken;
+  $("#login-error").textContent = "";
+  form.reset();
+  openLocation();
 });
-if (token) watch();
+window.addEventListener("popstate", openLocation);
+window.addEventListener("hashchange", () => {
+  if (location.hash) openLocation();
+});
+openLocation();
