@@ -12,6 +12,8 @@ RUN git config --system user.name Zavod \
 
 WORKDIR /opt/zavod
 COPY zavod/ zavod/
+ARG ZAVOD_BUILD_REVISION
+RUN printf '%s\n' "$ZAVOD_BUILD_REVISION" > zavod/_build_revision
 ENV PYTHONDONTWRITEBYTECODE=1
 USER node
 EXPOSE 8765

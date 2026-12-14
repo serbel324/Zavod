@@ -15,6 +15,7 @@ from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
 from .runner import AgentExit, Control, Interrupted
+from .server_info import server_info
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -42,6 +43,7 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.server_info = server_info()
         self.instance = store.config()["instance"]
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
@@ -129,6 +131,8 @@ class Service:
                     result = self.store.command(name, data, self.workspace)
                     if catalog is not None:
                         validate_model_choices(data, result, catalog)
+                if name in ("config", "halt", "resume"):
+                    result.update(self.server_info)
                 if name == "halt":
                     for _, control in [*self.active.values(), *self.submissions.values()]:
                         control.cancel()
@@ -566,7 +570,7 @@ class Service:
             version = self.version(page)
             if version == data.get("after"):
                 return {"version": version}
-            config = self.store.config()
+            config = self.store.config() | self.server_info
             repository = None
             if data.get("repo") is not None:
                 selector = nonempty(data["repo"], "repo")

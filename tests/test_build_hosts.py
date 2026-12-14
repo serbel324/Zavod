@@ -238,7 +238,7 @@ class BuildHostsTest(unittest.TestCase):
         self.open_service(build_slots=2)
 
         paused = self.snapshot()
-        self.assertEqual(paused["config"], configured)
+        self.assertEqual(paused["config"], {**configured, "server_started_at": paused["config"]["server_started_at"]})
         self.assertEqual(paused["build_slots"], 2)
         turns = self.service.view({"page": "turns"})
         self.assertIs(turns["config"]["allow_local_builds"], False)

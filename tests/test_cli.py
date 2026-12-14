@@ -64,12 +64,29 @@ class CliTest(unittest.TestCase):
     def test_legacy_config_read_and_limit_update(self):
         code, stdout, stderr, bodies = self.run_cli("config", responses=[LEGACY_CONFIG])
         self.assertEqual((code, stderr, bodies), (0, "", [{}]))
-        self.assertEqual(stdout, "Parallel agent limit 1, scheduling enabled\n")
+        self.assertEqual(stdout.splitlines(), [
+            "Parallel agent limit 1, scheduling enabled",
+            "This server does not report its start time or revision.",
+        ])
 
         updated = {**LEGACY_CONFIG, "parallelism": 2}
         code, stdout, stderr, bodies = self.run_cli("--json", "config", "--limit", "2", responses=[updated])
         self.assertEqual((code, stderr, bodies), (0, "", [{"limit": 2}]))
         self.assertEqual(json.loads(stdout), updated)
+
+    def test_config_reports_the_running_server(self):
+        started = "2026-03-10T09:30:45.123456+00:00"
+        for revision in ("1234567890abcdef1234567890abcdef12345678", None):
+            with self.subTest(revision=revision):
+                config = {**LEGACY_CONFIG, "server_started_at": started, "server_revision": revision}
+                code, stdout, stderr, bodies = self.run_cli("config", responses=[config])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertIn(f"Server started: {started}", stdout.splitlines())
+                self.assertIn(f"Server revision: {revision or 'Unavailable'}", stdout.splitlines())
+
+                code, stdout, stderr, bodies = self.run_cli("--json", "config", responses=[config])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                self.assertEqual(json.loads(stdout), config)
 
     def test_cli_reports_unsupported_model_writes_in_both_output_modes(self):
         for options, model in (([], "test-model"), (["--json"], "test-model"), (["--json"], "")):
