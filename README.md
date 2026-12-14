@@ -67,6 +67,8 @@ Select a checkout in that menu and use **New task** on its **Overview** or besid
 
 Use **Tasks** in the repository bar to see that checkout’s tasks. **All tasks** in the repository menu includes tasks from removed checkouts. **Turns** has its own **Repository** filter. In the CLI, run `python3 -m zavod list --repo api` or `python3 -m zavod jobs --repo api`. All checkouts share one priority queue, parallel-agent limit, build-slot pool and helper conversation.
 
+In **Turns**, check the failed turns you want to retry and choose **Retry selected**. Changing the repository filter clears the selection. From the CLI, run `python3 -m zavod retry 12 18 23` with your turn IDs. Each distinct ID gets a result. Zavod requeues a turn only if the selected attempt is still failed. The multi-ID command exits with status 1 if it skips any turn. To retry one turn, use `python3 -m zavod retry 12`.
+
 Select a checkout in the repository menu to open its **Overview** and see its remote, current branch, worktree status and merge target. A branch appears under **Ready to merge** when its tip matches a delivered task’s approved commit, has changes to integrate, and merges cleanly into the target. Checking divergent histories requires Git 2.38 or newer. Use **Refresh** after changing branches or PRs outside Zavod.
 
 For a checkout with no remote or a filesystem remote, **Merge** integrates the approved commit into local `main`. If `main` is checked out, its worktree must be clean. Otherwise Zavod merges in a temporary worktree.
@@ -87,7 +89,9 @@ Set **Branch name** to `area/component/feature`, for example `storage/disk/impro
 
 When a task is **Waiting for input**, select its queue row to see the agent’s question at the top of the work order’s **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
 
-The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
+The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. When a reviewer proposes blockers, a read-only **Sceptic** checks each one against the task and the reviewed design or code. Its verdicts appear in Discussion. Kept findings become reviewer-owned issues. If all findings are filtered and no issues remain open, the design advances to implementation or the code is approved at the reviewed revision.
+
+**Issues** records who opened each finding and its disposition. Human issues go directly to the issue list. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 
 On the workspace **Turns** page, follow **Task #…** to see that task’s turns. On a repository’s **Overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Anyone opening the link needs access to the same Zavod instance.
 

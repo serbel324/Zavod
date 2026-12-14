@@ -7,6 +7,7 @@ class Invalid(ValueError):
 ROLES = {
     "design": "author", "implement": "author",
     "design_review": "reviewer", "code_review": "reviewer",
+    "sceptic": "sceptic",
     "experiment": "experimenter", "help": "helper",
 }
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
@@ -16,6 +17,7 @@ ACTIONS = {
     "implement": ["submit", "propose_design", "input", "experiment"],
     "design_review": ["approve", "changes", "input", "experiment"],
     "code_review": ["approve", "changes", "input", "experiment"],
+    "sceptic": ["assess"],
     "experiment": ["pass", "fail", "inconclusive"],
     "help": ["reply"],
 }
@@ -74,9 +76,15 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
     if resolve_conflicts:
         fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}
     if ROLES[stage] == "reviewer":
-        for key in ("open_issues", "resolve_issues", "dismiss_issues"):
+        for key in ("open_issues", "blocking_issues", "resolve_issues", "dismiss_issues"):
             fields[key] = {"type": "array", "items": {
                 "type": "string" if key == "open_issues" else "integer"}}
+    if stage == "sceptic":
+        fields["verdicts"] = {"type": "array", "items": {
+            "type": "object", "properties": {
+                "candidate": {"type": "integer"}, "decision": {"type": "string", "enum": ["keep", "filter"]},
+                "reason": {"type": "string"}},
+            "required": ["candidate", "decision", "reason"], "additionalProperties": False}}
     if stage == "code_review" and experiments:
         fields["followup_scenario"] = {"type": "string"}
     if stage == "help" and editable_draft:
@@ -102,7 +110,8 @@ def integer(value, name):
     return value
 
 
-def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False):
+def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False,
+                    issues=(), candidates=()):
     schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
                            resolve_conflicts=resolve_conflicts)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
@@ -147,7 +156,7 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
             nonempty(result["followup_scenario"], "follow-up scenario")
             nonempty(result["pass_condition"], "follow-up pass condition")
     seen = set()
-    for key in ("open_issues", "resolve_issues", "dismiss_issues"):
+    for key in ("open_issues", "blocking_issues", "resolve_issues", "dismiss_issues"):
         if key not in result:
             continue
         if not isinstance(result[key], list):
@@ -160,3 +169,22 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
                 if value in seen:
                     raise Invalid("A finding can have only one disposition per review")
                 seen.add(value)
+    if ROLES[stage] == "reviewer":
+        blockers = result["blocking_issues"]
+        if result["action"] == "changes":
+            if not (result["open_issues"] or blockers):
+                raise Invalid("A changes request must cite at least one new or existing blocker")
+        elif result["open_issues"] or blockers:
+            raise Invalid("Propose or cite blockers only in a changes request")
+        if set(blockers) - {issue["id"] for issue in issues if issue["state"] == "open"}:
+            raise Invalid("Existing blockers must reference open issues from this task")
+    if stage == "sceptic":
+        verdicts = result["verdicts"]
+        if not isinstance(verdicts, list) or len(verdicts) != len(candidates):
+            raise Invalid("Return one verdict per proposed blocker")
+        for number, verdict in enumerate(verdicts, 1):
+            if not isinstance(verdict, dict) or set(verdict) != {"candidate", "decision", "reason"}:
+                raise Invalid("Invalid sceptic verdict fields")
+            if integer(verdict["candidate"], "candidate") != number or verdict["decision"] not in ("keep", "filter"):
+                raise Invalid("Return keep or filter for each candidate in numbered order")
+            nonempty(verdict["reason"], "verdict reason")

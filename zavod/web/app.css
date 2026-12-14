@@ -23,7 +23,8 @@ button, input, textarea, select { font: inherit; color: inherit }
 button, select, input, textarea { border: 1px solid var(--rule); border-radius: 0; background: var(--paper) }
 button { padding: 8px 13px; font-size: .88rem; font-weight: 650; cursor: pointer }
 button:hover, select:hover { background: var(--soft) }
-button:disabled, [inert] button, [inert] select { opacity: .55; cursor: wait }
+button:disabled, [inert] button, [inert] select,
+[data-action="retry-selected"][aria-disabled="true"] { opacity: .55; cursor: wait }
 :focus-visible { outline: 3px solid #265d9b; outline-offset: 3px }
 .primary { background: var(--ink); color: var(--paper) }
 .primary:hover { background: #45443d }
@@ -190,6 +191,7 @@ dialog:has(.agent-models) { width: min(760px, calc(100% - 28px)) }
   .agent-role > label { grid-column: 1 / -1 }
 }
 label.check { display: flex; align-items: center; gap: 9px }
+.turn-choice { margin: 0; font-size: inherit; cursor: pointer }
 .check input { width: auto; accent-color: var(--ink) }
 .hint { margin-top: 9px }
 .connect { min-height: 100vh; display: grid; place-items: center; padding: 16px }

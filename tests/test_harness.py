@@ -216,6 +216,29 @@ class ReviewPrompt(unittest.TestCase):
                     self.assertEqual(instruction in instructions, not allowed)
 
 
+class ReviewProtocol(unittest.TestCase):
+    def test_changes_requires_new_candidates_or_open_issue_ids(self):
+        issues = [{"id": 7, "state": "open"}, {"id": 8, "state": "resolved"}]
+        review = dict(action="changes", message="Review complete", input_options=[], pass_condition="",
+                      open_issues=[], blocking_issues=[7], resolve_issues=[], dismiss_issues=[])
+        validate_result("design_review", review, issues=issues)
+        validate_result("design_review", dict(review, blocking_issues=[], open_issues=["New failure"]))
+        for edits in ({"blocking_issues": []}, {"blocking_issues": [8]}, {"blocking_issues": [9]},
+                      {"resolve_issues": [7]}, {"action": "approve"},
+                      {"action": "experiment", "blocking_issues": [], "open_issues": ["Unscreened"], "pass_condition": "passes"}):
+            with self.subTest(edits=edits), self.assertRaises(Invalid):
+                validate_result("design_review", dict(review, **edits), issues=issues)
+
+    def test_sceptic_must_decide_each_candidate_once_with_a_reason(self):
+        first = dict(candidate=1, decision="keep", reason="Breaks empty input")
+        second = dict(candidate=2, decision="filter", reason="Outside the requested change")
+        for verdicts in ([first], [second, first], [first, first], [first, dict(second, reason=" ")],
+                         [first, dict(second, decision="open")]):
+            with self.subTest(verdicts=verdicts), self.assertRaises(Invalid):
+                validate_result("sceptic", dict(action="assess", message="Done", verdicts=verdicts),
+                                candidates=["Empty input", "Unrelated cleanup"])
+
+
 class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
         for stage, response in (
@@ -223,7 +246,7 @@ class ExperimentProtocol(unittest.TestCase):
                            "input_options": []}),
             ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
                              "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
-                             "dismiss_issues": [], "input_options": []}),
+                             "dismiss_issues": [], "blocking_issues": [], "input_options": []}),
         ):
             with self.subTest(stage=stage):
                 validate_result(stage, response)
@@ -921,7 +944,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(approved["issues"][0]["state"], "resolved")
         self.assertEqual([(turn["stage"], turn["outcome"]) for turn in approved["turns"][:-1]], [
             ("design", "submit"), ("design_review", "approve"), ("implement", "submit"),
-            ("code_review", "changes"), ("implement", "submit"), ("code_review", "approve"),
+            ("code_review", "changes"), ("sceptic", "assess"), ("implement", "submit"), ("code_review", "approve"),
         ])
         merge = approved["turns"][-1]
         self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
@@ -5569,7 +5592,8 @@ signal.pause()
             self.assertEqual(store.config()["halted"], 1)
             self.assertIs(store.config()["auto_resolve_conflicts"], True)
             self.assertIs(store.config()["allow_local_builds"], True)
-            self.assertEqual(store.config()["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
+            self.assertEqual(store.config()["models"],
+                             dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             self.assertTrue(store.task(9)["experiments"])
@@ -5696,9 +5720,11 @@ signal.pause()
         self.wait_idle()
         state = self.cmd("show", task=task["id"])
         self.assertEqual(state["state"], "delivered")
-        self.assertEqual(state["issues"][0]["state"], "resolved")
+        blocker, = state["issues"]
+        self.assertEqual((blocker["opener"], blocker["state"], blocker["body"]),
+                         ("reviewer", "resolved", "The changed parser rejects the required empty input."))
         self.assertEqual([turn["stage"] for turn in state["turns"]],
-                         ["design", "design_review", "implement", "code_review", "implement",
+                         ["design", "design_review", "implement", "code_review", "sceptic", "implement",
                           "code_review", "experiment", "code_review", "experiment"])
         experiments = [t for t in state["turns"] if t["stage"] == "experiment"]
         for turn in experiments:
@@ -5712,6 +5738,47 @@ signal.pause()
                          ("experiment", "pass", state["revision"]))
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
+
+    def test_filtered_findings_after_restart_route_using_current_open_issues(self):
+        candidate = "Rename the parser module"
+        for design, human_issue, next_stage in ((True, False, "implement"), (True, True, "design"),
+                                               (False, False, None), (False, True, "implement")):
+            with self.subTest(design=design, human_issue=human_issue):
+                task = self.submit("Update parser", design=design)["id"]
+                with self.store.db:
+                    author = self.store.claim(1)
+                    revision = author["revision"]
+                    self.store.finish(author, dict(action="submit", message="Ready"), revision)
+                    review = self.store.claim(1)
+                    self.store.finish(review, dict(action="changes", message="Consider this rename.",
+                                                   open_issues=[candidate]), revision)
+                    interrupted = self.store.claim(1)
+                self.assertEqual(interrupted["stage"], "sceptic")
+                self.assertEqual(self.store.issues(task), [])
+                self.close_store()
+                self.open_store()
+                with self.store.db:
+                    sceptic = self.store.claim(1)
+                self.assertEqual((sceptic["id"], sceptic["revision"]), (interrupted["id"], revision))
+                result, revision = self.runner.run(self.store.context(sceptic), Control())
+                if human_issue:
+                    self.cmd("issue", task=task, message="Preserve the public interface")
+                with self.store.db:
+                    self.store.finish(sceptic, result, revision)
+                detail = self.cmd("show", task=task)
+                self.assertEqual([issue["opener"] for issue in detail["issues"]], ["user"] if human_issue else [])
+                verdict, = [m for m in self.store.chat(task) if m["speaker"] == "sceptic"]
+                self.assertIn(candidate, verdict["body"])
+                self.assertIn(result["verdicts"][0]["reason"], verdict["body"])
+                if next_stage:
+                    turn = detail["turns"][-1]
+                    self.assertEqual((turn["stage"], turn["revision"], turn["status"]), (next_stage, revision, "queued"))
+                    if human_issue:
+                        self.assertIn(f"#{detail['issues'][0]['id']}", turn["request"])
+                else:
+                    self.assertEqual((detail["state"], detail["revision"], len(detail["turns"])),
+                                     ("delivered", revision, 3))
+                self.cmd("delete", task=task)
 
     def test_local_build_setting_pauses_experiments_and_lets_active_work_finish(self):
         self.cmd("config", allow_local_builds=False)
@@ -5777,7 +5844,7 @@ signal.pause()
         self.assertEqual(task["state"], "delivered")
         self.assertFalse(task["experiments"])
         self.assertEqual([turn["stage"] for turn in task["turns"]],
-                         ["design", "design_review", "implement", "code_review", "implement", "code_review"])
+                         ["design", "design_review", "implement", "code_review", "sceptic", "implement", "code_review"])
         with self.assertRaisesRegex(Invalid, "Experiments are disabled"):
             self.cmd("experiment", task=task_id, scenario="Run again", pass_condition="Passes")
         self.assertEqual(self.cmd("show", task=task_id)["turns"], task["turns"])
@@ -5797,7 +5864,7 @@ signal.pause()
         helper = self.cmd("helper", repo="other", message="Use the configured helper")
         self.assertIsNone(helper["model_info"])
         self.cmd("config", models={"author": "author-test", "reviewer": "review-test",
-                                   "experimenter": "build-test", "helper": "--helper-test"},
+                                   "sceptic": "sceptic-test", "experimenter": "build-test", "helper": "--helper-test"},
                  reasoning_efforts={"reviewer": "high", "helper": "low"},
                  fast_modes={"author": True, "helper": False})
 
@@ -5812,7 +5879,7 @@ signal.pause()
         state = self.cmd("show", task=task["id"])
         self.assertEqual(state["state"], "delivered", state["turns"])
         models_by_stage = {"design": "author-test", "implement": "author-test", "design_review": "review-test",
-                           "code_review": "review-test", "experiment": "build-test"}
+                           "code_review": "review-test", "sceptic": "sceptic-test", "experiment": "build-test"}
         self.assertEqual({turn["stage"] for turn in state["turns"]}, set(models_by_stage))
         expected = {}
         for turn in state["turns"]:
@@ -6068,7 +6135,7 @@ signal.pause()
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
         configured = self.cmd("config")
         self.assertEqual(configured["models"], {"author": "provider/author:v2", "reviewer": "review-test",
-                                                "experimenter": None, "helper": None})
+                                                "sceptic": None, "experimenter": None, "helper": None})
         for invalid in (None, [], {"implement": "wrong-key"}, {"helper": 3}, {"helper": "two words"},
                         {"reviewer": "bad\0id"}, {"reviewer": "bad\ud800id"},
                         {"author": "changed", "reviewer": True}):
@@ -6260,6 +6327,153 @@ signal.pause()
         self.assertIsNone(self.cmd("show", task=question)["turns"][0]["input_request"])
         reply, = [message for message in self.cmd("chat", task=question) if message["speaker"] == "user"]
         self.assertEqual((reply["job"], reply["body"]), (turn["id"], "use blue"))
+
+    def test_batch_retry_only_requeues_selected_failures_in_the_repository(self):
+        other_repo = self.make_repo("other")
+        self.cmd("add-repo", path=str(other_repo))
+        first = self.cmd("helper", message="First failure")["id"]
+        second = self.cmd("helper", message="Second failure")["id"]
+        unselected = self.cmd("helper", message="Unselected failure")["id"]
+        outside = self.cmd("helper", repo=str(other_repo), message="Failure in another checkout")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")):
+            self.service.start()
+            self.wait_idle()
+        self.cmd("halt")
+        pending = self.cmd("helper", message="Still queued")["id"]
+        missing = pending + 1
+        before = {turn["id"]: turn for turn in self.cmd("jobs")}
+        self.assertEqual(before[unselected]["status"], "failed")
+        history = self.cmd("chat")
+        request = [dict(id=second, attempt=1), dict(id=outside, attempt=1), dict(id=pending, attempt=None),
+                   dict(id=missing, attempt=None), dict(id=second, attempt=1), dict(id=first, attempt=1)]
+        rows = self.cmd("jobs", ids=[item["id"] for item in request], repo=str(self.repo))
+        self.assertEqual(rows, [dict(id=first, status="failed", attempts=1), dict(id=second, status="failed", attempts=1),
+                                dict(id=pending, status="queued", attempts=0)])
+        self.assertEqual(self.cmd("jobs", ids=[]), [])
+        # Exercise a projection that spans multiple batches, with hits on both sides.
+        self.assertEqual(self.cmd("jobs", ids=[*range(-996, 0), *reversed(list(before)), first]),
+                         [{key: turn[key] for key in ("id", "status", "attempts")} for turn in before.values()])
+
+        result = self.cmd("retry", jobs=request, repo=str(self.repo))
+        self.assertEqual(result["results"], [
+            {"id": second, "outcome": "queued"}, {"id": outside, "outcome": "outside_repository"},
+            {"id": pending, "outcome": "not_failed"}, {"id": missing, "outcome": "not_found"},
+            {"id": first, "outcome": "queued"},
+        ])
+        expected = {**before, first: dict(before[first], status="queued", error=None),
+                    second: dict(before[second], status="queued", error=None)}
+        self.assertEqual({turn["id"]: turn for turn in self.cmd("jobs")}, expected)
+        messages = self.cmd("chat")[len(history):]
+        self.assertCountEqual([(message["job"], message["speaker"]) for message in messages],
+                              [(first, "user"), (second, "user")])
+
+    def test_batch_retry_cannot_repeat_an_execution_or_retry_a_newer_failure(self):
+        failed = self.cmd("helper", message="Retry this failure")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")) as run:
+            self.service.start()
+            self.wait_idle()
+            self.cmd("halt")
+            pending = self.cmd("helper", message="Queued at selection")["id"]
+            snapshot = self.cmd("jobs", ids=[failed, pending])
+            self.assertEqual([(turn["status"], turn["attempts"]) for turn in snapshot],
+                             [("failed", 1), ("queued", 0)])
+            selection = [dict(id=failed, attempt=1), dict(id=pending, attempt=None)]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                requests = [pool.submit(self.cmd, "retry", jobs=selection) for _ in range(2)]
+                outcomes = [request.result(timeout=3)["results"] for request in requests]
+            self.assertCountEqual([result[0] for result in outcomes],
+                                  [dict(id=failed, outcome="queued"), dict(id=failed, outcome="not_failed")])
+            self.assertTrue(all(result[1] == dict(id=pending, outcome="not_failed") for result in outcomes))
+            eligible = self.cmd("helper", message="Another failure")["id"]
+            self.cmd("resume")
+            self.wait_idle()
+            self.cmd("halt")
+            history = self.cmd("chat")
+            self.assertEqual(self.cmd("retry", jobs=[*selection, dict(id=eligible, attempt=1)])["results"],
+                             [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed"),
+                              dict(id=eligible, outcome="queued")])
+            with self.assertRaises(Invalid):
+                self.cmd("retry", job=failed, attempt=1)
+        retry_message, = self.cmd("chat")[len(history):]
+        self.assertEqual((retry_message["job"], retry_message["speaker"]), (eligible, "user"))
+        self.assertEqual([(turn["id"], turn["attempts"], turn["status"]) for turn in self.cmd("jobs")],
+                         [(failed, 2, "failed"), (pending, 1, "failed"), (eligible, 1, "queued")])
+        self.assertEqual(run.call_count, 4)
+
+    def test_batch_retry_waits_for_failed_implementation_worker_to_release_its_control(self):
+        task = self.submit("Implementation to retry")
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        turn_id = turn["id"]
+        self.cmd("config", limit=2)
+        failure_committed = threading.Event()
+        release_failed_worker = threading.Event()
+        retry_started = threading.Event()
+        release_retry = threading.Event()
+        first_worker = None
+        retry_control = None
+        exit_condition = threading.Condition.__exit__
+
+        def pause_after_failure(condition, *exc):
+            handoff = (condition is self.service.changed and threading.current_thread() is first_worker
+                       and not failure_committed.is_set() and self.store.job(turn_id)["status"] == "failed")
+            result = exit_condition(condition, *exc)
+            if handoff:
+                # The failure transaction is committed and dispatch can take the lock.
+                failure_committed.set()
+                release_failed_worker.wait(15)
+            return result
+
+        def run(context, control, _record_model):
+            nonlocal first_worker, retry_control
+            job = context["turn"]
+            if job["id"] == turn_id:
+                if job["attempts"] == 1:
+                    first_worker = threading.current_thread()
+                    raise RuntimeError("Implementation failed")
+                retry_control = control
+                retry_started.set()
+                release_retry.wait(15)
+                control.check()
+            return {"action": "input", "message": "Continue?", "input_options": ["Yes", "Later"]}, job["revision"]
+
+        with (patch.object(threading.Condition, "__exit__", pause_after_failure),
+              patch.object(self.runner, "run", side_effect=run)):
+            self.service.start()
+            try:
+                self.assertTrue(failure_committed.wait(5))
+                self.assertEqual(self.cmd("retry", jobs=[dict(id=turn_id, attempt=1)])["results"],
+                                 [dict(id=turn_id, outcome="queued")])
+                other = self.submit("Use the spare slot")
+                other_turn, = self.cmd("show", task=other["id"])["turns"]
+                self.wait(lambda: self.store.job(other_turn["id"])["status"] == "waiting_input")
+                self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="queued", attempts=1)])
+                self.assertFalse(retry_started.is_set())
+                release_failed_worker.set()
+                self.assertTrue(retry_started.wait(5))
+                self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="running", attempts=2)])
+                self.cmd("halt")
+                self.assertTrue(retry_control.stopped)
+            finally:
+                release_failed_worker.set()
+                release_retry.set()
+                self.wait(lambda: not self.service.active)
+        self.assertEqual(self.cmd("jobs", ids=[turn_id]), [dict(id=turn_id, status="queued", attempts=2)])
+
+    def test_malformed_batch_retry_leaves_all_turns_and_messages_untouched(self):
+        turn = self.cmd("helper", message="Failed selection")["id"]
+        with patch.object(self.runner, "run", side_effect=RuntimeError("Worker failed")):
+            self.service.start()
+            self.wait_idle()
+        self.cmd("halt")
+        before = self.cmd("jobs")
+        history = self.cmd("chat")
+        selection = {"id": turn, "attempt": before[0]["attempts"]}
+        for invalid in (None, {}, {"id": turn}, {"id": turn + 1, "attempt": True},
+                        {"id": "invalid", "attempt": None}):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.cmd("retry", jobs=[selection, invalid])
+            self.assertEqual(self.cmd("jobs"), before)
+            self.assertEqual(self.cmd("chat"), history)
 
     def test_codex_failure_keeps_echoed_prompts_out_of_discussion_and_retries(self):
         criterion = "Preserve the unique task-context marker"

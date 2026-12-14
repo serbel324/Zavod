@@ -20,6 +20,7 @@ let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
 let taskRoute = null;
 let turnsRepository = "";
+let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
@@ -112,6 +113,7 @@ function disconnect(message = "") {
   buildHostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
+  turnRetries = null;
   $("#merged-filter").checked = false;
   page = "tasks";
   sessionStorage.removeItem("zavod.token");
@@ -136,6 +138,7 @@ function refreshView() {
 
 async function watch({deferHistory = false, focusTaskTab = false} = {}) {
   watching?.controller.abort();
+  if (page !== "turns" || turnRetries?.repository !== turnsRepository) turnRetries = null;
   if (!token) return;
   const controller = new AbortController();
   const navigation = {controller, deferHistory, focusTaskTab};
@@ -411,7 +414,14 @@ function issues(entries) {
   return html;
 }
 
-function turnList(turns) {
+function retryCheckbox(id, title, {selected, pending}) {
+  const checked = selected.has(id) ? " checked" : "";
+  const disabled = pending ? " disabled" : "";
+  return `<label class="check turn-choice"><input type="checkbox" data-select-turn="${id}"
+    aria-label="Select turn #${id} for retry"${checked}${disabled}>${title}</label>`;
+}
+
+function turnList(turns, retries = null) {
   if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
   const experimentInstructions = [];
   if (view.config.allow_local_builds === false) {
@@ -427,8 +437,16 @@ function turnList(turns) {
     }
     refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
+    let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
+    const selectedAttempt = retries?.selected.get(turn.id);
+    if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
+      title = retryCheckbox(turn.id, title, retries);
+    }
     let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
-      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${refs.join(" · ")}</span></div>${modelDetails(turn.model_info)}`;
+      ${title}<span class="meta">${refs.join(" · ")}</span></div>${modelDetails(turn.model_info)}`;
+    if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
+      html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
+    }
     if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
@@ -446,9 +464,61 @@ function turnList(turns) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
-    if (turn.status === "failed") html += `<div class="actions"><button data-retry="${turn.id}">Retry turn</button></div>`;
+    if (turn.status === "failed") {
+      const disabled = retries?.pending ? " disabled" : "";
+      html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
+    }
     return html + "</article>";
   }).join("");
+}
+
+function turnsPage() {
+  if (turnRetries?.repository !== turnsRepository) {
+    turnRetries = {repository: turnsRepository, selected: new Map(), pending: false, results: [], error: ""};
+  }
+  const {selected, pending, results, error} = turnRetries;
+  const outcomes = {
+    queued: "Queued", not_failed: "Skipped · no longer failed", turn_changed: "Skipped · turn changed since selection",
+    not_found: "Skipped · turn no longer exists", outside_repository: "Skipped · outside the selected repository",
+  };
+  const feedback = results.length ? `<div data-retry-feedback tabindex="-1" role="status"><h3>Retry results</h3><ul>${results.map(result =>
+    `<li>Turn #${escapeHTML(result.id)} · ${escapeHTML(outcomes[result.outcome] ?? result.outcome)}</li>`).join("")}</ul></div>` : "";
+  const visible = new Set(view.jobs.map(turn => turn.id));
+  const missing = [...selected.keys()].filter(id => !visible.has(id)).map(id =>
+    retryCheckbox(id, `Turn #${id} is no longer listed`, turnRetries)).join("");
+  let button = "";
+  if (selected.size || view.jobs.some(turn => turn.status === "failed")) {
+    button = `<button type="button" data-action="retry-selected"${selected.size ? "" : " disabled"}${pending ? ' aria-disabled="true"' : ""}>
+      ${pending ? "Retrying…" : `Retry selected (${selected.size})`}</button>`;
+  }
+  const failure = error ? `<p class="error" data-retry-feedback tabindex="-1" role="alert">${escapeHTML(error)}</p>` : "";
+  return `<section class="panel panel-pad">${feedback}${failure}
+    ${missing}${orderedList("turns", view.jobs, turns => turnList(turns, turnRetries), button)}</section>`;
+}
+
+async function retrySelectedTurns() {
+  const state = turnRetries;
+  if (page !== "turns" || $("#content").inert || !state?.selected.size || state.pending) return;
+  // Retry exactly the attempts that were checked, even if a live update has replaced one.
+  const jobs = [...state.selected].map(([id, attempt]) => ({id, attempt}));
+  state.pending = true;
+  state.error = "";
+  state.results = [];
+  paint();
+  try {
+    const {results} = await api("retry", {jobs, repo: state.repository || null});
+    state.results = results;
+    state.selected.clear();
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.pending = false;
+    if (state === turnRetries) {
+      const focusFeedback = document.activeElement?.dataset?.action === "retry-selected";
+      paint();
+      if (focusFeedback) $("[data-retry-feedback]")?.focus();
+    }
+  }
 }
 
 function detail(task) {
@@ -950,7 +1020,6 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   const focusOnBody = document.activeElement === document.body;
   const focused = focusOnBody ? pendingFocus : document.activeElement;
   const focusedControl = focused?.dataset;
-  const focusedSort = focusedControl?.sortOrder;
   let focusedTaskLink = focusedControl?.taskLink;
   if (page === "tasks") paintTaskBoard(content, liveUpdate, focused);
   if (page === "repositories") {
@@ -961,7 +1030,7 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
       repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
     }
   }
-  if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
+  if (page === "turns") content.innerHTML = turnsPage();
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
   if (focusedTaskLink) {
@@ -969,9 +1038,15 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
       .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
     link?.focus({preventScroll: true});
   }
-  if (focusedSort) {
+  if (focusedControl?.sortOrder) {
     const sort = content.querySelector("[data-sort-order]");
-    if (sort?.dataset.sortOrder === focusedSort) sort.focus({preventScroll: true});
+    if (sort?.dataset.sortOrder === focusedControl.sortOrder) sort.focus({preventScroll: true});
+  } else if (focusedControl?.selectTurn) {
+    content.querySelector(`[data-select-turn="${Number(focusedControl.selectTurn)}"]`)?.focus({preventScroll: true});
+  } else if (focusedControl?.action === "retry-selected") {
+    content.querySelector('[data-action="retry-selected"]')?.focus({preventScroll: true});
+  } else if (focusedControl?.retryFeedback !== undefined) {
+    content.querySelector("[data-retry-feedback]")?.focus({preventScroll: true});
   }
 }
 
@@ -1419,9 +1494,10 @@ document.addEventListener("click", async event => {
       control.disabled = true;
       if (await submitTask(task)) refreshView();
       else paint();
-    } else if (data.action) handleAction(data.action);
+    } else if (data.action === "retry-selected") await retrySelectedTurns();
+    else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
-    else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
+    else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
       const dialog = $("#dialog");
       const editor = submitEditor;
@@ -1462,6 +1538,29 @@ $("#repo-filter").addEventListener("change", event => {
 
 $("#content").addEventListener("change", async event => {
   const {target} = event;
+  if (target.dataset?.selectTurn) {
+    if (page !== "turns" || $("#content").inert || turnRetries.pending) return;
+    const id = Number(target.dataset.selectTurn);
+    const turn = view.jobs.find(item => item.id === id);
+    const {selected} = turnRetries;
+    if (target.checked) {
+      if (turn?.status === "failed" && !selected.has(id)) selected.set(id, turn.attempts);
+    } else {
+      selected.delete(id);
+      const choice = target.closest("label");
+      choice?.closest(".entry")?.querySelector("[data-retry-attempt]")?.remove();
+      if (!turn) choice?.remove();
+      else if (turn.status !== "failed" && choice) {
+        target.remove();
+        choice.replaceWith(...choice.childNodes);
+      }
+    }
+    const button = $('[data-action="retry-selected"]');
+    button.textContent = `Retry selected (${selected.size})`;
+    button.disabled = !selected.size;
+    button.hidden = !selected.size && !view.jobs.some(item => item.status === "failed");
+    return;
+  }
   if (target.id === "pr-target") {
     target.disabled = true;
     await setPrTarget(target.value);

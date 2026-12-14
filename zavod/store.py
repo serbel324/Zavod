@@ -27,6 +27,13 @@ def load_model_info(record):
     return record
 
 
+def load_turn(record):
+    batch = record.pop("review_batch")
+    if batch is not None:
+        record["review_batch"] = json.loads(batch)
+    return load_model_info(record)
+
+
 def title_from_description(description):
     for line in description.splitlines():
         # Generated titles appear in terminal output and Git commit subjects.
@@ -89,7 +96,7 @@ class Store:
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
-                retry_at REAL NOT NULL DEFAULT 0, input_request TEXT, model_info TEXT,
+                retry_at REAL NOT NULL DEFAULT 0, input_request TEXT, model_info TEXT, review_batch TEXT,
                 request_message INTEGER REFERENCES messages(id) ON DELETE SET NULL,
                 repository TEXT NOT NULL REFERENCES repositories(path)
             );
@@ -134,6 +141,8 @@ class Store:
             if "auto_merge" not in {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
+            if "review_batch" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN review_batch TEXT")
             if "model_info" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN model_info TEXT")
             if "model_info" not in {row["name"] for row in self.rows("PRAGMA table_info(messages)")}:
@@ -389,17 +398,67 @@ class Store:
             self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
 
     def job(self, job_id):
-        return load_model_info(self.one("SELECT * FROM jobs WHERE id=?", job_id))
+        return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
     def turns(self, *, task=None, repository=None):
         turns = self.rows("""SELECT * FROM jobs WHERE (? IS NULL OR task=?)
                              AND (? IS NULL OR repository=?) ORDER BY id""",
                           task, task, repository, repository)
         for turn in turns:
-            load_model_info(turn)
+            load_turn(turn)
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
+
+    def turn_attempts(self, ids, repository):
+        ids = sorted(set(ids))
+        turns = []
+        # Leave room for the scope parameters under SQLite's older 999-variable default.
+        batch_size = 997
+        for offset in range(0, len(ids), batch_size):
+            batch = ids[offset:offset + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            turns.extend(self.rows(f"""SELECT id, status, attempts FROM jobs
+                                       WHERE id IN ({placeholders}) AND (? IS NULL OR repository=?)
+                                       ORDER BY id""", *batch, repository, repository))
+        return turns
+
+    def retry_turn(self, job, attempt, repository=None):
+        if job is None:
+            return "not_found"
+        if repository is not None and job["repository"] != repository:
+            return "outside_repository"
+        if job["status"] != "failed":
+            return "not_failed"
+        # A retry keeps its turn ID. Only retry the failure observed at selection.
+        # A null attempt means the client saw no failed turn with that ID.
+        if job["attempts"] != attempt:
+            return "turn_changed"
+        self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
+        self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
+        return "queued"
+
+    def retry_selected(self, data):
+        if "job" in data or not isinstance(data["jobs"], list) or not data["jobs"]:
+            raise Invalid("Provide a nonempty selection of turns in jobs")
+        repository = data.get("repo")
+        if repository is not None:
+            # Keep the exact filter path, even if the checkout was unregistered in the meantime.
+            repository = nonempty(repository, "repo")
+        attempts = {}
+        for item in data["jobs"]:
+            if not isinstance(item, dict) or "attempt" not in item:
+                raise Invalid("Each selected turn needs an id and attempt")
+            job_id = integer(item.get("id"), "job")
+            attempt = item["attempt"]
+            if attempt is not None:
+                attempt = integer(attempt, "attempt")
+            attempts.setdefault(job_id, attempt)
+        results = []
+        for job_id, attempt in attempts.items():
+            job = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            results.append({"id": job_id, "outcome": self.retry_turn(job, attempt, repository)})
+        return {"results": results}
 
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
@@ -428,7 +487,7 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None, request_message=None):
+                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
@@ -437,17 +496,17 @@ class Store:
         if job_id is None:
             job_id = self.next_id("jobs")
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
-                                            merge_target,request_message) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                                            merge_target,request_message,review_batch) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
-                         request_message))
+                         request_message, json.dumps(review_batch) if review_batch is not None else None))
         self.message(task_id, "scheduler", f"Queued {stage} turn #{job_id}.", revision, job_id)
         return job_id
 
-    def new_issue(self, task, opener, body, job=None):
+    def new_issue(self, task, opener, body, job=None, *, speaker=None):
         body = nonempty(body, "issue")
         issue = self.db.execute("INSERT INTO issues(task,opener,body) VALUES(?,?,?)",
                                 (task, opener, body)).lastrowid
-        self.message(task, opener, f"Opened issue #{issue}: {body}", job=job)
+        self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", job=job)
         return issue
 
     def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
@@ -506,6 +565,11 @@ class Store:
             return self.config()
         if cmd == "jobs":
             repository = self.select_repository(data["repo"]) if data.get("repo") is not None else None
+            if "ids" in data:
+                if not isinstance(data["ids"], list):
+                    raise Invalid("ids must be a list of turn IDs")
+                ids = [integer(job_id, "job") for job_id in data["ids"]]
+                return self.turn_attempts(ids, repository)
             return self.turns(repository=repository)
         if cmd == "list":
             return self.list_tasks(data.get("repo"), data.get("include_merged", False))
@@ -525,11 +589,15 @@ class Store:
                 return self.chat(None)
             return self.queue_helper(None, data)
         if cmd == "retry":
+            if "jobs" in data:
+                return self.retry_selected(data)
             job = self.job(integer(data.get("job"), "job"))
-            if job["status"] != "failed":
+            attempt = integer(data.get("attempt", job["attempts"]), "attempt")
+            outcome = self.retry_turn(job, attempt)
+            if outcome == "turn_changed":
+                raise Invalid("The selected turn has since run again")
+            if outcome != "queued":
                 raise Invalid("Only a failed turn can be retried")
-            self.db.execute("UPDATE jobs SET status='queued', error=NULL WHERE id=?", (job["id"],))
-            self.message(job["task"], "user", f"Retry turn #{job['id']}.", job=job["id"])
             return self.job(job["id"])
         task = self.command_task(data)
         task_id = task["id"]
@@ -591,23 +659,26 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), config=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None):
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         row = self.db.execute(f"""
-            WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
+            WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
+                 active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
+              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)
               AND (j.stage!='help' OR (? AND NOT EXISTS (
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
                  WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id
                    AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=h.task))))
               AND (j.stage!='experiment' OR ?)
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
-        """, (*deleting, time(), "help" not in active_stages, active_stages.count("experiment") < build_slots)).fetchone()
+        """, (*deleting, *active_ids, time(), "help" not in active_stages,
+              active_stages.count("experiment") < build_slots)).fetchone()
         if row is None:
             return None
         model_info = None
@@ -625,11 +696,13 @@ class Store:
         self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
                         (json.dumps(info), job["id"], job["attempts"]))
 
-    def next_retry_at(self, *, deleting=()):
-        return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)})
+    def next_retry_at(self, *, deleting=(), active_ids=()):
+        return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
+                                 active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
                             SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
                             WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0
-                              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)""", *deleting)["retry_at"]
+                              AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
+                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids)["retry_at"]
 
     def context(self, job):
         task_id = job["task"]
@@ -689,6 +762,16 @@ class Store:
             else:
                 self.update_draft(current, changes)
         thread_message = message
+        if stage == "sceptic":
+            batch = job["review_batch"]
+            for candidate, verdict in zip(batch["candidates"], result["verdicts"], strict=True):
+                reason = verdict["reason"].strip()
+                if verdict["decision"] == "keep":
+                    issue = self.new_issue(task, "reviewer", reason, turn, speaker=role)
+                    decision = f"Keep as issue #{issue}"
+                else:
+                    decision = "Filter"
+                thread_message += f"\n\n{decision} — {candidate}\n{reason}"
         if action == "input":
             options = [option.strip() for option in result["input_options"]]
             request = json.dumps({"question": message, "options": options})
@@ -706,8 +789,6 @@ class Store:
         if job["merge_target"] and action != "input":
             # Review the resolved task against the target it now includes.
             self.db.execute("UPDATE tasks SET base=? WHERE id=?", (job["merge_target"], task))
-        for body in result.get("open_issues", []):
-            self.new_issue(task, role, body, turn)
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
@@ -722,14 +803,18 @@ class Store:
             self.enqueue(task, "design_review" if stage == "design" else "code_review", revision)
         elif action == "propose_design":
             self.enqueue(task, "design_review", revision)
-        elif action == "changes":
-            self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
-        elif action == "approve":
-            if self.rows("SELECT id FROM issues WHERE task=? AND state='open'", task):
-                # Includes findings a human opened while this review was running.
-                self.message(task, "scheduler", "Open issues require another review before approval.", revision, turn)
-                self.enqueue(task, "design" if stage == "design_review" else "implement", revision)
-            elif stage == "design_review":
+        elif action == "changes" and result["open_issues"]:
+            self.enqueue(task, "sceptic", revision, f"Assess the proposed blockers from review #{turn}.",
+                         review_batch={"stage": stage, "turn": turn, "candidates": result["open_issues"]})
+        elif action in ("changes", "approve", "assess"):
+            review_stage = job["review_batch"]["stage"] if stage == "sceptic" else stage
+            # Recheck at handoff. A human can change the open issues during either read-only turn.
+            blockers = self.rows("SELECT id FROM issues WHERE task=? AND state='open' ORDER BY id", task)
+            if blockers:
+                issue_ids = ", ".join(f"#{row['id']}" for row in blockers)
+                self.enqueue(task, "design" if review_stage == "design_review" else "implement", revision,
+                             f"Address open issues {issue_ids}.")
+            elif review_stage == "design_review":
                 self.enqueue(task, "implement", revision)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
