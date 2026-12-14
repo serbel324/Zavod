@@ -83,6 +83,7 @@ function disconnect(message = "") {
   tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
+  $("#repository-picker").open = false;
   $("#connect").hidden = false;
   $("#login-error").textContent = message;
   if ($("#dialog").open) $("#dialog").close();
@@ -202,16 +203,16 @@ function repoField(repository) {
 
 function overview(task) {
   const refs = [
+    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
     ["Priority", task.priority], ["Design review", task.design ? "Requested" : "Author’s discretion"],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
     ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
-    ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
   ].filter(([, value]) => value !== null);
   const draft = task.state === "draft";
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
-    ${pending.length ? `<section><h3>Needs attention</h3>${turnList(pending.reverse())}</section>` : ""}
+    ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse())}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>`;
@@ -232,6 +233,30 @@ function orderedList(kind, entries, render, buttons = "") {
     </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
+function modelDetails(info) {
+  if (!info) return "";
+  const model = info.model
+    ? reportedSetting(info.model, info.effective_model)
+    : codexDefault(info.effective_model);
+  const effort = info.reasoning_effort
+    ? reportedSetting(info.reasoning_effort, info.effective_reasoning_effort)
+    : codexDefault(info.effective_reasoning_effort);
+  let fast = "default";
+  if (info.effective_fast_mode != null) {
+    const effective = info.effective_fast_mode ? "on" : "off";
+    if (info.fast_mode == null) fast = codexDefault(effective);
+    else fast = reportedSetting(info.fast_mode ? "on" : "off", effective);
+  } else if (info.fast_mode != null) {
+    fast = info.fast_mode ? "on requested" : "off requested";
+  }
+  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${escapeHTML(fast)}</p>`;
+}
+
+function reportedSetting(requested, effective) {
+  if (!effective || effective === requested) return requested;
+  return `${effective} (${requested} requested)`;
+}
+
 function thread(messages) {
   if (!messages.length) return '<p class="hint">No messages yet.</p>';
   return messages.map(msg => {
@@ -240,7 +265,7 @@ function thread(messages) {
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
     const message = page === "tasks" ? `Message #${escapeHTML(msg.id)} · ` : "";
     return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+      <span class="meta">${message}${escapeHTML(time)}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
@@ -294,10 +319,19 @@ function turnList(turns, retries = null) {
     if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
       title = retryCheckbox(turn.id, title, retries);
     }
-    let html = `<article class="entry"><div class="item-head">${title}
-      ${badge(turn.status)}</div><span class="meta">${escapeHTML(refs.join(" · "))}</span>`;
+    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+      ${title}<span class="meta">${escapeHTML(refs.join(" · "))}</span></div>${modelDetails(turn.model_info)}`;
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
+    }
+    if (turn.status === "waiting_input") {
+      const {question, options} = turn.input_request ?? {options: []};
+      if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
+      const choices = options.map((option, index) =>
+        `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("");
+      html += `<div class="input-answers" role="group" aria-label="Answer the agent">
+        ${choices ? `<div class="answer-options">${choices}</div>` : ""}
+        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
     }
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
@@ -310,13 +344,6 @@ function turnList(turns, retries = null) {
     if (turn.status === "failed") {
       const disabled = retries?.pending ? " disabled" : "";
       html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
-    }
-    if (turn.status === "waiting_input") {
-      const {question, options} = turn.input_request ?? {options: []};
-      if (question) html += `<p>${escapeHTML(question)}</p>`;
-      html += `<div class="actions input-answers" role="group" aria-label="Answer the agent">
-        ${options.map((option, index) => `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("")}
-        <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
     }
     return html + "</article>";
   }).join("");
@@ -372,9 +399,10 @@ async function retrySelectedTurns() {
 }
 
 function detail(task) {
-  if (!task && !view.repositories.length) return '<section class="panel blank"><h2>Connect a repository</h2><p class="hint">Add a Git checkout on the server to start drafting tasks.</p></section>';
-  if (!task && !selectedRepository) return '<section class="panel blank"><p>Select a repository to draft a task.</p></section>';
-  if (!task) return `<section class="panel blank"><h2>Create a task</h2>
+  if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
+    <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
+  if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
+  if (!task) return `<section class="work-order blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const draft = task.state === "draft";
   const registered = view.repositories.includes(task.repository);
@@ -397,14 +425,14 @@ function detail(task) {
     body = orderedList("discussion", view.thread, thread,
       action("reply", "Add message") + (registered ? action("task-helper", "Ask helper") : ""));
   }
-  return `<section class="panel"><div class="detail-head"><div class="item-head">
-    <span class="meta mono">Task #${task.id}</span>${badge(task.state)}</div><h2>${escapeHTML(task.title)}</h2>
+  return `<section class="work-order"><header class="detail-head"><div class="order-meta">
+    ${badge(task.state)}<span class="order-id">Task #${task.id}</span></div><h2>${escapeHTML(task.title)}</h2>
     ${registered ? "" : '<p class="hint">Repository removed. Add the checkout again to run new turns.</p>'}
-    <div class="actions">${draft ? action("edit", "Edit draft") : ""}
-      ${submit}${action("delete", "Delete task")}</div>
+    ${draft ? `<div class="actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     ${draft && submission?.error ? `<p class="error" role="alert">${escapeHTML(submission.error)}</p>` : ""}
     ${!draft && submission?.warning ? `<p class="hint" role="status">${escapeHTML(submission.warning)}</p>` : ""}
-    </div><div class="tabs" aria-label="Task details">${names}</div><div class="panel-pad">${body}</div></section>`;
+    </header><nav class="tabs" aria-label="Task details">${names}</nav><div class="order-body">${body}</div>
+    <footer class="order-actions">${action("delete", "Delete task")}</footer></section>`;
 }
 
 const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
@@ -417,10 +445,13 @@ function taskRow(task) {
     return badge(status, `${label(stage)} · ${label(status)}${quantity}`);
   });
   if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
-  return `<button type="button" data-task="${task.id}" class="${task.id === selected ? "selected" : ""}"
-    aria-pressed="${task.id === selected}"><span class="item-head"><span class="meta">#${task.id} · ${escapeHTML(repoName(task.repository))}</span>
-    ${badge(task.state)}</span><strong>${escapeHTML(task.title)}</strong>
-    ${work.length ? `<span class="task-work">${work.join(" ")}</span>` : ""}</button>`;
+  const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
+  return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
+    aria-pressed="${task.id === selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+      ${work.length ? badge(task.state) : ""}</span>
+    <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
+    <strong>${escapeHTML(task.title)}</strong>
+    ${selectedRepository ? "" : `<span class="queue-repo">${escapeHTML(repoName(task.repository))}</span>`}</span></button>`;
 }
 
 function taskBoard() {
@@ -430,9 +461,12 @@ function taskBoard() {
     metric("Waiting for input", view.counts.waiting) +
     metric("Delivered tasks", tasks.filter(t => t.state === "delivered").length);
   const rows = tasks.map(taskRow).join("");
-  return `<div class="metrics">${metrics}</div><div class="board"><section class="panel">
-    <div class="panel-head"><h2>Task queue</h2><span class="count">${tasks.length}</span></div>
-    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div></section>${detail(view.detail)}</div>`;
+  return `<div class="board"><section class="dispatch-roster" aria-label="Task queue">
+    <header class="roster-head"><div class="roster-title"><h2>Task queue</h2>
+      <span class="roster-count" aria-label="${tasks.length} tasks">${tasks.length}</span></div>
+      ${selectedRepository ? action("new", "+ New task") : ""}</header>
+    <div class="queue" data-scope="${escapeHTML(selectedRepository)}">${rows || '<p class="empty">No tasks in this view.</p>'}</div>
+    <div class="metrics">${metrics}</div></section>${detail(view.detail)}</div>`;
 }
 
 function repositoriesPage(path) {
@@ -670,7 +704,7 @@ function selectRepository(path) {
   tab = "overview";
 }
 
-function paintRepositorySidebar(activeRepository) {
+function paintRepositoryMenu(activeRepository) {
   const paths = view.repositories;
   const list = $("#repository-list");
   const existing = list.querySelectorAll("button");
@@ -747,6 +781,8 @@ function paint(pendingTaskFocus) {
   if (activeRepository) title = repoName(activeRepository);
   if (allTasks) title = "All tasks";
   $("#page-title").textContent = title;
+  $(".page-head").classList.toggle("task-context", page === "tasks");
+  $("#repository-picker summary").textContent = activeRepository || allTasks ? "Repositories" : "Workspace";
   $("#repository-nav").hidden = !activeRepository;
   const showRepositoryFilter = page === "turns" && view.repositories.length > 0;
   const showMergedFilter = page === "tasks";
@@ -754,7 +790,7 @@ function paint(pendingTaskFocus) {
   $("#scope-label").hidden = !showRepositoryFilter;
   $("#merged-label").hidden = !showMergedFilter;
   if (showRepositoryFilter) $("#repo-filter").innerHTML = repoOptions(turnsRepository, "All repositories");
-  paintRepositorySidebar(activeRepository);
+  paintRepositoryMenu(activeRepository);
   $("#scheduler-status").textContent = view.config.halted ? "Halted" : "Running";
   $(".scheduler-link").classList.toggle("halted", Boolean(view.config.halted));
   for (const button of document.querySelectorAll("[data-page], [data-repository-page], [data-action=all-tasks]")) {
@@ -765,7 +801,7 @@ function paint(pendingTaskFocus) {
   }
   let headerAction;
   let headerLabel;
-  if (activeRepository) {
+  if (activeRepository && page === "repositories") {
     headerAction = "new";
     headerLabel = "+ New task";
   } else if (page === "helper" && view.repositories.length) {
@@ -790,11 +826,14 @@ function paint(pendingTaskFocus) {
     document.activeElement?.dataset ?? {};
   if (page === "tasks") {
     const queue = content.querySelector(".queue");
-    const scrollTop = queue?.dataset.scope === selectedRepository ? queue.scrollTop : 0;
+    const sameScope = queue?.dataset.scope === selectedRepository;
+    const scrollTop = sameScope ? queue.scrollTop : 0;
     const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
+    const focusedNewTask = sameScope && document.activeElement?.dataset?.action === "new";
     content.innerHTML = taskBoard();
     if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
     if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+    else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
   }
   if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
   if (page === "turns") content.innerHTML = turnsPage();
@@ -969,16 +1008,103 @@ async function answerTurn(button) {
   }
 }
 
+function modelOption(value, text, selected, disabled = false) {
+  return `<option value="${escapeHTML(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(text)}</option>`;
+}
+
+function codexDefault(value) {
+  return value ? `Codex default (${value})` : "Codex default";
+}
+
+function modelOptions(catalog, role, modelId, effort, fast, config, preserveSaved) {
+  const {defaults} = catalog;
+  const model = catalog.models.find(item => item.id === (modelId || defaults.model));
+  const levels = model?.reasoning_efforts || [];
+  let fields = "";
+  if (config.reasoning_efforts) {
+    const defaultEffort = defaults.reasoning_effort || model?.default_reasoning_effort;
+    const inherited = codexDefault(levels.includes(defaultEffort) ? defaultEffort : null);
+    if (modelId && model) {
+      const options = levels.map(level => modelOption(level, level, effort));
+      if (preserveSaved && effort && !levels.includes(effort)) {
+        options.push(modelOption(effort, `${effort} (saved)`, effort));
+      }
+      fields += `<label>Reasoning effort<select name="effort-${role}">${modelOption("", inherited, effort)}${options.join("")}</select></label>`;
+    } else {
+      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}" list="catalog-efforts"></label>`;
+    }
+  }
+  if (config.fast_modes) {
+    const tier = defaults.service_tier || model?.default_service_tier;
+    let defaultFast;
+    if (tier === "default") defaultFast = "Off";
+    if (model?.supports_fast_mode && ["priority", "fast"].includes(tier)) defaultFast = "On";
+    const unavailable = Boolean(modelId) && model?.supports_fast_mode === false;
+    const savedFast = preserveSaved && fast === "on";
+    if (unavailable && !savedFast && fast === "on") fast = "";
+    fields += `<label>Fast mode<select name="fast-${role}">${modelOption("", codexDefault(defaultFast), fast)}
+      ${modelOption("off", "Off", fast)}
+      ${modelOption("on", unavailable ? "On (unavailable)" : "On", fast, unavailable && !savedFast)}</select></label>`;
+  }
+  if (model?.description) fields += `<p class="hint model-description">${escapeHTML(model.description)}</p>`;
+  return fields;
+}
+
+const customModelChoice = "custom model"; // Model IDs cannot contain whitespace.
+
+async function loadAgentModels(container, config) {
+  let catalog;
+  try {
+    catalog = await api("model-catalog", {});
+  } catch {
+    catalog = {models: [], defaults: {}};
+  }
+  const rows = Object.entries(config.models).map(([role, savedModel]) => {
+    const custom = savedModel && !catalog.models.some(model => model.id === savedModel);
+    const choice = custom ? customModelChoice : savedModel || "";
+    const effort = config.reasoning_efforts?.[role] ?? "";
+    let fast = "";
+    if (config.fast_modes?.[role] != null) fast = config.fast_modes[role] ? "on" : "off";
+    const options = catalog.models.map(({id, name}) => modelOption(id, name && id !== name ? `${name} (${id})` : id, choice));
+    const key = escapeHTML(role);
+    return `<fieldset class="agent-role" data-role="${key}"><legend>${escapeHTML(label(role))}</legend>
+      <label>Model<select name="model-${key}" data-model-choice>${modelOption("", codexDefault(catalog.defaults.model), choice)}
+        ${options.join("")}${modelOption(customModelChoice, "Custom model…", choice)}</select></label>
+      <label data-custom-model${custom ? "" : " hidden"}>Model ID<input name="custom-${key}" value="${escapeHTML(custom ? savedModel : "")}"${custom ? " required" : ""}></label>
+      <div class="model-options">${modelOptions(catalog, key, savedModel, effort, fast, config, true)}</div>
+    </fieldset>`;
+  });
+  const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
+  const efforts = new Set([...(catalog.reasoning_efforts || []),
+    ...catalog.models.flatMap(model => model.reasoning_efforts || [])]);
+  const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
+  container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
+  container.addEventListener("change", ({target}) => {
+    if (!target.matches("[data-model-choice], [data-custom-model] input")) return;
+    const row = target.closest(".agent-role");
+    const role = row.dataset.role;
+    const choice = row.querySelector("[data-model-choice]").value;
+    const custom = row.querySelector("[data-custom-model]");
+    const input = custom.querySelector("input");
+    input.required = choice === customModelChoice;
+    custom.hidden = !input.required;
+    const modelId = input.required ? (input.value.trim() || customModelChoice) : choice;
+    const effort = row.querySelector(`[name="effort-${role}"]`)?.value || "";
+    const fast = row.querySelector(`[name="fast-${role}"]`)?.value || "";
+    row.querySelector(".model-options").innerHTML = modelOptions(catalog, escapeHTML(role), modelId, effort, fast, config, false);
+  });
+}
+
 function schedulerForm() {
-  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const config = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = config;
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
     Automatically schedule conflict resolution after merges</label>` : "";
-  const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
-    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
-    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
+    <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
@@ -994,18 +1120,26 @@ function schedulerForm() {
       if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
         settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
       }
-      const edits = {};
-      for (const [role, model] of modelEntries) {
-        const value = form.get(role).trim() || null;
-        if (value !== model) edits[role] = value;
+      for (const role of Object.keys(models ?? {})) {
+        const choice = form.get(`model-${role}`);
+        if (choice == null) continue;
+        const model = choice === customModelChoice ? form.get(`custom-${role}`).trim() : choice;
+        if (choice === customModelChoice && !model) throw new Error(`Enter a model ID for the ${role}.`);
+        const fast = form.get(`fast-${role}`);
+        const values = {models: model || null, reasoning_efforts: form.get(`effort-${role}`)?.trim() || null,
+          fast_modes: fast ? fast === "on" : null};
+        for (const [key, value] of Object.entries(values)) {
+          if (config[key] && config[key][role] !== value) (settings[key] ??= {})[role] = value;
+        }
       }
-      if (Object.keys(edits).length) settings.models = edits;
+      if (!Object.keys(settings).length) return;
       const result = await api("config", settings);
-      if (settings.models && !result.models) {
-        throw new Error("Restart the server to enable agent model settings.");
+      for (const key of ["models", "reasoning_efforts", "fast_modes"]) {
+        if (settings[key] && !result[key]) throw new Error("Restart the server to enable agent model settings.");
       }
     });
   $('#fields input[name="limit"]').min = "1";
+  if (models) loadAgentModels($("#role-models"), config);
 }
 
 function handleAction(id) {
@@ -1085,6 +1219,11 @@ function handleAction(id) {
 
 document.addEventListener("click", async event => {
   const button = event.target.closest("button");
+  const picker = $("#repository-picker");
+  if (picker.open && (button || !picker.contains(event.target))) {
+    if (button && picker.contains(button)) picker.querySelector("summary").focus();
+    picker.open = false;
+  }
   if (!button || !view) return;
   const data = button.dataset;
   try {
@@ -1144,6 +1283,17 @@ document.addEventListener("click", async event => {
     if ($("#dialog").open) $("#form-error").textContent = error.message;
     else notice(error.message);
   }
+});
+
+$("#repository-picker").addEventListener("keydown", event => {
+  if (event.key === "Escape" && event.currentTarget.open) {
+    event.currentTarget.open = false;
+    event.currentTarget.querySelector("summary").focus();
+  }
+});
+
+$("#repository-picker").addEventListener("focusout", event => {
+  if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
 });
 
 $("#repo-filter").addEventListener("change", event => {

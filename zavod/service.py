@@ -9,11 +9,12 @@ from time import time
 import uuid
 
 from .build_hosts import BuildHostMonitor
-from .protocol import ROLES, Invalid, draft_values, integer, nonempty
+from .models import ModelCatalog, validate_model_choices
+from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
-from .runner import Control, Interrupted
+from .runner import AgentExit, Control, Interrupted
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -44,6 +45,7 @@ class Service:
         self.instance = store.config()["instance"]
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
+        self.model_catalog = ModelCatalog(runner.codex)
         # A Build Hosts view reads scheduler and probe state under the same lock.
         lock = threading.RLock()
         self.changed = threading.Condition(lock)
@@ -92,11 +94,19 @@ class Service:
     def command(self, name, data):
         if name == "provider-quotas":
             return self.provider_quotas.read()
+        if name == "model-catalog":
+            return self.model_catalog.read()
         if name == "submit":
             return self.submit(data)
         if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
                     "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
+        catalog = None
+        if name == "config" and MODEL_FIELDS.keys() & data.keys():
+            # Check the incoming values before taking the scheduler lock. Model-specific
+            # validation still uses the merged settings inside the write transaction.
+            self.model_catalog.validate_reasoning_overrides(data)
+            catalog = self.model_catalog.read()
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
@@ -117,6 +127,8 @@ class Service:
                 deleted_jobs = []
                 with self.store.db:
                     result = self.store.command(name, data, self.workspace)
+                    if catalog is not None:
+                        validate_model_choices(data, result, catalog)
                 if name == "halt":
                     for _, control in [*self.active.values(), *self.submissions.values()]:
                         control.cancel()
@@ -603,7 +615,7 @@ class Service:
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
-                                               deleting=self.deleting, active_ids=self.active)
+                                               deleting=self.deleting, active_ids=self.active, config=config)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -618,6 +630,13 @@ class Service:
 
     def work(self, job, control, config):
         turn = job["id"]
+
+        def record_model_settings(settings):
+            with self.changed, self.store.db:
+                control.check()
+                self.store.record_launch_settings(job, settings)
+                self.notify()
+
         try:
             if job["stage"] == "auto_merge":
                 self.auto_merge(job, control)
@@ -627,8 +646,7 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-            model = config["models"][ROLES[job["stage"]]]
-            result, revision = self.runner.run(context, control, model=model)
+            result, revision = self.runner.run(context, control, record_model_settings)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])
@@ -651,7 +669,9 @@ class Service:
                     updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
                                                        WHERE id=? AND status='running'""", (str(error), turn))
                     if updated.rowcount:
-                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {error}",
+                        # The thread is fed back to agents. Keep Codex's own diagnostic on the turn.
+                        reason = error.summary if isinstance(error, AgentExit) else str(error)
+                        self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {reason}",
                                            job["revision"], turn)
         finally:
             with self.changed:

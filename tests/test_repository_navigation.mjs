@@ -15,7 +15,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi,
+  mergeResult, threads = new Map(), jobs = [], retryApi, modelCatalog,
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -24,17 +24,17 @@ function mockWorkspace(repositories, tasks = [], {
   const edits = [];
   const submissions = [];
   const replies = [];
+  const retries = [];
   const configWrites = [];
   const overviews = [];
   const repositoryStatuses = [];
   const body = {};
-  let activeElement = body;
   const retryButtonSelector = '[data-action="retry-selected"]';
   const retryFeedbackSelector = "[data-retry-feedback]";
   const retryControls = new Map();
   const focusable = (dataset, {textContent = "", disabled = false} = {}) => ({
     dataset, disabled, textContent,
-    focus() { if (!this.disabled) activeElement = this; },
+    focus() { if (!this.disabled) document.activeElement = this; },
   });
   let click;
   const element = selector => {
@@ -54,7 +54,7 @@ function mockWorkspace(repositories, tasks = [], {
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
           if (selector === "#content") {
-            if ([...retryControls.values()].includes(activeElement)) activeElement = body;
+            if ([...retryControls.values()].includes(document.activeElement)) document.activeElement = body;
             retryControls.clear();
             const button = markup.match(/<button[^>]*data-action="retry-selected"([^>]*)>\s*([^<]+)/);
             if (button) retryControls.set(retryButtonSelector, focusable({action: "retry-selected"}, {
@@ -77,14 +77,15 @@ function mockWorkspace(repositories, tasks = [], {
   };
   const response = data => ({ok: true, json: async () => data});
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
+  const document = {
+    body,
+    activeElement: body,
+    querySelector: element,
+    querySelectorAll: () => [],
+    addEventListener: (type, handler) => { if (type === "click") click = handler; },
+  };
   runInNewContext(source, {
-    document: {
-      body,
-      get activeElement() { return activeElement; },
-      querySelector: element,
-      querySelectorAll: () => [],
-      addEventListener: (type, handler) => { if (type === "click") click = handler; },
-    },
+    document,
     sessionStorage: {getItem: () => "test-token", setItem() {}},
     location: {hash: ""},
     AbortController, URLSearchParams, performance,
@@ -95,6 +96,9 @@ function mockWorkspace(repositories, tasks = [], {
     fetch(path, {body, signal}) {
       requests.push(path);
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
+      if (path === "/api/model-catalog") {
+        return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
+      }
       if (path === "/api/config") {
         const request = JSON.parse(body);
         configWrites.push(request);
@@ -148,7 +152,11 @@ function mockWorkspace(repositories, tasks = [], {
         task.waiting_input = false;
         return Promise.resolve(response(task));
       }
-      if (path === "/api/retry") return Promise.resolve(retryApi(JSON.parse(body))).then(response);
+      if (path === "/api/retry") {
+        const request = JSON.parse(body);
+        retries.push(request);
+        return Promise.resolve(retryApi?.(request) ?? {}).then(response);
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -187,9 +195,87 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, configWrites, overviews, repositoryStatuses,
-    clickButton, submitForm, renderView, focused: () => activeElement};
+  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, overviews, repositoryStatuses,
+    document, clickButton, submitForm, renderView};
 }
+
+test("Scheduler shows server defaults and saves model, effort and fast overrides independently", async () => {
+  const modelCatalog = {defaults: {model: "alpha", reasoning_effort: "low", service_tier: "priority"}, models: [
+    {id: "alpha", name: "Alpha", description: "Analysis <model>", reasoning_efforts: ["low", "high"],
+      default_reasoning_effort: "high", supports_fast_mode: true},
+    {id: "beta", name: "Beta", reasoning_efforts: ["medium"], default_reasoning_effort: "medium", supports_fast_mode: false},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  const config = {parallelism: 2, models: {author: null, reviewer: "private/review"},
+    reasoning_efforts: {author: "high", reviewer: "high"}, fast_modes: {author: false, reviewer: null}};
+  await renderView(undefined, [], {config});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /name="model-author"[^>]*><option value="" selected>Codex default \(alpha\)/);
+  assert.match(roles.innerHTML, /value="beta">Beta \(beta\)/);
+  assert.match(roles.innerHTML, /Analysis &lt;model&gt;/);
+  assert.match(roles.innerHTML, /name="effort-author" value="high" placeholder="Codex default \(low\)"/);
+  assert.match(roles.innerHTML, /name="fast-author"><option value="">Codex default \(On\).*?value="off" selected/s);
+  assert.match(roles.innerHTML, /name="custom-reviewer" value="private\/review" required/);
+
+  const choice = {value: "beta"};
+  const customInput = {value: ""};
+  const overrides = {};
+  const roleControls = {"[data-model-choice]": choice, "[data-custom-model]": {querySelector: () => customInput},
+    '[name="effort-author"]': {value: "high"}, '[name="fast-author"]': {value: "on"}, ".model-options": overrides};
+  const row = {dataset: {role: "author"}, querySelector: key => roleControls[key]};
+  roles.listeners.get("change")({target: {matches: () => true, closest: () => row}});
+  assert.match(overrides.innerHTML, /name="effort-author"><option value="">Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /name="fast-author"><option value="" selected>Codex default<\/option>/);
+  assert.match(overrides.innerHTML, /<option value="medium">/);
+  assert.doesNotMatch(overrides.innerHTML, /value="high"/);
+  assert.match(overrides.innerHTML, /value="on" disabled>On \(unavailable\)/);
+  assert.equal(customInput.required, false);
+
+  // The dialog stays open during live updates. Keep untouched overrides from the newer configuration.
+  await renderView(undefined, [], {config: {...config, models: {author: null, reviewer: "new-reviewer"}}});
+  await submitForm({limit: "2", "model-author": "beta", "effort-author": "medium", "fast-author": "",
+    "model-reviewer": "custom model", "custom-reviewer": "private/review", "effort-reviewer": "high",
+    "fast-reviewer": "off"}, element("#save"));
+  assert.deepEqual(configWrites, [{models: {author: "beta"}, reasoning_efforts: {author: "medium"},
+    fast_modes: {author: null, reviewer: false}}]);
+});
+
+test("Scheduler suggests independent efforts and fast mode for inherited models", async () => {
+  const modelCatalog = {defaults: {model: "standard"}, reasoning_efforts: ["low", "high", "xhigh"], models: [
+    {id: "standard", reasoning_efforts: ["low"], supports_fast_mode: false},
+    {id: "fast", reasoning_efforts: ["high"], supports_fast_mode: true},
+  ]};
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([], [], {modelCatalog});
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: null},
+    reasoning_efforts: {helper: null}, fast_modes: {helper: null}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models").innerHTML;
+  assert.match(roles, /<input name="effort-helper"[^>]+list="catalog-efforts"/);
+  assert.match(roles, /<datalist id="catalog-efforts">.*<option value="xhigh">/);
+  assert.match(roles, /value="on">On<\/option>/);
+  await submitForm({limit: "1", "model-helper": "", "effort-helper": "xhigh", "fast-helper": "on"},
+    element("#save"));
+  assert.deepEqual(configWrites, [{reasoning_efforts: {helper: "xhigh"}, fast_modes: {helper: true}}]);
+});
+
+test("Scheduler retains custom model settings when the catalog is unavailable", async () => {
+  const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace([]);
+  await renderView(undefined, [], {config: {parallelism: 1, models: {helper: "custom/helper"},
+    reasoning_efforts: {helper: "future"}, fast_modes: {helper: true}}});
+  await clickButton({action: "config"});
+  await setImmediate();
+  const roles = element("#role-models");
+  assert.match(roles.innerHTML, /Model list unavailable/);
+  assert.match(roles.innerHTML, /name="custom-helper" value="custom\/helper" required/);
+  assert.match(roles.innerHTML, /name="effort-helper" value="future"/);
+  assert.match(roles.innerHTML, /value="on" selected>On</);
+  await submitForm({limit: "1", "model-helper": "custom model", "custom-helper": "custom/helper",
+    "effort-helper": "future", "fast-helper": "on"}, element("#save"));
+  assert.deepEqual(configWrites, []);
+});
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
   const repository = "/checkouts/source";
@@ -318,18 +404,18 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
 test("Turns retries the selected attempts once and reports each result after live changes", async () => {
   const first = "/checkouts/first";
   const second = "/checkouts/second";
-  const jobs = [1, 2, 3, 4, 5, 6, 7].map(id => ({
+  const jobs = [1, 2, 3, 4, 5, 6, 7, 8].map(id => ({
     id, attempts: 1, repository: id === 7 ? second : first, stage: "implement", status: id === 6 ? "done" : "failed",
   }));
   const requests = [];
   let finish;
-  const {element, clickButton, renderView, focused} = mockWorkspace([first, second], [], {jobs, retryApi(request) {
+  const {element, clickButton, renderView, document} = mockWorkspace([first, second], [], {jobs, retryApi(request) {
     requests.push(request);
     return new Promise(resolve => { finish = resolve; });
   }});
   const content = element("#content");
-  const select = (id, checked = true) => content.listeners.get("change")({
-    target: {dataset: {selectTurn: String(id)}, checked, closest: () => null},
+  const select = (id, checked = true, choice = null) => content.listeners.get("change")({
+    target: {dataset: {selectTurn: String(id)}, checked, closest: selector => selector === "label" ? choice : null},
   });
   const retryButton = () => element('[data-action="retry-selected"]');
   const retry = () => clickButton({action: "retry-selected"});
@@ -355,18 +441,25 @@ test("Turns retries the selected attempts once and reports each result after liv
   assert.equal(retryButton(), button);
   assert.equal(button.textContent, "Retry selected (4)");
   assert.equal(button.disabled, false);
+  await select(8);
   jobs[1].status = "queued";
   jobs[2].attempts = 2;
+  jobs.pop();
   jobs.splice(3, 1);
   await renderView();
   assert.match(content.innerHTML, /Turn #4 is no longer listed/);
+  assert.match(content.innerHTML, /Turn #8 is no longer listed/);
   assert.match(content.innerHTML, /data-retry="3" data-attempt="2"/);
-  assert.match(content.innerHTML, /Retry selected \(4\)/);
+  assert.match(content.innerHTML, /Retry selected \(5\)/);
+  let removed = false;
+  await select(8, false, {closest: () => null, remove() { removed = true; }});
+  assert.equal(removed, true);
+  assert.equal(retryButton().textContent, "Retry selected (4)");
   retryButton().focus();
   const submitted = retry();
-  assert.equal(focused(), retryButton());
+  assert.equal(document.activeElement, retryButton());
   await renderView();
-  assert.equal(focused(), retryButton());
+  assert.equal(document.activeElement, retryButton());
   await retry();
   await select(5);
   assert.match(content.innerHTML, /data-action="retry-selected" aria-disabled="true"/);
@@ -374,11 +467,11 @@ test("Turns retries the selected attempts once and reports each result after liv
   const outcomes = ["queued", "not_failed", "turn_changed", "not_found"];
   finish({results: outcomes.map((outcome, index) => ({id: index + 1, outcome}))});
   await submitted;
-  assert.equal(focused(), element("[data-retry-feedback]"));
+  assert.equal(document.activeElement, element("[data-retry-feedback]"));
   await retry();
   assert.equal(requests.length, 1);
   await renderView();
-  assert.equal(focused(), element("[data-retry-feedback]"));
+  assert.equal(document.activeElement, element("[data-retry-feedback]"));
   assert.match(content.innerHTML, /Retry selected \(0\)/);
   assert.match(content.innerHTML, /Turn #1 · Queued<\/li>/);
   assert.match(content.innerHTML, /Turn #2 · Skipped · no longer failed<\/li>/);
@@ -401,7 +494,7 @@ test("a failed retry request keeps its selection and a late response stays in it
   const jobs = [{id: 3, attempts: 4, repository, stage: "implement", status: "failed"}];
   const requests = [];
   let finish;
-  const {element, clickButton, renderView, focused} = mockWorkspace([repository], [], {jobs, retryApi(request) {
+  const {element, clickButton, renderView, document} = mockWorkspace([repository], [], {jobs, retryApi(request) {
     requests.push(request);
     if (requests.length === 1) return Promise.reject(new Error("Connection interrupted"));
     return new Promise(resolve => { finish = resolve; });
@@ -415,7 +508,7 @@ test("a failed retry request keeps its selection and a late response stays in it
   await clickButton({action: "retry-selected"});
   assert.match(content.innerHTML, /role="alert">Connection interrupted/);
   assert.match(content.innerHTML, /Retry selected \(1\)/);
-  assert.equal(focused(), element("[data-retry-feedback]"));
+  assert.equal(document.activeElement, element("[data-retry-feedback]"));
   const retried = clickButton({action: "retry-selected"});
   element("#repo-filter").listeners.get("change")({target: {value: repository}});
   await renderView();
@@ -425,6 +518,53 @@ test("a failed retry request keeps its selection and a late response stays in it
   assert.deepEqual(requests, [expected, expected]);
   assert.match(content.innerHTML, /Retry selected \(0\)/);
   assert.doesNotMatch(content.innerHTML, /Connection interrupted|Retry results/);
+});
+
+test("Turns and Discussion show the model settings recorded for each run", async () => {
+  const repository = "/checkouts/source";
+  const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true,
+    effective_reasoning_effort: "high", effective_fast_mode: false};
+  const resumed = {model: "provider/second", reasoning_effort: "low", fast_mode: false, effective_fast_mode: false};
+  const inherited = {model: null, effective_model: "provider/reviewer", reasoning_effort: null, fast_mode: null,
+    effective_reasoning_effort: "medium", effective_fast_mode: true};
+  const legacy = {model: null, reasoning_effort: null, fast_mode: null};
+  const turns = [
+    {id: 4, repository, stage: "implement", status: "done", model_info: resumed},
+    {id: 5, repository, stage: "code_review", status: "running", model_info: inherited},
+    {id: 6, repository, stage: "help", status: "queued", model_info: null},
+    {id: 7, repository, stage: "implement", status: "done", model_info: legacy},
+  ];
+  const created = "2026-12-10 10:00:00";
+  const messages = [
+    {id: 10, job: 4, speaker: "author", body: "[input] Which option?", model_info: initial, created},
+    {id: 11, job: 4, speaker: "user", body: "Option two", created},
+    {id: 12, job: 4, speaker: "author", body: "[submit] Applied", model_info: resumed, created},
+    {id: 13, job: 7, speaker: "author", body: "[submit] Older run", model_info: legacy, created},
+  ];
+  const task = {id: 1, title: "Record options", repository, state: "active", issues: [], turns};
+  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {
+    threads: new Map([[task.id, messages]]), jobs: turns,
+  });
+  const content = element("#content");
+  await renderView();
+  await clickButton({tab: "discussion"});
+  const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
+  const discussion = new Map(entries.map(([, id, html]) => [id, html]));
+  assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode off \(on requested\)/);
+  assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
+  assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
+  assert.match(discussion.get("13"), /Model Codex default · Reasoning Codex default · Fast mode default/);
+  function checkTurns() {
+    assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
+    assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning Codex default \(medium\) · Fast mode Codex default \(on\)/);
+    assert.match(content.innerHTML, /Model Codex default · Reasoning Codex default · Fast mode default/);
+    assert.equal(content.innerHTML.match(/Fast mode/g).length, 3);
+  }
+  await clickButton({tab: "turns"});
+  checkTurns();
+  await clickButton({page: "turns"});
+  await renderView();
+  checkTurns();
 });
 
 test("Issues shows each decision maker and opens the exact review or human reason in Discussion", async () => {
@@ -489,16 +629,19 @@ test("the task details show a deferred remote branch check after submission", as
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
 });
 
-test("answer from the task overview or Turns with a suggestion or custom text", async () => {
+test("the work order targets each blocked turn and Turns also accepts custom answers", async () => {
   const repository = "/checkouts/source";
   const question = {question: "Keep the <old> interface?\nIt works with existing callers.",
     options: ["Keep <old>", "Adopt the new interface"]};
   const task = {id: 4, title: "Update interface", repository, state: "active", waiting_input: true, turns: [],
-    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}]};
+    turn_summary: [{stage: "implement", status: "waiting_input", count: 1}, {stage: "help", status: "failed", count: 1}]};
   const turn = {id: 7, task: task.id, attempts: 2, repository, stage: "implement", status: "waiting_input",
     input_request: question};
-  task.turns.push(turn);
-  const {element, views, replies, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: [turn]});
+  const failed = {id: 8, task: task.id, attempts: 1, repository, stage: "help", status: "failed"};
+  task.turns.push(turn, failed);
+  const {element, views, replies, retries, clickButton, renderView} = mockWorkspace([repository], [task], {
+    jobs: [turn, failed],
+  });
   const content = element("#content");
   await renderView();
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
@@ -506,15 +649,21 @@ test("answer from the task overview or Turns with a suggestion or custom text", 
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
   assert.match(content.innerHTML, /data-answer="7">Write a custom answer<\/button>/);
+  assert.match(content.innerHTML, /data-retry="8" data-attempt="1"/);
+  assert.doesNotMatch(content.innerHTML, /data-retry="7"|data-answer="8"/);
+  await clickButton({retry: "8", attempt: "1"});
+  assert.deepEqual(retries, [{job: 8, attempt: 1}]);
+  assert.equal(replies.length, 0);
   const pendingView = views.at(-1);
   await clickButton({answer: "7", choice: "1"});
   assert.deepEqual(replies, [{task: 4, job: 7, attempt: 2, message: "Adopt the new interface"}]);
   assert.equal(views.at(-1), pendingView);
   assert.equal(content.inert, false);
-  task.turn_summary = [{stage: "implement", status: "queued", count: 1}];
+  failed.status = "queued";
+  task.turn_summary = [{stage: "implement", status: "queued", count: 1}, {stage: "help", status: "queued", count: 1}];
   await renderView(pendingView);
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Queued/);
-  assert.doesNotMatch(content.innerHTML, /data-answer/);
+  assert.doesNotMatch(content.innerHTML, /data-answer|data-retry/);
   assert.match(content.innerHTML, /data-tab="overview" aria-current="true"/);
 
   turn.status = "waiting_input";
@@ -938,12 +1087,45 @@ test("empty task queues keep their scope-specific guidance", async () => {
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Select a repository to draft a task/);
+  assert.doesNotMatch(content.innerHTML, /data-action="new"/);
   await clickButton({repository});
   await renderView();
   await clickButton({repositoryPage: "tasks"});
   await renderView();
   checkEmpty();
   assert.match(content.innerHTML, /Create a task/);
+  assert.match(content.innerHTML, /data-action="new"/);
+  await clickButton({action: "new"});
+  assert.equal(element("#dialog-title").textContent, "New task");
+  assert.match(element("#fields").innerHTML, /value="\/checkouts\/empty"[^>]* selected>/);
+});
+
+test("refreshing the scoped queue keeps keyboard focus on New task", async () => {
+  const repository = "/checkouts/first";
+  const {document, element, clickButton, renderView} = mockWorkspace([repository]);
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({repositoryPage: "tasks"});
+  await renderView();
+
+  const content = element("#content");
+  assert.match(content.innerHTML, /data-action="new"/);
+  const queue = {dataset: {scope: repository}, scrollTop: 0};
+  const replacement = {dataset: {action: "new"}, focus() { document.activeElement = this; }};
+  content.querySelector = selector => {
+    if (selector === ".queue") return queue;
+    if (selector === '[data-action="new"]') return replacement;
+    return null;
+  };
+  document.activeElement = {dataset: {action: "new"}};
+  await renderView();
+  assert.equal(document.activeElement, replacement);
+
+  const filter = element("#merged-filter");
+  document.activeElement = filter;
+  await renderView();
+  assert.equal(document.activeElement, filter);
 });
 
 test("Show merged works in All tasks and keeps the selected checkout on Tasks", async () => {

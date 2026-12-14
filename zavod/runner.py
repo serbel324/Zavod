@@ -1,12 +1,17 @@
+from contextlib import contextmanager
 import fcntl
 from functools import partial
+from itertools import pairwise
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 
+from .codex_rpc import query_codex
 from .guard import guarded_command
+from .models import active_profile, printable_choice, read_config, valid_model_id
 from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
 from .workspace import git
 
@@ -87,6 +92,165 @@ class Interrupted(Exception):
     pass
 
 
+class AgentExit(Invalid):
+    def __init__(self, returncode, diagnostic):
+        self.summary = f"Agent exited with code {returncode}."
+        super().__init__(f"{self.summary} {diagnostic}" if diagnostic else self.summary)
+
+
+LOG_TAIL_BYTES = 64 * 1024
+DIAGNOSTIC_LIMIT = 400
+CODEX_STARTUP_EVENT = re.compile(rb"\bINFO .*codex_exec: Codex initialized with event: SessionConfiguredEvent \{ ")
+CODEX_MODEL = re.compile(rb', model: ("(?:[^"\\]|\\.)*"), model_provider_id: "(?:[^"\\]|\\.)*", service_tier: ([^,]+),')
+CODEX_EFFORT = re.compile(rb', reasoning_effort: Some\((?:([A-Za-z]+)|Custom\(("(?:[^"\\]|\\.)*")\))\),')
+RUST_STRING_ESCAPE = re.compile(rb'\\(?:u\{([0-9a-f]{1,6})\}|.)')
+STARTUP_DIAGNOSTICS = {
+    b"Error loading config.toml:": rb".+:\d+:\d+: .+",
+    b"Error loading rules:": rb"(?:.+\.rules(?::\d+)?|failed to read rules files from .+): .+",
+}
+
+
+def log_tail_lines(stream):
+    # Tool output can contain very large JSONL records. Skip a partial first record.
+    size = stream.seek(0, os.SEEK_END)
+    stream.seek(max(0, size - LOG_TAIL_BYTES - 1))
+    if size > LOG_TAIL_BYTES:
+        stream.readline(LOG_TAIL_BYTES + 1)
+    return stream.read(LOG_TAIL_BYTES).splitlines()
+
+
+def diagnostic_line(message):
+    if isinstance(message, str) and message.strip():
+        line = message.strip().splitlines()[0]
+        if line.isprintable():
+            if len(line) > DIAGNOSTIC_LIMIT:
+                return line[:DIAGNOSTIC_LIMIT - 1] + "…"
+            return line
+    return ""
+
+
+def startup_diagnostic(lines):
+    # Only the path and cause following a recognized heading belong in Error details.
+    for heading, cause in pairwise(lines):
+        pattern = STARTUP_DIAGNOSTICS.get(heading)
+        if pattern and re.fullmatch(pattern, cause):
+            if detail := diagnostic_line(cause.decode(errors="replace")):
+                return detail
+    return ""
+
+
+def agent_diagnostic(events, stderr):
+    for line in reversed(log_tail_lines(events)):
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "turn.failed":
+            error = event.get("error")
+        elif event.get("type") == "error":
+            error = event
+        else:
+            continue
+        if isinstance(error, dict) and (detail := diagnostic_line(error.get("message"))):
+            return detail
+
+    # Startup failures can reach stderr before Codex emits any events.
+    lines = log_tail_lines(stderr)
+    size = stderr.tell()
+    if detail := startup_diagnostic(lines):
+        return detail
+    if size > LOG_TAIL_BYTES:
+        # A long source excerpt can push the location and cause out of the tail.
+        stderr.seek(0)
+        if detail := startup_diagnostic(stderr.read(LOG_TAIL_BYTES).splitlines()):
+            return detail
+
+    lines = [line for line in map(bytes.strip, lines) if line and not CODEX_STARTUP_EVENT.search(line)]
+    single_diagnostic = len(lines) == 1 and size <= LOG_TAIL_BYTES and len(lines[0]) <= DIAGNOSTIC_LIMIT
+    for line in reversed(lines):
+        if single_diagnostic or line.lower().startswith((b"error:", b"fatal:")):
+            if detail := diagnostic_line(line.decode(errors="replace")):
+                return detail
+    return ""
+
+
+def reported_reasoning_effort(line):
+    match = CODEX_EFFORT.search(line)
+    if match is None:
+        return None
+    builtin, custom = match.groups()
+    if builtin:
+        return builtin.decode("ascii").lower()
+
+    def json_escape(escape):
+        if escape[1]:
+            return json.dumps(chr(int(escape[1], 16))).encode("ascii")[1:-1]
+        return escape[0]
+
+    # Rust Debug uses \u{...} for some Unicode characters.
+    try:
+        effort = json.loads(RUST_STRING_ESCAPE.sub(json_escape, custom))
+    except ValueError:
+        return None
+    return effort if printable_choice(effort) else None
+
+
+def reported_model_settings(stderr):
+    # Exec's JSONL thread.started event has only the ID. Its startup trace reports
+    # the configuration from thread/start under the same auth and profile as the turn.
+    # Trace format varies by CLI version. Treat an absent or unrecognized field as unknown.
+    stderr.seek(0)
+    for line in stderr.read(LOG_TAIL_BYTES).splitlines():
+        event = CODEX_STARTUP_EVENT.search(line)
+        if event is None:
+            continue
+        launch = CODEX_MODEL.search(line, pos=event.end())
+        if launch is None:
+            return {}
+        settings = {}
+        try:
+            model = json.loads(launch[1])
+        except ValueError:
+            model = None
+        if valid_model_id(model):
+            settings["effective_model"] = model
+        tier = launch[2]
+        if tier in (b'Some(Fast)', b'Some("fast")', b'Some("priority")'):
+            settings["effective_fast_mode"] = True
+        elif tier in (b'None', b'Some(Flex)', b'Some("flex")', b'Some("default")'):
+            settings["effective_fast_mode"] = False
+        if effort := reported_reasoning_effort(line[launch.end():]):
+            settings["effective_reasoning_effort"] = effort
+        return settings
+    return {}
+
+
+def model_overrides(info, profile):
+    args = []
+    if info["model"] is not None:
+        args.append(f'--model={info["model"]}')
+    overrides = {}
+    if info["reasoning_effort"] is not None:
+        overrides["model_reasoning_effort"] = json.dumps(info["reasoning_effort"], ensure_ascii=False)
+    if info["fast_mode"] is True:
+        overrides["service_tier"] = '"fast"'
+    elif info["fast_mode"] is False:
+        # Older Codex accepts only fast and flex as tier values. Disabling the feature
+        # strips an inherited fast tier without invalidating config or changing flex.
+        overrides["features.fast_mode"] = "false"
+    for key, value in overrides.items():
+        args.extend(("-c", f"{key}={value}"))
+    if profile is not None and overrides:
+        # Legacy Codex prefers the selected [profiles.*] values to the root settings.
+        # Merge just these keys into that profile, leaving its model and provider intact.
+        name = json.dumps(profile, ensure_ascii=False)
+        fields = ", ".join(f"{key}={value}" for key, value in overrides.items())
+        args.extend(("-c", f"profiles={{ {name}={{ {fields} }} }}"))
+    return args
+
+
 class Control:
     def __init__(self):
         self.lock = threading.Lock()
@@ -103,36 +267,44 @@ class Control:
         if self.stopped:
             raise Interrupted()
 
-    def run(self, kind, args, *, pass_fds, timeout=None, **kwargs):
+    @contextmanager
+    def command(self, kind, args, *, pass_fds):
         with guarded_command(kind, args, pass_fds=pass_fds) as (command, guard_fds, writer):
-            timed_out = False
-
-            def expire():
-                nonlocal timed_out
-                with self.lock:
-                    if self.cancel_pipe is writer:
-                        timed_out = True
-                        writer.close()
-
-            timer = threading.Timer(timeout, expire) if timeout is not None else None
             with self.lock:
                 self.check()
                 self.cancel_pipe = writer
             try:
+                yield command, guard_fds, writer
+            finally:
+                with self.lock:
+                    self.cancel_pipe = None
+
+    def run(self, kind, args, *, pass_fds, timeout=None, **kwargs):
+        timed_out = False
+        timer = None
+
+        def expire():
+            nonlocal timed_out
+            with self.lock:
+                if self.cancel_pipe is writer:
+                    timed_out = True
+                    writer.close()
+
+        try:
+            with self.command(kind, args, pass_fds=pass_fds) as (command, guard_fds, writer):
+                timer = threading.Timer(timeout, expire) if timeout is not None else None
                 if timer is not None:
                     # Let the guard reap the command group before returning from the timeout.
                     timer.start()
                 result = subprocess.run(command, pass_fds=guard_fds, start_new_session=True, **kwargs)
-            finally:
-                with self.lock:
-                    self.cancel_pipe = None
-                if timer is not None:
-                    timer.cancel()
+        finally:
             if timer is not None:
-                self.check()
-            if timed_out:
-                raise subprocess.TimeoutExpired(args, timeout)
-            return result
+                timer.cancel()
+        if timer is not None:
+            self.check()
+        if timed_out:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return result
 
 
 def prompt(context):
@@ -206,7 +378,7 @@ class Runner:
         self.workspace = workspace
         self.codex = codex
 
-    def run(self, context, control, *, model=None):
+    def run(self, context, control, on_model_settings=None):
         job = context["turn"]
         state = self.workspace.state
         # Each command's guard inherits this lock. Recovery waits for an interrupted writer to exit
@@ -234,7 +406,7 @@ class Runner:
                     run_git(path, "checkout", "--detach", job["revision"])
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
-                result = self.invoke(path, temp, context, control, lock.fileno(), model=model)
+                result = self.invoke(path, temp, context, control, lock.fileno(), on_model_settings)
                 control.check()
                 revision = job["revision"]
                 if stage == "implement":
@@ -249,12 +421,11 @@ class Runner:
             finally:
                 shutil.rmtree(temp)
 
-    def invoke(self, path, temp, context, control, lock_fd, *, model):
+    def invoke(self, path, temp, context, control, lock_fd, on_model_settings):
         stage = context["turn"]["stage"]
         schema = temp / "schema.json"
         request = temp / "prompt"
         output = temp / "answer.json"
-        log = temp / "agent.log"
         task = context["task"]
         editable = stage == "help" and task is not None and task["state"] == "draft"
         experiments = task is None or bool(task["experiments"])
@@ -263,21 +434,30 @@ class Runner:
                                                    resolve_conflicts=resolving)))
         request.write_text(prompt(context), encoding="utf-8")
         sandbox = "workspace-write" if stage in ("implement", "experiment") else "read-only"
-        command = [self.codex, "exec", "--ephemeral", "--sandbox", sandbox,
+        command = [self.codex, "exec", "--json", "--color", "never", "--ephemeral", "--sandbox", sandbox,
                    "--output-schema", str(schema), "-o", str(output)]
-        if model is not None:
-            command.append(f"--model={model}")
+        model_info = context["turn"]["model_info"]
+        profile = None
+        if model_info["reasoning_effort"] is not None or model_info["fast_mode"] is not None:
+            guard = partial(control.command, "probe", pass_fds=(lock_fd,))
+            profile = query_codex(self.codex, lambda request: active_profile(read_config(request, path)),
+                                  cwd=path, guard=guard)
+        command.extend(model_overrides(model_info, profile))
         command.append("-")
-        with request.open("rb") as prompt_file, log.open("wb") as stream:
-            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file, stdout=stream,
-                                  stderr=subprocess.STDOUT,
-                                  env={k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"})
-        control.check()
-        if process.returncode:
-            with log.open("rb") as stream:
-                stream.seek(max(0, log.stat().st_size - 3000))
-                detail = stream.read().decode(errors="replace").strip()
-            raise Invalid(f"Agent exited with code {process.returncode}. {detail}")
+        env = {k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"}
+        env["RUST_LOG"] = (env.get("RUST_LOG") or "error,opentelemetry_sdk=off,opentelemetry_otlp=off") + ",codex_exec=info"
+        with (
+            request.open("rb") as prompt_file,
+            (temp / "events.jsonl").open("w+b") as events,
+            (temp / "stderr.log").open("w+b") as stderr,
+        ):
+            process = control.run("agent", command, cwd=path, pass_fds=(lock_fd,), stdin=prompt_file,
+                                  stdout=events, stderr=stderr, env=env)
+            control.check()
+            if on_model_settings and (settings := reported_model_settings(stderr)):
+                on_model_settings(settings)
+            if process.returncode:
+                raise AgentExit(process.returncode, agent_diagnostic(events, stderr))
         if not output.is_file():
             raise Invalid("Agent exited without a result")
         result = json.loads(output.read_text(encoding="utf-8"))
