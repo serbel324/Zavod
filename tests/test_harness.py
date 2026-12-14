@@ -3344,26 +3344,35 @@ signal.pause()
         self.check_overview_recovers_release_pull_after_upgrade(original_target=False, saved_fork=None,
                                                                create_failed=True, schema_version=1)
 
+    def test_overview_recovers_direct_original_release_pull_after_pre_fork_replacement(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
+                                                               direct_original=True)
+
+    def test_overview_recovers_direct_original_release_pull_in_previously_upgraded_store(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
+                                                               direct_original=True, schema_version=2)
+
     def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork,
-                                                          create_failed=False, schema_version=0):
+                                                          create_failed=False, schema_version=0, direct_original=False):
         task = self.submit("Recover the release PR on upgrade")
         approved = git(self.repo, "commit-tree", task["base"] + "^{tree}", "-p", task["base"], "-m", "Approved")
         reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Reapproved")
         remotes, details, _ = self.configure_fork_remotes()
         fork, original = "github.com/team/fork", "github.com/team/project"
         project = original if original_target else fork
-        prefix = "zavod-upstream/1/" if original_target else ""
-        column = "upstream_publication_branch" if original_target else "publication_branch"
+        prefix = "zavod-upstream/1/" if original_target and not direct_original else ""
+        column = "upstream_publication_branch" if prefix else "publication_branch"
+        publication_remote = remotes["canonical" if direct_original else "origin"]
         head = prefix + task["branch"]
         replacement_branch = task["branch"] + "-2"
         replacement = prefix + replacement_branch
         destination_id = details[project]["id"]
         base = details[project]["base"]
         git(self.repo, "update-ref", f"refs/heads/{task['branch']}", reworked)
-        git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}")
+        git(self.repo, "push", str(publication_remote), f"{approved}:refs/heads/{head}")
         pins = None
         if not create_failed:
-            git(self.repo, "push", str(remotes["origin"]), f"{reworked}:refs/heads/{replacement}")
+            git(self.repo, "push", str(publication_remote), f"{reworked}:refs/heads/{replacement}")
             pins = [dict(number=10, base=base, revision=reworked, host="github.com", repository_id=destination_id)]
 
         # Seed the rows written by the old service independently of the current writer.
@@ -3384,8 +3393,20 @@ signal.pause()
                  f"Using {replacement} for publication because the previous name is unavailable.", reworked),
             ])
             # Also exercise a store opened by the earlier, Original-only migration.
-            if saved_fork or original_target:
+            if schema_version < 2 and (saved_fork or original_target):
                 self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
+            if direct_original and schema_version == 0:
+                self.store.db.execute("ALTER TABLE tasks DROP COLUMN legacy_publication_branch")
+            if direct_original and schema_version == 2:
+                fork_head = task["branch"] + "-3"
+                fork_record = dict(host="github.com", repository_id=2, source_id=2, head=head, revision=approved)
+                self.store.db.execute("""UPDATE tasks SET legacy_publication_branch=?, publication_branch=?,
+                                         retired_publications=? WHERE id=?""",
+                                      (replacement_branch, fork_head, json.dumps([fork_record]), task["id"]))
+                self.store.db.execute("""INSERT INTO messages(task, speaker, body, revision)
+                                         VALUES (?, 'scheduler', ?, ?)""",
+                                      (task["id"], f"Using {fork_head} for publication because the previous name is unavailable.",
+                                       reworked))
             self.store.db.execute(f"PRAGMA user_version={schema_version}")
         self.close_store()
         self.open_store()
@@ -3394,12 +3415,13 @@ signal.pause()
             project = (project or repository.project).casefold()
             if not endpoint:
                 return json.dumps(dict(details[project], merge=True))
-            release = dict(number=8, head=head, base="release", revision=git(remotes["origin"], "rev-parse", head),
-                           source_id=2, base_id=destination_id, draft=False)
+            release = dict(number=8, head=head, base="release", revision=git(publication_remote, "rev-parse", head),
+                           source_id=destination_id if direct_original else 2, base_id=destination_id, draft=False)
             if endpoint == "/pulls/8":
                 return json.dumps(dict(release, state="open", mergeable=True))
             if endpoint.startswith("/pulls?"):
-                pulls = [release, dict(release, number=9, source_id=3), dict(release, number=11, base_id=3)]
+                pulls = [release, dict(release, number=9, source_id=2 if direct_original else 3),
+                         dict(release, number=11, base_id=3)]
                 if not create_failed:
                     pulls.append(dict(release, number=10, head=replacement, base=base, revision=reworked))
                 return "\n".join(map(json.dumps, pulls))
@@ -3417,7 +3439,7 @@ signal.pause()
             release, *remaining = status["pulls"]
 
             unapproved = git(self.repo, "commit-tree", reworked + "^{tree}", "-p", reworked, "-m", "Revise the release PR")
-            git(self.repo, "push", str(remotes["origin"]), f"{unapproved}:refs/heads/{head}")
+            git(self.repo, "push", str(publication_remote), f"{unapproved}:refs/heads/{head}")
             with self.assertRaisesRegex(Invalid, "pull request changed"):
                 self.cmd("merge-pr", repo="source", project=project, source_project=fork,
                          number=release["number"], base=release["base"], revision=release["revision"])
@@ -3425,7 +3447,11 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], remaining)
 
         saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
-        self.assertIn(approved, {record["revision"] for record in saved["retired_publications"] if record["head"] == head})
+        self.assertIn(approved, {record["revision"] for record in saved["retired_publications"]
+                                 if record["head"] == head and bool(record.get("legacy_original")) == direct_original})
+        if direct_original:
+            self.assertEqual({record["head"] for record in saved["retired_publications"]
+                              if record.get("legacy_original")}, {head})
         self.assertNotIn(unapproved, {record["revision"] for record in saved["retired_publications"]})
         self.assertEqual(saved["pull_pins"], pins or [])
         if create_failed:

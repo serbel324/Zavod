@@ -784,6 +784,14 @@ class Repository:
             if self.original_target and legacy_head:
                 revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
             for publication in task["retired_publications"]:
+                revision = publication["revision"]
+                if revision not in revisions:
+                    continue
+                if publication.get("legacy_original"):
+                    if self.original_target:
+                        key = (repository_id, publication["head"])
+                        retired_revisions_by_head.setdefault(key, set()).add(revision)
+                    continue
                 recorded_host = publication["host"]
                 if recorded_host is not None and recorded_host != self.host:
                     continue
@@ -795,10 +803,9 @@ class Repository:
                     recorded_source = source_id
                 elif recorded_source is None and self.original_target and self.fork_identity:
                     recorded_source = source_id
-                if (recorded_destination == repository_id
-                        and recorded_source == source_id and publication["revision"] in revisions):
+                if recorded_destination == repository_id and recorded_source == source_id:
                     key = (source_id, publication["head"])
-                    retired_revisions_by_head.setdefault(key, set()).add(publication["revision"])
+                    retired_revisions_by_head.setdefault(key, set()).add(revision)
 
         heads = sorted({head for _, head in revisions_by_head.keys() | retired_revisions_by_head.keys()})
         candidates = []

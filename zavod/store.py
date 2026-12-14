@@ -191,9 +191,9 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
             publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if publication_version < 2:
-                self.recover_retired_publications(only_unrecorded_heads=publication_version == 1)
-                self.db.execute("PRAGMA user_version=2")
+            if publication_version < 3:
+                self.recover_retired_publications(publication_version)
+                self.db.execute("PRAGMA user_version=3")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -207,13 +207,16 @@ class Store:
                                WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
-    def recover_retired_publications(self, *, only_unrecorded_heads):
+    def recover_retired_publications(self, version):
         # Older stores logged each new reservation but kept only the current head in tasks.
         reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)?(?P<branch>[^/]+/[^/]+/[^/]+) "
                                  r"for publication because the previous name is unavailable\.")
         delivered = "Delivered reviewed revision on the local task branch."
+        targets = [("legacy", "legacy_publication_branch")]
+        if version < 2:
+            targets.extend(PUBLICATION_COLUMNS.items())
         tasks = self.rows("""SELECT tasks.id, branch, publication_branch, upstream_publication_branch,
-                                    pull_pins, retired_publications, pr_upstream, pr_fork
+                                    legacy_publication_branch, pull_pins, retired_publications, pr_upstream, pr_fork
                              FROM tasks JOIN repositories ON repository=path
                              WHERE branch IS NOT NULL
                                AND (publication_branch IS NOT NULL OR upstream_publication_branch IS NOT NULL)""")
@@ -234,14 +237,22 @@ class Store:
                               for record in records}
             recorded_names = {record["head"] for record in records}
             new_records = []
-            for target, column in PUBLICATION_COLUMNS.items():
-                # The last reservation for this destination must agree with the saved head.
-                original = target == "original"
-                last = next((match for match in reversed(replacements.values())
-                             if bool(match["destination"]) == original), None)
-                if last is None or last["branch"] != task[column]:
+            for target, column in targets:
+                legacy = target == "legacy"
+                if legacy:
+                    # The legacy head was saved at fork migration, before any later Fork reservations.
+                    terminal = next(((message_id, match) for message_id, match in replacements.items()
+                                     if not match["prefix"] and match["branch"] == task[column]), None)
+                else:
+                    # The last reservation for this destination must agree with the saved head.
+                    terminal = next(((message_id, match) for message_id, match in reversed(replacements.items())
+                                     if bool(match["destination"]) == (target == "original")), None)
+                if terminal is None or terminal[1]["branch"] != task[column]:
                     continue
-                if original:
+                last_id, last = terminal
+                if legacy:
+                    host = repository_id = source_id = None
+                elif target == "original":
                     repository_id = int(last["destination"])
                     if fork:
                         host, source_id = fork
@@ -282,13 +293,17 @@ class Store:
                     if replacement and replacement["prefix"] == last["prefix"]:
                         # Keep existing history when replaying the backfill or when a failed
                         # Create PR left no identity pin to scope the recovered head.
-                        already_recorded = (head in recorded_names if only_unrecorded_heads or host is None
+                        already_recorded = (head in recorded_names if version == 1 or host is None
                                             else (host, repository_id, source_id, head) in recorded_heads)
-                        if not already_recorded:
+                        if legacy or not already_recorded:
                             retired.update((head, approved) for approved in revisions)
+                        if message["id"] == last_id:
+                            break
                         head = prefix + replacement["branch"]
                         revisions = {revision}
                 scope = dict(host=host, source_id=source_id, repository_id=repository_id)
+                if legacy:
+                    scope["legacy_original"] = True
                 new_records.extend(dict(scope, head=head, revision=revision) for head, revision in sorted(retired))
 
             if new_records:
