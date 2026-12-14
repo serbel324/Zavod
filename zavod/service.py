@@ -293,7 +293,7 @@ class Service:
                 self.store.select_repository(path)
                 upstream_id, fork_identity = self.store.pr_target(path)
                 if name == "repository-status":
-                    tasks = self.store.delivered_tasks(path)
+                    tasks = self.store.delivered_tasks(path, include_pinned=True)
                     history_start = self.repository_history_starts.get(path)
                 elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))

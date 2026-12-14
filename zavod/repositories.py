@@ -38,10 +38,11 @@ CONFIG_SUBSECTION_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"'})
 
 
 class GitHubError(Invalid):
-    def __init__(self, message, status=None, headers=None):
+    def __init__(self, message, status=None, headers=None, *, response=""):
         super().__init__(message)
         self.status = status
         self.headers = headers or {}
+        self.response = response
 
     def is_ambiguous(self):
         return (self.status is None or self.status == HTTPStatus.REQUEST_TIMEOUT
@@ -424,7 +425,7 @@ class Repository:
 
     def repository_details(self, **options):
         return json.loads(self.github(
-            "", "--include", "--jq", "{id,name,owner:.owner.login,base:.default_branch,"
+            "", "--include", "--jq", "{id,node_id,name,owner:.owner.login,base:.default_branch,"
             "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
     def hosted_remotes(self, *, run_git=git):
@@ -737,7 +738,7 @@ class Repository:
                 # The last page may have succeeded before a transport or output failure.
                 status, headers = None, {}
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
-                              status, headers)
+                              status, headers, response=output)
         return output.strip()
 
     def open_pulls(self):
@@ -746,6 +747,109 @@ class Repository:
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [{**pull, "same_repository": same_repository(pull)}
                 for pull in map(json.loads, filter(None, rows.split("\n")))]
+
+    def overview_pulls(self, tasks):
+        repository_id = self.destination_details()["id"]
+        revisions_by_head = {}
+        pinned_numbers = set()
+        deadline = monotonic() + GITHUB_TIMEOUT
+        for task in tasks:
+            if task["state"] == "delivered":
+                head = self.delivery_head(task)
+                revisions_by_head.setdefault((self.source_details["id"], head), set()).add(task["revision"])
+                if self.original_target and task["legacy_publication_branch"]:
+                    key = (repository_id, task["legacy_publication_branch"])
+                    revisions_by_head.setdefault(key, set()).add(task["revision"])
+            if task["pull_pins"] or task["conflict_pull"]:
+                try:
+                    pin = self.destination_pin(task, repository_id, timeout=history_time_remaining(deadline, monotonic()))
+                except Invalid:
+                    # The branch check reports an unverified legacy destination for delivered tasks.
+                    continue
+                if pin:
+                    pinned_numbers.add(pin["number"])
+
+        heads = sorted({head for _, head in revisions_by_head})
+        candidates = []
+        visible = []
+        for pull in self.query_overview_pulls(heads, sorted(pinned_numbers), deadline):
+            if pull["base_id"] != repository_id:
+                continue
+            pinned = pull["number"] in pinned_numbers
+            revisions = revisions_by_head.get((pull["source_id"], pull["head"]))
+            # Branch readiness also needs competing revisions on a task's publication head.
+            if pinned or revisions is not None:
+                candidates.append(pull)
+            if pinned or (revisions is not None and pull["revision"] in revisions):
+                visible.append(pull)
+        return candidates, visible
+
+    def query_overview_pulls(self, heads, numbers, deadline):
+        # headRefName also finds PRs from forks with the same owner as the destination.
+        # Batch connections and saved numbers to keep the request size bounded.
+        destination = self.destination_details()
+        lookups = [(number, None) for number in numbers] + [(head, None) for head in heads]
+        pulls = {}
+        for offset in range(0, len(lookups), 25):
+            page = lookups[offset:offset + 25]
+            while page:
+                fields = []
+                number_paths = []
+                for index, (lookup, cursor) in enumerate(page):
+                    if isinstance(lookup, int):
+                        fields.append(f"pr{index}: pullRequest(number: {lookup}) {{ ...OverviewPull }}")
+                        number_paths.append(["node", f"pr{index}"])
+                    else:
+                        after = f", after: {json.dumps(cursor)}" if cursor else ""
+                        head = json.dumps(lookup, ensure_ascii=False)
+                        fields.append(f"pr{index}: pullRequests(states: [OPEN], headRefName: {head}, first: 100{after}) "
+                                      "{ nodes { ...OverviewPull } pageInfo { hasNextPage endCursor } }")
+                query = (
+                    "query ZavodTaskPulls($id: ID!) { node(id: $id) { ... on Repository { "
+                    "databaseId " + " ".join(fields) + " } } } "
+                    "fragment OverviewPull on PullRequest { number title state draft: isDraft author { login } "
+                    "head: headRefName revision: headRefOid source: headRepository { nameWithOwner databaseId } "
+                    "base: baseRefName }"
+                )
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise GitHubTimeout("Listing open task pull requests timed out. Refresh the repository and retry.")
+                try:
+                    data = json.loads(self.github_api(
+                        "graphql", "--include", "-f", f"query={query}", "-f", f"id={destination['node_id']}",
+                        timeout=remaining))
+                except GitHubError as error:
+                    if error.status is not None or not error.response:
+                        raise
+                    # gh exits nonzero for partial GraphQL responses. Preserve the
+                    # other results when a saved PR is missing.
+                    data = json.loads(error.response)
+                    errors = data.get("errors", ())
+                    if not errors or any(failure.get("type") != "NOT_FOUND" or failure.get("path") not in number_paths
+                                         for failure in errors):
+                        raise
+                response = (data.get("data") or {}).get("node")
+                if response is None or response["databaseId"] != destination["id"]:
+                    raise Invalid("The pull request destination changed. Refresh the repository and retry.")
+                next_page = []
+                for index, (lookup, _) in enumerate(page):
+                    result = response[f"pr{index}"]
+                    if isinstance(lookup, int):
+                        rows = [result] if result else []
+                    else:
+                        rows = result["nodes"]
+                        if result["pageInfo"]["hasNextPage"]:
+                            next_page.append((lookup, result["pageInfo"]["endCursor"]))
+                    for pull in rows:
+                        if pull.pop("state") != "OPEN":
+                            continue
+                        source = pull["source"] or {}
+                        pull.update(source=source.get("nameWithOwner"), author=(pull["author"] or {}).get("login"),
+                                    source_id=source.get("databaseId"), base_id=response["databaseId"])
+                        pull["same_repository"] = same_repository(pull)
+                        pulls[pull["number"]] = pull
+                page = next_page
+        return sorted(pulls.values(), key=lambda pull: pull["number"], reverse=True)
 
     def integration_target(self, *, use_discovery=False):
         if not self.project:
@@ -1087,19 +1191,27 @@ class Repository:
         except Invalid as error:
             status["branch_error"] = str(error)
             return status, result
-        if self.project:
-            try:
-                status["pulls"] = self.open_pulls()
-            except Invalid as error:
-                status["pull_error"] = str(error)
         try:
             status["base"] = self.integration_target(use_discovery=True)
+        except Invalid as error:
+            status["branch_error"] = str(error)
+            if self.project and tasks:
+                status["pull_error"] = str(error)
+            return status, result
+        try:
+            pulls = []
+            if self.project:
+                try:
+                    pulls, status["pulls"] = self.overview_pulls(tasks)
+                except (Invalid, json.JSONDecodeError) as error:
+                    status["pull_error"] = str(error)
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
                 with ExitStack() as fetch_refs:
                     result = self.branch_status(
-                        tasks, status["base"], status["pulls"], fetch_refs, history_start=history_start)
+                        [task for task in tasks if task["state"] == "delivered"],
+                        status["base"], pulls, fetch_refs, history_start=history_start)
                 status["branches"] = [ready.entry for ready in result.ready]
                 status["conflicts"] = result.conflicts
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:

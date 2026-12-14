@@ -306,10 +306,11 @@ class Store:
             task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
         return tasks
 
-    def delivered_tasks(self, repository):
-        tasks = self.rows("""SELECT id,title,branch,revision,conflict_pull,pull_pins,
+    def delivered_tasks(self, repository, *, include_pinned=False):
+        publication_filter = "OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL" if include_pinned else ""
+        tasks = self.rows(f"""SELECT id,title,state,branch,revision,conflict_pull,pull_pins,
                                     publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
-                             WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
+                             WHERE repository=? AND (state='delivered' {publication_filter}) ORDER BY id DESC""", repository)
         return [load_delivery(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
