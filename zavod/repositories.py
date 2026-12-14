@@ -1911,7 +1911,8 @@ def isolated_merge_checkout(checkout, base, head, run_git, *, run_hooks=True, sc
             return run_git(scratch, "-c", f"core.hooksPath={wrappers}", *args,
                            env={**scratch_env, **(env or {})}, **options)
 
-        checkout_git("read-tree", "--reset", "-u", "HEAD")
+        # The submodule repositories are populated below.
+        checkout_git("read-tree", "--reset", "-u", "--no-recurse-submodules", "HEAD")
         mirror_submodules(checkout, scratch, run_git, checkout_git, partial(clone, *clone_args),
                           configured_paths=configured_paths)
         yield scratch, checkout_git
@@ -2238,7 +2239,9 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
                 needs_checkout = not tree_attributes
         if needs_checkout:
             head = delivery_tip or run_git(checkout, "rev-parse", "HEAD")
-            run_git(checkout, *hook_options, "read-tree", "--reset", "-u", head, pass_fds=(lock_fd,))
+            # Like worktree add, populate only the superproject on initial checkout.
+            run_git(checkout, *hook_options, "read-tree", "--reset", "-u", "--no-recurse-submodules", head,
+                    pass_fds=(lock_fd,))
             if not probe:
                 # Match worktree add's initial post-checkout notification for the populated tree.
                 run_worktree_hook(checkout, run_git, control, "post-checkout", "0" * len(head), head, "1",

@@ -1138,6 +1138,36 @@ class Harness(unittest.TestCase):
         self.assertEqual(git(self.repo, "rev-parse", "main"), target)
         self.assertEqual((self.repo / "main-only").read_text(), "local edit\n")
 
+    def test_delivery_with_recursive_submodule_updates(self):
+        dependency = self.add_active_uninitialized_submodule()
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--", "dependency")
+        git(self.repo, "config", "submodule.recurse", "true")
+        task = self.submit("Deliver with recursive submodule updates")
+        git(self.repo, "commit", "--allow-empty", "-qm", "Advance main independently")
+        target = git(self.repo, "rev-parse", "main")
+
+        self.service.start()
+        self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        author, review = detail["turns"]
+        self.assertEqual(detail["revision"], author["result_revision"])
+        self.assertEqual(detail["revision"], review["result_revision"])
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), detail["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main", "main:dependency").splitlines(), [target, dependency])
+        self.assertEqual(git(self.repo / "dependency", "rev-parse", "HEAD"), dependency)
+
+    def add_active_uninitialized_submodule(self):
+        module = self.make_repo("dependency")
+        revision = git(module, "rev-parse", "HEAD")
+        (self.repo / ".gitmodules").write_text(f"[submodule \"dependency\"]\n\tpath = dependency\n\turl = {module}\n")
+        git(self.repo, "add", ".gitmodules")
+        git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{revision},dependency")
+        git(self.repo, "commit", "-qm", "Track an uninitialized submodule")
+        git(self.repo, "config", "submodule.dependency.active", "true")
+        return revision
+
     def delivery_conflict(self, revision, *, branch="task", reconciliations=()):
         with repositories.verified_delivery_conflict(self.repo, branch, revision, git,
                                                      reconciliations=reconciliations) as tip:
@@ -2431,6 +2461,31 @@ class Harness(unittest.TestCase):
 
     def test_auto_merge_probes_with_the_driver_for_an_unchecked_out_target(self):
         self.check_target_branch_merge_driver(checkout_target=False)
+
+    def test_publication_to_unchecked_main_with_recursive_submodule_updates(self):
+        dependency = self.add_active_uninitialized_submodule()
+        git(self.repo, "config", "submodule.recurse", "true")
+        task = self.submit("Publish with recursive submodule updates")
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        approved = detail["revision"]
+
+        (self.repo / "main-only").write_text("new main content\n")
+        git(self.repo, "add", "main-only")
+        git(self.repo, "commit", "-qm", "Advance main after approval")
+        target = git(self.repo, "rev-parse", "main")
+        git(self.repo, "switch", "-qc", "release")
+
+        result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual((detail["state"], detail["revision"]), ("merged", approved))
+        self.assertEqual(git(self.repo, "rev-parse", "main", "main^1", "main^2", "main:dependency").splitlines(),
+                         [result["revision"], target, approved, dependency])
+        self.assertEqual(git(self.repo, "symbolic-ref", "--short", "HEAD"), "release")
+        self.assertIsNone(Repository(self.repo).target_checkout("main"))
 
     def test_delivery_scan_and_publication_share_the_unchecked_targets_merge_policy(self):
         (self.repo / "feature").write_text("original\n")
