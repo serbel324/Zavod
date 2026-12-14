@@ -755,7 +755,7 @@ class Repository:
         if self.fork:
             paired_repository_id = source_id if self.original_target else self.fork.upstream.details["id"]
         revisions_by_head = {}
-        retired_revisions_by_head = {}
+        additional_revisions_by_head = {}
         pinned_numbers = set()
         deadline = monotonic() + GITHUB_TIMEOUT
         for task in tasks:
@@ -783,6 +783,11 @@ class Repository:
             legacy_head = task["legacy_publication_branch"]
             if self.original_target and legacy_head:
                 revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
+            if self.original_target:
+                # The checkout may have published directly before adopting its fork.
+                direct_head = task["publication_branches"]["fork"] or task["branch"]
+                if direct_head != legacy_head:
+                    additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
             for publication in task["retired_publications"]:
                 revision = publication["revision"]
                 if revision not in revisions:
@@ -790,7 +795,7 @@ class Repository:
                 if publication.get("legacy_original"):
                     if self.original_target:
                         key = (repository_id, publication["head"])
-                        retired_revisions_by_head.setdefault(key, set()).add(revision)
+                        additional_revisions_by_head.setdefault(key, set()).add(revision)
                     continue
                 recorded_host = publication["host"]
                 if recorded_host is not None and recorded_host != self.host:
@@ -806,9 +811,9 @@ class Repository:
                 # Direct publication to Original can predate the checkout's fork.
                 if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
                     key = (recorded_source, publication["head"])
-                    retired_revisions_by_head.setdefault(key, set()).add(revision)
+                    additional_revisions_by_head.setdefault(key, set()).add(revision)
 
-        heads = sorted({head for _, head in revisions_by_head.keys() | retired_revisions_by_head.keys()})
+        heads = sorted({head for _, head in revisions_by_head.keys() | additional_revisions_by_head.keys()})
         candidates = []
         visible = []
         for pull in self.query_overview_pulls(heads, sorted(pinned_numbers), deadline):
@@ -821,7 +826,7 @@ class Repository:
             if pinned or revisions is not None:
                 candidates.append(pull)
             if (pinned or (revisions is not None and pull["revision"] in revisions)
-                    or pull["revision"] in retired_revisions_by_head.get(key, ())):
+                    or pull["revision"] in additional_revisions_by_head.get(key, ())):
                 visible.append(pull)
         return candidates, visible
 

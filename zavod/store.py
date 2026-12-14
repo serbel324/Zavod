@@ -191,9 +191,9 @@ class Store:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
             publication_version = self.db.execute("PRAGMA user_version").fetchone()[0]
-            if publication_version < 4:
+            if publication_version < 5:
                 self.recover_retired_publications(publication_version)
-                self.db.execute("PRAGMA user_version=4")
+                self.db.execute("PRAGMA user_version=5")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -212,7 +212,9 @@ class Store:
         reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)?(?P<branch>[^/]+/[^/]+/[^/]+) "
                                  r"for publication because the previous name is unavailable\.")
         delivered = "Delivered reviewed revision on the local task branch."
-        targets = [("legacy", "legacy_publication_branch"), ("direct", PUBLICATION_COLUMNS["fork"])]
+        targets = [("direct", PUBLICATION_COLUMNS["fork"])]
+        if version < 4:
+            targets.insert(0, ("legacy", "legacy_publication_branch"))
         if version < 2:
             targets.extend(PUBLICATION_COLUMNS.items())
         tasks = self.rows("""SELECT tasks.id, branch, publication_branch, upstream_publication_branch,
@@ -258,12 +260,13 @@ class Store:
                     host = repository_id = source_id = None
                 elif direct:
                     # A standalone checkout also wrote unprefixed reservations. After
-                    # fork adoption, its replacement pin can still identify Original.
-                    reserved_revision = next(message["revision"] for message in messages if message["id"] == last_id)
-                    destinations = {(pin["host"], pin["repository_id"]) for pin in pull_pins
-                                    if pin["revision"] == reserved_revision
-                                    and (pin["host"], pin["repository_id"]) != fork
-                                    and task["pr_upstream"] in (None, pin["repository_id"])}
+                    # fork adoption, the pin still identifies its destination after an update.
+                    destinations = {(host, repository_id) for host, repository_id in pins
+                                    if (host, repository_id) != fork and task["pr_upstream"] in (None, repository_id)}
+                    if len(destinations) > 1:
+                        reserved_revision = next(message["revision"] for message in messages if message["id"] == last_id)
+                        destinations.intersection_update((pin["host"], pin["repository_id"]) for pin in pull_pins
+                                                         if pin["revision"] == reserved_revision)
                     if len(destinations) != 1:
                         continue
                     (host, repository_id), = destinations

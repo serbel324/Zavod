@@ -3356,6 +3356,62 @@ signal.pause()
         self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
                                                                direct_original=True, schema_version=3)
 
+    def test_overview_recovers_direct_original_release_pull_after_replacement_pin_advances(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2",
+                                                               direct_original=True, schema_version=4, pin_advanced=True)
+
+    def test_overview_keeps_unchanged_direct_original_release_pull_after_adopting_fork(self):
+        task = self.submit("Keep the unchanged direct Original release PR")
+        base, head = task["base"], task["branch"]
+        approved = git(self.repo, "commit-tree", base + "^{tree}", "-p", base, "-m", "Approved")
+        remotes, details, _ = self.configure_fork_remotes("workfork", "origin")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        git(self.repo, "remote", "remove", "workfork")
+        git(self.repo, "update-ref", f"refs/heads/{head}", approved)
+        git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}")
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET state='delivered', revision=? WHERE id=?", (approved, task["id"]))
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(dict(details[project], merge=True))
+            self.assertEqual(project, original)
+            release = dict(number=8, head=head, base="release", source_id=1, base_id=1, draft=False,
+                           revision=git(remotes["origin"], "rev-parse", head))
+            if endpoint == "/pulls/8":
+                return json.dumps(dict(release, state="open", mergeable=True))
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(map(json.dumps, [release, dict(release, number=9, source_id=2),
+                                                   dict(release, number=10, base_id=3),
+                                                   dict(release, number=11, head=head + "-unrelated")]))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            return ""
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github) as gh:
+            before, = self.cmd("repository-status", repo="source")["pulls"]
+            self.assertEqual((before["number"], before["revision"]), (8, approved))
+            git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
+            self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual((status["project"], status["source_project"]), (original, fork))
+            self.assertEqual(status["pulls"], [before])
+
+            advanced = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Advance release PR")
+            git(self.repo, "push", str(remotes["origin"]), f"{advanced}:refs/heads/{head}")
+            with self.assertRaisesRegex(Invalid, "pull request changed"):
+                self.cmd("merge-pr", repo="source", project=original, source_project=fork,
+                         number=before["number"], base=before["base"], revision=before["revision"])
+            self.assertEqual(gh.call_args.args[1], "/pulls/8")
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [])
+
+        saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
+        self.assertEqual(self.store.pr_target(str(self.repo)), (1, "github.com/2"))
+        self.assertEqual(saved["revision"], approved)
+        self.assertIsNone(saved["legacy_publication_branch"])
+        self.assertEqual(saved["pull_pins"], [])
+
     def test_overview_keeps_direct_original_release_pull_after_adopting_fork(self):
         task = self.submit("Keep the direct Original release PR")
         approved = git(self.repo, "commit-tree", task["base"] + "^{tree}", "-p", task["base"], "-m", "Approved")
@@ -3409,7 +3465,8 @@ signal.pause()
                                                   base="stable", revision=reworked)])
 
     def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork,
-                                                          create_failed=False, schema_version=0, direct_original=False):
+                                                          create_failed=False, schema_version=0, direct_original=False,
+                                                          pin_advanced=False):
         task = self.submit("Recover the release PR on upgrade")
         approved = git(self.repo, "commit-tree", task["base"] + "^{tree}", "-p", task["base"], "-m", "Approved")
         reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Reapproved")
@@ -3424,19 +3481,25 @@ signal.pause()
         replacement = prefix + replacement_branch
         destination_id = details[project]["id"]
         base = details[project]["base"]
-        git(self.repo, "update-ref", f"refs/heads/{task['branch']}", reworked)
+        current = reworked
+        if pin_advanced:
+            current = git(self.repo, "commit-tree", reworked + "^{tree}", "-p", reworked, "-m", "Update the replacement PR")
+        git(self.repo, "update-ref", f"refs/heads/{task['branch']}", current)
         git(self.repo, "push", str(publication_remote), f"{approved}:refs/heads/{head}")
         pins = None
         if not create_failed:
-            git(self.repo, "push", str(publication_remote), f"{reworked}:refs/heads/{replacement}")
-            pins = [dict(number=10, base=base, revision=reworked, host="github.com", repository_id=destination_id)]
+            git(self.repo, "push", str(publication_remote), f"{current}:refs/heads/{replacement}")
+            pins = [dict(number=10, base=base, revision=current, host="github.com", repository_id=destination_id)]
+            if direct_original and schema_version == 3:
+                # Repository IDs can collide across hosts. Keep the reservation SHA as a tie-breaker.
+                pins.append(dict(pins[0], host="github.example", revision=approved))
 
         # Seed the rows written by the old service independently of the current writer.
         with self.store.db:
             self.store.db.execute("UPDATE repositories SET pr_upstream=?, pr_fork=? WHERE path=?",
                                   (destination_id if original_target else None, saved_fork, str(self.repo)))
             self.store.db.execute(f"UPDATE tasks SET state='delivered', revision=?, {column}=?, pull_pins=? WHERE id=?",
-                                  (reworked, replacement_branch, json.dumps(pins) if pins else None, task["id"]))
+                                  (current, replacement_branch, json.dumps(pins) if pins else None, task["id"]))
             self.store.db.execute("""INSERT INTO jobs(task, stage, revision, status, merge_target, repository)
                                      VALUES (?, 'implement', ?, 'done', ?, ?)""",
                                   (task["id"], approved, task["base"], str(self.repo)))
@@ -3448,6 +3511,10 @@ signal.pause()
                 (task["id"], None, "scheduler",
                  f"Using {replacement} for publication because the previous name is unavailable.", reworked),
             ])
+            if pin_advanced:
+                self.store.db.execute("""INSERT INTO messages(task, speaker, body, revision)
+                                         VALUES (?, 'scheduler', 'Delivered reviewed revision on the local task branch.', ?)""",
+                                      (task["id"], current))
             # Also exercise a store opened by the earlier, Original-only migration.
             if schema_version < 2 and (saved_fork or original_target):
                 self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
@@ -3463,7 +3530,7 @@ signal.pause()
                                          VALUES (?, 'scheduler', ?, ?)""",
                                       (task["id"], f"Using {fork_head} for publication because the previous name is unavailable.",
                                        reworked))
-            if direct_original and schema_version == 3:
+            if direct_original and schema_version >= 3:
                 fork_record = dict(host="github.com", repository_id=2, source_id=2, head=head, revision=approved)
                 self.store.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",
                                       (json.dumps([fork_record]), task["id"]))
@@ -3483,7 +3550,7 @@ signal.pause()
                 pulls = [release, dict(release, number=9, source_id=2 if direct_original else 3),
                          dict(release, number=11, base_id=3)]
                 if not create_failed:
-                    pulls.append(dict(release, number=10, head=replacement, base=base, revision=reworked))
+                    pulls.append(dict(release, number=10, head=replacement, base=base, revision=current))
                 return "\n".join(map(json.dumps, pulls))
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("state=closed", args)
@@ -3494,11 +3561,11 @@ signal.pause()
             self.assertEqual((status["project"], status["source_project"]), (project, fork))
             expected = [(8, head, approved)]
             if not create_failed:
-                expected.append((10, replacement, reworked))
+                expected.append((10, replacement, current))
             self.assertEqual([(pull["number"], pull["head"], pull["revision"]) for pull in status["pulls"]], expected)
             release, *remaining = status["pulls"]
 
-            unapproved = git(self.repo, "commit-tree", reworked + "^{tree}", "-p", reworked, "-m", "Revise the release PR")
+            unapproved = git(self.repo, "commit-tree", current + "^{tree}", "-p", current, "-m", "Revise the release PR")
             git(self.repo, "push", str(publication_remote), f"{unapproved}:refs/heads/{head}")
             with self.assertRaisesRegex(Invalid, "pull request changed"):
                 self.cmd("merge-pr", repo="source", project=project, source_project=fork,
@@ -3507,7 +3574,7 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], remaining)
 
         saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
-        if direct_original and schema_version == 3:
+        if direct_original and schema_version >= 3:
             self.assertIsNone(saved["legacy_publication_branch"])
             self.assertIn(dict(host="github.com", repository_id=destination_id, source_id=destination_id,
                                head=head, revision=approved), saved["retired_publications"])
