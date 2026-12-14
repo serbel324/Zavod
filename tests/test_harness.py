@@ -3319,6 +3319,12 @@ signal.pause()
                                                        host="github.com", repository_id=1)])
 
     def test_overview_keeps_unpinned_original_release_pull_during_fork_conflict_rework(self):
+        self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=True)
+
+    def test_overview_keeps_unpinned_original_release_pull_without_a_fork_pull(self):
+        self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=False)
+
+    def check_overview_keeps_original_release_pull_during_fork_rework(self, *, has_fork_pull):
         task = self.submit("Keep the Original release PR visible during Fork rework")
         self.service.start()
         self.wait_idle()
@@ -3344,17 +3350,23 @@ signal.pause()
         def github(repository, endpoint="", *args, timeout=None, project=None):
             project = (project or repository.project).casefold()
             if not endpoint:
-                return json.dumps(details[project])
+                return json.dumps(dict(details[project], merge=True))
+            if project == original and (endpoint.startswith("/pulls?") or endpoint == "/pulls/8"):
+                release = dict(release_pull, revision=git(remotes["origin"], "rev-parse", original_head))
+                if endpoint == "/pulls/8":
+                    return json.dumps(dict(release, state="open", mergeable=True))
+                return "\n".join(map(json.dumps, [release, unrelated, wrong_source]))
             if endpoint.startswith("/pulls?"):
-                if project == fork:
-                    return json.dumps(fork_pull)
-                return "\n".join(map(json.dumps, [release_pull, unrelated, wrong_source]))
+                self.assertEqual(project, fork)
+                if not has_fork_pull:
+                    return ""
+                return json.dumps(dict(fork_pull, revision=git(remotes["origin"], "rev-parse", head)))
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("state=closed", args)
             return ""
 
         request = dict(repo="source", source_project=fork)
-        with patch.object(Repository, "github", autospec=True, side_effect=github):
+        with patch.object(Repository, "github", autospec=True, side_effect=github) as gh:
             self.cmd("set-pr-target", **request, project=original)
             before, = self.cmd("repository-status", repo="source")["pulls"]
             self.assertEqual((before["number"], before["base"], before["revision"]), (8, "release", approved))
@@ -3370,8 +3382,50 @@ signal.pause()
             self.assertEqual((status["branches"], status["conflicts"]), ([], []))
             saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
             self.assertEqual((saved["state"], saved["revision"]), ("active", approved))
-            self.assertEqual(saved["pull_pins"], [dict(number=7, base="fork-main", revision=approved,
-                                                       host="github.com", repository_id=2)])
+            fork_pin = dict(number=7, base="fork-main", revision=approved, host="github.com", repository_id=2)
+            self.assertEqual(saved["pull_pins"], [fork_pin] if has_fork_pull else [])
+
+            reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-p", target,
+                           "-m", "Resolve the Fork conflict")
+            if not has_fork_pull:
+                with self.store.db:
+                    self.store.finish(job, dict(action="input", message="Review this resolution", input_options=[]), reworked)
+                self.assertEqual(self.store.job(job["id"])["revision"], reworked)
+                self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
+                self.cmd("reply", task=task["id"], job=job["id"], attempt=job["attempts"], message="Proceed")
+                job = self.store.job(job["id"])
+            with self.store.db:
+                self.store.finish(job, dict(action="submit", message="Ready for review"), reworked)
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
+
+            git(self.repo, "update-ref", f"refs/heads/{head}", reworked, approved)
+            review, = self.store.rows("SELECT id FROM jobs WHERE task=? AND stage='code_review' AND status='queued'",
+                                      task["id"])
+            with self.store.db:
+                self.store.finish(self.store.job(review["id"]), dict(action="approve", message="Approved"), reworked)
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
+
+            if has_fork_pull:
+                self.cmd("set-pr-target", **request, project=fork)
+                self.assertEqual(self.cmd("update-pr", **request, project=fork, task=task["id"], base="fork-main",
+                                          revision=reworked, number=7, pull_revision=approved), {"number": 7})
+                self.cmd("set-pr-target", **request, project=original)
+                self.assertEqual(git(remotes["origin"], "rev-parse", head), reworked)
+                self.assertEqual(git(remotes["origin"], "rev-parse", original_head), approved)
+                saved = self.store.delivered_task(task["id"], str(self.repo), reworked)
+                self.assertEqual(saved["pull_pins"], [dict(fork_pin, revision=reworked)])
+                self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
+
+            unapproved = git(self.repo, "commit-tree", reworked + "^{tree}", "-p", reworked,
+                             "-m", "Advance the Original PR independently")
+            git(self.repo, "push", str(remotes["origin"]), f"{unapproved}:refs/heads/{original_head}")
+            with self.assertRaisesRegex(Invalid, "pull request changed"):
+                self.cmd("merge-pr", **request, project=original, number=before["number"], base=before["base"],
+                         revision=before["revision"])
+            self.assertEqual(gh.call_args.args[1], "/pulls/8")
+            self.assertEqual(git(remotes["canonical"], "rev-parse", "release"), task["base"])
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [])
 
     def check_overview_keeps_unpinned_release_pull_after_task_merges(self, *, original_target, legacy=False):
         task = self.submit("Keep the release PR visible")

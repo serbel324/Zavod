@@ -307,12 +307,29 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        publication_filter = ""
+        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,
+                     publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
-            publication_filter = "OR state='merged' OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL"
-        tasks = self.rows(f"""SELECT id,title,state,branch,revision,conflict_pull,pull_pins,
-                                    publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
-                             WHERE repository=? AND (state='delivered' {publication_filter}) ORDER BY id DESC""", repository)
+            # The first message is written by enqueue and records the approved starting SHA.
+            # A conflict job's own revision can change when it pauses for input.
+            tasks = self.rows(f"""WITH rework AS (
+                                     SELECT j.task, group_concat(DISTINCT queued.revision) AS revisions
+                                     FROM jobs j JOIN messages queued ON queued.id=(
+                                         SELECT min(id) FROM messages WHERE job=j.id)
+                                     WHERE j.repository=? AND j.merge_target IS NOT NULL AND queued.revision IS NOT NULL
+                                     GROUP BY j.task
+                                 )
+                                 SELECT {columns}, coalesce(rework.revisions, '') AS rework_revisions
+                                 FROM tasks LEFT JOIN rework ON rework.task=tasks.id
+                                 WHERE repository=? AND (state IN ('delivered','merged') OR rework.task IS NOT NULL
+                                     OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL) ORDER BY id DESC""",
+                              repository, repository)
+            for task in tasks:
+                revisions = task["rework_revisions"]
+                task["rework_revisions"] = revisions.split(",") if revisions else []
+        else:
+            tasks = self.rows(f"""SELECT {columns} FROM tasks WHERE repository=? AND state='delivered'
+                                 ORDER BY id DESC""", repository)
         return [load_delivery(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):

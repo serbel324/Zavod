@@ -769,6 +769,7 @@ class Repository:
             # The paired destination can supply an approved SHA, but its PR number belongs to that repository.
             revisions = {saved["revision"] for saved in task["pull_pins"]
                          if saved["host"] == self.host and saved["repository_id"] == paired_repository_id}
+            revisions.update(task["rework_revisions"])
             if pin:
                 pinned_numbers.add(pin["number"])
                 revisions.add(pin["revision"])
