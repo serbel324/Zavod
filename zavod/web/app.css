@@ -84,7 +84,7 @@ code, .mono { font-family: var(--mono); font-size: .83em; overflow-wrap: anywher
 .repository-menu button:focus-visible, .repository-nav button:focus-visible { outline-offset: -3px }
 .repo-tools label { display: flex; align-items: center; margin: 0; gap: 7px; max-width: 100%; min-width: 0; font-size: .85rem }
 select { max-width: 100%; min-width: 0; padding: 7px 10px }
-.quota-footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 24px;
+.quota-footer { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 24px;
   border-top: 1px solid var(--line); padding: 12px var(--gutter); background: var(--paper);
   color: var(--muted); font-size: .8rem; overflow-wrap: anywhere }
 .quota-footer h2 { font-family: inherit; color: var(--ink); font-size: .8rem; letter-spacing: 0 }
