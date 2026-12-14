@@ -25,9 +25,17 @@ The server listens on loopback. For a remote server, run `ssh -L 8765:127.0.0.1:
 From the Zavod source directory, build and start the service, then display the token to paste into [the local workspace](http://127.0.0.1:8765/).
 
 ```sh
-docker compose up -d --build --wait
+ZAVOD_BUILD_REVISION="$(
+  checkout_git() { env -i PATH="$PATH" HOME="$HOME" git --git-dir=.git "$@"; }
+  if revision=$(checkout_git rev-parse --verify 'HEAD^{commit}' 2>/dev/null) &&
+     [ "$(checkout_git cat-file -t "$revision:zavod/server.py" 2>/dev/null)" = blob ]; then
+    printf '%s\n' "$revision"
+  fi
+)" docker compose up -d --build --wait
 docker compose exec zavod cat /home/node/.local/state/zavod/token
 ```
+
+The optional `ZAVOD_BUILD_REVISION` build argument records the full source commit in the image. The command stamps the image only when the checkout's commit contains `zavod/server.py`. A source archive without Git metadata builds with the revision unavailable.
 
 Compose publishes the service on host loopback and enables one experiment slot. Set `ZAVOD_PORT` before starting Compose to use another host port. To run CLI commands against this instance, use `docker compose exec zavod python3 -m zavod` followed by the command.
 
@@ -81,13 +89,21 @@ When a task is **Waiting for input**, select its queue row to see the agent’s 
 
 The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 
+On the workspace **Turns** page, follow **Task #…** to see that task’s turns. On a repository’s **Overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Anyone opening the link needs access to the same Zavod instance.
+
 Use **Delete task** in the task details or run `python3 -m zavod delete TASK_ID` to interrupt that task’s active turns and permanently remove its queue entries, discussion and issues. Any Git branch and worktree created for the task stay on the server.
 
 Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default limit is one. Reducing the limit lets existing turns finish. Halt stops new starts and interrupts running agent processes. Resume retries interrupted turns with the partial worktree intact. Suspended tasks consume no agent slots. The browser updates when the server signals a state change.
 
 After Zavod merges into local `main` or the GitHub default branch, it queues an author turn for each approved branch that conflicts with the updated target. Resolved changes go through code review again. This is enabled by default across repositories. Turn it off in **Scheduler** or run `python3 -m zavod config --no-auto-resolve-conflicts`. You can still use **Resolve conflicts** on the checkout’s **Overview**.
 
-Set a Codex model for the **Author**, **Reviewer**, **Experimenter**, or **Helper** in **Scheduler**. The settings apply across repositories, persist after restart, and take effect when a turn starts. The author model covers design and implementation, and the reviewer model covers both kinds of review. A blank field uses the Codex default. In the CLI, run `python3 -m zavod config` to see the settings and use flags such as `--author-model MODEL` or `--author-model ''` to set or clear an override.
+In **Scheduler**, choose a model, reasoning effort and fast mode for each role. The model list and default hints come from the server’s Codex CLI. Choose **Custom model** to enter a model ID manually. With **Codex default**, Codex resolves the model in the checkout where the turn runs. You can still set reasoning effort and fast mode independently. These choices apply across repositories and persist after restart. The author settings cover design and implementation, and the reviewer settings cover both kinds of review.
+
+**Turns** shows the latest attempt’s settings, including the model Codex selected in the checkout when its startup output reports it. Each agent reply in **Discussion** keeps its own settings across retries and restarts. When Codex reports a different setting from the role’s selection, both are shown. Fast mode Off disables the fast tier and preserves a configured flex tier. Earlier history and Codex versions with different startup output can lack reported settings.
+
+In the CLI, run `python3 -m zavod model-catalog` to list models and their options, or `python3 -m zavod config` to see the saved role settings. For example, `python3 -m zavod config --author-model MODEL --author-reasoning-effort high --author-fast-mode on` configures the author. Use `--author-model ''`, `--author-reasoning-effort ''` or `--author-fast-mode default` to restore the corresponding Codex default.
+
+Before restarting, open **Scheduler** or run `python3 -m zavod config` to read the serving process's start time and source revision. A native server records its checkout's HEAD at startup, and a container reports the revision recorded in its image. The revision identifies the base commit even if the build includes uncommitted edits. For scripts, `python3 -m zavod --json config` returns `server_started_at` in UTC and `server_revision` as a full commit ID or `null` when unavailable. Older servers omit both fields.
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 

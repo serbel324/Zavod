@@ -43,6 +43,7 @@ async function exercise(width, markup) {
   Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
   let poll = Promise.withResolvers();
   let respond;
+  let viewRequest;
   let submittedTask;
   win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
@@ -51,6 +52,7 @@ async function exercise(width, markup) {
       return Promise.resolve({ok: true, json: () => ({})});
     }
     check(path === "/api/view", `Unexpected request ${path}`);
+    viewRequest = JSON.parse(options.body);
     const response = Promise.withResolvers();
     respond = response.resolve;
     poll.resolve();
@@ -84,7 +86,9 @@ async function exercise(width, markup) {
   async function refresh(tasks = [task], messages = thread) {
     await poll.promise;
     poll = Promise.withResolvers();
-    respond({ok: true, json: () => ({version: String(++version), tasks, detail: tasks.at(-1), thread: messages,
+    const detail = viewRequest.exact_task ? tasks.find(item => item.id === viewRequest.task) : tasks.at(-1);
+    respond({ok: true, json: () => ({version: String(++version), tasks, detail: detail ?? null,
+      missing_task: detail ? null : viewRequest.task, thread: detail ? messages : [],
       repositories: [task.repository], active: 0, counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})});
     await poll.promise;
   }
@@ -264,24 +268,28 @@ async function exercise(width, markup) {
   const draftA = {...draftB, id: 3, title: "Draft A"};
   const drafts = [draftB, draftA];
   const submitButton = () => doc.querySelector('#content [data-action="submit"]');
+  await refresh([...drafts, task]);
+  doc.querySelector(`[data-task="${draftA.id}"]`).click();
   await refresh(drafts, []);
+  discussionTab().click();
   check(doc.querySelector(`[data-discussion-task="${draftA.id}"]`), "Expected draft A's discussion");
   submitButton().focus();
   draftA.title = "Updated draft A";
   await refresh(drafts, []);
   check(doc.activeElement === submitButton(), "Submit lost focus on the same draft");
 
-  // Another client deletes A. The server falls back to the remaining draft.
+  // Another client deletes A. Its permalink should stay selected even with draft B in the queue.
   await refresh([draftB], []);
-  check(doc.querySelector(`[data-task="${draftB.id}"][aria-pressed="true"]`), "Draft B was not selected");
-  const replacementSubmit = submitButton();
-  check(replacementSubmit && !replacementSubmit.disabled, "Draft B should have an enabled Submit button");
-  const focusedAfterDeletion = doc.activeElement;
+  const route = new URLSearchParams(win.location.search);
+  check(route.get("task") === String(draftA.id) && route.get("tab") === "discussion", "Lost the deleted draft's URL");
+  check(doc.querySelector(".work-order h2").textContent === `Task #${draftA.id} is unavailable`,
+    "Expected the missing draft's work order");
+  check(doc.querySelector(`[data-task="${draftB.id}"][aria-pressed="false"]`) && !submitButton(),
+    "The remaining draft should be listed without exposing its Submit action");
   if (keyboardCheck) {
     await pressKey("Enter", "Draft A was removed. Press Enter now.");
   }
   check(submittedTask === undefined, `Unexpected submission of task #${submittedTask}`);
-  check(focusedAfterDeletion !== replacementSubmit, "Submit focus moved to draft B");
 }
 
 async function run() {

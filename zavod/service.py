@@ -9,11 +9,13 @@ from time import time
 import uuid
 
 from .build_hosts import BuildHostMonitor
-from .protocol import ROLES, Invalid, draft_values, integer, nonempty
+from .models import ModelCatalog, validate_model_choices
+from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
 from .runner import AgentExit, Control, Interrupted
+from .server_info import server_info
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -41,9 +43,11 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.server_info = server_info()
         self.instance = store.config()["instance"]
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
+        self.model_catalog = ModelCatalog(runner.codex)
         # A Build Hosts view reads scheduler and probe state under the same lock.
         lock = threading.RLock()
         self.changed = threading.Condition(lock)
@@ -92,11 +96,19 @@ class Service:
     def command(self, name, data):
         if name == "provider-quotas":
             return self.provider_quotas.read()
+        if name == "model-catalog":
+            return self.model_catalog.read()
         if name == "submit":
             return self.submit(data)
         if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
                     "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
+        catalog = None
+        if name == "config" and MODEL_FIELDS.keys() & data.keys():
+            # Check the incoming values before taking the scheduler lock. Model-specific
+            # validation still uses the merged settings inside the write transaction.
+            self.model_catalog.validate_reasoning_overrides(data)
+            catalog = self.model_catalog.read()
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
@@ -117,6 +129,10 @@ class Service:
                 deleted_jobs = []
                 with self.store.db:
                     result = self.store.command(name, data, self.workspace)
+                    if catalog is not None:
+                        validate_model_choices(data, result, catalog)
+                if name in ("config", "halt", "resume"):
+                    result.update(self.server_info)
                 if name == "halt":
                     for _, control in [*self.active.values(), *self.submissions.values()]:
                         control.cancel()
@@ -554,7 +570,7 @@ class Service:
             version = self.version(page)
             if version == data.get("after"):
                 return {"version": version}
-            config = self.store.config()
+            config = self.store.config() | self.server_info
             repository = None
             if data.get("repo") is not None:
                 selector = nonempty(data["repo"], "repo")
@@ -564,6 +580,7 @@ class Service:
             scope = {"repo": repository}
             tasks = []
             detail = None
+            missing_task = None
             build_hosts = {}
             if page == "build-hosts":
                 build_hosts = {
@@ -576,11 +593,22 @@ class Service:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
                                            self.workspace)
                 task_id = data.get("task")
-                if not any(task["id"] == task_id for task in tasks):
+                exact_task = data.get("exact_task", False)
+                if type(exact_task) is not bool:
+                    raise Invalid("exact_task must be a boolean")
+                if page == "tasks" and exact_task:
+                    # A permalink identifies a task independently of the visible queue.
+                    if task_id is not None and not self.store.rows(
+                            "SELECT 1 FROM tasks WHERE id=?", integer(task_id, "task")):
+                        # Older servers can return empty detail just because the filtered queue is empty.
+                        missing_task = task_id
+                        task_id = None
+                elif not any(task["id"] == task_id for task in tasks):
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
                     detail = self.store.command("show", {"task": task_id}, self.workspace)
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
+                    "missing_task": missing_task,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
                     "repository_versions": dict(self.repository_versions),
@@ -603,7 +631,7 @@ class Service:
                     active_stages = [job["stage"] for job, _ in self.active.values()]
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
-                                               deleting=self.deleting)
+                                               deleting=self.deleting, config=config)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -618,6 +646,13 @@ class Service:
 
     def work(self, job, control, config):
         turn = job["id"]
+
+        def record_model_settings(settings):
+            with self.changed, self.store.db:
+                control.check()
+                self.store.record_launch_settings(job, settings)
+                self.notify()
+
         try:
             if job["stage"] == "auto_merge":
                 self.auto_merge(job, control)
@@ -627,8 +662,7 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-            model = config["models"][ROLES[job["stage"]]]
-            result, revision = self.runner.run(context, control, model=model)
+            result, revision = self.runner.run(context, control, record_model_settings)
             with self.changed, self.store.db:
                 control.check()
                 self.store.finish(job, result, revision, draft_snapshot=context["task"])

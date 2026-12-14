@@ -14,11 +14,11 @@ const badge = (state, caption = label(state)) => `<span class="badge ${escapeHTM
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
+const detailTabs = ["overview", "discussion", "issues", "turns"];
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
-let tab = "overview";
-let selected = null;
+let taskRoute = null;
 let turnsRepository = "";
 let view = null;
 let watching = null;
@@ -35,10 +35,46 @@ const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
 });
 
-const fragment = new URLSearchParams(location.hash.slice(1));
-if (fragment.has("token")) {
-  token = fragment.get("token");
-  history.replaceState(null, "", location.pathname + location.search);
+function taskUrl(id, tab) {
+  return location.pathname + "?" + new URLSearchParams({task: id ?? "", tab});
+}
+
+function readTaskRoute(search) {
+  const params = new URLSearchParams(search);
+  if (!params.has("task")) return null;
+  const rawId = params.get("task");
+  const parsed = Number(rawId);
+  const id = /^[1-9]\d*$/.test(rawId) && Number.isSafeInteger(parsed) ? parsed : null;
+  const tab = params.get("tab");
+  return {id, tab: detailTabs.includes(tab) ? tab : "overview"};
+}
+
+function openLocation() {
+  const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
+  if (handoffToken) token = handoffToken;
+  if ($("#dialog").open) $("#dialog").close();
+  const linkedTask = readTaskRoute(location.search);
+  const saved = history.state;
+  page = linkedTask ? "tasks" : saved?.page ?? "tasks";
+  taskRoute = page === "tasks" ? linkedTask : saved?.taskRoute ?? null;
+  selectedRepository = saved?.selectedRepository ?? "";
+  turnsRepository = saved?.turnsRepository ?? "";
+  $("#merged-filter").checked = saved?.showMerged ?? false;
+  repositoryPanel = null;
+  // Consume the authentication fragment in this entry before making a request or accepting navigation.
+  saveLocation(true);
+  watch();
+}
+
+function saveLocation(replace = false) {
+  // Only the task and tab travel with a shared URL. History also remembers the originating view and filters.
+  const state = {page, selectedRepository, turnsRepository, showMerged: $("#merged-filter").checked};
+  if (page !== "tasks" && taskRoute) state.taskRoute = taskRoute;
+  const path = page === "tasks" && taskRoute ? taskUrl(taskRoute.id, taskRoute.tab) : location.pathname;
+  if (path === location.pathname + location.search + location.hash &&
+      JSON.stringify(state) === JSON.stringify(history.state)) return;
+  if (replace) history.replaceState(state, "", path);
+  else history.pushState(state, "", path);
 }
 
 async function api(command, data, signal) {
@@ -62,14 +98,14 @@ function notice(message = "") {
 }
 
 function disconnect(message = "") {
-  watching?.abort();
+  watching?.controller.abort();
   quotaRequest?.abort();
   quotaRequest = null;
   quotaRefreshAt = 0;
   $("#provider-quotas").textContent = "Loading…";
   token = "";
   view = null;
-  selected = null;
+  taskRoute = null;
   taskSubmissions.clear();
   selectedRepository = "";
   repositoryPanel = null;
@@ -78,7 +114,6 @@ function disconnect(message = "") {
   turnsRepository = "";
   $("#merged-filter").checked = false;
   page = "tasks";
-  tab = "overview";
   sessionStorage.removeItem("zavod.token");
   $("#shell").hidden = true;
   $("#repository-picker").open = false;
@@ -94,12 +129,20 @@ function setViewPending(pending) {
   $("#content").inert = pending;
 }
 
-async function watch() {
-  watching?.abort();
+function refreshView() {
+  // Background completions can restart a poll while navigation is still awaiting its first snapshot.
+  return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
+}
+
+async function watch({deferHistory = false, focusTaskTab = false} = {}) {
+  watching?.controller.abort();
+  if (!token) return;
   const controller = new AbortController();
-  watching = controller;
-  // Making the previous view inert can blur the task button that started this request.
-  let pendingTaskFocus = document.activeElement?.dataset?.task;
+  const navigation = {controller, deferHistory, focusTaskTab};
+  watching = navigation;
+  if (!deferHistory) saveLocation();
+  // Making the previous view inert can blur the control that started this request.
+  let pendingFocus = document.activeElement;
   setViewPending(true);
   let after;
   while (!controller.signal.aborted) {
@@ -107,25 +150,41 @@ async function watch() {
       let repo = null;
       if (page === "tasks") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
-      const next = await api("view", {task: selected, repo, page, after,
+      const requestedTask = page === "tasks" ? taskRoute : null;
+      const next = await api("view", {task: requestedTask?.id ?? null, exact_task: requestedTask !== null, repo, page, after,
         include_merged: page === "tasks" && $("#merged-filter").checked}, controller.signal);
       if (controller.signal.aborted) return;
       notice();
       refreshQuotas();
       after = next.version;
       if (!next.config) continue;
+      // Older servers can substitute a visible task for a bookmarked ID.
+      if (requestedTask && next.detail && next.detail.id !== requestedTask.id) {
+        next.detail = null;
+        next.thread = [];
+      }
+      if (next.config.server_started_at !== view?.config.server_started_at ||
+          next.config.server_revision !== view?.config.server_revision) {
+        paintServerIdentity(next.config);
+      }
       view = next;
       if (page === "tasks") {
         selectedRepository = next.repo || "";
-        selected = next.detail?.id ?? null;
+        if (!taskRoute && next.detail) taskRoute = {id: next.detail.id, tab: "overview"};
       }
       if (page === "turns") turnsRepository = next.repo || "";
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
       setViewPending(false);
-      paint({liveUpdate: true, pendingTaskFocus: document.activeElement === document.body ? pendingTaskFocus : null});
-      pendingTaskFocus = null;
+      paint({liveUpdate: true, pendingFocus});
+      pendingFocus = null;
+      if (navigation.focusTaskTab && !$("#dialog").open) {
+        $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
+      }
+      navigation.focusTaskTab = false;
+      saveLocation(!navigation.deferHistory);
+      navigation.deferHistory = false;
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
@@ -230,6 +289,30 @@ function orderedList(kind, entries, render, buttons = "") {
     </select></label></div>${render(newestFirst ? [...entries].reverse() : entries)}`;
 }
 
+function modelDetails(info) {
+  if (!info) return "";
+  const model = info.model
+    ? reportedSetting(info.model, info.effective_model)
+    : codexDefault(info.effective_model);
+  const effort = info.reasoning_effort
+    ? reportedSetting(info.reasoning_effort, info.effective_reasoning_effort)
+    : codexDefault(info.effective_reasoning_effort);
+  let fast = "default";
+  if (info.effective_fast_mode != null) {
+    const effective = info.effective_fast_mode ? "on" : "off";
+    if (info.fast_mode == null) fast = codexDefault(effective);
+    else fast = reportedSetting(info.fast_mode ? "on" : "off", effective);
+  } else if (info.fast_mode != null) {
+    fast = info.fast_mode ? "on requested" : "off requested";
+  }
+  return `<p class="meta">Model ${escapeHTML(model)} · Reasoning ${escapeHTML(effort)} · Fast mode ${escapeHTML(fast)}</p>`;
+}
+
+function reportedSetting(requested, effective) {
+  if (!effective || effective === requested) return requested;
+  return `${effective} (${requested} requested)`;
+}
+
 function messageTime(msg) {
   return new Date(msg.created.replace(" ", "T") + "Z").toLocaleString();
 }
@@ -242,7 +325,7 @@ function thread(messages, inDiscussion = false) {
     const ref = msg.revision ? ` · ${escapeHTML(msg.revision.slice(0, 10))}` : "";
     const repo = page === "helper" && msg.repository ? ` · ${escapeHTML(repoName(msg.repository))}` : "";
     return `<article class="entry" id="message-${escapeHTML(msg.id)}" tabindex="-1"${anchor}><div class="item-head"><strong>${escapeHTML(label(msg.speaker))}</strong>
-      <span class="meta">${message}${escapeHTML(messageTime(msg))}${repo}${ref}</span></div><p>${escapeHTML(msg.body)}</p></article>`;
+      <span class="meta">${message}${escapeHTML(messageTime(msg))}${repo}${ref}</span></div>${modelDetails(msg.model_info)}<p>${escapeHTML(msg.body)}</p></article>`;
   }).join("");
 }
 
@@ -338,10 +421,14 @@ function turnList(turns) {
     experimentInstructions.push("Start the server with --build-slots to enable experiments.");
   }
   return turns.map(turn => {
-    const refs = [`Turn #${turn.id}`, turn.task && `Task #${turn.task}`,
-      repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)].filter(Boolean);
+    const refs = [`Turn #${escapeHTML(turn.id)}`];
+    if (turn.task) {
+      refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
+    }
+    refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+      .filter(Boolean).map(escapeHTML));
     let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
-      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${escapeHTML(refs.join(" · "))}</span></div>`;
+      <strong>${escapeHTML(label(turn.stage))}</strong><span class="meta">${refs.join(" · ")}</span></div>${modelDetails(turn.model_info)}`;
     if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
@@ -365,6 +452,13 @@ function turnList(turns) {
 }
 
 function detail(task) {
+  if (!task && taskRoute) {
+    if (taskRoute.id === null) return '<section class="work-order blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
+    const hint = view.missing_task === taskRoute.id ? "No task with this ID exists in this workspace." :
+      "Restart the Zavod server to open this task link.";
+    return `<section class="work-order blank"><h2>Task #${taskRoute.id} is unavailable</h2>
+      <p class="hint">${hint}</p></section>`;
+  }
   if (!task && !view.repositories.length) return `<section class="work-order blank"><h2>Connect a repository</h2>
     <p class="hint">Add a Git checkout on the server to start drafting tasks.</p>${action("add-repo", "Add repository")}</section>`;
   if (!task && !selectedRepository) return '<section class="work-order blank"><p>Select a repository to draft a task.</p></section>';
@@ -378,9 +472,9 @@ function detail(task) {
     submit = submission?.pending ? '<button type="button" class="primary" disabled>Submitting…</button>' :
       action("submit", "Submit task", true);
   }
-  const tabs = [["overview", "Overview"], ["discussion", "Discussion"], ["issues", "Issues"], ["turns", "Turns"]];
-  const names = tabs.map(([key, name]) =>
-    `<button data-tab="${key}" aria-current="${tab === key}">${name}</button>`).join("");
+  const tab = taskRoute.tab;
+  const names = detailTabs.map(key =>
+    `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
   if (tab === "issues") {
@@ -405,6 +499,7 @@ function detail(task) {
 const queueStatusOrder = ["failed", "waiting_input", "running", "queued"];
 
 function taskRow(task) {
+  const selected = task.id === taskRoute?.id;
   const groups = [...(task.turn_summary ?? [])].sort((a, b) =>
     queueStatusOrder.indexOf(a.status) - queueStatusOrder.indexOf(b.status));
   const work = groups.map(({stage, status, count}) => {
@@ -414,7 +509,7 @@ function taskRow(task) {
   if (!groups.length && task.waiting_input) work.push(badge("waiting_input"));
   const waiting = task.waiting_input || groups.some(group => group.status === "waiting_input");
   return `<button type="button" data-task="${task.id}" class="queue-row${waiting ? " needs-input" : ""}"
-    aria-pressed="${task.id === selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
+    aria-pressed="${selected}"><span class="queue-ticket"><span class="queue-id">#${task.id}</span>
       ${work.length ? badge(task.state) : ""}</span>
     <span class="queue-copy"><span class="queue-state">${work.length ? work.join(" ") : badge(task.state)}</span>
     <strong>${escapeHTML(task.title)}</strong>
@@ -443,7 +538,8 @@ function repositoriesPage(path) {
   const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
-    const panel = {key, path};
+    const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
+    const panel = {key, path, focusedTaskLink};
     repositoryPanel = panel;
     api("repository-status", {repo: path}).then(result => { panel.result = result; })
       .catch(error => { panel.error = error.message; })
@@ -499,7 +595,7 @@ function branchPanel(title, branches, {error, empty, button}) {
   else if (!branches.length) html += `<p class="meta">${escapeHTML(empty)}</p>`;
   for (const branch of branches) {
     html += `<article class="entry"><div class="repository-row"><div>
-      <strong>${escapeHTML(branch.title)}</strong>
+      <a data-task-link="branch-${escapeHTML(branch.id)}" href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
         ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
       ${button(branch)}</div></article>`;
@@ -656,19 +752,17 @@ function mergePull(number) {
 
 function selectTasks(repository, task = null, detailTab = "overview") {
   // A dialog callback can change the selection before its caller restarts the poll.
-  watching?.abort();
+  watching?.controller.abort();
   page = "tasks";
   selectedRepository = repository;
-  selected = task;
-  tab = detailTab;
+  taskRoute = task === null ? null : {id: task, tab: detailTab};
 }
 
 function selectRepository(path) {
   page = "repositories";
+  if (selectedRepository !== path) taskRoute = null;
   selectedRepository = path;
   repositoryPanel = null;
-  selected = null;
-  tab = "overview";
 }
 
 function paintRepositoryMenu(activeRepository) {
@@ -737,10 +831,9 @@ function paintBuildHosts() {
   }
 }
 
-function discussionAnchor(discussion) {
+function discussionAnchor(discussion, focused) {
   const insideHistory = discussion.getBoundingClientRect().top <= 0;
   const rows = discussion.querySelectorAll("summary, details[open] [data-discussion-message]");
-  const focused = document.activeElement;
   const focusedDisclosure = focused?.closest("details[open]");
   let focusedSummary;
   let messageInFocusedDisclosure;
@@ -765,11 +858,8 @@ function discussionAnchor(discussion) {
   return messageInFocusedDisclosure ?? firstMessage ?? focusedSummary ?? firstSummary;
 }
 
-function discussionFocusSelector(content, sameTask) {
-  const focused = document.activeElement;
-  if (!focused?.closest(".work-order") || !content.contains(focused)) return;
-  // Tab navigation retains its identity when another task replaces this one.
-  if (!sameTask && !focused.matches("[data-tab]")) return;
+function discussionFocusSelector(discussion, focused) {
+  if (!focused || !discussion.closest(".work-order").contains(focused)) return;
   if (focused.id) return `#${CSS.escape(focused.id)}`;
   for (const attribute of ["data-tab", "data-action"]) {
     if (focused.hasAttribute(attribute)) {
@@ -778,31 +868,34 @@ function discussionFocusSelector(content, sameTask) {
   }
 }
 
-function paintTaskBoard(content, {liveUpdate, pendingTaskFocus}) {
+function paintTaskBoard(content, liveUpdate, focused) {
   const queue = content.querySelector(".queue");
   const sameScope = queue?.dataset.scope === selectedRepository;
   const scrollTop = sameScope ? queue.scrollTop : 0;
-  const focusedTask = document.activeElement?.dataset?.task || pendingTaskFocus;
-  const focusedNewTask = sameScope && document.activeElement?.dataset?.action === "new";
-  const onDiscussion = tab === "discussion" && view.detail;
+  const control = focused?.dataset;
+  const focusedNewTask = sameScope && control?.action === "new";
+  const onDiscussion = taskRoute?.tab === "discussion" && view.detail;
   const discussion = onDiscussion && content.querySelector(`[data-discussion-task="${view.detail.id}"]`);
   const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
-  const focusSelector = onDiscussion && discussionFocusSelector(content, Boolean(discussion));
-  const anchor = liveUpdate && discussion && discussionAnchor(discussion);
+  const focusSelector = discussion && discussionFocusSelector(discussion, focused);
+  const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
   content.innerHTML = taskBoard();
   if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
   for (const id of opened) {
     const summary = document.getElementById(id);
     if (summary) summary.parentElement.open = true;
   }
-  if (focusedTask) content.querySelector(`[data-task="${focusedTask}"]`)?.focus({preventScroll: true});
+  if (control?.task) content.querySelector(`[data-task="${control.task}"]`)?.focus({preventScroll: true});
   else if (focusedNewTask) content.querySelector('[data-action="new"]')?.focus({preventScroll: true});
   else if (focusSelector) content.querySelector(focusSelector)?.focus({preventScroll: true});
+  else if (control?.tab && control.tab === taskRoute?.tab) {
+    content.querySelector('[data-tab][aria-current="true"]')?.focus({preventScroll: true});
+  }
   const row = anchor && document.getElementById(anchor.id);
   if (row) window.scrollBy(0, row.getBoundingClientRect().top - anchor.top);
 }
 
-function paint({liveUpdate = false, pendingTaskFocus} = {}) {
+function paint({liveUpdate = false, pendingFocus} = {}) {
   if ($("#content").inert) return;
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
@@ -854,12 +947,28 @@ function paint({liveUpdate = false, pendingTaskFocus} = {}) {
   }
   buildHostsMarkup = null;
   const content = $("#content");
-  const focusedSort = document.activeElement?.dataset?.sortOrder;
-  if (page === "tasks") paintTaskBoard(content, {liveUpdate, pendingTaskFocus});
-  if (page === "repositories") content.innerHTML = repositoriesPage(selectedRepository);
+  const focusOnBody = document.activeElement === document.body;
+  const focused = focusOnBody ? pendingFocus : document.activeElement;
+  const focusedControl = focused?.dataset;
+  const focusedSort = focusedControl?.sortOrder;
+  let focusedTaskLink = focusedControl?.taskLink;
+  if (page === "tasks") paintTaskBoard(content, liveUpdate, focused);
+  if (page === "repositories") {
+    content.innerHTML = repositoriesPage(selectedRepository);
+    if (repositoryPanel) {
+      if (focusOnBody) focusedTaskLink ??= repositoryPanel.focusedTaskLink;
+      // The branch list may be replaced briefly by a loading state.
+      repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
+    }
+  }
   if (page === "turns") content.innerHTML = `<section class="panel panel-pad">${orderedList("turns", view.jobs, turnList)}</section>`;
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
+  if (focusedTaskLink) {
+    const link = [...content.querySelectorAll("a[data-task-link]")]
+      .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
+    link?.focus({preventScroll: true});
+  }
   if (focusedSort) {
     const sort = content.querySelector("[data-sort-order]");
     if (sort?.dataset.sortOrder === focusedSort) sort.focus({preventScroll: true});
@@ -958,12 +1067,12 @@ function taskForm(edit) {
     if (submitNow) {
       const submitted = await submitTask(result.id);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
-        if (submitted) watch();
+        if (submitted) refreshView();
         else paint();
       }
     }
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
-    if (edit || isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
+    if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
 }
 
@@ -996,9 +1105,9 @@ function messageForm(kind, task) {
   const fields = (kind === "helper" && !task ? repoField(repository) : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
-  modal(title, fields, submit, async form => {
+  modal(title, fields, submit, async (form, submitter, isCurrent) => {
     await api(kind, {task, ...Object.fromEntries(form)});
-    if (task) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
+    if (task && isCurrent()) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
   });
 }
 
@@ -1023,18 +1132,115 @@ async function answerTurn(button) {
   }
 }
 
+function paintServerIdentity({server_started_at, server_revision}) {
+  const identity = $("#fields").querySelector("#server-identity");
+  if (!identity) return;
+  identity.innerHTML = server_started_at ? `<dl class="refs">
+    <dt>Server started</dt><dd><time datetime="${escapeHTML(server_started_at)}">${escapeHTML(
+      new Date(server_started_at).toLocaleString(undefined, {timeZoneName: "short"}))}</time></dd>
+    <dt>Server revision</dt><dd class="mono">${escapeHTML(server_revision || "Unavailable")}</dd></dl>`
+    : '<p class="hint">This server does not report its start time or revision.</p>';
+}
+
+function modelOption(value, text, selected, disabled = false) {
+  return `<option value="${escapeHTML(value)}"${value === selected ? " selected" : ""}${disabled ? " disabled" : ""}>${escapeHTML(text)}</option>`;
+}
+
+function codexDefault(value) {
+  return value ? `Codex default (${value})` : "Codex default";
+}
+
+function modelOptions(catalog, role, modelId, effort, fast, config, preserveSaved) {
+  const {defaults} = catalog;
+  const model = catalog.models.find(item => item.id === (modelId || defaults.model));
+  const levels = model?.reasoning_efforts || [];
+  let fields = "";
+  if (config.reasoning_efforts) {
+    const defaultEffort = defaults.reasoning_effort || model?.default_reasoning_effort;
+    const inherited = codexDefault(levels.includes(defaultEffort) ? defaultEffort : null);
+    if (modelId && model) {
+      const options = levels.map(level => modelOption(level, level, effort));
+      if (preserveSaved && effort && !levels.includes(effort)) {
+        options.push(modelOption(effort, `${effort} (saved)`, effort));
+      }
+      fields += `<label>Reasoning effort<select name="effort-${role}">${modelOption("", inherited, effort)}${options.join("")}</select></label>`;
+    } else {
+      fields += `<label>Reasoning effort<input name="effort-${role}" value="${escapeHTML(effort)}" placeholder="${escapeHTML(inherited)}" list="catalog-efforts"></label>`;
+    }
+  }
+  if (config.fast_modes) {
+    const tier = defaults.service_tier || model?.default_service_tier;
+    let defaultFast;
+    if (tier === "default") defaultFast = "Off";
+    if (model?.supports_fast_mode && ["priority", "fast"].includes(tier)) defaultFast = "On";
+    const unavailable = Boolean(modelId) && model?.supports_fast_mode === false;
+    const savedFast = preserveSaved && fast === "on";
+    if (unavailable && !savedFast && fast === "on") fast = "";
+    fields += `<label>Fast mode<select name="fast-${role}">${modelOption("", codexDefault(defaultFast), fast)}
+      ${modelOption("off", "Off", fast)}
+      ${modelOption("on", unavailable ? "On (unavailable)" : "On", fast, unavailable && !savedFast)}</select></label>`;
+  }
+  if (model?.description) fields += `<p class="hint model-description">${escapeHTML(model.description)}</p>`;
+  return fields;
+}
+
+const customModelChoice = "custom model"; // Model IDs cannot contain whitespace.
+
+async function loadAgentModels(container, config) {
+  let catalog;
+  try {
+    catalog = await api("model-catalog", {});
+  } catch {
+    catalog = {models: [], defaults: {}};
+  }
+  const rows = Object.entries(config.models).map(([role, savedModel]) => {
+    const custom = savedModel && !catalog.models.some(model => model.id === savedModel);
+    const choice = custom ? customModelChoice : savedModel || "";
+    const effort = config.reasoning_efforts?.[role] ?? "";
+    let fast = "";
+    if (config.fast_modes?.[role] != null) fast = config.fast_modes[role] ? "on" : "off";
+    const options = catalog.models.map(({id, name}) => modelOption(id, name && id !== name ? `${name} (${id})` : id, choice));
+    const key = escapeHTML(role);
+    return `<fieldset class="agent-role" data-role="${key}"><legend>${escapeHTML(label(role))}</legend>
+      <label>Model<select name="model-${key}" data-model-choice>${modelOption("", codexDefault(catalog.defaults.model), choice)}
+        ${options.join("")}${modelOption(customModelChoice, "Custom model…", choice)}</select></label>
+      <label data-custom-model${custom ? "" : " hidden"}>Model ID<input name="custom-${key}" value="${escapeHTML(custom ? savedModel : "")}"${custom ? " required" : ""}></label>
+      <div class="model-options">${modelOptions(catalog, key, savedModel, effort, fast, config, true)}</div>
+    </fieldset>`;
+  });
+  const availability = catalog.models.length ? "" : '<p class="hint">Model list unavailable. Choose Custom model to enter a model ID.</p>';
+  const efforts = new Set([...(catalog.reasoning_efforts || []),
+    ...catalog.models.flatMap(model => model.reasoning_efforts || [])]);
+  const suggestions = [...efforts].map(effort => `<option value="${escapeHTML(effort)}"></option>`);
+  container.innerHTML = availability + rows.join("") + `<datalist id="catalog-efforts">${suggestions.join("")}</datalist>`;
+  container.addEventListener("change", ({target}) => {
+    if (!target.matches("[data-model-choice], [data-custom-model] input")) return;
+    const row = target.closest(".agent-role");
+    const role = row.dataset.role;
+    const choice = row.querySelector("[data-model-choice]").value;
+    const custom = row.querySelector("[data-custom-model]");
+    const input = custom.querySelector("input");
+    input.required = choice === customModelChoice;
+    custom.hidden = !input.required;
+    const modelId = input.required ? (input.value.trim() || customModelChoice) : choice;
+    const effort = row.querySelector(`[name="effort-${role}"]`)?.value || "";
+    const fast = row.querySelector(`[name="fast-${role}"]`)?.value || "";
+    row.querySelector(".model-options").innerHTML = modelOptions(catalog, escapeHTML(role), modelId, effort, fast, config, false);
+  });
+}
+
 function schedulerForm() {
-  const {halted, parallelism, models, auto_resolve_conflicts} = view.config;
+  const config = view.config;
+  const {halted, parallelism, models, auto_resolve_conflicts} = config;
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
     Automatically schedule conflict resolution after merges</label>` : "";
-  const modelEntries = Object.entries(models ?? {});
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
-    <p class="hint">These settings apply across repositories when a turn starts. Leave a field blank to use the Codex default.</p>
-    <div>${modelEntries.map(([role, model]) => field(role, label(role), model)).join("")}</div></fieldset>`
+    <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
+    <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
-  modal("Scheduler", field("limit", "Parallel agent limit", parallelism, "number", true) +
+  modal("Scheduler", '<div id="server-identity"></div>' + field("limit", "Parallel agent limit", parallelism, "number", true) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
     ${conflictSetting}
     ${modelSettings}
@@ -1048,18 +1254,27 @@ function schedulerForm() {
       if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
         settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
       }
-      const edits = {};
-      for (const [role, model] of modelEntries) {
-        const value = form.get(role).trim() || null;
-        if (value !== model) edits[role] = value;
+      for (const role of Object.keys(models ?? {})) {
+        const choice = form.get(`model-${role}`);
+        if (choice == null) continue;
+        const model = choice === customModelChoice ? form.get(`custom-${role}`).trim() : choice;
+        if (choice === customModelChoice && !model) throw new Error(`Enter a model ID for the ${role}.`);
+        const fast = form.get(`fast-${role}`);
+        const values = {models: model || null, reasoning_efforts: form.get(`effort-${role}`)?.trim() || null,
+          fast_modes: fast ? fast === "on" : null};
+        for (const [key, value] of Object.entries(values)) {
+          if (config[key] && config[key][role] !== value) (settings[key] ??= {})[role] = value;
+        }
       }
-      if (Object.keys(edits).length) settings.models = edits;
+      if (!Object.keys(settings).length) return;
       const result = await api("config", settings);
-      if (settings.models && !result.models) {
-        throw new Error("Restart the server to enable agent model settings.");
+      for (const key of ["models", "reasoning_efforts", "fast_modes"]) {
+        if (settings[key] && !result[key]) throw new Error("Restart the server to enable agent model settings.");
       }
     });
+  paintServerIdentity(view.config);
   $('#fields input[name="limit"]').min = "1";
+  if (models) loadAgentModels($("#role-models"), config);
 }
 
 function handleAction(id) {
@@ -1067,8 +1282,13 @@ function handleAction(id) {
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "all-tasks") {
+    const inQueue = page === "tasks" && !selectedRepository;
+    if (inQueue && !taskRoute && $("#content").inert) return;
+    // Reselecting the visible default only adds a history entry if the server now chooses another task.
+    const refreshDefault = inQueue && !$("#content").inert &&
+      taskRoute?.tab === "overview" && taskRoute.id === view.tasks.at(-1)?.id;
     selectTasks("");
-    return watch();
+    return watch({deferHistory: refreshDefault});
   }
   if (id === "add-build-host") return buildHostForm();
   if (id === "local-build-settings") {
@@ -1104,9 +1324,9 @@ function handleAction(id) {
   }
   if (id === "add-repo") {
     return modal("Add repository", field("path", "Checkout path on the server", "", "text", true),
-      "Add repository", async form => {
+      "Add repository", async (form, submitter, isCurrent) => {
         const result = await api("add-repo", {path: form.get("path")});
-        selectRepository(result.repository);
+        if (isCurrent()) selectRepository(result.repository);
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
@@ -1115,8 +1335,6 @@ function handleAction(id) {
       <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
       You can still access any Git branch and worktree on the server.</p>`, "Delete task", async () => {
         await api("delete", {task});
-        selected = null;
-        tab = "overview";
         taskSubmissions.delete(task);
       });
   }
@@ -1138,18 +1356,29 @@ function handleAction(id) {
 }
 
 document.addEventListener("click", async event => {
-  const button = event.target.closest("button");
+  const control = event.target.closest("button, a[data-task-link]");
+  const button = control?.tagName === "BUTTON" ? control : null;
   const picker = $("#repository-picker");
   if (picker.open && (button || !picker.contains(event.target))) {
     if (button && picker.contains(button)) picker.querySelector("summary").focus();
     picker.open = false;
   }
-  if (!button || !view) return;
-  const data = button.dataset;
+  if (!control || !view) return;
+  const data = control.dataset;
   try {
-    if (data.page) {
+    if (data.taskLink !== undefined) {
+      const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+      if (event.defaultPrevented || event.button !== 0 || modified) return;
+      event.preventDefault();
+      const {id, tab} = readTaskRoute(control.search);
+      selectTasks(page === "turns" ? turnsRepository : selectedRepository, id, tab);
+      watch({focusTaskTab: true});
+    } else if (data.page) {
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
-      if (data.page === "helper" && page === "turns") selectedRepository = turnsRepository;
+      if (data.page === "helper" && page === "turns" && selectedRepository !== turnsRepository) {
+        taskRoute = null;
+        selectedRepository = turnsRepository;
+      }
       page = data.page;
       watch();
     } else if (data.repositoryPage) {
@@ -1171,9 +1400,10 @@ document.addEventListener("click", async event => {
       }
       if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
     }
-    else if (data.task) { selected = Number(data.task); tab = "overview"; watch(); }
+    else if (data.task) { selectTasks(selectedRepository, Number(data.task)); watch(); }
     else if (data.tab) {
-      tab = data.tab;
+      taskRoute.tab = data.tab;
+      saveLocation();
       paint();
       if (data.message) {
         const message = $(`#message-${Number(data.message)}`);
@@ -1186,16 +1416,23 @@ document.addEventListener("click", async event => {
     }
     else if (data.action === "submit") {
       const task = view.detail.id;
-      button.disabled = true;
-      if (await submitTask(task)) watch();
+      control.disabled = true;
+      if (await submitTask(task)) refreshView();
       else paint();
     } else if (data.action) handleAction(data.action);
-    else if (data.answer) await answerTurn(button);
+    else if (data.answer) await answerTurn(control);
     else if (data.retry) { await api("retry", {job: Number(data.retry)}); }
     else if (data.schedule) {
-      await api(data.schedule, {});
-      $("#dialog").close();
-      watch();
+      const dialog = $("#dialog");
+      const editor = submitEditor;
+      try {
+        await api(data.schedule, {});
+        if (dialog.open && submitEditor === editor) dialog.close();
+        refreshView();
+      } catch (error) {
+        if (dialog.open && submitEditor === editor) $("#form-error").textContent = error.message;
+        else notice(error.message);
+      }
     } else if (data.decision) {
       const task = view.detail.id;
       modal(`${label(data.decision)} issue #${data.issue}`, field("reason", "Reason", "", "textarea", true),
@@ -1237,7 +1474,8 @@ $("#content").addEventListener("change", async event => {
 });
 
 $("#merged-filter").addEventListener("change", () => {
-  tab = "overview";
+  if (!$("#merged-filter").checked && view.detail?.state === "merged") taskRoute = null;
+  else if (taskRoute) taskRoute.tab = "overview";
   watch();
 });
 
@@ -1255,7 +1493,7 @@ $("#editor").addEventListener("submit", async event => {
     await editor(form, event.submitter, isCurrent);
     const current = isCurrent();
     if (current) dialog.close();
-    if (current || !isNewTask) watch();
+    if (current || !isNewTask) refreshView();
   } catch (error) {
     if (isCurrent()) $("#form-error").textContent = error.message;
     else notice(error.message);
@@ -1266,8 +1504,20 @@ $("#editor").addEventListener("submit", async event => {
 
 $("#login").addEventListener("submit", event => {
   event.preventDefault();
-  token = event.currentTarget.elements.token.value.trim();
-  event.currentTarget.reset();
-  watch();
+  const form = event.currentTarget;
+  const enteredToken = form.elements.token.value.trim();
+  if (!enteredToken) {
+    $("#login-error").textContent = "Enter a token to connect.";
+    form.elements.token.focus();
+    return;
+  }
+  token = enteredToken;
+  $("#login-error").textContent = "";
+  form.reset();
+  openLocation();
 });
-if (token) watch();
+window.addEventListener("popstate", openLocation);
+window.addEventListener("hashchange", () => {
+  if (location.hash) openLocation();
+});
+openLocation();
