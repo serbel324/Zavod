@@ -126,8 +126,7 @@ select { max-width: 100%; min-width: 0; padding: 7px 10px }
 .entry:last-child { border: 0; padding-bottom: 0 }
 .entry .item-head { flex-wrap: wrap; gap: 5px }
 .entry .meta { font-size: .77rem }
-.pr-link { color: var(--ink); font-weight: 600; text-underline-offset: .18em }
-.pr-link:focus-visible { outline-offset: 3px }
+.pr-link, a[data-task-link] { color: var(--ink); font-weight: 600; text-underline-offset: .18em }
 .repository-summary { margin-bottom: 17px }
 .repository-summary .panel-head { flex-wrap: wrap }
 .repository-facts { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 24px }

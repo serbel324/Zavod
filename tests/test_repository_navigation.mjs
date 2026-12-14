@@ -6,6 +6,37 @@ import {runInNewContext} from "node:vm";
 
 const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
 
+function browserHistory(initialUrl) {
+  const location = new URL(initialUrl);
+  const entries = [{url: location.href, state: null}];
+  const listeners = new Map();
+  let index = 0;
+  const move = offset => {
+    assert.ok(entries[index + offset], "No history entry in that direction");
+    index += offset;
+    location.href = entries[index].url;
+    listeners.get("popstate")?.({state: entries[index].state});
+  };
+  const history = {
+    get state() { return entries[index].state; },
+    replaceState(state, title, url = location.href) {
+      location.href = new URL(url, location).href;
+      entries[index] = {state: structuredClone(state), url: location.href};
+    },
+    pushState(state, title, url) {
+      entries.splice(++index);
+      this.replaceState(state, title, url);
+    },
+    back: () => move(-1),
+    forward: () => move(1),
+  };
+  function followFragment(hash) {
+    history.pushState(null, "", hash);
+    listeners.get("hashchange")?.();
+  }
+  return {location, history, followFragment, addEventListener: (type, handler) => listeners.set(type, handler)};
+}
+
 function taskRow(html, id) {
   const row = html.match(new RegExp(`<button\\b[^>]*\\bdata-task="${id}"[^>]*>.*?</button>`, "s"));
   assert.ok(row, `Missing task button #${id}`);
@@ -16,6 +47,7 @@ function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
   mergeResult, threads = new Map(), jobs = [], retryApi, modelCatalog,
+  url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -26,10 +58,10 @@ function mockWorkspace(repositories, tasks = [], {
   const replies = [];
   const retries = [];
   const configWrites = [];
+  const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
   const timers = [];
-  const body = {};
   const retryButtonSelector = '[data-action="retry-selected"]';
   const retryFeedbackSelector = "[data-retry-feedback]";
   const retryControls = new Map();
@@ -37,6 +69,8 @@ function mockWorkspace(repositories, tasks = [], {
     dataset, disabled, textContent,
     focus() { if (!this.disabled) document.activeElement = this; },
   });
+  const browser = browserHistory(url);
+  const storage = new Map([["zavod.token", storedToken]]);
   let click;
   const element = selector => {
     if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
@@ -58,7 +92,10 @@ function mockWorkspace(repositories, tasks = [], {
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
           if (selector === "#content") {
-            if ([...retryControls.values()].includes(document.activeElement)) document.activeElement = body;
+            const {activeElement} = document;
+            if (activeElement?.dataset?.taskLink !== undefined || [...retryControls.values()].includes(activeElement)) {
+              document.activeElement = document.body;
+            }
             retryControls.clear();
             const button = markup.match(/<button[^>]*data-action="retry-selected"([^>]*)>\s*([^<]+)/);
             if (button) retryControls.set(retryButtonSelector, focusable({action: "retry-selected"}, {
@@ -72,7 +109,15 @@ function mockWorkspace(repositories, tasks = [], {
           if (selector === "#content") return retryControls.get(child) ?? null;
           return null;
         },
-        querySelectorAll: () => [],
+        querySelectorAll(query) {
+          if (selector !== "#content" || query !== "a[data-task-link]") return [];
+          return taskAnchors(html, browser.location).map(anchor => ({
+            ...anchor, focus(options) {
+              this.focusOptions = options;
+              document.activeElement = this;
+            },
+          }));
+        },
         listeners: new Map(),
         addEventListener(type, handler) { this.listeners.set(type, handler); },
         classList: {toggle() {}},
@@ -85,23 +130,27 @@ function mockWorkspace(repositories, tasks = [], {
   };
   const response = data => ({ok: true, json: async () => data});
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
+  const login = element("#login");
+  login.elements = {token: {value: "", focus() {}}};
+  login.reset = () => { login.elements.token.value = ""; };
   const document = {
-    body,
-    activeElement: body,
+    body: {},
     querySelector: element,
     querySelectorAll: () => [],
     addEventListener: (type, handler) => { if (type === "click") click = handler; },
   };
+  document.activeElement = document.body;
   runInNewContext(source, {
     document,
-    sessionStorage: {getItem: () => "test-token", setItem() {}},
-    location: {hash: ""},
-    AbortController, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
+    sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)},
+    window: browser, ...browser,
+    AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
       assert.equal(element("#fields").inert, false);
       return form;
     },
-    fetch(path, {body, signal}) {
+    fetch(path, {body, signal, headers}) {
       requests.push(path);
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/model-catalog") {
@@ -111,6 +160,10 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         configWrites.push(request);
         return Promise.resolve(response(request));
+      }
+      if (path === "/api/halt" || path === "/api/resume") {
+        return new Promise(resolve => scheduleChanges.push({command: path.slice(5),
+          finish: () => resolve(response({}))}));
       }
       if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
@@ -181,10 +234,12 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(response({repository: repo}));
       }
       assert.equal(path, "/api/view");
-      return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal}));
+      return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal, headers}));
     },
   });
-  const clickButton = dataset => click({target: {closest: () => ({dataset})}});
+  const clickButton = dataset => click({button: 0, target: {
+    closest: selector => selector.includes("button") ? {dataset, tagName: "BUTTON"} : null,
+  }});
   const submitForm = (fields, submitter) => element("#editor").listeners.get("submit")({
     preventDefault() {}, currentTarget: new Map(Object.entries(fields)), submitter,
   });
@@ -192,20 +247,522 @@ function mockWorkspace(repositories, tasks = [], {
     const repo = registered.includes(view.request.repo) ? view.request.repo : null;
     const visibleTasks = tasks.filter(task => (!repo || task.repository === repo) &&
       (view.request.include_merged || task.state !== "merged"));
-    const detail = visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1);
+    const exactTask = !legacyTaskLookup && view.request.page === "tasks" && view.request.exact_task;
+    const detail = exactTask ? tasks.find(task => task.id === view.request.task) ?? null :
+      visibleTasks.find(task => task.id === view.request.task) ?? visibleTasks.at(-1) ?? null;
     view.resolve(response({
       version: `instance-${views.indexOf(view)}`, repositories: [...registered].sort(), repository_version: 0,
       config: {parallelism: 1, repository: registered[0]}, helper: [], repo, detail,
       tasks: visibleTasks.map(({turns, ...task}) => ({turn_summary: [], ...task})),
+      ...(legacyTaskLookup ? {} : {missing_task: exactTask && !detail ? view.request.task : null}),
       thread: view.request.page === "tasks" ? threads.get(detail?.id) ?? [] : [],
       jobs: view.request.page === "turns" ? jobs.filter(turn => !repo || turn.repository === repo) : [],
       counts: {queued: 0, waiting: 0}, active: 0, ...changes,
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, overviews, repositoryStatuses,
-    document, timers, clickButton, submitForm, renderView};
+  return {element, requests, views, drafts, edits, submissions, replies, retries, configWrites, scheduleChanges,
+    overviews, repositoryStatuses, timers,
+    document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
+    followFragment: browser.followFragment};
 }
+
+function taskAnchors(html, location) {
+  const links = [];
+  for (const [, attributes, label] of html.matchAll(/<a\b([^>]*)>(.*?)<\/a>/gs)) {
+    const taskLink = attributes.match(/\sdata-task-link="([^"]+)"/)?.[1];
+    const href = attributes.match(/\bhref="([^"]+)"/)?.[1]?.replaceAll("&amp;", "&");
+    if (!taskLink || !href) continue;
+    const url = new URL(href, location);
+    links.push({href: url.href, search: url.search, label, dataset: {taskLink}, tagName: "A"});
+  }
+  return links;
+}
+
+function taskLink(workspace, taskId) {
+  const links = workspace.element("#content").querySelectorAll("a[data-task-link]");
+  const link = links.find(anchor => new URL(anchor.href).searchParams.get("task") === String(taskId));
+  assert.ok(link, `No task link to #${taskId}`);
+  assert.equal(new URL(link.href).origin, workspace.location.origin);
+  return link;
+}
+
+async function clickLink(workspace, anchor, options = {}) {
+  const event = {button: 0, defaultPrevented: false, ...options,
+    preventDefault() { this.defaultPrevented = true; },
+    target: {closest(selector) {
+      const matches = selector.split(",").some(part => part.trim() === "a[data-task-link]" &&
+        Object.hasOwn(anchor.dataset, "taskLink"));
+      return matches ? anchor : null;
+    }}};
+  await workspace.click(event);
+  return event.defaultPrevented;
+}
+
+function isTaskTabSelected(html, tab) {
+  const buttons = html.match(/<button\b[^>]*>/g) ?? [];
+  return buttons.some(button => button.includes(` data-tab="${tab}"`) && button.includes(' aria-current="true"'));
+}
+
+function assertTaskDetail(workspace, title, tab) {
+  const html = workspace.element("#content").innerHTML;
+  assert.ok(html.includes(`<h2>${title}</h2>`));
+  assert.ok(isTaskTabSelected(html, tab), `Expected the selected tab to be ${tab}`);
+}
+
+test("Turn links open the task’s Turns tab and Back and Forward restore both detail and source", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 4, title: "Repair storage", state: "active", repository, turns: [], issues: []};
+  const other = {id: 5, title: "Different draft", state: "draft", repository, turns: []};
+  const turn = {id: 20, task: task.id, stage: "implement", status: "failed", attempts: 1, repository,
+    model_info: {model: "provider/model", reasoning_effort: "high", fast_mode: false, effective_fast_mode: false}};
+  task.turns.push(turn);
+  const helper = {id: 21, task: null, stage: "help", status: "running", repository};
+  const workspace = mockWorkspace([repository], [task, other], {jobs: [turn, helper]});
+  await workspace.renderView();
+  await workspace.clickButton({page: "turns"});
+  await workspace.renderView();
+  workspace.element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await workspace.renderView();
+  const link = taskLink(workspace, task.id);
+  assert.match(link.label, /Task #4/);
+  assert.equal(new URL(link.href).searchParams.get("tab"), "turns");
+  const entries = workspace.element("#content").innerHTML.match(/<article\b.*?<\/article>/gs);
+  const taskEntry = entries.find(entry => entry.includes("Turn #20"));
+  assert.match(taskEntry, /data-task-link="turn-20"/);
+  assert.match(taskEntry, /Model provider\/model · Reasoning high · Fast mode off/);
+  const helperEntry = entries.find(entry => entry.includes("Turn #21"));
+  assert.doesNotMatch(helperEntry, /<a\b/);
+  const tabFocus = [];
+  const content = workspace.element("#content");
+  assert.match(taskEntry, /data-select-turn="20"/);
+  await content.listeners.get("change")({target: {dataset: {selectTurn: "20"}, checked: true}});
+  const retryButton = () => workspace.element('[data-action="retry-selected"]');
+  assert.equal(retryButton().textContent, "Retry selected (1)");
+  const turnsTab = {dataset: {tab: "turns"}, focus(options) {
+    workspace.document.activeElement = this;
+    tabFocus.push(options?.preventScroll ?? false);
+  }};
+  content.querySelector = selector => selector === '[data-tab][aria-current="true"]' &&
+    isTaskTabSelected(content.innerHTML, "turns") ? turnsTab : null;
+
+  const sourcePoll = workspace.views.at(-1);
+  for (const modifiedClick of [{metaKey: true}, {ctrlKey: true}, {shiftKey: true}, {altKey: true}, {button: 1}]) {
+    assert.equal(await clickLink(workspace, link, modifiedClick), false);
+    assert.equal(workspace.views.at(-1), sourcePoll);
+  }
+  assert.equal(await clickLink(workspace, link), true);
+  assert.equal(sourcePoll.signal.aborted, true);
+  await workspace.renderView(sourcePoll);
+  assert.deepEqual(tabFocus, []);
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "turns");
+  assert.match(taskRow(content.innerHTML, task.id), /aria-pressed="true"/);
+  assert.match(taskRow(content.innerHTML, other.id), /aria-pressed="false"/);
+  assert.equal(workspace.location.href, link.href);
+  assert.deepEqual(tabFocus, [false]);
+  await workspace.renderView();
+  assert.deepEqual(tabFocus, [false, true]);
+
+  await workspace.clickButton({tab: "discussion"});
+  await workspace.renderView();
+  const discussionUrl = workspace.location.href;
+  assertTaskDetail(workspace, task.title, "discussion");
+  const reload = mockWorkspace([repository], [task, other], {url: discussionUrl});
+  await reload.renderView();
+  assertTaskDetail(reload, task.title, "discussion");
+
+  workspace.history.back();
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "turns");
+  workspace.history.back();
+  assert.equal(workspace.views.at(-1).request.repo, repository);
+  await workspace.renderView();
+  assert.equal(workspace.element("#page-title").textContent, "Turns");
+  assert.equal(retryButton().disabled, true);
+  assert.match(workspace.element("#content").innerHTML, /Turn #21/);
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "turns");
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "discussion");
+  assert.equal(workspace.location.href, discussionUrl);
+  await workspace.clickButton({task: String(other.id)});
+  await workspace.renderView();
+  assertTaskDetail(workspace, other.title, "overview");
+  assert.equal(workspace.location.searchParams.get("task"), String(other.id));
+  workspace.history.back();
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "discussion");
+});
+
+test("a draft edit finishing after Back preserves the earlier task and its Forward entry", async () => {
+  const repository = "/checkouts/source";
+  const earlier = {id: 1, title: "Earlier task", repository, state: "active", turns: []};
+  const draft = {id: 2, title: "Editable draft", repository, state: "draft", turns: [],
+    revision: null, priority: 0};
+  const url = "http://localhost/?task=1&tab=discussion";
+  const workspace = mockWorkspace([repository], [earlier, draft], {url});
+  await workspace.renderView();
+  await workspace.clickButton({task: String(draft.id)});
+  await workspace.renderView();
+  const draftUrl = workspace.location.href;
+  await workspace.clickButton({action: "edit"});
+  const updatedTitle = "Renamed draft";
+  const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
+    workspace.element("#save"));
+  const [edit] = workspace.edits;
+  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle});
+
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.element("#dialog").open, false);
+  assertTaskDetail(workspace, earlier.title, "discussion");
+  edit.save(updatedTitle);
+  await saving;
+  await workspace.renderView();
+  assert.equal(workspace.location.href, url);
+  assertTaskDetail(workspace, earlier.title, "discussion");
+
+  workspace.history.forward();
+  await workspace.renderView();
+  assert.equal(workspace.location.href, draftUrl);
+  assertTaskDetail(workspace, updatedTitle, "overview");
+});
+
+test("a draft edit finishing during a redundant All tasks refresh keeps Forward available", async () => {
+  const repository = "/checkouts/source";
+  const draft = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
+  const workspace = mockWorkspace([repository], [draft]);
+  await workspace.renderView();
+  const overviewUrl = workspace.location.href;
+  await workspace.clickButton({tab: "discussion"});
+  const discussionUrl = workspace.location.href;
+  await workspace.clickButton({action: "edit"});
+  const updatedTitle = "Renamed draft";
+  const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
+    workspace.element("#save"));
+
+  workspace.history.back();
+  await workspace.renderView();
+  await workspace.clickButton({action: "all-tasks"});
+  const refreshing = workspace.views.at(-1);
+  assert.equal(workspace.location.href, overviewUrl);
+  assert.equal(refreshing.request.exact_task, false);
+
+  workspace.edits[0].save(updatedTitle);
+  await saving;
+  assert.equal(refreshing.signal.aborted, true);
+  assert.equal(workspace.location.href, overviewUrl);
+  await workspace.renderView();
+  assertTaskDetail(workspace, updatedTitle, "overview");
+
+  workspace.history.forward();
+  await workspace.renderView();
+  assert.equal(workspace.location.href, discussionUrl);
+  assertTaskDetail(workspace, updatedTitle, "discussion");
+});
+
+test("Halt finishing after Back keeps the replacement draft editor open", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
+  const workspace = mockWorkspace([repository], [task]);
+  await workspace.renderView();
+  await workspace.clickButton({tab: "discussion"});
+  await workspace.clickButton({action: "config"});
+  const halting = workspace.clickButton({schedule: "halt"});
+  const [change] = workspace.scheduleChanges;
+  assert.equal(change.command, "halt");
+
+  workspace.history.back();
+  await workspace.renderView();
+  await workspace.clickButton({action: "edit"});
+  change.finish();
+  await halting;
+  await workspace.renderView();
+
+  assert.equal(workspace.element("#dialog").open, true);
+  assert.equal(workspace.element("#dialog-title").textContent, "Edit draft");
+  const saving = workspace.submitForm({title: "Unsaved changes", revision: "", branch: "", priority: "0"},
+    workspace.element("#save"));
+  assert.equal(workspace.edits[0].request.title, "Unsaved changes");
+  workspace.edits[0].save("Unsaved changes");
+  await saving;
+});
+
+test("ready and conflicted branch links open the associated task Overview in a new tab", async () => {
+  const repository = "/checkouts/source";
+  const branch = id => ({id, title: `Change ${id}`, branch: `topic-${id}`, revision: `abc${id}`});
+  const ready = branch(2);
+  const conflict = branch(3);
+  const tasks = [ready, conflict].map(task => ({...task, state: "delivered", repository, turns: []}));
+  const overview = {connection: "local", base: "main", remotes: [], branches: [ready], conflicts: [conflict]};
+  const workspace = mockWorkspace([repository], tasks, {overview, url: "http://localhost/#token=handoff-secret"});
+  await workspace.renderView();
+  await workspace.clickButton({repository});
+  await workspace.renderView();
+  for (const task of tasks) {
+    const link = taskLink(workspace, task.id);
+    assert.ok(link.label.includes(task.title));
+    assert.equal(new URL(link.href).searchParams.get("tab"), "overview");
+    assert.doesNotMatch(link.href, /token|handoff-secret/);
+    const opened = mockWorkspace([repository], tasks, {url: link.href});
+    await opened.renderView();
+    assertTaskDetail(opened, task.title, "overview");
+  }
+  await clickLink(workspace, taskLink(workspace, ready.id));
+  await workspace.renderView();
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.element("#page-title").textContent, "source");
+  assert.match(workspace.element("#content").innerHTML, /data-integrate="2"/);
+  assert.match(workspace.element("#content").innerHTML, /data-resolve-conflicts="3"/);
+});
+
+test("live Turns and Overview refreshes restore focus to the same task link", async () => {
+  const repository = "/checkouts/source";
+  const branch = {id: 4, title: "Ready branch", branch: "topic", revision: "approved-sha"};
+  const jobs = [20, 21].map(id => ({id, task: branch.id, stage: "implement", status: "running", repository}));
+  const overview = {connection: "local", base: "main", remotes: [], branches: [branch]};
+  const workspace = mockWorkspace([repository], [], {jobs, overview, deferRepositoryStatus: true});
+  const {document, element, clickButton, renderView, repositoryStatuses} = workspace;
+  const content = element("#content");
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  const turnLink = content.querySelectorAll("a[data-task-link]").at(-1);
+  assert.equal(turnLink.dataset.taskLink, "turn-20");
+  turnLink.focus();
+  jobs[0].status = "done";
+  await renderView();
+  assert.notEqual(document.activeElement, turnLink);
+  assert.equal(document.activeElement.dataset.taskLink, "turn-20");
+  assert.equal(document.activeElement.focusOptions.preventScroll, true);
+
+  await clickButton({repository});
+  await renderView();
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  const branchLink = taskLink(workspace, branch.id);
+  branchLink.focus();
+  await renderView(undefined, [repository], {repository_version: 1});
+  assert.equal(document.activeElement, document.body);
+  const superseded = repositoryStatuses.at(-1);
+  await renderView(undefined, [repository], {repository_version: 2});
+  superseded();
+  await setImmediate();
+  assert.equal(document.activeElement, document.body);
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  assert.notEqual(document.activeElement, branchLink);
+  assert.equal(document.activeElement.dataset.taskLink, "branch-4");
+  assert.equal(document.activeElement.focusOptions.preventScroll, true);
+
+  await renderView(undefined, [repository], {repository_version: 3});
+  const actions = element("#page-actions");
+  document.activeElement = actions;
+  repositoryStatuses.at(-1)();
+  await setImmediate();
+  assert.equal(document.activeElement, actions);
+});
+
+test("auth handoff preserves linked discussion for a merged task from a removed repository", async () => {
+  const repository = "/checkouts/current";
+  const current = {id: 6, title: "Current draft", state: "draft", repository, turns: []};
+  const merged = {id: 3, title: "Archived change", state: "merged", repository: "/checkouts/removed", turns: []};
+  const target = "http://localhost/?task=3&tab=discussion";
+  const workspace = mockWorkspace([repository], [merged, current], {
+    url: target + "#token=handoff-secret", storedToken: null,
+    threads: new Map([[merged.id, [{id: 1, body: "Historical message", speaker: "user", created: "2026-12-10"}]]]),
+  });
+  assert.equal(workspace.location.href, target);
+  assert.equal(workspace.views[0].headers.Authorization, "Bearer handoff-secret");
+  await workspace.renderView();
+  assertTaskDetail(workspace, merged.title, "discussion");
+  assert.match(workspace.element("#content").innerHTML, /Historical message/);
+  assert.match(workspace.element("#content").innerHTML, /Repository removed/);
+  assert.equal(workspace.storage.get("zavod.token"), "handoff-secret");
+  assert.doesNotMatch(JSON.stringify(workspace.history.state), /handoff-secret/);
+
+  const opened = mockWorkspace([repository], [merged, current], {url: workspace.location.href, storedToken: null});
+  assert.equal(opened.views.length, 0);
+  const login = opened.element("#login");
+  const connect = token => {
+    login.elements.token.value = token;
+    login.listeners.get("submit")({preventDefault() {}, currentTarget: login});
+  };
+  connect("   ");
+  assert.equal(opened.views.length, 0);
+  assert.equal(login.elements.token.value, "   ");
+  assert.match(opened.element("#login-error").textContent, /Enter a token/);
+  connect("expired-token");
+  opened.views[0].resolve({ok: false, status: 401, json: async () => ({error: "Valid bearer token required"})});
+  await setImmediate();
+  assert.equal(opened.element("#connect").hidden, false);
+  connect("manually-entered-secret");
+  assert.equal(opened.views.at(-1).headers.Authorization, "Bearer manually-entered-secret");
+  await opened.renderView();
+  assertTaskDetail(opened, merged.title, "discussion");
+  assert.equal(opened.location.href, target);
+
+  opened.followFragment("#token=replacement-secret");
+  assert.equal(opened.location.href, target);
+  assert.equal(opened.views.at(-1).headers.Authorization, "Bearer replacement-secret");
+  await opened.renderView();
+  assertTaskDetail(opened, merged.title, "discussion");
+});
+
+test("missing and malformed task links show unavailable while other tasks exist", async () => {
+  const repository = "/checkouts/source";
+  const other = {id: 9, title: "Another draft", state: "draft", repository, turns: []};
+  const target = {id: 4, title: "Temporary draft", state: "draft", repository, turns: [], issues: []};
+  const tasks = [other, target];
+  const url = "http://localhost/?task=4&tab=issues";
+  const workspace = mockWorkspace([repository], tasks, {url});
+  await workspace.renderView();
+  assertTaskDetail(workspace, target.title, "issues");
+  tasks.pop();
+  await workspace.renderView();
+  const reload = mockWorkspace([repository], tasks, {url});
+  await reload.renderView();
+  const malformed = mockWorkspace([repository], tasks, {url: "http://localhost/?task=9oops&tab=issues"});
+  await malformed.renderView();
+  for (const client of [workspace, reload]) {
+    const html = client.element("#content").innerHTML;
+    assert.match(html, /Task #4 is unavailable/);
+    assert.match(html, /No task with this ID exists/);
+    assert.doesNotMatch(html, /<h2>Another draft<\/h2>|data-action="delete"/);
+    assert.equal(client.location.href, url);
+  }
+  assert.match(malformed.element("#content").innerHTML, /invalid task link/i);
+  assert.doesNotMatch(malformed.element("#content").innerHTML, /<h2>Another draft<\/h2>|data-action="delete"/);
+});
+
+test("a bookmark shows a restart hint when a legacy server substitutes a task or returns no detail", async () => {
+  const repository = "/checkouts/source";
+  const hidden = {id: 4, title: "Merged change", state: "merged", repository, turns: []};
+  const other = {id: 9, title: "Another draft", state: "draft", repository, turns: []};
+  const tasks = [hidden, other];
+  const url = "http://localhost/?task=4&tab=discussion";
+  const workspace = mockWorkspace([repository], tasks, {url, legacyTaskLookup: true,
+    threads: new Map([[other.id, [{id: 1, body: "Message for another draft", speaker: "user", created: "2026-12-10"}]]])});
+  const content = workspace.element("#content");
+  function checkUnavailable() {
+    assert.match(content.innerHTML, /Task #4 is unavailable/);
+    assert.match(content.innerHTML, /Restart the Zavod server/);
+    assert.doesNotMatch(content.innerHTML, /No task with this ID exists|<h2>Another draft<\/h2>|Message for another draft/);
+    assert.doesNotMatch(content.innerHTML, /data-action="(?:edit|submit|delete|reply|task-helper)"/);
+    assert.equal(workspace.location.href, url);
+  }
+  await workspace.renderView();
+  assert.match(content.innerHTML, /data-task="9"/);
+  checkUnavailable();
+
+  await workspace.clickButton({action: "config"});
+  const config = {parallelism: 1, server_started_at: "2026-03-10T09:30:45+00:00", server_revision: "a".repeat(40)};
+  await workspace.renderView(undefined, [repository], {config});
+  assert.ok(workspace.element("#fields").querySelector("#server-identity").innerHTML.includes(config.server_revision));
+  checkUnavailable();
+  await workspace.clickButton({action: "close"});
+
+  tasks.pop();
+  await workspace.renderView();
+  assert.match(content.innerHTML, /No tasks in this view/);
+  checkUnavailable();
+});
+
+test("All tasks selects from the current queue after the last rendered task is deleted", async () => {
+  const repository = "/checkouts/source";
+  const remaining = {id: 1, title: "Remaining draft", state: "draft", repository, turns: []};
+  const deleted = {id: 2, title: "Deleted draft", state: "draft", repository, turns: []};
+  const tasks = [remaining, deleted];
+  const workspace = mockWorkspace([repository], tasks);
+  await workspace.renderView();
+  assertTaskDetail(workspace, deleted.title, "overview");
+  const deletedUrl = workspace.location.href;
+
+  tasks.pop();
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.renderView();
+  assertTaskDetail(workspace, remaining.title, "overview");
+  assert.equal(workspace.location.searchParams.get("task"), String(remaining.id));
+
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.clickButton({action: "all-tasks"});
+  await workspace.renderView();
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.location.href, deletedUrl);
+  assert.match(workspace.element("#content").innerHTML, /Task #2 is unavailable/);
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, remaining.title, "overview");
+});
+
+test("Back during All tasks navigation restores the source tab and Forward retries the queue", async () => {
+  const repository = "/checkouts/source";
+  const older = {id: 1, title: "Earlier task", repository, state: "active", turns: []};
+  const newer = {id: 2, title: "Latest draft", repository, state: "draft", turns: []};
+  const workspace = mockWorkspace([repository], [older, newer]);
+  await workspace.renderView();
+  await workspace.clickButton({task: String(older.id)});
+  await workspace.renderView();
+  await workspace.clickButton({tab: "discussion"});
+  const sourceUrl = workspace.location.href;
+
+  await workspace.clickButton({action: "all-tasks"});
+  const pending = workspace.views.at(-1);
+  workspace.history.back();
+  assert.equal(pending.signal.aborted, true);
+  await workspace.renderView(pending);
+  await workspace.renderView();
+  assert.equal(workspace.location.href, sourceUrl);
+  assertTaskDetail(workspace, older.title, "discussion");
+  workspace.history.forward();
+  await workspace.renderView();
+  assertTaskDetail(workspace, newer.title, "overview");
+});
+
+test("returning through Turns and Repositories restores the selected repository task and tab", async () => {
+  const repository = "/checkouts/source";
+  const secondRepository = "/checkouts/second";
+  const older = {id: 1, title: "Earlier task", state: "active", repository, turns: []};
+  const newer = {id: 2, title: "Latest draft", state: "draft", repository, turns: []};
+  const second = {id: 3, title: "Other checkout", state: "draft", repository: secondRepository, turns: []};
+  const workspace = mockWorkspace([repository, secondRepository], [older, newer, second]);
+  async function navigate(dataset) {
+    await workspace.clickButton(dataset);
+    await workspace.renderView();
+  }
+  await workspace.renderView();
+  await navigate({repository});
+  await navigate({repositoryPage: "tasks"});
+  await navigate({task: String(older.id)});
+  await workspace.clickButton({tab: "discussion"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  const discussionUrl = workspace.location.href;
+
+  await navigate({page: "turns"});
+  await navigate({page: "repositories"});
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  assert.equal(workspace.location.href, discussionUrl);
+
+  workspace.history.back();
+  await workspace.renderView();
+  await navigate({repository: secondRepository});
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, second.title, "overview");
+  workspace.history.back();
+  await workspace.renderView();
+  workspace.history.back();
+  await workspace.renderView();
+  assert.equal(workspace.element("#page-title").textContent, "source");
+  await navigate({repositoryPage: "tasks"});
+  assertTaskDetail(workspace, older.title, "discussion");
+  assert.equal(workspace.location.href, discussionUrl);
+});
 
 test("Opening Scheduler reports server identity without updating settings", async () => {
   const {element, requests, clickButton, configWrites, renderView} = mockWorkspace([]);
@@ -644,7 +1201,9 @@ test("Issues shows each decision maker and opens the exact review or human reaso
     {id: 12, job: 9, speaker: "reviewer", body: "[approve] Both findings verified", created},
     {id: 15, speaker: "user", body: "Issue #3 dismissed:   Keep <old> & new.\n  Signed.  ", created},
   ];
-  const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  const {element, clickButton, renderView, location, history} = mockWorkspace([repository], [task], {
+    threads: new Map([[task.id, messages]]),
+  });
   const content = element("#content");
   await renderView();
   await clickButton({tab: "issues"});
@@ -668,13 +1227,18 @@ test("Issues shows each decision maker and opens the exact review or human reaso
     target.focus = () => { focused = true; };
     target.scrollIntoView = () => { scrolled = true; };
     await clickButton({tab: "discussion", message: String(id)});
+    assert.equal(location.searchParams.get("task"), String(task.id));
+    assert.equal(location.searchParams.get("tab"), "discussion");
     assert.match(content.innerHTML, /data-tab="discussion" aria-current="true"/);
     assert.ok(content.innerHTML.includes(`id="message-${id}" tabindex="-1"`));
     assert.ok(content.innerHTML.includes(`Message #${id} ·`));
     assert.ok(content.innerHTML.includes("Issue #4 resolved: Historical reason"));
     assert.equal(focused, true);
     assert.equal(scrolled, true);
-    await clickButton({tab: "issues"});
+    history.back();
+    await renderView();
+    assert.match(content.innerHTML, /data-tab="issues" aria-current="true"/);
+    assert.equal(location.searchParams.get("tab"), "issues");
   }
 });
 
@@ -700,9 +1264,10 @@ test("the work order targets each blocked turn and Turns also accepts custom ans
     input_request: question};
   const failed = {id: 8, task: task.id, attempts: 1, repository, stage: "help", status: "failed"};
   task.turns.push(turn, failed);
-  const {element, views, replies, retries, clickButton, renderView} = mockWorkspace([repository], [task], {
+  const workspace = mockWorkspace([repository], [task], {
     jobs: [turn, failed],
   });
+  const {element, views, replies, retries, clickButton, renderView} = workspace;
   const content = element("#content");
   await renderView();
   assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
@@ -733,6 +1298,7 @@ test("the work order targets each blocked turn and Turns also accepts custom ans
   await clickButton({page: "turns"});
   await renderView();
   assert.match(content.innerHTML, /Keep the &lt;old&gt; interface/);
+  assert.match(taskLink(workspace, task.id).label, /Task #4/);
   await clickButton({answer: "7"});
   assert.equal(element("#dialog-title").textContent, "Answer the agent");
   assert.match(element("#fields").innerHTML, /Keep the &lt;old&gt; interface.*?<textarea name="message" required>/s);

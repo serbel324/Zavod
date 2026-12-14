@@ -91,6 +91,8 @@ When a task is **Waiting for input**, select its queue row to see the agent’s 
 
 The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 
+On the workspace **Turns** page, follow **Task #…** to see that task’s turns. On a repository’s **Overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Anyone opening the link needs access to the same Zavod instance.
+
 Use **Delete task** in the task details or run `python3 -m zavod delete TASK_ID` to interrupt that task’s active turns and permanently remove its queue entries, discussion and issues. Any Git branch and worktree created for the task stay on the server.
 
 Use **Scheduler** to set the parallel-agent limit, halt, or resume. The default limit is one. Reducing the limit lets existing turns finish. Halt stops new starts and interrupts running agent processes. Resume retries interrupted turns with the partial worktree intact. Suspended tasks consume no agent slots. The browser updates when the server signals a state change.
