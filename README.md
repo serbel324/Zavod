@@ -87,7 +87,9 @@ Set **Branch name** to `area/component/feature`, for example `storage/disk/impro
 
 When a task is **Waiting for input**, select its queue row to see the agent’s question at the top of the work order’s **Overview**. Choose a suggested answer or use **Write a custom answer** to resume the waiting turn. You can also answer from **Turns**. Posting through **Add message** in **Discussion** resumes any turns waiting for input on that task.
 
-The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. **Issues** records who opened each finding and its disposition. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
+The **Discussion** tab contains design proposals, review feedback, experiment results and user replies. When a reviewer proposes blockers, a read-only **Sceptic** checks each one against the task and the reviewed design or code. Its verdicts appear in Discussion. Kept findings become reviewer-owned issues. If all findings are filtered and no issues remain open, the design advances to implementation or the code is approved at the reviewed revision.
+
+**Issues** records who opened each finding and its disposition. Human issues go directly to the issue list. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. Open findings block approval. **Turns** shows assignments, errors, retries and pinned revisions.
 
 On the workspace **Turns** page, follow **Task #…** to see that task’s turns. On a repository’s **Overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Anyone opening the link needs access to the same Zavod instance.
 

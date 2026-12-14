@@ -176,14 +176,15 @@ class HttpClientTest(unittest.TestCase):
     def test_cli_and_browser_share_role_model_settings(self):
         before = self.view()
         self.assertEqual(self.api("model-catalog")["models"][0]["id"], "listed-fast")
-        self.assertEqual(before["config"]["models"], dict.fromkeys(("author", "reviewer", "experimenter", "helper")))
+        self.assertEqual(before["config"]["models"],
+                         dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper")))
         configured = self.cli("config", "--limit", "2", "--author-model", "author-test",
                               "--reviewer-model", "review-test", "--experimenter-model", "build-test",
-                              "--helper-model", "helper-test", "--author-reasoning-effort", "high",
-                              "--author-fast-mode", "on")
+                              "--sceptic-model", "sceptic-test", "--helper-model", "helper-test",
+                              "--author-reasoning-effort", "high", "--author-fast-mode", "on")
         self.assertEqual(configured["reasoning_efforts"]["author"], "high")
         self.assertIs(configured["fast_modes"]["author"], True)
-        self.assertEqual(configured["models"], {"author": "author-test", "reviewer": "review-test",
+        self.assertEqual(configured["models"], {"author": "author-test", "reviewer": "review-test", "sceptic": "sceptic-test",
                                                 "experimenter": "build-test", "helper": "helper-test"})
         self.assertEqual(self.view(after=before["version"])["config"], configured)
         self.restart_from_client()
