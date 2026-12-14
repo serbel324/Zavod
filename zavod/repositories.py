@@ -750,6 +750,10 @@ class Repository:
 
     def overview_pulls(self, tasks):
         repository_id = self.destination_details()["id"]
+        source_id = self.source_details["id"]
+        paired_repository_id = None
+        if self.fork:
+            paired_repository_id = source_id if self.original_target else self.fork.upstream.details["id"]
         revisions_by_head = {}
         pinned_numbers = set()
         deadline = monotonic() + GITHUB_TIMEOUT
@@ -761,22 +765,22 @@ class Repository:
                 except Invalid:
                     # The branch check reports an unverified legacy destination for delivered tasks.
                     pass
+            # A release PR can still point to the previous approval during rework and after local reapproval.
+            # The paired destination can supply an approved SHA, but its PR number belongs to that repository.
+            revisions = {saved["revision"] for saved in task["pull_pins"]
+                         if saved["host"] == self.host and saved["repository_id"] == paired_repository_id}
             if pin:
                 pinned_numbers.add(pin["number"])
-
-            # A release PR can stay open after its approved revision lands on the default branch.
+                revisions.add(pin["revision"])
             if task["state"] in ("delivered", "merged"):
-                revision = task["revision"]
-            elif task["state"] == "active" and pin:
-                # The default PR pin retains the approved SHA while conflict rework can advance the task revision.
-                revision = pin["revision"]
-            else:
+                revisions.add(task["revision"])
+            if not revisions:
                 continue
             head = self.delivery_head(task)
-            revisions_by_head.setdefault((self.source_details["id"], head), set()).add(revision)
+            revisions_by_head.setdefault((source_id, head), set()).update(revisions)
             legacy_head = task["legacy_publication_branch"]
             if self.original_target and legacy_head:
-                revisions_by_head.setdefault((repository_id, legacy_head), set()).add(revision)
+                revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
 
         heads = sorted({head for _, head in revisions_by_head})
         candidates = []
