@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Quota footer regression</title>
+<h1>Quota footer regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/quota_footer.html</code>.</p>
+<pre id="result">Running…</pre>
+<script>
+async function exercise(markup, width, height, bucketCount) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} × ${height}: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = height;
+  frame.title = `Workspace at ${width} × ${height}`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  const buckets = Array.from({length: bucketCount}, (_, index) => ({name: `Workspace plan ${index + 1}`,
+    windows: [{kind: "primary", minutes: 300, used_percent: 36, resets_at: 1800000000}]}));
+  win.fetch = async (path, options) => {
+    if (path === "/api/provider-quotas") return {ok: true, json: () => ({providers: [{name: "Codex", buckets}]})};
+    check(path === "/api/view", `Unexpected request ${path}`);
+    if (JSON.parse(options.body).after) return new Promise(() => {});
+    return {ok: true, json: () => ({version: "1", repositories: [], tasks: [], detail: null,
+      thread: [], counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})};
+  };
+  const ready = new Promise(resolve => doc.addEventListener("DOMContentLoaded", resolve, {once: true}));
+  doc.write(markup);
+  doc.close();
+  await ready;
+  await doc.fonts.ready;
+
+  const footer = doc.querySelector(".quota-footer");
+  const footerRect = () => footer.getBoundingClientRect();
+  const checkPinned = () => check(Math.abs(footerRect().bottom - win.innerHeight) <= 1,
+    "Footer should touch the viewport bottom");
+  const rendered = footer.querySelectorAll(".quota-bucket");
+  check(rendered.length === bucketCount, "Expected all quota buckets to render");
+  if (bucketCount === 1) {
+    check(doc.documentElement.scrollHeight <= win.innerHeight, "The short page should fit in the viewport");
+    checkPinned();
+  }
+
+  const content = doc.querySelector("#content");
+  content.innerHTML = '<div style="height: 1200px"></div><button type="button">Last workspace control</button>';
+  checkPinned();
+  check(footerRect().top >= win.innerHeight / 2, "The footer should leave most of the viewport available to the workspace");
+  win.scrollTo(0, 500);
+  check(win.scrollY === 500, "The workspace should scroll");
+  checkPinned();
+  win.scrollTo(0, doc.documentElement.scrollHeight);
+  const control = content.querySelector("button");
+  const controlRect = control.getBoundingClientRect();
+  check(controlRect.top >= 0 && controlRect.bottom <= footerRect().top &&
+    doc.elementFromPoint(controlRect.left + 5, controlRect.top + 5) === control,
+    "The last workspace control should be fully visible and clickable above the footer");
+
+  if (bucketCount > 1) {
+    const lastQuota = rendered[rendered.length - 1];
+    check(lastQuota.getBoundingClientRect().bottom > footerRect().bottom, "Wrapped quota rows should overflow the footer");
+    footer.focus({preventScroll: true});
+    check(footer.tabIndex === 0 && doc.activeElement === footer, "The footer should be keyboard focusable");
+    const pageScroll = win.scrollY;
+    footer.scrollTop = footer.scrollHeight;
+    const lastRect = lastQuota.getBoundingClientRect();
+    check(footer.scrollTop > 0 && win.scrollY === pageScroll &&
+      lastRect.top >= footerRect().top && lastRect.bottom <= footerRect().bottom,
+      "The footer should scroll independently to reveal the last quota row");
+  }
+  frame.remove();
+}
+
+const result = document.getElementById("result");
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, 15000);
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  await exercise(markup, 1280, 640, 1);
+  await exercise(markup, 360, 240, 24);
+  result.textContent = "PASS Quota footer layout and overflow";
+}
+run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timer));
+</script>
+</html>
