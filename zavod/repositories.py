@@ -755,6 +755,7 @@ class Repository:
         if self.fork:
             paired_repository_id = source_id if self.original_target else self.fork.upstream.details["id"]
         revisions_by_head = {}
+        retired_revisions_by_head = {}
         pinned_numbers = set()
         deadline = monotonic() + GITHUB_TIMEOUT
         for task in tasks:
@@ -782,19 +783,26 @@ class Repository:
             legacy_head = task["legacy_publication_branch"]
             if self.original_target and legacy_head:
                 revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
+            for publication in task["retired_publications"]:
+                if (publication["host"] == self.host and publication["repository_id"] == repository_id
+                        and publication["source_id"] == source_id and publication["revision"] in revisions):
+                    key = (source_id, publication["head"])
+                    retired_revisions_by_head.setdefault(key, set()).add(publication["revision"])
 
-        heads = sorted({head for _, head in revisions_by_head})
+        heads = sorted({head for _, head in revisions_by_head.keys() | retired_revisions_by_head.keys()})
         candidates = []
         visible = []
         for pull in self.query_overview_pulls(heads, sorted(pinned_numbers), deadline):
             if pull["base_id"] != repository_id:
                 continue
             pinned = pull["number"] in pinned_numbers
-            revisions = revisions_by_head.get((pull["source_id"], pull["head"]))
+            key = (pull["source_id"], pull["head"])
+            revisions = revisions_by_head.get(key)
             # Branch readiness also needs competing revisions on a task's publication head.
             if pinned or revisions is not None:
                 candidates.append(pull)
-            if pinned or (revisions is not None and pull["revision"] in revisions):
+            if (pinned or (revisions is not None and pull["revision"] in revisions)
+                    or pull["revision"] in retired_revisions_by_head.get(key, ())):
                 visible.append(pull)
         return candidates, visible
 
@@ -1484,7 +1492,13 @@ class Repository:
                               for name in remote if not name.startswith(prefix)):
                 raise Invalid("An existing branch blocks the Original pull request branch namespace on the fork.")
             occupied = {name.removeprefix(prefix) for name in remote if name.startswith(prefix)}
-            branch = reserve_publication_branch(task, occupied, self.publication_target, prefix)
+            # Keep the observed old ref for Overview even if publishing the new ref fails.
+            previous_publication = None
+            if previous_revision:
+                previous_publication = dict(host=self.host, repository_id=self.destination_details()["id"],
+                                            source_id=self.source_details["id"], head=head, revision=previous_revision)
+            branch = reserve_publication_branch(task, occupied, self.publication_target, prefix,
+                                                previous_publication=previous_publication)
             head = prefix + branch
             previous_revision = ""
         # A new ref must still be absent, or already at the approved revision on retry.

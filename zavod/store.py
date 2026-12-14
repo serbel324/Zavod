@@ -85,7 +85,7 @@ class Store:
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
                 conflict_pull TEXT, pull_pins TEXT, branch_reservation TEXT, publication_branch TEXT,
-                upstream_publication_branch TEXT, legacy_publication_branch TEXT,
+                upstream_publication_branch TEXT, legacy_publication_branch TEXT, retired_publications TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
                 auto_merge INTEGER NOT NULL DEFAULT 0
@@ -170,7 +170,8 @@ class Store:
                     if turn["question"]:
                         request = json.dumps({"question": turn["question"], "options": []})
                         self.db.execute("UPDATE jobs SET input_request=? WHERE id=?", (request, turn["id"]))
-            for name in ("conflict_pull", "branch_reservation", "publication_branch", "pull_pins", "upstream_publication_branch"):
+            for name in ("conflict_pull", "branch_reservation", "publication_branch", "pull_pins",
+                         "upstream_publication_branch", "retired_publications"):
                 if name not in task_columns:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
             if "legacy_publication_branch" not in task_columns:
@@ -319,7 +320,7 @@ class Store:
                                      WHERE j.repository=? AND j.merge_target IS NOT NULL AND queued.revision IS NOT NULL
                                      GROUP BY j.task
                                  )
-                                 SELECT {columns}, coalesce(rework.revisions, '') AS rework_revisions
+                                 SELECT {columns}, retired_publications, coalesce(rework.revisions, '') AS rework_revisions
                                  FROM tasks LEFT JOIN rework ON rework.task=tasks.id
                                  WHERE repository=? AND (state IN ('delivered','merged') OR rework.task IS NOT NULL
                                      OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL) ORDER BY id DESC""",
@@ -327,6 +328,7 @@ class Store:
             for task in tasks:
                 revisions = task["rework_revisions"]
                 task["rework_revisions"] = revisions.split(",") if revisions else []
+                task["retired_publications"] = json.loads(task["retired_publications"] or "[]")
         else:
             tasks = self.rows(f"""SELECT {columns} FROM tasks WHERE repository=? AND state='delivered'
                                  ORDER BY id DESC""", repository)
@@ -402,9 +404,15 @@ class Store:
         self.enqueue(task_id, "design" if task["design"] else "implement", revision)
         return self.task(task_id)
 
-    def set_publication_branch(self, task, branch, *, target, head):
+    def set_publication_branch(self, task, branch, *, target, head, previous_publication=None):
         column = PUBLICATION_COLUMNS[target]
-        self.db.execute(f"UPDATE tasks SET {column}=? WHERE id=?", (branch, task["id"]))
+        task_id = task["id"]
+        saved = self.one("SELECT retired_publications FROM tasks WHERE id=?", task_id)["retired_publications"]
+        if previous_publication is not None:
+            retired = json.loads(saved or "[]")
+            if previous_publication not in retired:
+                saved = json.dumps([*retired, previous_publication])
+        self.db.execute(f"UPDATE tasks SET {column}=?,retired_publications=? WHERE id=?", (branch, saved, task_id))
         self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])
 

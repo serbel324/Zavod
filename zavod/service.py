@@ -260,7 +260,7 @@ class Service:
         if self.store.draft_for_submission(data) != task:
             raise Invalid("The draft changed during submission. Submit the updated draft.")
 
-    def reserve_publication_branch(self, task, occupied, target, prefix, *, control=None, run_git=git):
+    def reserve_publication_branch(self, task, occupied, target, prefix, *, previous_publication, control=None, run_git=git):
         path = task["repository"]
         local = local_branches(path, run_git)
         with self.changed:
@@ -273,10 +273,12 @@ class Service:
                 if task["id"] in self.deleting:
                     raise Interrupted()
                 control.check()
-            self.store.delivered_task(task["id"], path, task["revision"])
-            if path in self.submissions or self.store.reserved_branches(path) != reserved:
+            current = self.store.delivered_task(task["id"], path, task["revision"])
+            if (path in self.submissions or self.store.reserved_branches(path) != reserved
+                    or current["publication_branches"][target] != task["publication_branches"][target]):
                 raise Invalid("Task branch reservations changed. Retry creating the pull request.")
-            self.store.set_publication_branch(task, branch, target=target, head=prefix + branch)
+            self.store.set_publication_branch(current, branch, target=target, head=prefix + branch,
+                                              previous_publication=previous_publication)
             self.invalidate_repository(path)
             self.notify()
         return branch
