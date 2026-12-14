@@ -41,10 +41,11 @@ CONFIG_SUBSECTION_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"'})
 
 
 class GitHubError(Invalid):
-    def __init__(self, message, status=None, headers=None):
+    def __init__(self, message, status=None, headers=None, *, response=""):
         super().__init__(message)
         self.status = status
         self.headers = headers or {}
+        self.response = response
 
     def is_ambiguous(self):
         return (self.status is None or self.status == HTTPStatus.REQUEST_TIMEOUT
@@ -431,7 +432,7 @@ class Repository:
 
     def repository_details(self, **options):
         return json.loads(self.github(
-            "", "--include", "--jq", "{id,name,owner:.owner.login,base:.default_branch,"
+            "", "--include", "--jq", "{id,node_id,name,owner:.owner.login,base:.default_branch,"
             "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
     def hosted_remotes(self, *, run_git=git):
@@ -744,7 +745,7 @@ class Repository:
                 # The last page may have succeeded before a transport or output failure.
                 status, headers = None, {}
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
-                              status, headers)
+                              status, headers, response=output)
         return output.strip()
 
     def open_pulls(self):
@@ -753,6 +754,161 @@ class Repository:
                            'source:.head.repo.full_name,base:.base.ref,source_id:.head.repo.id,base_id:.base.repo.id} | @json')
         return [{**pull, "same_repository": same_repository(pull)}
                 for pull in map(json.loads, filter(None, rows.split("\n")))]
+
+    def overview_pulls(self, tasks):
+        repository_id = self.destination_details()["id"]
+        source_id = self.source_details["id"]
+        paired_repository_id = None
+        if self.fork:
+            paired_repository_id = source_id if self.original_target else self.fork.upstream.details["id"]
+        revisions_by_head = {}
+        additional_revisions_by_head = {}
+        pinned_numbers = set()
+        deadline = monotonic() + GITHUB_TIMEOUT
+        for task in tasks:
+            pin = None
+            if task["pull_pins"] or task["conflict_pull"]:
+                try:
+                    pin = self.destination_pin(task, repository_id, timeout=history_time_remaining(deadline, monotonic()))
+                except Invalid:
+                    # The branch check reports an unverified legacy destination for delivered tasks.
+                    pass
+            # A release PR can still point to the previous approval during rework and after local reapproval.
+            # The paired destination can supply an approved SHA, but its PR number belongs to that repository.
+            revisions = {saved["revision"] for saved in task["pull_pins"]
+                         if saved["host"] == self.host and saved["repository_id"] == paired_repository_id}
+            revisions.update(task["rework_revisions"])
+            if pin:
+                pinned_numbers.add(pin["number"])
+                revisions.add(pin["revision"])
+            if task["state"] in ("delivered", "merged"):
+                revisions.add(task["revision"])
+            if not revisions:
+                continue
+            head = self.delivery_head(task)
+            revisions_by_head.setdefault((source_id, head), set()).update(revisions)
+            legacy_head = task["legacy_publication_branch"]
+            if self.original_target and legacy_head:
+                revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
+            if self.original_target:
+                # The checkout may have published directly before adopting its fork.
+                direct_head = task["publication_branches"]["fork"] or task["branch"]
+                if direct_head != legacy_head:
+                    additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
+            for publication in task["retired_publications"]:
+                recorded_host = publication["host"]
+                if recorded_host is not None and recorded_host != self.host:
+                    continue
+                revision = publication["revision"]
+                matching_revisions = revisions if revision is None else revisions.intersection((revision,))
+                if not matching_revisions:
+                    continue
+                if publication.get("legacy_original"):
+                    if self.original_target and publication.get("fork_id", source_id) == source_id:
+                        key = (repository_id, publication["head"])
+                        additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
+                    continue
+                recorded_destination = publication["repository_id"]
+                recorded_source = publication["source_id"]
+                if (self.original_target and recorded_host == self.host
+                        and recorded_destination == recorded_source == source_id):
+                    # Older reservations kept the displaced name only under Fork.
+                    # The verified Original may still have a direct PR on that head.
+                    recorded_destination = recorded_source = repository_id
+                elif recorded_destination is None and not self.original_target:
+                    # An unprefixed reservation without a pin can only match within the publishing repository.
+                    recorded_destination = source_id
+                    recorded_source = source_id
+                elif recorded_source is None and self.original_target and self.fork_identity:
+                    recorded_source = source_id
+                # Direct publication to Original can predate the checkout's fork.
+                if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
+                    key = (recorded_source, publication["head"])
+                    additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
+
+        heads = sorted({head for _, head in revisions_by_head.keys() | additional_revisions_by_head.keys()})
+        candidates = []
+        visible = []
+        for pull in self.query_overview_pulls(heads, sorted(pinned_numbers), deadline):
+            if pull["base_id"] != repository_id:
+                continue
+            pinned = pull["number"] in pinned_numbers
+            key = (pull["source_id"], pull["head"])
+            revisions = revisions_by_head.get(key)
+            # Branch readiness also needs competing revisions on a task's publication head.
+            if pinned or revisions is not None:
+                candidates.append(pull)
+            if (pinned or (revisions is not None and pull["revision"] in revisions)
+                    or pull["revision"] in additional_revisions_by_head.get(key, ())):
+                visible.append(pull)
+        return candidates, visible
+
+    def query_overview_pulls(self, heads, numbers, deadline):
+        # headRefName also finds PRs from forks with the same owner as the destination.
+        # Batch connections and saved numbers to keep the request size bounded.
+        destination = self.destination_details()
+        lookups = [(number, None) for number in numbers] + [(head, None) for head in heads]
+        pulls = {}
+        for offset in range(0, len(lookups), 25):
+            page = lookups[offset:offset + 25]
+            while page:
+                fields = []
+                number_paths = []
+                for index, (lookup, cursor) in enumerate(page):
+                    if isinstance(lookup, int):
+                        fields.append(f"pr{index}: pullRequest(number: {lookup}) {{ ...OverviewPull }}")
+                        number_paths.append(["node", f"pr{index}"])
+                    else:
+                        after = f", after: {json.dumps(cursor)}" if cursor else ""
+                        head = json.dumps(lookup, ensure_ascii=False)
+                        fields.append(f"pr{index}: pullRequests(states: [OPEN], headRefName: {head}, first: 100{after}) "
+                                      "{ nodes { ...OverviewPull } pageInfo { hasNextPage endCursor } }")
+                query = (
+                    "query ZavodTaskPulls($id: ID!) { node(id: $id) { ... on Repository { "
+                    "databaseId " + " ".join(fields) + " } } } "
+                    "fragment OverviewPull on PullRequest { number title state draft: isDraft author { login } "
+                    "head: headRefName revision: headRefOid source: headRepository { nameWithOwner databaseId } "
+                    "base: baseRefName }"
+                )
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise GitHubTimeout("Listing open task pull requests timed out. Refresh the repository and retry.")
+                try:
+                    data = json.loads(self.github_api(
+                        "graphql", "--include", "-f", f"query={query}", "-f", f"id={destination['node_id']}",
+                        timeout=remaining))
+                except GitHubError as error:
+                    if error.status is not None or not error.response:
+                        raise
+                    # gh exits nonzero for partial GraphQL responses. Preserve the
+                    # other results when a saved PR is missing.
+                    data = json.loads(error.response)
+                    errors = data.get("errors", ())
+                    if not errors or any(failure.get("type") != "NOT_FOUND" or failure.get("path") not in number_paths
+                                         for failure in errors):
+                        raise
+                response = (data.get("data") or {}).get("node")
+                if response is None or response["databaseId"] != destination["id"]:
+                    raise Invalid("The pull request destination changed. Refresh the repository and retry.")
+                next_page = []
+                for index, (lookup, _) in enumerate(page):
+                    result = response[f"pr{index}"]
+                    if isinstance(lookup, int):
+                        rows = [result] if result else []
+                    else:
+                        rows = result["nodes"]
+                        if result["pageInfo"]["hasNextPage"]:
+                            next_page.append((lookup, result["pageInfo"]["endCursor"]))
+                    for pull in rows:
+                        if pull.pop("state") != "OPEN":
+                            continue
+                        source = pull["source"] or {}
+                        pull.update(source=source.get("nameWithOwner"), author=(pull["author"] or {}).get("login"),
+                                    source_id=source.get("databaseId"), base_id=response["databaseId"])
+                        pull["same_repository"] = same_repository(pull)
+                        pulls[pull["number"]] = pull
+                page = next_page
+        return sorted(pulls.values(), key=lambda pull: pull["number"], reverse=True)
 
     def integration_target(self, *, use_discovery=False):
         if not self.project:
@@ -1086,19 +1242,27 @@ class Repository:
         except Invalid as error:
             status["branch_error"] = str(error)
             return status, result
-        if self.project:
-            try:
-                status["pulls"] = self.open_pulls()
-            except Invalid as error:
-                status["pull_error"] = str(error)
         try:
             status["base"] = self.integration_target(use_discovery=True)
+        except Invalid as error:
+            status["branch_error"] = str(error)
+            if self.project and tasks:
+                status["pull_error"] = str(error)
+            return status, result
+        try:
+            pulls = []
+            if self.project:
+                try:
+                    pulls, status["pulls"] = self.overview_pulls(tasks)
+                except (Invalid, json.JSONDecodeError) as error:
+                    status["pull_error"] = str(error)
             if "pull_error" in status:
                 status["branch_error"] = "Open pull requests must be available to check approved branches."
             else:
                 with ExitStack() as fetch_refs:
                     result = self.branch_status(
-                        tasks, status["base"], status["pulls"], fetch_refs, history_start=history_start)
+                        [task for task in tasks if task["state"] == "delivered"],
+                        status["base"], pulls, fetch_refs, history_start=history_start)
                 status["branches"] = [ready.entry for ready in result.ready]
                 status["conflicts"] = result.conflicts
                 if self.origin_confirmation is not None and origin_confirmation is None and result.merged:
@@ -1323,7 +1487,19 @@ class Repository:
                               for name in remote if not name.startswith(prefix)):
                 raise Invalid("An existing branch blocks the Original pull request branch namespace on the fork.")
             occupied = {name.removeprefix(prefix) for name in remote if name.startswith(prefix)}
-            branch = reserve_publication_branch(task, occupied, self.publication_target, prefix)
+            # Keep the observed old ref for Overview even if publishing the new ref fails.
+            previous_publications = []
+            if previous_revision:
+                previous_publications.append(dict(host=self.host, repository_id=self.destination_details()["id"],
+                                                  source_id=self.source_details["id"], head=head, revision=previous_revision))
+            # The publishing repository reports its Original even when fork discovery skips a sole remote.
+            upstream_id = (self.source_details.get("source") or {}).get("id")
+            if not original and upstream_id and head != task["legacy_publication_branch"]:
+                # The Fork ref's SHA says nothing about a direct Original PR. Overview checks the PR's SHA.
+                previous_publications.append(dict(host=self.host, repository_id=upstream_id, source_id=upstream_id,
+                                                  head=head, revision=None))
+            branch = reserve_publication_branch(task, occupied, self.publication_target, prefix,
+                                                previous_publications=previous_publications)
             head = prefix + branch
             previous_revision = ""
         # A new ref must still be absent, or already at the approved revision on retry.

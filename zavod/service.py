@@ -265,7 +265,7 @@ class Service:
         if self.store.draft_for_submission(data) != task:
             raise Invalid("The draft changed during submission. Submit the updated draft.")
 
-    def reserve_publication_branch(self, task, occupied, target, prefix, *, control=None, run_git=git):
+    def reserve_publication_branch(self, task, occupied, target, prefix, *, previous_publications, control=None, run_git=git):
         path = task["repository"]
         local = local_branches(path, run_git)
         with self.changed:
@@ -278,10 +278,12 @@ class Service:
                 if task["id"] in self.deleting:
                     raise Interrupted()
                 control.check()
-            self.store.delivered_task(task["id"], path, task["revision"])
-            if path in self.submissions or self.store.reserved_branches(path) != reserved:
+            current = self.store.delivered_task(task["id"], path, task["revision"])
+            if (path in self.submissions or self.store.reserved_branches(path) != reserved
+                    or current["publication_branches"][target] != task["publication_branches"][target]):
                 raise Invalid("Task branch reservations changed. Retry creating the pull request.")
-            self.store.set_publication_branch(task, branch, target=target, head=prefix + branch)
+            self.store.set_publication_branch(current, branch, target=target, head=prefix + branch,
+                                              previous_publications=previous_publications)
             self.invalidate_repository(path)
             self.notify()
         return branch
@@ -298,7 +300,7 @@ class Service:
                 self.store.select_repository(path)
                 upstream_id, fork_identity = self.store.pr_target(path)
                 if name == "repository-status":
-                    tasks = self.store.delivered_tasks(path)
+                    tasks = self.store.delivered_tasks(path, include_publications=True)
                     history_start = self.repository_history_starts.get(path)
                 elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))

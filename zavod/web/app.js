@@ -687,11 +687,11 @@ function branchPanel(title, branches, {error, empty, button}) {
 
 function pullRequests(result) {
   const {project, pulls, pull_error: error} = result;
-  let html = `<section class="panel"><div class="panel-head"><h2>Open pull requests</h2>
+  let html = `<section class="panel"><div class="panel-head"><h2>Open task pull requests</h2>
     ${project && !error ? `<span class="count">${pulls.length}</span>` : ""}</div><div class="panel-pad">`;
   if (!project) html += '<p class="meta">Pull request management is available for GitHub remotes.</p>';
   else if (error) html += `<p class="error" role="alert">${escapeHTML(error)}</p>`;
-  else if (!pulls.length) html += '<p class="meta">No open pull requests.</p>';
+  else if (!pulls.length) html += '<p class="meta">No open task pull requests.</p>';
   else for (const pr of pulls) {
     const url = `https://${project}/pull/${pr.number}`;
     const source = pr.source && !pr.same_repository ? `${pr.source}:` : "";
