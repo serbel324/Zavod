@@ -190,6 +190,8 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
+            if "retired_publications" not in task_columns:
+                self.recover_retired_original_publications()
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -202,6 +204,50 @@ class Store:
                                ON tasks(repository, coalesce(upstream_publication_branch, branch), revision)
                                WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+
+    def recover_retired_original_publications(self):
+        # Older stores logged each new reservation but kept only the current head in tasks.
+        reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)(?P<branch>[^/]+/[^/]+/[^/]+) "
+                                 r"for publication because the previous name is unavailable\.")
+        delivered = "Delivered reviewed revision on the local task branch."
+        tasks = self.rows("""SELECT tasks.id, branch, upstream_publication_branch, pr_fork
+                             FROM tasks JOIN repositories ON repository=path
+                             WHERE branch IS NOT NULL AND upstream_publication_branch IS NOT NULL AND pr_fork IS NOT NULL""")
+        for task in tasks:
+            host, _, source = task["pr_fork"].partition("/")
+            if not host or not source.isdecimal():
+                continue
+            messages = self.rows("""SELECT id, body, revision FROM messages
+                                    WHERE task=? AND speaker='scheduler' AND revision IS NOT NULL
+                                      AND (body=? OR (job IS NULL AND body GLOB 'Using zavod-upstream/*'))
+                                    ORDER BY id""", task["id"], delivered)
+            replacements = {message["id"]: match for message in messages
+                            if (match := reservation.fullmatch(message["body"]))}
+            if not replacements:
+                continue
+            prefix, destination, current_branch = next(reversed(replacements.values())).groups()
+            if current_branch != task["upstream_publication_branch"]:
+                continue
+
+            # The first reservation displaces the default head. Later ones displace the preceding
+            # reservation. Match only revisions approved by then, with the live PR checked in Overview.
+            head = prefix + task["branch"]
+            revisions = set()
+            retired = set()
+            for message in messages:
+                revision = message["revision"]
+                if message["body"] == delivered:
+                    revisions.add(revision)
+                    continue
+                replacement = replacements.get(message["id"])
+                if replacement and replacement["prefix"] == prefix:
+                    retired.update((head, approved) for approved in revisions)
+                    head = prefix + replacement["branch"]
+                    revisions = {revision}
+            if retired:
+                scope = dict(host=host, source_id=int(source), repository_id=int(destination))
+                records = [dict(scope, head=head, revision=revision) for head, revision in sorted(retired)]
+                self.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?", (json.dumps(records), task["id"]))
 
     def rows(self, sql, *args):
         return [dict(row) for row in self.db.execute(sql, args)]

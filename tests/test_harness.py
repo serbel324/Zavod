@@ -3324,7 +3324,10 @@ signal.pause()
     def test_overview_keeps_unpinned_original_release_pull_without_a_fork_pull(self):
         self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=False)
 
-    def check_overview_keeps_original_release_pull_during_fork_rework(self, *, has_fork_pull):
+    def test_overview_recovers_original_release_pull_after_pre_upgrade_head_replacement(self):
+        self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=True, pre_upgrade=True)
+
+    def check_overview_keeps_original_release_pull_during_fork_rework(self, *, has_fork_pull, pre_upgrade=False):
         task = self.submit("Keep the Original release PR visible during Fork rework")
         self.service.start()
         self.wait_idle()
@@ -3435,9 +3438,15 @@ signal.pause()
                 self.assertEqual(created, {"number": 10, "branch": original_pulls[0]["head"]})
                 self.assertEqual(git(remotes["origin"], "rev-parse", original_head), approved)
                 self.assertEqual(git(remotes["origin"], "rev-parse", created["branch"]), reworked)
+                if pre_upgrade:
+                    # The old reservation saved the new head and scheduler message only.
+                    with self.store.db:
+                        self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
                 self.close_store()
                 self.open_store()
-                release, new_pull = self.cmd("repository-status", repo="source")["pulls"]
+                pulls = self.cmd("repository-status", repo="source")["pulls"]
+                self.assertEqual([pull["number"] for pull in pulls], [8, 10])
+                release, new_pull = pulls
                 self.assertEqual(release, before)
                 self.assertEqual((new_pull["number"], new_pull["base"], new_pull["head"], new_pull["revision"]),
                                  (10, "stable", created["branch"], reworked))
@@ -3455,6 +3464,11 @@ signal.pause()
             self.assertEqual(gh.call_args.args[1], "/pulls/8")
             self.assertEqual(git(remotes["canonical"], "rev-parse", "release"), task["base"])
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], expected_after_advance)
+            if pre_upgrade:
+                saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
+                self.assertIn(dict(host="github.com", repository_id=1, source_id=2, head=original_head, revision=approved),
+                              saved["retired_publications"])
+                self.assertNotIn(unapproved, {record["revision"] for record in saved["retired_publications"]})
 
     def check_overview_keeps_unpinned_release_pull_after_task_merges(self, *, original_target, legacy=False):
         task = self.submit("Keep the release PR visible")
