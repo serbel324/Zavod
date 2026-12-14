@@ -190,8 +190,10 @@ class Store:
                     self.register(original)
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repository TEXT REFERENCES repositories(path)")
                     self.db.execute(f"UPDATE {table} SET repository=?", (original,))
-            if "retired_publications" not in task_columns:
-                self.recover_retired_original_publications()
+            # The Original-only backfill may already have added the column.
+            if self.db.execute("PRAGMA user_version").fetchone()[0] < 1:
+                self.recover_retired_publications()
+                self.db.execute("PRAGMA user_version=1")
             self.db.execute("""CREATE INDEX IF NOT EXISTS reserved_task_branches
                                ON tasks(repository, branch, publication_branch)
                                WHERE state!='draft' AND branch IS NOT NULL""")
@@ -205,49 +207,85 @@ class Store:
                                WHERE state='delivered'""")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
-    def recover_retired_original_publications(self):
+    def recover_retired_publications(self):
         # Older stores logged each new reservation but kept only the current head in tasks.
-        reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)(?P<branch>[^/]+/[^/]+/[^/]+) "
+        reservation = re.compile(r"Using (?P<prefix>zavod-upstream/(?P<destination>[0-9]+)/)?(?P<branch>[^/]+/[^/]+/[^/]+) "
                                  r"for publication because the previous name is unavailable\.")
         delivered = "Delivered reviewed revision on the local task branch."
-        tasks = self.rows("""SELECT tasks.id, branch, upstream_publication_branch, pr_fork
+        tasks = self.rows("""SELECT tasks.id, branch, publication_branch, upstream_publication_branch,
+                                    pull_pins, retired_publications, pr_upstream, pr_fork
                              FROM tasks JOIN repositories ON repository=path
-                             WHERE branch IS NOT NULL AND upstream_publication_branch IS NOT NULL AND pr_fork IS NOT NULL""")
+                             WHERE branch IS NOT NULL
+                               AND (publication_branch IS NOT NULL OR upstream_publication_branch IS NOT NULL)""")
         for task in tasks:
-            host, _, source = task["pr_fork"].partition("/")
-            if not host or not source.isdecimal():
-                continue
+            host, _, source = (task["pr_fork"] or "").partition("/")
+            fork = (host, int(source)) if host and source.isdecimal() else None
+            pins = {(pin["host"], pin["repository_id"]) for pin in json.loads(task["pull_pins"] or "[]")}
             messages = self.rows("""SELECT id, body, revision FROM messages
                                     WHERE task=? AND speaker='scheduler' AND revision IS NOT NULL
-                                      AND (body=? OR (job IS NULL AND body GLOB 'Using zavod-upstream/*'))
+                                      AND (body=? OR (job IS NULL AND body GLOB 'Using *'))
                                     ORDER BY id""", task["id"], delivered)
             replacements = {message["id"]: match for message in messages
                             if (match := reservation.fullmatch(message["body"]))}
-            if not replacements:
-                continue
-            prefix, destination, current_branch = next(reversed(replacements.values())).groups()
-            if current_branch != task["upstream_publication_branch"]:
-                continue
-
-            # The first reservation displaces the default head. Later ones displace the preceding
-            # reservation. Match only revisions approved by then, with the live PR checked in Overview.
-            head = prefix + task["branch"]
-            revisions = set()
-            retired = set()
-            for message in messages:
-                revision = message["revision"]
-                if message["body"] == delivered:
-                    revisions.add(revision)
+            originals = {int(match["destination"]) for match in replacements.values() if match["destination"]}
+            originals.add(task["pr_upstream"])
+            records = json.loads(task["retired_publications"] or "[]")
+            recorded_heads = {(record["host"], record["repository_id"], record["source_id"], record["head"])
+                              for record in records}
+            new_records = []
+            for target, column in PUBLICATION_COLUMNS.items():
+                # The last reservation for this destination must agree with the saved head.
+                original = target == "original"
+                last = next((match for match in reversed(replacements.values())
+                             if bool(match["destination"]) == original), None)
+                if last is None or last["branch"] != task[column]:
                     continue
-                replacement = replacements.get(message["id"])
-                if replacement and replacement["prefix"] == prefix:
-                    retired.update((head, approved) for approved in revisions)
-                    head = prefix + replacement["branch"]
-                    revisions = {revision}
-            if retired:
-                scope = dict(host=host, source_id=int(source), repository_id=int(destination))
-                records = [dict(scope, head=head, revision=revision) for head, revision in sorted(retired)]
-                self.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?", (json.dumps(records), task["id"]))
+                if original:
+                    repository_id = int(last["destination"])
+                    if fork:
+                        host, source_id = fork
+                    else:
+                        hosts = {host for host, destination in pins if destination == repository_id}
+                        if task["pr_upstream"] != repository_id or len(hosts) != 1:
+                            continue
+                        host, = hosts
+                        # The legacy preference only identified the Original. Overview
+                        # uses the fork verified for that Original to check the PR source.
+                        source_id = None
+                else:
+                    # Checkouts can publish to their origin without setting a fork preference.
+                    # A saved pin identifies that destination if it is unambiguous.
+                    destinations = {pin for pin in pins if pin[1] not in originals}
+                    if fork:
+                        host, repository_id = fork
+                    elif len(destinations) == 1:
+                        (host, repository_id), = destinations
+                    else:
+                        continue
+                    source_id = repository_id
+                prefix = last["prefix"] or ""
+                # The first reservation displaces the default head. Later ones displace
+                # the preceding reservation, unless its displaced SHA was already recorded.
+                head = prefix + task["branch"]
+                revisions = set()
+                retired = set()
+                for message in messages:
+                    revision = message["revision"]
+                    if message["body"] == delivered:
+                        revisions.add(revision)
+                        continue
+                    replacement = replacements.get(message["id"])
+                    if replacement and replacement["prefix"] == last["prefix"]:
+                        if (host, repository_id, source_id, head) not in recorded_heads:
+                            retired.update((head, approved) for approved in revisions)
+                        head = prefix + replacement["branch"]
+                        revisions = {revision}
+                scope = dict(host=host, source_id=source_id, repository_id=repository_id)
+                new_records.extend(dict(scope, head=head, revision=revision) for head, revision in sorted(retired))
+
+            if new_records:
+                self.db.execute("UPDATE tasks SET retired_publications=? WHERE id=?",
+                                (json.dumps([*records, *new_records]), task["id"]))
 
     def rows(self, sql, *args):
         return [dict(row) for row in self.db.execute(sql, args)]

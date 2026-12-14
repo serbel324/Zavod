@@ -784,8 +784,11 @@ class Repository:
             if self.original_target and legacy_head:
                 revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
             for publication in task["retired_publications"]:
+                recorded_source = publication["source_id"]
+                if recorded_source is None and self.original_target and self.fork_identity:
+                    recorded_source = source_id
                 if (publication["host"] == self.host and publication["repository_id"] == repository_id
-                        and publication["source_id"] == source_id and publication["revision"] in revisions):
+                        and recorded_source == source_id and publication["revision"] in revisions):
                     key = (source_id, publication["head"])
                     retired_revisions_by_head.setdefault(key, set()).add(publication["revision"])
 

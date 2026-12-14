@@ -3325,9 +3325,97 @@ signal.pause()
         self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=False)
 
     def test_overview_recovers_original_release_pull_after_pre_upgrade_head_replacement(self):
-        self.check_overview_keeps_original_release_pull_during_fork_rework(has_fork_pull=True, pre_upgrade=True)
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork="github.com/2")
 
-    def check_overview_keeps_original_release_pull_during_fork_rework(self, *, has_fork_pull, pre_upgrade=False):
+    def test_overview_recovers_original_release_pull_with_legacy_destination_preference(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=True, saved_fork=None)
+
+    def test_overview_recovers_fork_release_pull_after_pre_upgrade_head_replacement(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=False, saved_fork="github.com/2")
+
+    def test_overview_recovers_fork_release_pull_without_a_saved_fork(self):
+        self.check_overview_recovers_release_pull_after_upgrade(original_target=False, saved_fork=None)
+
+    def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork):
+        task = self.submit("Recover the release PR on upgrade")
+        approved = git(self.repo, "commit-tree", task["base"] + "^{tree}", "-p", task["base"], "-m", "Approved")
+        reworked = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Reapproved")
+        remotes, details, _ = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        project = original if original_target else fork
+        prefix = "zavod-upstream/1/" if original_target else ""
+        column = "upstream_publication_branch" if original_target else "publication_branch"
+        head = prefix + task["branch"]
+        replacement_branch = task["branch"] + "-2"
+        replacement = prefix + replacement_branch
+        destination_id = details[project]["id"]
+        base = details[project]["base"]
+        git(self.repo, "update-ref", f"refs/heads/{task['branch']}", reworked)
+        git(self.repo, "push", str(remotes["origin"]), f"{approved}:refs/heads/{head}",
+            f"{reworked}:refs/heads/{replacement}")
+
+        # Seed the rows written by the old service independently of the current writer.
+        with self.store.db:
+            self.store.db.execute("UPDATE repositories SET pr_upstream=?, pr_fork=? WHERE path=?",
+                                  (destination_id if original_target else None, saved_fork, str(self.repo)))
+            pin = dict(number=10, base=base, revision=reworked, host="github.com", repository_id=destination_id)
+            self.store.db.execute(f"UPDATE tasks SET state='delivered', revision=?, {column}=?, pull_pins=? WHERE id=?",
+                                  (reworked, replacement_branch, json.dumps([pin]), task["id"]))
+            self.store.db.execute("""INSERT INTO jobs(task, stage, revision, status, merge_target, repository)
+                                     VALUES (?, 'implement', ?, 'done', ?, ?)""",
+                                  (task["id"], approved, task["base"], str(self.repo)))
+            job_id = self.store.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+            self.store.db.executemany("INSERT INTO messages(task, job, speaker, body, revision) VALUES (?, ?, ?, ?, ?)", [
+                (task["id"], None, "scheduler", "Delivered reviewed revision on the local task branch.", approved),
+                (task["id"], job_id, "scheduler", f"Queued implement turn #{job_id}.", approved),
+                (task["id"], None, "scheduler", "Delivered reviewed revision on the local task branch.", reworked),
+                (task["id"], None, "scheduler",
+                 f"Using {replacement} for publication because the previous name is unavailable.", reworked),
+            ])
+            # Also exercise a store opened by the earlier, Original-only migration.
+            if saved_fork or original_target:
+                self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
+            self.store.db.execute("PRAGMA user_version=0")
+        self.close_store()
+        self.open_store()
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(dict(details[project], merge=True))
+            release = dict(number=8, head=head, base="release", revision=git(remotes["origin"], "rev-parse", head),
+                           source_id=2, base_id=destination_id, draft=False)
+            if endpoint == "/pulls/8":
+                return json.dumps(dict(release, state="open", mergeable=True))
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(map(json.dumps, [release, dict(release, number=9, source_id=3),
+                                                  dict(release, number=10, head=replacement, base=base, revision=reworked)]))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            return ""
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github) as gh:
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual((status["project"], status["source_project"]), (project, fork))
+            self.assertEqual([pull["number"] for pull in status["pulls"]], [8, 10])
+            release, new_pull = status["pulls"]
+            self.assertEqual((release["number"], release["head"], release["revision"]), (8, head, approved))
+            self.assertEqual((new_pull["number"], new_pull["head"], new_pull["revision"]), (10, replacement, reworked))
+
+            unapproved = git(self.repo, "commit-tree", reworked + "^{tree}", "-p", reworked, "-m", "Revise the release PR")
+            git(self.repo, "push", str(remotes["origin"]), f"{unapproved}:refs/heads/{head}")
+            with self.assertRaisesRegex(Invalid, "pull request changed"):
+                self.cmd("merge-pr", repo="source", project=project, source_project=fork,
+                         number=release["number"], base=release["base"], revision=release["revision"])
+            self.assertEqual(gh.call_args.args[1], "/pulls/8")
+            self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [new_pull])
+
+        saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
+        self.assertIn(approved, {record["revision"] for record in saved["retired_publications"] if record["head"] == head})
+        self.assertNotIn(unapproved, {record["revision"] for record in saved["retired_publications"]})
+        self.assertEqual(saved["pull_pins"], [pin])
+
+    def check_overview_keeps_original_release_pull_during_fork_rework(self, *, has_fork_pull):
         task = self.submit("Keep the Original release PR visible during Fork rework")
         self.service.start()
         self.wait_idle()
@@ -3438,10 +3526,6 @@ signal.pause()
                 self.assertEqual(created, {"number": 10, "branch": original_pulls[0]["head"]})
                 self.assertEqual(git(remotes["origin"], "rev-parse", original_head), approved)
                 self.assertEqual(git(remotes["origin"], "rev-parse", created["branch"]), reworked)
-                if pre_upgrade:
-                    # The old reservation saved the new head and scheduler message only.
-                    with self.store.db:
-                        self.store.db.execute("ALTER TABLE tasks DROP COLUMN retired_publications")
                 self.close_store()
                 self.open_store()
                 pulls = self.cmd("repository-status", repo="source")["pulls"]
@@ -3464,11 +3548,6 @@ signal.pause()
             self.assertEqual(gh.call_args.args[1], "/pulls/8")
             self.assertEqual(git(remotes["canonical"], "rev-parse", "release"), task["base"])
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], expected_after_advance)
-            if pre_upgrade:
-                saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
-                self.assertIn(dict(host="github.com", repository_id=1, source_id=2, head=original_head, revision=approved),
-                              saved["retired_publications"])
-                self.assertNotIn(unapproved, {record["revision"] for record in saved["retired_publications"]})
 
     def check_overview_keeps_unpinned_release_pull_after_task_merges(self, *, original_target, legacy=False):
         task = self.submit("Keep the release PR visible")
