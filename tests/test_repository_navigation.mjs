@@ -2204,6 +2204,34 @@ test("a live update on Discussion requires review of a changed automatic merge s
   }
 });
 
+test("cancelling Edit draft on Discussion keeps the automatic merge setting shown in the editor", async () => {
+  const repository = "/checkouts/source";
+  for (const original of [false, true]) {
+    const tasks = [{id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: original}];
+    const {element, submissions, clickButton, renderView} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({tab: "discussion"});
+    tasks[0] = {...tasks[0], auto_merge: !original};
+    await renderView();
+    await clickButton({action: "edit"});
+    assert.match(element("#fields").innerHTML, original ? /name="auto_merge"\s*>/ : /name="auto_merge" checked>/);
+    await clickButton({action: "close"});
+
+    // Another client restores the old Overview value after the operator saw its opposite.
+    tasks[0] = {...tasks[0], auto_merge: original};
+    await renderView();
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, []);
+    assert.equal(tasks[0].state, "draft");
+    assert.match(element("#content").innerHTML, /role="alert">Review the automatic merge setting on Overview/);
+
+    await clickButton({tab: "overview"});
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, [{task: 1, expected_auto_merge: original}]);
+    assert.equal(tasks[0].state, "active");
+  }
+});
+
 test("a direct link to a draft's Turns requires reviewing automatic merge before submission", async () => {
   const repository = "/checkouts/source";
   const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: 0};

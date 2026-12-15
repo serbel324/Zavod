@@ -1119,7 +1119,7 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const focusSelector = order && taskFocusSelector(order, focused);
   const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
   taskBoard(content);
-  // Live polls replace the draft on every tab, but only Overview displays this setting.
+  // Live polls replace the draft on every tab, but only Overview and Edit draft show this setting.
   if (taskRoute?.tab === "overview" && view.detail?.state === "draft") {
     displayedAutoMerge = {id: view.detail.id, enabled: Boolean(view.detail.auto_merge)};
   }
@@ -1354,6 +1354,7 @@ function taskForm(edit) {
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
     if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
+  if (edit) displayedAutoMerge = {id: task.id, enabled: Boolean(task.auto_merge)};
 }
 
 function buildHostForm(host) {
