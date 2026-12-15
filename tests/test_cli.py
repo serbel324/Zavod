@@ -24,6 +24,18 @@ class CliTest(unittest.TestCase):
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
 
+    def test_priority_sends_signed_value_and_prints_updated_task(self):
+        for options, value in (([], "+7"), (["--json"], "-3")):
+            with self.subTest(value=value):
+                task = {"id": 8, "state": "active", "priority": int(value)}
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "priority", "8", value, responses=[task], commands=["priority"])
+                self.assertEqual((code, stderr, bodies), (0, "", [{"task": 8, "priority": int(value)}]))
+                self.assertEqual(json.loads(stdout), task)
+        with self.assertRaises(SystemExit) as rejected:
+            self.run_cli("priority", "8", "1.5", responses=[])
+        self.assertEqual(rejected.exception.code, 2)
+
     def test_list_needs_attention_shows_all_blockers_in_server_order(self):
         tasks = [
             {"id": 8, "state": "delivered", "priority": 0, "title": "Ship", "repository": "/api",

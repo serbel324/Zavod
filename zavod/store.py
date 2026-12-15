@@ -834,6 +834,11 @@ class Store:
             self.select_repository(task["repository"])
         if cmd == "helper":
             return self.queue_helper(task_id, data)
+        elif cmd == "priority":
+            if task["state"] != "active":
+                raise Invalid("Only an active task can be reprioritized")
+            priority = integer(data.get("priority"), "priority")
+            self.db.execute("UPDATE tasks SET priority=? WHERE id=?", (priority, task_id))
         elif cmd == "reply":
             body = nonempty(data.get("message"), "message")
             turn_id = None
