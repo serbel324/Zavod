@@ -1094,14 +1094,18 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
 }
 
-async function submitTask(task, humanDesignReview) {
+async function submitTask(task, settings) {
   if (taskSubmissions.get(task)?.pending) return false;
   const pending = {pending: true};
   taskSubmissions.set(task, pending);
   if (page === "tasks" && view?.detail?.id === task) paint();
   let feedback;
   try {
-    const {warning} = await api("submit", {task, human_design_review: humanDesignReview});
+    const {warning} = await api("submit", {
+      task,
+      human_design_review: settings.human_design_review == null ? undefined : Boolean(settings.human_design_review),
+      expected_auto_merge: Boolean(settings.auto_merge),
+    });
     if (warning) feedback = {warning};
     return true;
   } catch (error) {
@@ -1156,8 +1160,11 @@ function taskForm(edit) {
     if ("human_design_review" in values && Boolean(result.human_design_review) !== values.human_design_review) {
       throw new Error("The server did not save the requested human design review setting.");
     }
+    if ("auto_merge" in values && ![values.auto_merge, Number(values.auto_merge)].includes(result.auto_merge)) {
+      throw new Error("The server did not save the requested automatic merge setting. Refresh and review the draft.");
+    }
     if (submitNow) {
-      const submitted = await submitTask(result.id, values.human_design_review);
+      const submitted = await submitTask(result.id, values);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
         if (submitted) refreshView();
         else paint();
@@ -1530,8 +1537,7 @@ document.addEventListener("click", async event => {
     else if (data.action === "submit") {
       const task = view.detail;
       control.disabled = true;
-      const expected = task.human_design_review == null ? undefined : Boolean(task.human_design_review);
-      if (await submitTask(task.id, expected)) refreshView();
+      if (await submitTask(task.id, task)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
     else if (data.action) handleAction(data.action);

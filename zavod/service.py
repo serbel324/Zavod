@@ -176,6 +176,12 @@ class Service:
                 expected = draft_values({"human_design_review": data["human_design_review"]})["human_design_review"]
                 if expected != bool(task["human_design_review"]):
                     raise Invalid("The human design review setting has changed. Review the draft and submit it again.")
+            if "expected_auto_merge" in data:
+                expected = data["expected_auto_merge"]
+                if type(expected) is not bool:
+                    raise Invalid("expected_auto_merge must be a boolean")
+                if expected != bool(task["auto_merge"]):
+                    raise Invalid("The automatic merge setting has changed. Refresh and review the draft before retrying.")
             if path in self.submissions:
                 raise Invalid("Another submission is in progress in this checkout. Retry shortly.")
             options = draft_values({
