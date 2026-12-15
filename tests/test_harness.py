@@ -3168,6 +3168,8 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.cmd("experiment", task=task["id"], scenario="rerun the checks", pass_condition="passes")
         followup = self.cmd("show", task=task["id"])["turns"][-1]
         self.assertEqual((followup["stage"], followup["revision"]), ("experiment", approved["revision"]))
+        self.assertEqual(self.cmd("config")["queued_experiments"], 1)
+        self.assertEqual(self.service.view({"page": "build-hosts"})["queued_experiments"], 1)
 
         self.cmd("remove-repo", repo="source")
         linked = self.service.view({"task": task["id"], "exact_task": True, "repo": "other"})
@@ -7917,10 +7919,16 @@ signal.pause()
                 self.assertEqual(self.store.job(blocking["id"])["attempts"], 0)
                 paused = build_hosts()
                 self.assertEqual((paused["build_slots"], paused["queued_experiments"]), (1, 1))
+                self.assertEqual(self.cmd("config"), paused["config"])
+                self.assertEqual(paused["config"]["queued_experiments"], 1)
 
-                self.cmd("config", allow_local_builds=True)
+                enabled = self.cmd("config", allow_local_builds=True)
+                self.assertEqual((enabled["active_experiments"], enabled["queued_experiments"]), (0, 1))
                 self.assertTrue(experiment_started.wait(15), task_state()["turns"])
-                self.cmd("config", allow_local_builds=False)
+                disabled = self.cmd("config", allow_local_builds=False)
+                self.assertIs(disabled["allow_local_builds"], False)
+                self.assertEqual((disabled["build_slots"], disabled["active_experiments"],
+                                  disabled["queued_experiments"]), (1, 1, 0))
                 self.assertEqual(build_hosts()["active_experiments"], 1)
             finally:
                 release_experiment.set()
@@ -7932,6 +7940,7 @@ signal.pause()
             self.cmd("config", allow_local_builds=True)
             self.wait_idle()
             self.assertEqual(self.store.job(followup["id"])["outcome"], "pass")
+            self.assertEqual(self.cmd("config")["active_experiments"], 0)
 
     def test_disabling_experiments_allows_delivery_without_a_build_slot(self):
         task_id = self.cmd("draft", title="cycle", design=True)["id"]

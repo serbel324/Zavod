@@ -175,6 +175,14 @@ def display(command, result):
                     print("Local experiment scheduling paused. "
                           "New author and helper turns are instructed to skip local builds and tests. "
                           "Active turns can finish. Git hooks can still run local checks.")
+            if {"build_slots", "active_experiments", "queued_experiments"} <= result.keys():
+                slots = result["build_slots"]
+                print(f"Experiments · {result['active_experiments']} active · {result['queued_experiments']} queued · "
+                      f"{slots} configured build slot{'s' if slots != 1 else ''}")
+                if slots == 0:
+                    print("Start the server with --build-slots N (N > 0) to configure experiment slots.")
+                if result.get("allow_local_builds") is False:
+                    print("Run python3 -m zavod config --allow-local-builds to allow local builds and tests.")
             for role, model in result.get("models", {}).items():
                 details = model or "Codex default"
                 if MODEL_FIELDS.keys() <= result.keys():

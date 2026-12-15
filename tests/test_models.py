@@ -168,7 +168,9 @@ class ModelSettingsTest(unittest.TestCase):
                                                         "fast_modes": {"author": True}})
                 self.assertEqual(configured["reasoning_efforts"]["author"], "high")
                 settings = store.config()
-                self.assertEqual(configured, settings | service.server_info)
+                self.assertEqual(configured, settings | service.server_info | {
+                    "build_slots": 0, "active_experiments": 0, "queued_experiments": 0,
+                })
             finally:
                 store.db.close()
             reopened = Store(path)
