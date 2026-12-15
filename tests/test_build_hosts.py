@@ -234,11 +234,13 @@ class BuildHostsTest(unittest.TestCase):
         self.assertIs(self.snapshot()["config"]["allow_local_builds"], True)
         configured = self.command("config", allow_local_builds=False)
         self.assertIs(configured["allow_local_builds"], False)
+        self.assertEqual(configured["build_slots"], 0)
         self.close_service()
         self.open_service(build_slots=2)
 
         paused = self.snapshot()
-        self.assertEqual(paused["config"], {**configured, "server_started_at": paused["config"]["server_started_at"]})
+        self.assertEqual(paused["config"], {**configured, "build_slots": 2,
+                                            "server_started_at": paused["config"]["server_started_at"]})
         self.assertEqual(paused["build_slots"], 2)
         turns = self.service.view({"page": "turns"})
         self.assertIs(turns["config"]["allow_local_builds"], False)
@@ -247,8 +249,9 @@ class BuildHostsTest(unittest.TestCase):
                 self.command("config", limit=2, allow_local_builds=invalid)
             self.assertEqual(self.snapshot(), paused)
 
-        self.command("config", allow_local_builds=True)
+        resumed = self.command("config", allow_local_builds=True)
         enabled = self.service.view({"page": "build-hosts", "after": paused["version"]})
+        self.assertEqual(resumed, enabled["config"])
         self.assertIs(enabled["config"]["allow_local_builds"], True)
         self.assertEqual(enabled["build_slots"], 2)
         refreshed_turns = self.service.view({"page": "turns", "after": turns["version"]})
@@ -274,6 +277,16 @@ class BuildHostsTest(unittest.TestCase):
             self.command("check-build-host", host=host["id"])
         replacement = self.command("add-build-host", name="Other builder", hostname="other")
         self.assertNotEqual(replacement["id"], host["id"])
+
+    def test_config_reports_capacity_without_reading_or_refreshing_hosts(self):
+        self.command("add-build-host", name="Builder", hostname="build-alias")
+        before = self.snapshot()
+        with patch.object(self.service, "build_hosts") as monitor:
+            config = self.command("config")
+        self.assertEqual(monitor.mock_calls, [])
+        self.assertNotIn("build_hosts", config)
+        self.assertEqual(config, before["config"])
+        self.assertEqual(self.snapshot(), before)
 
     def test_probe_updates_do_not_invalidate_the_turns_view(self):
         release = threading.Event()

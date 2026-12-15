@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
   <title>Zavod · Agent workspace</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/barlow-condensed-800.woff2" as="font" type="font/woff2" crossorigin>
@@ -13,7 +13,7 @@
 <body>
   <main id="connect" class="connect">
     <form id="login" class="login-card">
-      <div class="brand"><img src="/mark.svg" alt="" width="34" height="34"> Zavod</div>
+      <div class="brand">Zavod</div>
       <h1>Connect to your workspace</h1>
       <label>Server token<input name="token" type="password" autocomplete="off" required></label>
       <p class="hint">Use the token file shown when the server starts, or open this workspace with <code>python3 -m zavod ui</code>.</p>
@@ -23,50 +23,88 @@
   </main>
   <div id="shell" class="shell" hidden>
     <header class="topbar">
-      <div class="brand"><img src="/mark.svg" alt="" width="32" height="32"> Zavod</div>
-      <nav class="workspace-nav" aria-label="Workspace">
-        <button type="button" data-page="repositories">Repositories</button>
-        <button type="button" data-page="turns">Turns</button>
-        <button type="button" data-page="build-hosts">Build Hosts</button>
-        <button type="button" data-page="helper">Helper</button>
+      <div class="brand"><span>Zavod</span></div>
+      <details id="repository-picker" data-popup>
+        <summary>
+          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 18V5q0-2 2-2h12v18H7a2 2 0 0 1 0-5h12M9 3v6l2-1.6L13 9V3"/>
+          </svg>
+          <span class="sr-only">Select repository</span>
+          <span id="repository-name">Repositories</span>
+        </summary>
+        <nav class="menu repository-menu" aria-label="Select repository">
+          <button type="button" data-action="all-tasks">All tasks</button>
+          <ul id="repository-list"></ul>
+          <button type="button" data-action="add-repo">+ Add repository</button>
+          <div id="repo-tools" hidden>
+            <label id="merged-label" class="check" hidden><input type="checkbox" id="merged-filter"> Show merged</label>
+          </div>
+        </nav>
+      </details>
+      <nav id="repository-nav" class="repository-nav" aria-label="Repository" hidden>
+        <button type="button" data-repository-page="tasks">Tasks <span class="count" id="task-count"></span></button>
+        <button type="button" data-repository-page="repositories">Repo overview</button>
       </nav>
-      <div class="topbar-actions">
-        <button type="button" class="scheduler-link" data-action="config"><span class="status-dot"></span>Scheduler <span id="scheduler-status"></span></button>
-        <button type="button" class="signout" data-action="disconnect">Disconnect</button>
-      </div>
+      <nav class="workspace-nav" aria-label="Workspace">
+        <button type="button" data-page="turns">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 4v5h5M3 9a9 9 0 1 1 1 9M12 7v5l3 2"/>
+          </svg>
+          Turns
+        </button>
+        <button type="button" data-page="build-hosts">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h.5M7 17h.5"/>
+          </svg>
+          Build Hosts
+        </button>
+        <button type="button" data-page="helper">
+          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 3h16q1 0 1 1v12q0 1-1 1H9l-6 4V4q0-1 1-1ZM7 8h10M7 12h6"/>
+          </svg>
+          Helper
+        </button>
+      </nav>
+      <details id="workspace-menu" data-popup>
+        <summary aria-label="Workspace menu">
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </summary>
+        <nav class="menu" aria-label="Workspace actions">
+          <button type="button" data-page="repositories">Repositories</button>
+          <button type="button" data-page="turns">Turns</button>
+          <button type="button" data-page="build-hosts">Build Hosts</button>
+          <button type="button" data-page="helper">Helper</button>
+          <button type="button" data-action="config">Scheduler</button>
+          <button type="button" data-action="disconnect">Disconnect</button>
+        </nav>
+      </details>
     </header>
     <main class="workspace">
       <header class="page-head">
-        <div class="page-path">
-          <details id="repository-picker">
-            <summary>Repositories</summary>
-            <nav class="repository-menu" aria-label="Select repository">
-              <button type="button" data-action="all-tasks">All tasks</button>
-              <ul id="repository-list"></ul>
-              <button type="button" class="add-repository" data-action="add-repo">+ Add repository</button>
-            </nav>
-          </details>
-          <span class="path-divider" aria-hidden="true">/</span>
-          <h1 id="page-title">All tasks</h1>
-        </div>
+        <h1 id="page-title">All tasks</h1>
         <div class="page-tools">
-          <nav id="repository-nav" class="repository-nav" aria-label="Repository" hidden>
-            <button type="button" data-repository-page="repositories">Overview</button>
-            <button type="button" data-repository-page="tasks">Tasks</button>
-          </nav>
-          <div id="repo-tools" class="repo-tools" hidden>
-            <label id="scope-label" hidden>Repository <select id="repo-filter"></select></label>
-            <label id="merged-label" class="check" hidden><input type="checkbox" id="merged-filter"> Show merged</label>
-          </div>
+          <label id="scope-label" hidden>Repository <select id="repo-filter"></select></label>
           <div id="page-actions"></div>
         </div>
       </header>
       <div id="notice" role="status" hidden></div>
       <div id="content"></div>
     </main>
-    <footer class="quota-footer" aria-labelledby="quota-title" tabindex="0">
-      <h2 id="quota-title">Provider quotas</h2>
-      <div id="provider-quotas">Loading…</div>
+    <footer class="quota-footer" aria-label="Workspace status" tabindex="0">
+      <button type="button" class="scheduler-link" data-action="config" title="Scheduler · Agents across all repositories">
+        <span class="status-dot"></span><span class="sr-only">Scheduler</span>
+        <span id="scheduler-status"></span><strong id="agent-count"></strong>
+      </button>
+      <span id="queued-count"></span>
+      <button type="button" id="waiting-count" data-action="waiting" hidden></button>
+      <section class="quotas" aria-labelledby="quota-title">
+        <h2 class="sr-only" id="quota-title">Provider quotas</h2>
+        <div id="provider-quotas">Loading…</div>
+        <label class="quota-toggle" title="Show reset times">
+          <input type="checkbox" class="sr-only" aria-controls="provider-quotas" aria-label="Show quota reset times">
+          <span aria-hidden="true"></span>
+        </label>
+      </section>
     </footer>
   </div>
   <dialog id="dialog">

@@ -132,6 +132,8 @@ class Service:
                     result = self.store.command(name, data, self.workspace)
                     if catalog is not None:
                         validate_model_choices(data, result, catalog)
+                    if name == "config":
+                        result.update(self.experiment_status())
                 if name in ("config", "halt", "resume"):
                     result.update(self.server_info)
                 if name == "halt":
@@ -572,6 +574,14 @@ class Service:
     def effective_build_slots(self, config):
         return self.build_slots if config["allow_local_builds"] else 0
 
+    def experiment_status(self):
+        return {
+            "build_slots": self.build_slots,
+            "active_experiments": sum(job["stage"] == "experiment" for job, _ in self.active.values()),
+            "queued_experiments": self.store.one(
+                "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
+        }
+
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
         page = data.get("page", "tasks")
@@ -584,7 +594,8 @@ class Service:
             version = self.version(page)
             if version == data.get("after"):
                 return {"version": version}
-            config = self.store.config() | self.server_info
+            experiments = self.experiment_status()
+            config = self.store.config() | self.server_info | experiments
             repository = None
             if data.get("repo") is not None:
                 selector = nonempty(data["repo"], "repo")
@@ -595,14 +606,9 @@ class Service:
             tasks = []
             detail = None
             missing_task = None
-            build_hosts = {}
+            build_info = {"build_slots": self.build_slots}
             if page == "build-hosts":
-                build_hosts = {
-                    "build_hosts": self.build_hosts.snapshot(),
-                    "active_experiments": sum(job["stage"] == "experiment" for job, _ in self.active.values()),
-                    "queued_experiments": self.store.one(
-                        "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
-                }
+                build_info = {**experiments, "build_hosts": self.build_hosts.snapshot()}
             else:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
                                            self.workspace)
@@ -629,11 +635,11 @@ class Service:
                     "counts": self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
                                                 count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
                                                 WHERE (? IS NULL OR repository=?)""", repository, repository),
-                    "active": len(self.active), "build_slots": self.build_slots,
+                    "active": len(self.active),
                     "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
                     "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else [],
-                    **build_hosts}
+                    **build_info}
 
     def dispatch(self):
         with self.changed:

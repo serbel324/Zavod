@@ -257,12 +257,14 @@ async function exercise(width, markup) {
   await refresh(queueTasks);
   const queue = () => doc.querySelector(".queue");
   const queueRow = () => queue().querySelector('[data-task="10"]');
+  doc.querySelector("#task-queue > summary").click();
   queueRow().scrollIntoView({block: "nearest"});
   queueRow().focus({preventScroll: true});
   const queueTop = queue().scrollTop;
   check(queueTop > 0, "The last queue row should require scrolling");
   await refresh(queueTasks);
-  check(doc.activeElement === queueRow() && queue().scrollTop === queueTop, "Queue lost focus or scroll position on refresh");
+  check(doc.querySelector("#task-queue").open && doc.activeElement === queueRow() && queue().scrollTop === queueTop,
+    "Queue closed or lost focus or scroll position on refresh");
 
   const draftB = {id: 2, title: "Draft B", repository: task.repository, state: "draft", turns: []};
   const draftA = {...draftB, id: 3, title: "Draft A"};
