@@ -98,6 +98,24 @@ class CliTest(unittest.TestCase):
                 self.assertEqual((code, stderr, bodies), (0, "", [{}]))
                 self.assertEqual(json.loads(stdout), config)
 
+    def test_config_reports_experiment_capacity_and_backlog(self):
+        for slots, active in ((0, 0), (2, 1)):
+            for allowed in (True, False):
+                with self.subTest(slots=slots, allowed=allowed):
+                    config = {**LEGACY_CONFIG, "allow_local_builds": allowed, "build_slots": slots,
+                              "active_experiments": active, "queued_experiments": 6}
+                    code, stdout, stderr, bodies = self.run_cli("config", responses=[config], commands=["config"])
+                    self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                    self.assertIn(f"Experiments · {active} active · 6 queued · {slots} configured build slots",
+                                  stdout.splitlines())
+                    self.assertEqual("--build-slots" in stdout, slots == 0)
+                    self.assertEqual("config --allow-local-builds" in stdout, not allowed)
+
+                    code, stdout, stderr, bodies = self.run_cli("--json", "config", responses=[config],
+                                                                commands=["config"])
+                    self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                    self.assertEqual(json.loads(stdout), config)
+
     def test_cli_reports_unsupported_model_writes_in_both_output_modes(self):
         for options, model in (([], "test-model"), (["--json"], "test-model"), (["--json"], "")):
             with self.subTest(options=options, model=model):
@@ -194,6 +212,9 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
                 self.assertIn(status, stdout.splitlines())
+                self.assertNotIn("Experiments ·", stdout)
+                self.assertNotIn("--build-slots", stdout)
+                self.assertNotIn("--allow-local-builds", stdout)
 
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
