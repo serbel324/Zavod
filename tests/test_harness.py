@@ -419,6 +419,49 @@ class Harness(unittest.TestCase):
             self.cmd("submit", task=task["id"], auto_merge="false")
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "draft")
         self.assertFalse(self.cmd("submit", task=task["id"], auto_merge=False)["auto_merge"])
+        task = self.cmd("draft", title="Enable on submission")
+        self.assertTrue(self.cmd("submit", task=task["id"], auto_merge=True)["auto_merge"])
+
+    def test_submit_checks_the_automatic_merge_setting_before_reserving_a_branch(self):
+        for displayed in (False, True):
+            with self.subTest(displayed=displayed):
+                draft = self.cmd("draft", title="Review automatic merge", auto_merge=displayed)
+                task_id = draft["id"]
+                edited = self.cmd("edit", task=task_id, auto_merge=not displayed)
+                with patch.object(self.ws, "checkout") as checkout:
+                    with self.assertRaisesRegex(Invalid, "automatic merge setting has changed.*review"):
+                        self.cmd("submit", task=task_id, expected_auto_merge=displayed)
+                    checkout.assert_not_called()
+                self.assertIsNone(self.store.branch_reservation(task_id))
+                self.assertEqual(self.store.task(task_id), edited)
+                self.assertEqual(self.cmd("show", task=task_id)["turns"], [])
+
+                submitted = self.cmd("submit", task=task_id, expected_auto_merge=not displayed)
+                self.assertEqual(submitted["auto_merge"], edited["auto_merge"])
+                saved = self.cmd("show", task=task_id)
+                self.assertEqual(saved["auto_merge"], edited["auto_merge"])
+                self.assertEqual([turn["status"] for turn in saved["turns"]], ["queued"])
+
+    def test_submit_requires_a_boolean_automatic_merge_expectation(self):
+        task = self.cmd("draft", title="Check expectation")
+        for invalid in (None, 0, "false"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(Invalid, "expected_auto_merge must be a boolean"):
+                self.cmd("submit", task=task["id"], expected_auto_merge=invalid)
+        self.assertEqual(self.cmd("jobs"), [])
+
+    def test_submit_rechecks_automatic_merge_after_the_remote_probe(self):
+        task_id = self.cmd("draft", title="Edit during submission", auto_merge=False)["id"]
+
+        def change_draft(*args, **kwargs):
+            self.cmd("edit", task=task_id, auto_merge=True)
+            return {}
+
+        with patch.object(Repository, "submission_heads", side_effect=change_draft):
+            with self.assertRaisesRegex(Invalid, "draft changed during submission"):
+                self.cmd("submit", task=task_id, expected_auto_merge=False)
+        saved = self.cmd("show", task=task_id)
+        self.assertEqual((saved["state"], saved["auto_merge"], saved["turns"]), ("draft", True, []))
+        self.assertIsNone(self.store.branch_reservation(task_id))
 
     def test_missing_main_and_repairing_explicit_revision(self):
         git(self.repo, "branch", "-m", "stable")

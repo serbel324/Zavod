@@ -25,6 +25,7 @@ let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
+let displayedAutoMerge = null;
 const taskSubmissions = new Map();
 const replyDrafts = new Map();
 let discussionHidden = false;
@@ -110,6 +111,7 @@ function disconnect(message = "") {
   token = "";
   view = null;
   taskRoute = null;
+  displayedAutoMerge = null;
   taskSubmissions.clear();
   replyDrafts.clear();
   discussionHidden = false;
@@ -289,19 +291,20 @@ function overview(task) {
     ["Priority", task.priority],
     ["Design review", designReview],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
-    ["Automatic merge", task.auto_merge ? "Enabled" : "Disabled"],
   ].filter(([, value]) => value != null);
   const draft = task.state === "draft";
+  const autoMerge = `<dt>Automatic merge</dt><dd class="mono">${task.auto_merge ? "Enabled" : "Disabled"}</dd>`;
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
     ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse(), {compact: true})}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
+    ${draft ? `<dl class="refs">${autoMerge}</dl>` : ""}
     <details class="task-facts"><summary>${reviewIcon("branch")}
       <span class="mono">${escapeHTML(task.branch || repoName(task.repository))}</span>
       ${task.revision ? `<span class="mono short-revision">· ${escapeHTML(task.revision.slice(0, 10))}</span>` : ""}
       <span class="facts-label">Details</span>${reviewIcon("down")}</summary>
-      <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}</dl>
+      <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}${draft ? "" : autoMerge}</dl>
     </details>`;
   if (view.repositories.includes(task.repository)) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
@@ -1116,6 +1119,10 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const focusSelector = order && taskFocusSelector(order, focused);
   const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
   taskBoard(content);
+  // Live polls replace the draft on every tab, but only Overview and Edit draft show this setting.
+  if (taskRoute?.tab === "overview" && view.detail?.state === "draft") {
+    displayedAutoMerge = {id: view.detail.id, enabled: Boolean(view.detail.auto_merge)};
+  }
   if (queueOpen) content.querySelector("#task-queue").open = true;
   if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
   if (factsOpen && taskRoute.tab === "overview") content.querySelector(".task-facts").open = true;
@@ -1268,14 +1275,18 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
 }
 
-async function submitTask(task, humanDesignReview) {
+async function submitTask(task, settings) {
   if (taskSubmissions.get(task)?.pending) return false;
   const pending = {pending: true};
   taskSubmissions.set(task, pending);
   if (page === "tasks" && view?.detail?.id === task) paint();
   let feedback;
   try {
-    const {warning} = await api("submit", {task, human_design_review: humanDesignReview});
+    const {warning} = await api("submit", {
+      task,
+      human_design_review: settings.human_design_review == null ? undefined : Boolean(settings.human_design_review),
+      expected_auto_merge: Boolean(settings.auto_merge),
+    });
     if (warning) feedback = {warning};
     return true;
   } catch (error) {
@@ -1326,12 +1337,19 @@ function taskForm(edit) {
     if ("priority" in values && !Number.isSafeInteger(values.priority)) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
+    // The operator can dismiss the editor and review the draft again before the save returns.
+    if (edit && "auto_merge" in values) {
+      displayedAutoMerge = {id: task.id, enabled: values.auto_merge};
+    }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
     if ("human_design_review" in values && Boolean(result.human_design_review) !== values.human_design_review) {
       throw new Error("The server did not save the requested human design review setting.");
     }
+    if ("auto_merge" in values && ![values.auto_merge, Number(values.auto_merge)].includes(result.auto_merge)) {
+      throw new Error("The server did not save the requested automatic merge setting. Refresh and review the draft.");
+    }
     if (submitNow) {
-      const submitted = await submitTask(result.id, values.human_design_review);
+      const submitted = await submitTask(result.id, values);
       if (!isCurrent() && page === "tasks" && view?.detail?.id === result.id) {
         if (submitted) refreshView();
         else paint();
@@ -1340,6 +1358,7 @@ function taskForm(edit) {
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
     if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
+  if (edit) displayedAutoMerge = {id: task.id, enabled: Boolean(task.auto_merge)};
 }
 
 function buildHostForm(host) {
@@ -1731,9 +1750,13 @@ document.addEventListener("click", async event => {
     }
     else if (data.action === "submit") {
       const task = view.detail;
+      if (displayedAutoMerge?.id !== task.id || displayedAutoMerge.enabled !== Boolean(task.auto_merge)) {
+        taskSubmissions.set(task.id, {error: "Review the automatic merge setting on Overview before submitting this draft."});
+        paint();
+        return;
+      }
       control.disabled = true;
-      const expected = task.human_design_review == null ? undefined : Boolean(task.human_design_review);
-      if (await submitTask(task.id, expected)) refreshView();
+      if (await submitTask(task.id, task)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
     else if (data.action) handleAction(data.action);

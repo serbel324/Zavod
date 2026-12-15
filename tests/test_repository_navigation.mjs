@@ -177,9 +177,9 @@ function mockWorkspace(repositories, tasks = [], {
       }
       if (path === "/api/draft") {
         const request = JSON.parse(body);
-        return new Promise(resolve => drafts.push({request, save(title = request.title) {
+        return new Promise(resolve => drafts.push({request, save(title = request.title, overrides = {}) {
           const draft = {...request, title, id: (tasks.at(-1)?.id ?? 0) + 1, repository: request.repo,
-            state: "draft", turns: []};
+            state: "draft", turns: [], ...overrides};
           tasks.push(draft);
           resolve(response(draft));
           return draft;
@@ -194,13 +194,17 @@ function mockWorkspace(repositories, tasks = [], {
         }}));
       }
       if (path === "/api/submit") {
-        const {task: id, human_design_review: expected} = JSON.parse(body);
-        submissions.push(id);
+        const request = JSON.parse(body);
+        const {task: id, human_design_review: expected, expected_auto_merge} = request;
+        submissions.push(request);
         const error = submissions.length === 1 && firstSubmitError;
         return Promise.resolve(submissionGate).then(() => {
           if (error) return failure(error);
           const task = tasks.find(candidate => candidate.id === id);
           if (expected !== undefined) assert.equal(expected, Boolean(task.human_design_review));
+          if (expected_auto_merge !== undefined && expected_auto_merge !== Boolean(task.auto_merge)) {
+            return failure("Automatic merge changed. Refresh and review the draft.");
+          }
           task.state = "active";
           return response({...task, warning: submitWarning});
         });
@@ -2089,7 +2093,7 @@ test("submitting a new task with a generated title queues it in the chosen check
     design: true, experiments: true, auto_merge: true, human_design_review: true});
   const draft = drafts[0].save("Submit immediately");
   await setImmediate();
-  assert.deepEqual(submissions, [draft.id]);
+  assert.deepEqual(submissions, [{task: draft.id, human_design_review: true, expected_auto_merge: true}]);
   assert.equal(element("#fields").inert, true);
   finishSubmission();
   await queued;
@@ -2106,6 +2110,174 @@ test("submitting a new task with a generated title queues it in the chosen check
   assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
   assert.match(element("#content").innerHTML, /Human approval required/);
   assert.ok(element("#content").innerHTML.includes(warning));
+});
+
+test("New task stops before submission if the save did not confirm automatic merge", async () => {
+  const repository = "/checkouts/source";
+  for (const [requested, saved] of [[true, 0], [false, 1], [false, undefined]]) {
+    const {element, drafts, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository]);
+    await renderView();
+    await clickButton({action: "new"});
+    const fields = {title: "Check save", repo: repository, priority: "", revision: "", branch: ""};
+    if (requested) fields.auto_merge = "on";
+    const pending = submitForm(fields, element("#submit-task"));
+    drafts[0].save(fields.title, {auto_merge: saved});
+    await pending;
+    assert.deepEqual(submissions, []);
+    assert.equal(element("#dialog").open, true);
+    assert.match(element("#form-error").textContent, /did not save.*automatic merge/);
+  }
+});
+
+test("editing a draft reports a failure to save the requested automatic merge setting", async () => {
+  const repository = "/checkouts/source";
+  const draft = {id: 1, title: "Check edit", repository, state: "draft", turns: [], auto_merge: 1};
+  const {element, edits, clickButton, submitForm, renderView} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  const pending = submitForm({title: draft.title, priority: "", revision: "", branch: ""}, element("#save"));
+  assert.equal(edits[0].request.auto_merge, false);
+  edits[0].save(draft.title);
+  await pending;
+  assert.equal(element("#dialog").open, true);
+  assert.match(element("#form-error").textContent, /did not save.*automatic merge/);
+});
+
+test("immediate and saved draft submissions guard the displayed automatic merge setting across edits", async () => {
+  const repository = "/checkouts/source";
+  const tasks = [];
+  const {element, drafts, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "new"});
+  const fields = {title: "Review changes", repo: repository, priority: "", revision: "", branch: ""};
+  const pending = submitForm(fields, element("#submit-task"));
+  const draft = drafts[0].save(fields.title, {auto_merge: 0});
+  // Another client edits the stored draft after the save response and again after the next view.
+  tasks[0] = {...draft, auto_merge: 1};
+  await pending;
+  await renderView();
+  const content = element("#content");
+  assert.deepEqual(submissions[0], {task: draft.id, human_design_review: false, expected_auto_merge: false});
+  assert.match(content.innerHTML, /role="alert">Automatic merge changed/);
+  assert.match(content.innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+
+  tasks[0] = {...draft, auto_merge: 0};
+  await clickButton({action: "submit"});
+  assert.deepEqual(submissions[1], {task: draft.id, human_design_review: false, expected_auto_merge: true});
+  assert.match(content.innerHTML, /role="alert">Automatic merge changed/);
+  assert.equal(tasks[0].state, "draft");
+  await renderView();
+  assert.match(content.innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Disabled<\/dd>/);
+  await clickButton({action: "submit"});
+  assert.deepEqual(submissions[2], submissions[0]);
+  assert.equal(tasks[0].state, "active");
+});
+
+test("a live update on Discussion requires review of a changed automatic merge setting", async () => {
+  const repository = "/checkouts/source";
+  for (const displayed of [false, true]) {
+    const tasks = [{id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: displayed}];
+    const {element, submissions, clickButton, renderView} = mockWorkspace([repository], tasks);
+    const content = element("#content");
+    const setting = enabled => `<dt>Automatic merge</dt><dd class="mono">${enabled ? "Enabled" : "Disabled"}</dd>`;
+    await renderView();
+    // The operator must be able to see the expectation without expanding Details.
+    const visibleOverview = () => content.innerHTML.split('<details class="task-facts">')[0];
+    assert.ok(visibleOverview().includes(setting(displayed)));
+    await clickButton({tab: "discussion"});
+    tasks[0] = {...tasks[0], auto_merge: !displayed};
+    await renderView();
+    assert.match(content.innerHTML, /data-tab="discussion" aria-current="true"/);
+    assert.match(content.innerHTML, /data-action="submit"/);
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, []);
+    assert.equal(tasks[0].state, "draft");
+    assert.match(content.innerHTML, /role="alert">Review the automatic merge setting on Overview/);
+
+    await clickButton({tab: "overview"});
+    assert.ok(visibleOverview().includes(setting(!displayed)));
+    await clickButton({tab: "discussion"});
+    await renderView();
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, [{task: 1, expected_auto_merge: !displayed}]);
+    assert.equal(tasks[0].state, "active");
+  }
+});
+
+test("cancelling Edit draft on Discussion keeps the automatic merge setting shown in the editor", async () => {
+  const repository = "/checkouts/source";
+  for (const original of [false, true]) {
+    const tasks = [{id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: original}];
+    const {element, submissions, clickButton, renderView} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({tab: "discussion"});
+    tasks[0] = {...tasks[0], auto_merge: !original};
+    await renderView();
+    await clickButton({action: "edit"});
+    assert.match(element("#fields").innerHTML, original ? /name="auto_merge"\s*>/ : /name="auto_merge" checked>/);
+    await clickButton({action: "close"});
+
+    // Another client restores the old Overview value after the operator saw its opposite.
+    tasks[0] = {...tasks[0], auto_merge: original};
+    await renderView();
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, []);
+    assert.equal(tasks[0].state, "draft");
+    assert.match(element("#content").innerHTML, /role="alert">Review the automatic merge setting on Overview/);
+
+    await clickButton({tab: "overview"});
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, [{task: 1, expected_auto_merge: original}]);
+    assert.equal(tasks[0].state, "active");
+  }
+});
+
+test("closing a pending edit on Discussion requires review if another client reverses the save", async () => {
+  const repository = "/checkouts/source";
+  for (const original of [false, true]) {
+    const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: Number(original)};
+    const tasks = [draft];
+    const {element, edits, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({tab: "discussion"});
+    await clickButton({action: "edit"});
+    const fields = {title: draft.title, priority: "", revision: "", branch: ""};
+    if (!original) fields.auto_merge = "on";
+    const pending = submitForm(fields, element("#save"));
+    assert.equal(edits[0].request.auto_merge, !original);
+    await clickButton({action: "close"});
+    tasks[0] = {...draft, auto_merge: Number(!original)};
+    edits[0].save(draft.title);
+    await pending;
+    assert.equal(element("#notice").textContent, "");
+    await renderView();
+    assert.match(element("#content").innerHTML, /data-tab="discussion" aria-current="true"/);
+
+    // Another client restores the setting that was shown when the editor opened.
+    tasks[0] = {...draft};
+    await renderView();
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, []);
+    assert.equal(tasks[0].state, "draft");
+    assert.match(element("#content").innerHTML, /role="alert">Review the automatic merge setting on Overview/);
+
+    await clickButton({tab: "overview"});
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, [{task: draft.id, expected_auto_merge: original}]);
+    assert.equal(tasks[0].state, "active");
+  }
+});
+
+test("a direct link to a draft's Turns requires reviewing automatic merge before submission", async () => {
+  const repository = "/checkouts/source";
+  const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: 0};
+  const {element, submissions, clickButton, renderView} = mockWorkspace([repository], [draft], {
+    url: "http://localhost/?task=1&tab=turns",
+  });
+  await renderView();
+  await clickButton({action: "submit"});
+  assert.deepEqual(submissions, []);
+  assert.match(element("#content").innerHTML, /role="alert">Review the automatic merge setting on Overview/);
 });
 
 test("a failed new task save restores editing and allows a corrected draft to be saved", async () => {
@@ -2159,7 +2331,7 @@ test("a failed new task submission opens the saved draft and can be retried", as
   await clickButton({action: "submit"});
   await renderView();
   assert.equal(drafts.length, 1);
-  assert.deepEqual(submissions, [draft.id, draft.id]);
+  assert.deepEqual(submissions.map(request => request.task), [draft.id, draft.id]);
   assert.match(element("#content").innerHTML, /class="badge active"/);
 });
 
@@ -2218,13 +2390,13 @@ test("closing a pending submission lets the user inspect and retry the saved dra
   assert.match(content.innerHTML, /<h2>Background submission<\/h2>/);
   assert.match(content.innerHTML, /disabled>Submitting…<\/button>/);
   await clickButton({action: "submit"});
-  assert.deepEqual(submissions, [draft.id]);
+  assert.deepEqual(submissions.map(request => request.task), [draft.id]);
 
   finishSubmission();
   await queued;
   assert.ok(content.innerHTML.includes(`<p class="error" role="alert">${error}</p>`));
   await clickButton({action: "submit"});
   await renderView();
-  assert.deepEqual(submissions, [draft.id, draft.id]);
+  assert.deepEqual(submissions.map(request => request.task), [draft.id, draft.id]);
   assert.match(content.innerHTML, /class="badge active"/);
 });
