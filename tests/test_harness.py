@@ -8663,6 +8663,82 @@ signal.pause()
                           if message["speaker"] == "user"], ["CSV with a header"])
         self.assertFalse(self.cmd("chat", task=other["id"]))
 
+    def test_priority_changes_reorder_existing_turns_across_restart(self):
+        demoted = self.submit("demoted", priority=5)["id"]
+        first = self.submit("first")["id"]
+        tied = self.submit("tied", priority=-1)["id"]
+        promoted = self.submit("promoted", priority=-2)["id"]
+        turns = self.cmd("jobs")
+        version = self.service.version("tasks")
+        self.cmd("priority", task=demoted, priority=-(2**63))
+        self.assertNotEqual(self.service.version("tasks"), version)
+        self.cmd("priority", task=tied, priority=0)
+        self.cmd("priority", task=promoted, priority=2**63 - 1)
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("jobs"), turns)
+        self.assertEqual([task["priority"] for task in self.cmd("list")], [-(2**63), 0, 0, 2**63 - 1])
+        with self.store.db:
+            self.assertEqual([self.store.claim(0)["task"] for _ in turns], [promoted, first, tied, demoted])
+
+    def test_priority_preserves_running_turn_and_waiting_question(self):
+        task = self.cmd("draft", title="question", auto_merge=True)["id"]
+        submitted = self.cmd("submit", task=task)
+        started = threading.Event()
+        release = threading.Event()
+
+        def ask(context, control, record_model):
+            started.set()
+            self.assertTrue(release.wait(10))
+            control.check()
+            result = {"action": "input", "message": "Format?", "input_options": ["Text", "JSON"]}
+            return result, context["turn"]["revision"]
+
+        with patch.object(self.runner, "run", ask):
+            self.service.start()
+            try:
+                self.assertTrue(started.wait(5))
+                running = self.cmd("show", task=task)
+                self.assertEqual(self.cmd("priority", task=task, priority=-3), dict(submitted, priority=-3))
+                self.assertEqual(self.cmd("show", task=task), dict(running, priority=-3))
+            finally:
+                release.set()
+            self.wait_idle()
+        waiting = self.cmd("show", task=task)
+        turn, = waiting["turns"]
+        self.assertEqual((turn["status"], turn["attempts"], waiting["priority"]), ("waiting_input", 1, -3))
+        thread = self.cmd("chat", task=task)
+        self.cmd("priority", task=task, priority=4)
+        self.assertEqual(self.cmd("show", task=task), dict(waiting, priority=4))
+        self.assertEqual(self.cmd("chat", task=task), thread)
+
+    def test_priority_rejects_invalid_values_missing_tasks_and_ineligible_states(self):
+        task = self.cmd("draft", title="unchanged", priority=3)["id"]
+
+        def reject(**data):
+            before = self.cmd("show", task=task)
+            with self.assertRaises(Invalid):
+                self.cmd("priority", **data)
+            self.assertEqual(self.cmd("show", task=task), before)
+
+        reject(task=task, priority=1)
+        submitted = self.cmd("submit", task=task)
+        reject(task=task + 1, priority=1)
+        reject(task=task)
+        for value in (None, "", "2", True, 1.5, -(2**63) - 1, 2**63):
+            with self.subTest(value=value):
+                reject(task=task, priority=value)
+        with self.assertRaises(Invalid):
+            self.cmd("edit", task=task, priority=1)
+        with self.store.db:
+            for action in ("submit", "approve"):
+                turn = self.store.claim(0)
+                self.store.finish(turn, {"action": action, "message": action}, turn["revision"])
+        reject(task=task, priority=1)
+        with self.store.db:
+            self.store.mark_merged(submitted["repository"], submitted["branch"], submitted["revision"])
+        reject(task=task, priority=1)
+
     def test_priority_single_helper_and_zero_build_capacity(self):
         low = self.submit("low")
         high = self.submit("high", priority=5)
