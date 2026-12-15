@@ -2232,6 +2232,42 @@ test("cancelling Edit draft on Discussion keeps the automatic merge setting show
   }
 });
 
+test("closing a pending edit on Discussion requires review if another client reverses the save", async () => {
+  const repository = "/checkouts/source";
+  for (const original of [false, true]) {
+    const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: Number(original)};
+    const tasks = [draft];
+    const {element, edits, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({tab: "discussion"});
+    await clickButton({action: "edit"});
+    const fields = {title: draft.title, priority: "", revision: "", branch: ""};
+    if (!original) fields.auto_merge = "on";
+    const pending = submitForm(fields, element("#save"));
+    assert.equal(edits[0].request.auto_merge, !original);
+    await clickButton({action: "close"});
+    tasks[0] = {...draft, auto_merge: Number(!original)};
+    edits[0].save(draft.title);
+    await pending;
+    assert.equal(element("#notice").textContent, "");
+    await renderView();
+    assert.match(element("#content").innerHTML, /data-tab="discussion" aria-current="true"/);
+
+    // Another client restores the setting that was shown when the editor opened.
+    tasks[0] = {...draft};
+    await renderView();
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, []);
+    assert.equal(tasks[0].state, "draft");
+    assert.match(element("#content").innerHTML, /role="alert">Review the automatic merge setting on Overview/);
+
+    await clickButton({tab: "overview"});
+    await clickButton({action: "submit"});
+    assert.deepEqual(submissions, [{task: draft.id, expected_auto_merge: original}]);
+    assert.equal(tasks[0].state, "active");
+  }
+});
+
 test("a direct link to a draft's Turns requires reviewing automatic merge before submission", async () => {
   const repository = "/checkouts/source";
   const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: 0};

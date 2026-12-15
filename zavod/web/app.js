@@ -1337,6 +1337,10 @@ function taskForm(edit) {
     if ("priority" in values && !Number.isSafeInteger(values.priority)) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
+    // The operator can dismiss the editor and review the draft again before the save returns.
+    if (edit && "auto_merge" in values) {
+      displayedAutoMerge = {id: task.id, enabled: values.auto_merge};
+    }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
     if ("human_design_review" in values && Boolean(result.human_design_review) !== values.human_design_review) {
       throw new Error("The server did not save the requested human design review setting.");
