@@ -25,6 +25,7 @@ let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
+let displayedAutoMerge = null;
 const taskSubmissions = new Map();
 let selectedRepository = "";
 let repositoryPanel = null;
@@ -108,6 +109,7 @@ function disconnect(message = "") {
   token = "";
   view = null;
   taskRoute = null;
+  displayedAutoMerge = null;
   taskSubmissions.clear();
   selectedRepository = "";
   repositoryPanel = null;
@@ -962,6 +964,10 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const focusSelector = discussion && discussionFocusSelector(discussion, focused);
   const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
   content.innerHTML = taskBoard();
+  // Live polls replace the draft on every tab, but only Overview displays this setting.
+  if (taskRoute?.tab === "overview" && view.detail?.state === "draft") {
+    displayedAutoMerge = {id: view.detail.id, enabled: Boolean(view.detail.auto_merge)};
+  }
   if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
   for (const id of opened) {
     const summary = document.getElementById(id);
@@ -1536,6 +1542,11 @@ document.addEventListener("click", async event => {
     }
     else if (data.action === "submit") {
       const task = view.detail;
+      if (displayedAutoMerge?.id !== task.id || displayedAutoMerge.enabled !== Boolean(task.auto_merge)) {
+        taskSubmissions.set(task.id, {error: "Review the automatic merge setting on Overview before submitting this draft."});
+        paint();
+        return;
+      }
       control.disabled = true;
       if (await submitTask(task.id, task)) refreshView();
       else paint();
