@@ -811,8 +811,12 @@ class Service:
         with self.changed:
             lock = self.repository_locks[path]
         # Serialize with manual integration and post-merge conflict scheduling.
-        with lock, ExitStack() as fetch_refs:
+        with ExitStack() as fetch_refs:
+            while not lock.acquire(timeout=0.1):
+                control.check()
+            fetch_refs.callback(lock.release)
             with self.changed:
+                control.check()
                 upstream_id, fork_identity = self.store.pr_target(path)
             if scan_revision is None:
                 with self.changed, self.store.db:

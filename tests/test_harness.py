@@ -1990,6 +1990,58 @@ class Harness(unittest.TestCase):
         detail = self.cmd("show", task=task["id"])
         self.assertEqual((detail["state"], detail["turns"][-1]["attempts"]), ("delivered", 2))
 
+    def test_halt_interrupts_auto_merge_waiting_for_the_checkout_lock(self):
+        draft = self.cmd("draft", title="Interrupt automatic merge", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        ready = threading.Event()
+        locked = threading.Event()
+        waiting = threading.Event()
+        auto_merge = self.service.auto_merge
+
+        def wait_for_holder(job, control):
+            check = control.check
+
+            def observe_check():
+                check()
+                waiting.set()
+
+            ready.set()
+            if not locked.wait(15):
+                raise TimeoutError("Checkout lock was not taken")
+            with patch.object(control, "check", observe_check):
+                auto_merge(job, control)
+
+        with patch.object(repositories, "publish_checkout", wraps=repositories.publish_checkout) as publish:
+            with patch.object(self.service, "auto_merge", wait_for_holder):
+                self.service.start()
+                self.assertTrue(ready.wait(15), self.cmd("jobs"))
+                with self.service.repository_locks[str(self.repo)]:
+                    locked.set()
+                    # Let the worker check cancellation after a timed-out acquisition.
+                    self.assertTrue(waiting.wait(5), self.cmd("jobs"))
+                    approved = self.cmd("show", task=task["id"])
+                    merge = approved["turns"][-1]
+                    self.assertEqual((merge["stage"], merge["status"]), ("auto_merge", "running"))
+                    self.cmd("halt")
+                    self.wait(lambda: not self.service.active)
+                    paused = self.cmd("show", task=task["id"])
+                    queued = paused["turns"][-1]
+                    self.assertEqual((paused["state"], queued["id"], queued["status"], queued["revision"]),
+                                     ("delivered", merge["id"], "queued", approved["revision"]))
+                    self.assertEqual(git(self.repo, "rev-parse", "main"), task["base"])
+                    publish.assert_not_called()
+
+            self.cmd("resume")
+            self.wait_idle()
+            publish.assert_called_once()
+
+        landed = self.cmd("show", task=task["id"])
+        finished = landed["turns"][-1]
+        self.assertEqual((landed["state"], finished["id"], finished["attempts"], finished["outcome"]),
+                         ("merged", merge["id"], 2, "merged"))
+        self.assertEqual(finished["result_revision"], approved["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), approved["revision"])
+
     def test_delivery_waits_for_the_shared_publication_lock_past_the_git_deadline(self):
         task = self.submit("Approval waits for another checkout to finish")
         directory = repositories.publication_directory(self.repo, git)
