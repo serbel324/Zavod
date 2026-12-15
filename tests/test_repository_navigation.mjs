@@ -678,6 +678,27 @@ test("a bookmark shows a restart hint when a legacy server substitutes a task or
   checkUnavailable();
 });
 
+test("previous and next wrap through visible tasks and never substitute for a filtered bookmark", async () => {
+  const repository = "/checkouts/source";
+  const tasks = [1, 3, 5, 8].map(id => ({id, title: `Task ${id}`, repository, state: "active", turns: []}));
+  tasks[1].state = "merged";
+  const workspace = mockWorkspace([repository], tasks, {url: "http://localhost/?task=3&tab=overview"});
+  await workspace.renderView();
+  assertTaskDetail(workspace, "Task 3", "overview");
+  const content = workspace.element("#content");
+  for (const action of ["previous-task", "next-task"]) {
+    assert.match(content.innerHTML, new RegExp(`data-action="${action}"[^>]*disabled`));
+  }
+  await workspace.clickButton({task: "8"});
+  await workspace.renderView();
+  for (const [action, expected] of [["previous-task", 1], ["previous-task", 5], ["next-task", 1], ["next-task", 8]]) {
+    await workspace.clickButton({action});
+    assert.equal(workspace.views.at(-1).request.task, expected);
+    await workspace.renderView();
+    assertTaskDetail(workspace, `Task ${expected}`, "overview");
+  }
+});
+
 test("All tasks selects from the current queue after the last rendered task is deleted", async () => {
   const repository = "/checkouts/source";
   const remaining = {id: 1, title: "Remaining draft", state: "draft", repository, turns: []};
@@ -1343,7 +1364,9 @@ test("Issues shows each decision maker and opens the exact review or human reaso
   assert.ok(cards.get("3").includes("<p>Issue #3 dismissed:   Keep &lt;old&gt; &amp; new.\n  Signed.  </p>"));
   assert.match(cards.get("3"), /data-tab="discussion" data-message="15"/);
   assert.doesNotMatch(cards.get("4"), /Resolved by|data-message/);
-  assert.doesNotMatch(content.innerHTML, /Both findings verified/);
+  // The adjacent discussion preview links to the message without copying its text into each finding.
+  assert.doesNotMatch([...cards.values()].join(""), /Both findings verified/);
+  assert.match(content.innerHTML, /<aside class="discussion-panel".*?data-message="12".*?Both findings verified/s);
 
   for (const id of [12, 15]) {
     let focused = false;

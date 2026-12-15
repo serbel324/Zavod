@@ -40,6 +40,13 @@ async function exercise(markup, width, height, bucketCount) {
     "Footer should touch the viewport bottom");
   const rendered = footer.querySelectorAll(".quota-bucket");
   check(rendered.length === bucketCount, "Expected all quota buckets to render");
+  const reset = footer.querySelector(".quota-reset");
+  const toggle = footer.querySelector(".quota-toggle input");
+  check(!reset.getClientRects().length, "Reset times should start collapsed");
+  toggle.click();
+  check(reset.getClientRects().length, "Reset times should expand");
+  toggle.click();
+  check(!reset.getClientRects().length, "Reset times should collapse");
   if (bucketCount === 1) {
     check(doc.documentElement.scrollHeight <= win.innerHeight, "The short page should fit in the viewport");
     checkPinned();

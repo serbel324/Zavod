@@ -63,6 +63,8 @@ def parser():
     listing = command("list", "List tasks")
     listing.add_argument("--repo", help=repo_help)
     listing.add_argument("--include-merged", action="store_true", help="Include tasks already merged")
+    listing.add_argument("--needs-attention", action="store_true",
+                         help="Show only tasks with failed turns or turns waiting for input")
     command("show", "Show a task, its issues and turns", True)
     command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
@@ -129,7 +131,22 @@ def model_details(info, *, attempt=False):
     return f"{model} · Reasoning {effort} · Fast mode {speed}"
 
 
-def display(command, result):
+def attention_groups(task):
+    summary = task.get("turn_summary")
+    if not isinstance(summary, list):
+        raise ValueError("Missing turn_summary. Upgrade or restart the Zavod server to use --needs-attention.")
+    groups = []
+    for group in summary:
+        if (not isinstance(group, dict) or not isinstance(group.get("stage"), str)
+                or not isinstance(group.get("status"), str)
+                or type(group.get("count")) is not int or group["count"] < 1):
+            raise ValueError("Incomplete turn_summary from the Zavod server.")
+        if group["status"] in ("failed", "waiting_input"):
+            groups.append(group)
+    return groups
+
+
+def display(command, result, *, needs_attention=False):
     if command == "chat":
         for row in result:
             revision = f" @{row['revision'][:12]}" if row['revision'] else ""
@@ -149,8 +166,14 @@ def display(command, result):
         for path in result:
             print(path)
     elif command == "list":
+        if needs_attention and not result:
+            print("No tasks need attention.")
         for row in result:
-            print(f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})")
+            line = f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})"
+            if needs_attention:
+                line += "  " + ", ".join(f"{group['stage']} {group['status']} ×{group['count']}"
+                                         for group in attention_groups(row))
+            print(line)
     elif command == "model-catalog":
         if not result["models"]:
             print("No model list available from Codex.")
@@ -179,6 +202,14 @@ def display(command, result):
                     print("Local experiment scheduling paused. "
                           "New author and helper turns are instructed to skip local builds and tests. "
                           "Active turns can finish. Git hooks can still run local checks.")
+            if {"build_slots", "active_experiments", "queued_experiments"} <= result.keys():
+                slots = result["build_slots"]
+                print(f"Experiments · {result['active_experiments']} active · {result['queued_experiments']} queued · "
+                      f"{slots} configured build slot{'s' if slots != 1 else ''}")
+                if slots == 0:
+                    print("Start the server with --build-slots N (N > 0) to configure experiment slots.")
+                if result.get("allow_local_builds") is False:
+                    print("Run python3 -m zavod config --allow-local-builds to allow local builds and tests.")
             for role, model in result.get("models", {}).items():
                 details = model or "Codex default"
                 if MODEL_FIELDS.keys() <= result.keys():
@@ -207,6 +238,7 @@ def main(argv=None):
     token_file = args.pop("token_file")
     command = args.pop("command")
     raw = args.pop("json")
+    needs_attention = args.pop("needs_attention", False)
     try:
         token = os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
         if command == "ui":
@@ -249,6 +281,8 @@ def main(argv=None):
             if "auto_merge" not in request_json(url, "show", token, {"task": body["task"]}):
                 raise ValueError("Upgrade or restart the Zavod server to enable automatic merge.")
         result = request_json(url, command, token, body)
+        if needs_attention:
+            result = [row for row in result if attention_groups(row)]
         require_config_fields(result, config_fields)
         if command in ("draft", "edit", "submit") and "auto_merge" in body:
             if result.get("auto_merge") != body["auto_merge"]:
@@ -279,7 +313,7 @@ def main(argv=None):
     if raw:
         print(json.dumps(result, ensure_ascii=False))
     else:
-        display(command, result)
+        display(command, result, needs_attention=needs_attention)
     if command == "retry" and "results" in result:
         return int(any(row["outcome"] != "queued" for row in result["results"]))
     return 0

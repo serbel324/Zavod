@@ -36,6 +36,72 @@ class CliTest(unittest.TestCase):
             self.run_cli("priority", "8", "1.5", responses=[])
         self.assertEqual(rejected.exception.code, 2)
 
+    def test_list_needs_attention_shows_all_blockers_in_server_order(self):
+        tasks = [
+            {"id": 8, "state": "delivered", "priority": 0, "title": "Ship", "repository": "/api",
+             "turn_summary": [{"stage": "auto_merge", "status": "failed", "count": 1}]},
+            {"id": 9, "state": "active", "priority": 2, "title": "Busy", "repository": "/api",
+             "turn_summary": [{"stage": "implement", "status": "running", "count": 1},
+                              {"stage": "help", "status": "queued", "count": 2}]},
+            {"id": 10, "state": "active", "priority": 1, "title": "Decide", "repository": "/web",
+             "turn_summary": [{"stage": "human_design_review", "status": "waiting_input", "count": 1}]},
+            {"id": 11, "state": "active", "priority": 3, "title": "Review", "repository": "/api",
+             "turn_summary": [{"stage": "code_review", "status": "waiting_input", "count": 1},
+                              {"stage": "help", "status": "running", "count": 1},
+                              {"stage": "help", "status": "failed", "count": 2}]},
+        ]
+        code, stdout, stderr, bodies = self.run_cli("list", "--needs-attention", responses=[tasks], commands=["list"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"include_merged": False}]))
+        self.assertEqual(stdout.splitlines(), [
+            "#8  delivered   priority 0  Ship  (/api)  auto_merge failed ×1",
+            "#10  active      priority 1  Decide  (/web)  human_design_review waiting_input ×1",
+            "#11  active      priority 3  Review  (/api)  code_review waiting_input ×1, help failed ×2",
+        ])
+
+    def test_list_needs_attention_preserves_matching_json_rows_and_scope(self):
+        merged = {"id": 6, "state": "merged", "repository": "/api", "revision": "abc",
+                  "turn_summary": [{"stage": "help", "status": "failed", "count": 2},
+                                   {"stage": "help", "status": "queued", "count": 1}]}
+        draft = {"id": 7, "state": "draft", "repository": "/api", "turn_summary": []}
+        active = {"id": 8, "state": "active", "repository": "/api", "waiting_input": 1,
+                  "turn_summary": [{"stage": "implement", "status": "waiting_input", "count": 1}]}
+        code, stdout, stderr, bodies = self.run_cli(
+            "--json", "list", "--needs-attention", "--repo", "api", "--include-merged",
+            responses=[[merged, draft, active]], commands=["list"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"repo": "api", "include_merged": True}]))
+        self.assertEqual(json.loads(stdout), [merged, active])
+
+    def test_list_needs_attention_empty_and_no_matches(self):
+        queued = {"turn_summary": [{"stage": "implement", "status": "queued", "count": 1}]}
+        for tasks in ([], [{"turn_summary": []}], [queued]):
+            with self.subTest(tasks=tasks):
+                code, stdout, stderr, _ = self.run_cli("list", "--needs-attention", responses=[tasks])
+                self.assertEqual((code, stdout, stderr), (0, "No tasks need attention.\n", ""))
+                code, stdout, stderr, _ = self.run_cli("--json", "list", "--needs-attention", responses=[tasks])
+                self.assertEqual((code, json.loads(stdout), stderr), (0, [], ""))
+
+    def test_list_needs_attention_rejects_missing_or_incomplete_summaries_before_output(self):
+        failed = {"id": 1, "turn_summary": [{"stage": "help", "status": "failed", "count": 1}]}
+        incomplete = {"turn_summary": [{"stage": "help", "status": None, "count": 1}]}
+        for tasks in ([{"waiting_input": 0}], [failed, {"turn_summary": None}], [incomplete]):
+            for options in ([], ["--json"]):
+                with self.subTest(tasks=tasks, options=options):
+                    code, stdout, stderr, _ = self.run_cli(
+                        *options, "list", "--needs-attention", responses=[tasks], commands=["list"])
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn("turn_summary", stderr)
+
+    def test_unfiltered_list_preserves_output_with_and_without_summaries(self):
+        legacy = {"id": 1, "state": "active", "priority": 1, "title": "Fix", "repository": "/api"}
+        current = {**legacy, "turn_summary": [{"stage": "help", "status": "failed", "count": 1}]}
+        for task in (legacy, current):
+            with self.subTest(task=task):
+                code, stdout, stderr, bodies = self.run_cli("list", responses=[[task]], commands=["list"])
+                self.assertEqual((code, stderr, bodies), (0, "", [{"include_merged": False}]))
+                self.assertEqual(stdout, "#1  active      priority 1  Fix  (/api)\n")
+                code, stdout, stderr, _ = self.run_cli("--json", "list", responses=[[task]])
+                self.assertEqual((code, json.loads(stdout), stderr), (0, [task], ""))
+
     def test_retry_one_turn_preserves_existing_request_and_response(self):
         queued = {"id": 8, "status": "queued", "attempts": 2}
         for options in ([], ["--json"]):
@@ -109,6 +175,24 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, bodies = self.run_cli("--json", "config", responses=[config])
                 self.assertEqual((code, stderr, bodies), (0, "", [{}]))
                 self.assertEqual(json.loads(stdout), config)
+
+    def test_config_reports_experiment_capacity_and_backlog(self):
+        for slots, active in ((0, 0), (2, 1)):
+            for allowed in (True, False):
+                with self.subTest(slots=slots, allowed=allowed):
+                    config = {**LEGACY_CONFIG, "allow_local_builds": allowed, "build_slots": slots,
+                              "active_experiments": active, "queued_experiments": 6}
+                    code, stdout, stderr, bodies = self.run_cli("config", responses=[config], commands=["config"])
+                    self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                    self.assertIn(f"Experiments · {active} active · 6 queued · {slots} configured build slots",
+                                  stdout.splitlines())
+                    self.assertEqual("--build-slots" in stdout, slots == 0)
+                    self.assertEqual("config --allow-local-builds" in stdout, not allowed)
+
+                    code, stdout, stderr, bodies = self.run_cli("--json", "config", responses=[config],
+                                                                commands=["config"])
+                    self.assertEqual((code, stderr, bodies), (0, "", [{}]))
+                    self.assertEqual(json.loads(stdout), config)
 
     def test_cli_reports_unsupported_model_writes_in_both_output_modes(self):
         for options, model in (([], "test-model"), (["--json"], "test-model"), (["--json"], "")):
@@ -206,6 +290,9 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, bodies = self.run_cli("config", flag, responses=[{**LEGACY_CONFIG, **settings}])
                 self.assertEqual((code, stderr, bodies), (0, "", [settings]))
                 self.assertIn(status, stdout.splitlines())
+                self.assertNotIn("Experiments ·", stdout)
+                self.assertNotIn("--build-slots", stdout)
+                self.assertNotIn("--allow-local-builds", stdout)
 
     def test_task_experiment_flags_require_server_acknowledgment(self):
         legacy = {"id": 1, "title": "Task"}
