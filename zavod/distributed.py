@@ -11,18 +11,22 @@ from .build_hosts import REMOTE_IDENTITY, REMOTE_STORE, read_output, ssh_transpo
 from .protocol import Invalid
 
 
-REMOTE = (REMOTE_IDENTITY + REMOTE_STORE + Path(__file__).with_name("remote_cluster.py").read_text()
+REMOTE = (REMOTE_IDENTITY + REMOTE_STORE + Path(__file__).with_name("remote_bare_metal.py").read_text()
+          + Path(__file__).with_name("remote_cluster.py").read_text()
           + "\nsys.exit(main(identity))")
 RUN_TIMEOUT = 1800
 
 
 def remote(control, snapshot, node, phase, timeout, *, run_remaining=RUN_TIMEOUT, stdin=subprocess.DEVNULL):
     observed = node["identity"]
-    if not observed.get("store"):
+    bare = snapshot.get("deployment", "podman") == "bare-metal"
+    if bare != (snapshot["image"] == ""):
+        raise Invalid("Inconsistent reserved deployment")
+    if not bare and not observed.get("store"):
         raise Invalid("Missing reserved Podman store identity")
     script = shlex.join(("exec", "python3", "-I", "-c", f"exec({REMOTE!r})", snapshot["run"], phase,
                          observed["machine"], observed["account"], observed["address"], snapshot["image"],
-                         observed["store"], str(time()), str(timeout), str(run_remaining)))
+                         observed.get("store", ""), str(time()), str(timeout), str(run_remaining)))
     command = [*ssh_transport(node), script]
     env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
     try:

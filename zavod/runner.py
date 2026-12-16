@@ -392,12 +392,14 @@ def prompt(context):
             if "clusters" in context:
                 instructions += (
                     "Local experiments need a local build slot. "
-                    'For distributed validation set cluster to {"min_hosts": 2, "labels": []} or specify higher requirements, '
+                    'For distributed validation set cluster to {"deployment": "podman", "min_hosts": 2, "labels": []} '
+                    'or specify higher requirements or "bare-metal" deployment for trusted host-native code, '
                     "using the listed capabilities. This also applies to follow-ups. Otherwise use null. "
                     "A request without a matching cluster waits until one is configured and available. "
                     "Distributed runs use all hosts in one matching cluster, independently of local build slots. "
                     "Request only when the pinned commit provides .zavod/experiment (sh phases prepare, start, "
-                    "ready, scenario with /tmp/zavod.json). Explain how the cluster can observe the condition."
+                    "ready, scenario with /tmp/zavod.json on Podman or $ZAVOD_CONFIG on bare metal). "
+                    "Explain how the cluster can observe the condition."
                 )
             else:
                 instructions += "When build_slots is zero, an experiment waits for a local build slot on the Zavod server."

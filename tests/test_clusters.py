@@ -21,6 +21,7 @@ from zavod.workspace import Workspace
 
 
 REQUEST = {"min_hosts": 2, "labels": ["linux"]}
+BARE = {**REQUEST, "deployment": "bare-metal"}
 
 
 class ClusterTest(unittest.TestCase):
@@ -100,10 +101,13 @@ class ClusterTest(unittest.TestCase):
             self.assertTrue(self.service.changed.wait_for(predicate, timeout=20),
                             (self.store.turns(), self.store.rows("SELECT * FROM reservations")))
 
-    def fixture_hosts(self):
-        podman = self.root / "podman"
-        podman.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_podman.py").read_text())
-        podman.chmod(0o700)
+    def fixture_hosts(self, *, bare=False):
+        names = ("systemd-run", "systemctl", "loginctl") if bare else ("podman",)
+        source = "fake_systemd.py" if bare else "fake_podman.py"
+        for name in names:
+            tool = self.root / name
+            tool.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name(source).read_text())
+            tool.chmod(0o700)
         for index in (1, 2):
             node = self.root / f"node{index}"
             node.mkdir(mode=0o700)
@@ -128,12 +132,207 @@ class ClusterTest(unittest.TestCase):
                         patch.object(distributed, "REMOTE", code),
                         patch.dict(os.environ, ZAVOD_TOKEN="must-not-leak")):
             self.fixtures.enter_context(setting)
+        if bare:
+            return
         for index in (1, 2):
             host = self.service.host_snapshot()[index]
             sample = build_hosts.probe_host({**host, "cluster_image": "localhost/test:1"})
             self.assertTrue(sample["image_ready"], sample)
             self.stores[index] = sample["identity"]["store"]
         self.refresh()
+
+    def bare_cluster(self):
+        self.fixture_hosts(bare=True)
+        form = self.form(1, 2)
+        del form["image"]
+        with self.assertRaises(Invalid):
+            self.service.command("add-cluster", form)
+        self.service.command("add-cluster", {**form, "deployment": "bare-metal"})
+        self.refresh_bare()
+
+    def refresh_bare(self):
+        for index in (1, 2):
+            check = self.service.build_hosts.hosts[index]
+            check.sample = {**build_hosts.probe_host(check.config), "checked_at": int(time())}
+            self.assertNotIn("store", check.sample["identity"])
+
+    def bare_task(self):
+        task = self.task()
+        repo = self.root / "alpha"
+        (repo / ".zavod").mkdir()
+        (repo / "value").write_text("pinned")
+        (repo / ".zavod/experiment").write_text(f"""set -eu
+test -z "${{SSH_CONNECTION:-}}${{SSH_AUTH_SOCK:-}}${{ZAVOD_TOKEN:-}}${{FIXTURE_NODE:-}}"
+bus='{self.root}'
+node=$('{sys.executable}' -c 'import json,sys; print(json.load(open(sys.argv[1]))["index"])' "$ZAVOD_CONFIG")
+case "$1" in
+  prepare) test "$(cat value)" = pinned
+           mkfifo hold up
+           if test "$node" = 1; then mkfifo "$bus/reply"; fi
+           touch "$bus/prepared-$node" ;;
+  start) test -f "$bus/prepared-1"
+         echo "service $node"
+         echo "$node" > up
+         if test "$node" = 1; then cat value > "$bus/reply"; fi
+         cat hold ;;
+  ready) test "$(cat up)" = "$node"
+         touch "$bus/ready-$node" ;;
+  scenario) test "$node" = 0
+            test -f "$bus/ready-0"
+            test -f "$bus/ready-1"
+            if test -p "$bus/node1/silent"; then printf running > "$bus/node1/silent"; cat hold; fi
+            echo "peer replied $(cat "$bus/reply")" ;;
+esac
+""")
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qm", "service"], cwd=repo, check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET revision=? WHERE id=?", (revision, task))
+        return task, revision
+
+    def test_bare_metal_requires_explicit_matching_and_healthy_manager(self):
+        self.bare_cluster()
+        task = self.task()
+        self.request(task)
+        self.assertIsNone(self.claim(8))
+        self.assertIn("podman", self.service.command("jobs", {})[0]["waiting"])
+        self.request(self.task("beta"), BARE)
+        offline = self.root / "node2/offline"
+        offline.touch()
+        self.refresh_bare()
+        self.assertIsNone(self.claim(8))
+        self.assertEqual(self.service.view({"page": "build-hosts"})["clusters"][0]["status"],
+                         "bare-metal runtime unavailable")
+        offline.unlink()
+        self.refresh_bare()
+        self.assertEqual(self.claim()["assignment"]["deployment"], "bare-metal")
+
+    def test_queued_agent_request_keeps_deployment_when_cluster_is_edited(self):
+        cluster = self.create(1, 2)
+        task = self.task()
+        revision = self.store.task(task)["revision"]
+        result = dict(action="experiment", message="probe", pass_condition="pinned", input_options=[], cluster=BARE)
+        validate_result("implement", result, clusters=True)
+        with self.store.db:
+            self.store.enqueue(task, "implement", revision)
+            self.store.finish(self.claim(), result, revision)
+        self.assertIsNone(self.claim(8))
+        form = {**cluster, **self.form(1, 2), "deployment": "bare-metal", "image": ""}
+        self.service.command("edit-cluster", form)
+        self.assertIsNone(self.claim(8))  # Previous image checks cannot authorize host execution.
+        self.fixture_hosts(bare=True)
+        self.refresh_bare()
+        job = self.claim()
+        self.assertEqual(job["cluster"], BARE)
+        self.assertEqual(job["assignment"]["deployment"], "bare-metal")
+        self.assertEqual(job["assignment"]["revision"], revision)
+
+    def test_bare_metal_pinned_deployment_without_podman(self):
+        self.bare_cluster()
+        task, revision = self.bare_task()
+        job = self.request(task, BARE, revision=revision)
+        repo = self.root / "alpha"
+        (repo / "value").write_text("later")
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                        "commit", "-qam", "advance"], cwd=repo, check=True)
+        with patch.object(self.runner, "run", wraps=self.runner.run) as evaluate:
+            self.service.start()
+            self.wait(lambda: self.store.job(job)["status"] in ("failed", "done")
+                      and not self.store.rows("SELECT * FROM reservations"))
+            turn = self.store.job(job)
+            self.assertEqual(turn["outcome"], "pass", (turn, self.store.chat(task)))
+            self.assertEqual(turn["result_revision"], revision)
+            context = evaluate.call_args.args[0]
+            self.assertEqual(context["clusters"][0]["deployment"], "bare-metal")
+            evidence = context["distributed_evidence"]
+            self.assertEqual(evidence["Host #1"]["scenario"]["output"], "peer replied pinned")
+            self.assertEqual(evidence["Host #2"]["logs"]["output"], "service 1")
+            for index in (1, 2):
+                root = self.root / f"node{index}"
+                name = "zavod-" + turn["assignment"]["run"]
+                self.assertFalse((root / name).exists())
+                self.assertTrue((root / (name + "-start.service") / "inactive").exists())
+
+    def start_bare_node(self):
+        self.bare_cluster()
+        task, revision = self.bare_task()
+        self.request(task, BARE)
+        job = self.claim()
+        self.request(self.task("beta"), BARE)
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
+        node = snapshot["nodes"][0]
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(["git", "archive", revision], cwd=job["repository"], stdout=archive, check=True)
+            archive.seek(0)
+            distributed.remote(Control(), snapshot, node, "deploy", 5, stdin=archive)
+        with tempfile.TemporaryFile() as config:
+            config.write(b'{"index": 0}')
+            config.seek(0)
+            distributed.remote(Control(), snapshot, node, "prepare", 5, stdin=config)
+        (self.root / "prepared-1").touch()
+        distributed.remote(Control(), snapshot, node, "start", 5)
+        (self.root / "ready-0").touch()
+        (self.root / "ready-1").touch()
+        return snapshot
+
+    def test_bare_metal_disconnected_scenario_expires_without_cleanup(self):
+        snapshot = self.start_bare_node()
+        node = snapshot["nodes"][0]
+        root = self.root / "node1"
+        name = "zavod-" + snapshot["run"]
+        os.mkfifo(root / "expired")
+        try:
+            with os.fdopen(os.open(root / "expired", os.O_RDONLY | os.O_NONBLOCK), "rb") as expired:
+                session = self.disconnected_scenario(snapshot, timeout=60, run_remaining=2)
+                self.assertTrue(select.select([expired], [], [], 6)[0])
+                self.assertEqual(expired.read().decode(), name + "-scenario.service")
+                self.assertNotEqual(session.wait(timeout=5), 0)
+                self.assertFalse((root / (name + "-scenario.service") / "stop").exists())
+        finally:
+            distributed.remote(Control(), snapshot, node, "cleanup", 5)
+
+    def test_bare_metal_disconnect_restart_and_verified_cleanup(self):
+        snapshot = self.start_bare_node()
+        node = snapshot["nodes"][0]
+        session = self.disconnected_scenario(snapshot, timeout=15, run_remaining=60)
+        root = self.root / "node1"
+        name = "zavod-" + snapshot["run"]
+        scenario = root / (name + "-scenario.service")
+        self.assertLessEqual(float((scenario / "lifetime").read_text()), 15)
+        start = root / (name + "-start.service")
+        token = (start / "description").read_text()
+        owner = root / (name + ".owner")
+        hidden = owner.rename(root / "hidden")
+        with self.assertRaisesRegex(Invalid, "ownership"):
+            distributed.remote(Control(), snapshot, node, "cleanup", 5)
+        self.assertFalse((scenario / "stop").exists())
+        hidden.rename(owner)
+        (start / "hidden").touch()
+        with self.assertRaisesRegex(Invalid, "worker still running"):
+            distributed.remote(Control(), snapshot, node, "cleanup", 5)
+        (start / "hidden").unlink()
+        (start / "description").write_text("foreign")
+        self.recover()
+        self.wait(lambda: self.store.one("SELECT error FROM reservations")["error"])
+        self.assertNotEqual(session.wait(timeout=5), 0)
+        self.assertTrue((scenario / "inactive").exists())
+        self.assertFalse((start / "stop").exists())
+        self.assertTrue((root / name).exists())
+        with self.service.changed:
+            self.refresh_bare()
+            self.assertIsNone(self.claim())
+        (start / "description").write_text(token)
+        self.recover()
+        self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
+        with self.service.changed:
+            self.refresh_bare()
+            self.assertNotEqual(self.claim()["assignment"]["run"], snapshot["run"])
+        self.assertTrue((start / "inactive").exists())
+        self.assertFalse((root / name).exists())
+        with self.assertRaisesRegex(Invalid, "closed"):
+            distributed.remote(Control(), snapshot, node, "deploy", 5)
 
     def test_probe_verifies_stable_machine_account_and_image(self):
         self.fixture_hosts()

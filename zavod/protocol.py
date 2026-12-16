@@ -72,13 +72,26 @@ def labels(values):
     return sorted(names)
 
 
+DEPLOYMENTS = ("podman", "bare-metal")
+
+
+def deployment(value):
+    mode = value.get("deployment", "podman")
+    if mode not in DEPLOYMENTS:
+        raise Invalid("Choose Podman or bare-metal deployment")
+    return mode
+
+
 def cluster_request(value):
-    if not isinstance(value, dict) or set(value) != {"min_hosts", "labels"}:
+    if not isinstance(value, dict) or set(value) - {"deployment"} != {"min_hosts", "labels"}:
         raise Invalid("Specify min_hosts and labels for a distributed experiment")
     count = integer(value["min_hosts"], "minimum hosts")
     if count < 2:
         raise Invalid("A distributed experiment requires at least two hosts")
-    return {"min_hosts": count, "labels": labels(value["labels"])}
+    request = {"min_hosts": count, "labels": labels(value["labels"])}
+    if "deployment" in value:
+        request["deployment"] = deployment(value)
+    return request
 
 
 def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False, clusters=False):
@@ -94,9 +107,10 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
         if clusters:
             fields["cluster"] = {
                 "type": ["object", "null"],
-                "properties": {"min_hosts": {"type": "integer"},
+                "properties": {"deployment": {"type": "string", "enum": list(DEPLOYMENTS)},
+                               "min_hosts": {"type": "integer"},
                                "labels": {"type": "array", "items": {"type": "string"}}},
-                "required": ["min_hosts", "labels"], "additionalProperties": False,
+                "required": ["deployment", "min_hosts", "labels"], "additionalProperties": False,
             }
     if resolve_conflicts:
         fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}

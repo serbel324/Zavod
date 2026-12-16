@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES, MODEL_FIELDS
+from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS
 
 
 def parser():
@@ -89,6 +89,7 @@ def parser():
     experiment.add_argument("--pass-condition", required=True)
     experiment.add_argument("--min-hosts", type=int, help="Request a dedicated cluster with at least this many hosts")
     experiment.add_argument("--label", action="append", help="Required cluster capability (repeatable)")
+    experiment.add_argument("--deployment", choices=DEPLOYMENTS, help="Request a cluster with this deployment mode")
     command("model-catalog", "List Codex models, reasoning levels and fast mode support")
     config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
@@ -249,10 +250,12 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
-        if command == "experiment" and ("min_hosts" in body or "label" in body):
+        if command == "experiment" and {"min_hosts", "label", "deployment"} & body.keys():
             # An older server must reject this request instead of silently running it locally.
             command = "cluster-experiment"
             body["cluster"] = {"min_hosts": body.pop("min_hosts", 2), "labels": body.pop("label", [])}
+            if "deployment" in body:
+                body["cluster"]["deployment"] = body.pop("deployment")
         if command == "retry":
             jobs = body["jobs"]
             if len(jobs) == 1:

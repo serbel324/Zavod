@@ -1,4 +1,4 @@
-"""Sent over verified SSH with REMOTE_IDENTITY. Never run repository code on the login host."""
+"""Sent over verified SSH with REMOTE_IDENTITY and the deployment helpers."""
 import fcntl
 import json
 import os
@@ -45,7 +45,8 @@ def operate(identity):
     if phase != "cleanup" and address != observation["address"]:
         raise ValueError("Host address changed")
 
-    # A disconnected session can still be launching Podman. Serialize even
+    upload = receive(remaining) if not image and phase in ("deploy", "prepare") else None
+    # A disconnected session can still be launching a workload. Serialize even
     # across SSH connections, and leave the closed marker for late arrivals.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     name = "zavod-" + run
@@ -68,6 +69,9 @@ def operate(identity):
                 os.close(directory_fd)
     elif state:
         raise ValueError("Run closed")
+
+    if not image:
+        return bare_metal(directory, name, phase, lock, upload, remaining, run_deadline)
 
     # Only creation can bring a workload back after cleanup. All other
     # operations target a verified immutable ID and may race forced removal.

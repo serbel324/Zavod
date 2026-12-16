@@ -8,7 +8,7 @@ from time import time
 import uuid
 
 from .build_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
-from .protocol import Invalid, integer, labels, nonempty
+from .protocol import Invalid, deployment, integer, labels, nonempty
 
 
 SCHEMA = """
@@ -54,10 +54,17 @@ def configure(store, command, data, hosts):
             store.db.execute("DELETE FROM clusters WHERE id=?", (cluster,))
             return {"id": cluster}
     name = nonempty(data.get("name"), "Cluster name")
-    image = nonempty(data.get("image"), "Podman image")
+    # Existing rows always have a nonempty image. Only an explicit opt-in
+    # can store an empty image and execute repository code on the host.
+    if deployment(data) == "bare-metal":
+        if data.get("image"):
+            raise Invalid("Bare-metal clusters do not use an image")
+        image = ""
+    else:
+        image = nonempty(data.get("image"), "Podman image")
     if len(name) > 100 or not name.isprintable():
         raise Invalid("Enter a printable cluster name up to 100 characters")
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}", image):
+    if image and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}", image):
         raise Invalid("Enter a local Podman image name or digest")
     members = data.get("members")
     if not isinstance(members, list) or len(members) < 2:
@@ -89,6 +96,7 @@ def inventory(store, hosts):
     clusters = store.rows("""SELECT c.*, r.job,r.cleaning,r.error FROM clusters c
                              LEFT JOIN reservations r ON r.cluster=c.id ORDER BY c.id""")
     for cluster in clusters:
+        cluster["deployment"] = "podman" if cluster["image"] else "bare-metal"
         cluster["labels"] = json.loads(cluster["labels"])
         members = store.rows("SELECT * FROM cluster_members WHERE cluster=? ORDER BY host", cluster["id"])
         cluster["hosts"] = [member["host"] for member in members]
@@ -100,7 +108,9 @@ def inventory(store, hosts):
                 cluster["status"] = "host unavailable"
             elif any(host["identity"][key] != member[key] for key in ("machine", "account")):
                 cluster["status"] = "identity changed"
-            elif not host.get("image_ready") or host.get("cluster_image") != cluster["image"]:
+            elif not cluster["image"] and not host.get("bare_metal_ready"):
+                cluster["status"] = "bare-metal runtime unavailable"
+            elif cluster["image"] and (not host.get("image_ready") or host.get("cluster_image") != cluster["image"]):
                 cluster["status"] = "image unavailable"
             else:
                 address = ip_address(host["identity"]["address"])
@@ -113,15 +123,17 @@ def inventory(store, hosts):
 
 
 def capabilities(clusters):
-    return [{"name": item["name"], "hosts": len(item["hosts"]), "labels": item["labels"], "status": item["status"]}
+    return [{"name": item["name"], "hosts": len(item["hosts"]), "deployment": item["deployment"],
+             "labels": item["labels"], "status": item["status"]}
             for item in clusters]
 
 
 def match(request, clusters):
-    suitable = [item for item in clusters if len(item["hosts"]) >= request["min_hosts"]
+    mode = deployment(request)
+    suitable = [item for item in clusters if item["deployment"] == mode and len(item["hosts"]) >= request["min_hosts"]
                 and set(request["labels"]).issubset(item["labels"])]
     if not suitable:
-        return None, "No cluster matches the requested host count and labels"
+        return None, f"No {mode} cluster matches the requested host count and labels"
     for item in sorted(suitable, key=lambda item: len(item["hosts"])):
         if item["status"] == "available":
             return item, "Waiting for scheduler capacity"
@@ -130,7 +142,7 @@ def match(request, clusters):
 
 def reserve(store, job, cluster, hosts):
     assignment = {"name": cluster["name"], "run": uuid.uuid4().hex, "attempt": job["attempts"] + 1,
-                  "revision": job["revision"], "hosts": len(cluster["hosts"])}
+                  "revision": job["revision"], "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
     nodes = [{key: hosts[host][key] for key in ("id", "hostname", "ssh_user", "port", "identity")}
              for host in cluster["hosts"]]
     snapshot = {**assignment, "nodes": nodes, "image": cluster["image"]}
@@ -138,5 +150,5 @@ def reserve(store, job, cluster, hosts):
                      (cluster["id"], job["id"], assignment["run"], json.dumps(snapshot)))
     store.db.execute("UPDATE jobs SET assignment=? WHERE id=?", (json.dumps(assignment), job["id"]))
     store.message(job["task"], "scheduler",
-                  f"Reserved {cluster['name']} ({len(nodes)} hosts) for turn #{job['id']}, "
+                  f"Reserved {cluster['name']} ({cluster['deployment']}, {len(nodes)} hosts) for turn #{job['id']}, "
                   f"attempt {assignment['attempt']}, run {assignment['run']}.", job["revision"], job["id"])

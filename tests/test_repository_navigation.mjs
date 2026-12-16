@@ -961,6 +961,30 @@ test("cluster editing pins the displayed version and host identities across refr
     labels: ["ssd", "linux"], members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}]]);
 });
 
+test("bare-metal clusters and experiments explicitly opt in without a Podman image", async () => {
+  const repository = "/source";
+  const task = {id: 5, title: "Test", repository, revision: "pinned", state: "delivered", experiments: 1, turns: []};
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([repository], [task]);
+  await renderView();
+  await clickButton({action: "experiment"});
+  await submitForm({scenario: "read", pass_condition: "consistent", labels: "", "bare-metal": "on"}, element("#save"));
+  await clickButton({page: "build-hosts"});
+  const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
+  const cluster = {id: 3, version: 4, name: "Lab", deployment: "bare-metal", image: "", hosts: [1, 2], labels: [], status: "available"};
+  await renderView(undefined, [repository], {build_hosts: hosts, clusters: [cluster]});
+  assert.match(element("#content").innerHTML, /Bare metal · systemd/);
+  await clickButton({cluster: "3", clusterAction: "edit"});
+  assert.match(element("#fields").innerHTML, /name="bare-metal" type="checkbox" checked/);
+  assert.doesNotMatch(element("#fields").innerHTML, /name="image"[^>]*required/);
+  await submitForm({name: "Lab", "bare-metal": "on", image: "ignored", labels: "", "member-1": "on", "member-2": "on"}, element("#save"));
+  assert.deepEqual(clusterWrites, [
+    ["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "read", pass_condition: "consistent",
+      cluster: {deployment: "bare-metal", min_hosts: 2, labels: []}}],
+    ["/api/edit-cluster", {cluster: 3, version: 4, name: "Lab", deployment: "bare-metal", labels: [],
+      members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}],
+  ]);
+});
+
 test("distributed requests retain the displayed commit and show cluster waits without local slot advice", async () => {
   const repository = "/source";
   const task = {id: 5, title: "Test", repository, revision: "pinned", state: "delivered", experiments: 1, turns: []};

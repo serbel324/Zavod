@@ -29,6 +29,8 @@ class CliTest(unittest.TestCase):
             ([], "experiment", {}),
             (["--label", "ssd"], "cluster-experiment", {"cluster": {"min_hosts": 2, "labels": ["ssd"]}}),
             (["--min-hosts", "3"], "cluster-experiment", {"cluster": {"min_hosts": 3, "labels": []}}),
+            (["--deployment", "bare-metal"], "cluster-experiment",
+             {"cluster": {"min_hosts": 2, "labels": [], "deployment": "bare-metal"}}),
         ]:
             code, _, stderr, bodies = self.run_cli("experiment", "8", "run", "--pass-condition", "passes",
                                                    *options, responses=[{}], commands=[endpoint])

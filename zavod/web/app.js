@@ -555,7 +555,8 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.cluster) {
-      const needs = [turn.cluster.min_hosts + "+ hosts", ...turn.cluster.labels].join(" · ");
+      const needs = [turn.cluster.deployment === "bare-metal" ? "Bare metal" : "Podman",
+        turn.cluster.min_hosts + "+ hosts", ...turn.cluster.labels].join(" · ");
       const assigned = turn.assignment && turn.status !== "queued"
         ? " · " + turn.assignment.name + " · " + turn.assignment.hosts + " hosts · attempt " + turn.assignment.attempt : "";
       html += `<p class="meta">Distributed · ${escapeHTML(needs + assigned)}</p>`;
@@ -1079,7 +1080,7 @@ function clusterCard(cluster) {
   return `<article class="panel panel-pad host-card">
     <div class="item-head"><h3>${escapeHTML(cluster.name)}</h3>${badge(cluster.status)}</div>
     <p>${escapeHTML(members.join(" · "))}</p>
-    <p class="meta">Image · ${escapeHTML(cluster.image)}</p>
+    <p class="meta">${cluster.deployment === "bare-metal" ? "Bare metal · systemd" : "Podman · " + escapeHTML(cluster.image)}</p>
     <p class="meta">Labels · ${escapeHTML(cluster.labels.join(", ") || "None")}</p>
     ${cluster.error ? `<p class="error">${escapeHTML(cluster.error)}</p>` : ""}
     ${cluster.job ? `<p>Turn #${cluster.job}</p>` : `<div class="actions">
@@ -1131,7 +1132,7 @@ function paintBuildHosts() {
     ${view.clusters ? `<section class="host-section">
       <div class="item-head"><h2>Experiment clusters</h2>${action("add-cluster", "Add cluster")}</div>
       <p>${remoteActive} active · ${remoteQueued} queued</p>
-      <p class="hint">Each run reserves all members. Use dedicated Linux hosts with rootless Podman and a shared local image.</p>
+      <p class="hint">Each run reserves all members. Use dedicated Linux hosts with rootless Podman or a systemd user manager.</p>
       <div class="host-grid">${view.clusters.map(clusterCard).join("")}</div></section>` : ""}
     <section class="host-section"><h2>SSH connections</h2>
     ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
@@ -1464,7 +1465,10 @@ function clusterForm(cluster) {
   const hosts = view.build_hosts.filter(host =>
     !view.clusters.some(item => item.id !== cluster?.id && item.hosts.includes(host.id)));
   const fields = field("name", "Cluster name", cluster?.name, "text", true) +
-    field("image", "Local Podman image", cluster?.image, "text", true) +
+    `<label class="check"><input name="bare-metal" type="checkbox" ${cluster?.deployment === "bare-metal" ? "checked" : ""}>
+      Bare metal · run trusted code directly on the SSH account</label>
+    <p class="hint">Bare metal needs a dedicated account without secrets and a lingering systemd user manager. The image is ignored.</p>` +
+    field("image", "Local image (required for Podman)", cluster?.image) +
     field("labels", "Capability labels (comma-separated)", cluster?.labels.join(", ")) +
     `<p class="hint">Choose at least two verified hosts. Check SSH connections first if unavailable.</p>` +
     hosts.map(host => `<label class="check"><input type="checkbox" name="member-${host.id}"
@@ -1473,8 +1477,9 @@ function clusterForm(cluster) {
   modal(cluster ? "Edit cluster" : "Add cluster", fields, "Save cluster", form => {
     const members = hosts.filter(host => form.has("member-" + host.id))
       .map(host => ({host: host.id, key: host.member_key}));
+    const deployment = form.has("bare-metal") ? {deployment: "bare-metal"} : {image: form.get("image")};
     return api(cluster ? "edit-cluster" : "add-cluster", {
-      cluster: cluster?.id, version: cluster?.version, name: form.get("name"), image: form.get("image"),
+      cluster: cluster?.id, version: cluster?.version, name: form.get("name"), ...deployment,
       labels: clusterLabels(form), members,
     });
   });
@@ -1806,12 +1811,16 @@ function handleAction(id) {
       field("pass_condition", "Pass condition", "", "textarea", true) +
       `<label>Minimum cluster hosts<input type="number" min="2" name="min_hosts" placeholder="Local"></label>` +
       field("labels", "Required cluster labels (comma-separated)") +
-      '<p class="hint">Leave both blank for a local run. Labels alone request at least two hosts. Distributed runs require .zavod/experiment at this revision.</p>',
+      `<label class="check"><input name="bare-metal" type="checkbox">Request bare metal for trusted code</label>
+      <p class="hint">Leave all cluster fields blank for a local run. Distributed runs default to Podman and at least two hosts.
+      They require .zavod/experiment at this revision.</p>`,
       "Schedule experiment", form => {
         const labels = clusterLabels(form);
         const request = {task, revision, scenario: form.get("scenario"), pass_condition: form.get("pass_condition")};
-        if (!form.get("min_hosts") && !labels.length) return api("experiment", request);
-        return api("cluster-experiment", {...request, cluster: {min_hosts: Number(form.get("min_hosts") || 2), labels}});
+        if (!form.get("min_hosts") && !labels.length && !form.has("bare-metal")) return api("experiment", request);
+        const cluster = {min_hosts: Number(form.get("min_hosts") || 2), labels};
+        if (form.has("bare-metal")) cluster.deployment = "bare-metal";
+        return api("cluster-experiment", {...request, cluster});
       });
   }
   if (id === "config") return schedulerForm();

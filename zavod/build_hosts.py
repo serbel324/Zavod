@@ -190,6 +190,14 @@ def ssh_command(host):
         script += ("; test \"$(id -u)\" != 0 && python3 -I -c " + shlex.quote(f"exec({store!r})")
                    + " 2>/dev/null && podman --remote=false image exists " + shlex.quote(image)
                    + " && echo zavod-image-ready; exit 0")
+    elif host.get("cluster_image") == "":
+        # A lingering user manager keeps services alive between SSH sessions.
+        script += ('; unset DBUS_SESSION_BUS_ADDRESS; export XDG_RUNTIME_DIR=/run/user/$(id -u); '
+                   'test "$(id -u)" != 0 && command -v tar >/dev/null '
+                   '&& test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes '
+                   '&& systemctl --user show -p Version >/dev/null '
+                   '&& systemd-run --user --quiet --collect --wait --property=ExitType=cgroup /bin/true '
+                   '&& echo zavod-bare-metal-ready; exit 0')
     # SSH passes the command through the login shell. The Python source stays
     # on one line for csh, and the metrics script still runs under /bin/sh.
     remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({REMOTE_GUARD!r})",
@@ -254,6 +262,8 @@ def probe_host(host):
             if "identity" in result and (match := re.fullmatch(r"zavod-store ([0-9a-f]{64})", line)):
                 result["identity"]["store"] = match[1]
         result["image_ready"] = "zavod-image-ready" in metrics and "store" in result.get("identity", {})
+    elif host.get("cluster_image") == "":
+        result["bare_metal_ready"] = "zavod-bare-metal-ready" in metrics
     return result
 
 
