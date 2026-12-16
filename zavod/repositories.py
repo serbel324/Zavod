@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
 from functools import partial
+import hashlib
 from http import HTTPStatus
 import json
 import logging
@@ -12,6 +13,7 @@ import re
 import selectors
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2220,13 +2222,37 @@ def check_merge_checkout(checkout, base, *, run_git=git):
     return head, untracked_paths(checkout, run_git)
 
 
+def file_digest(stream):
+    digest = hashlib.sha256()
+    while chunk := stream.read(1024 * 1024):
+        digest.update(chunk)
+    return digest.digest()
+
+
+def discard_captured_file(path, changed_at, digest):
+    # Rename cannot revoke an existing writer's descriptor. Keep the inode
+    # readable through unlink, then check the bytes including any last write.
+    with path.open("rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if metadata.st_ctime_ns != changed_at:
+            raise Invalid("Tracked files changed during worktree cleanup.")
+        path.unlink()
+        if file_digest(stream) != digest:
+            stream.seek(0)
+            with path.open("xb") as restored:
+                shutil.copyfileobj(stream, restored)
+                os.fchmod(restored.fileno(), metadata.st_mode & 0o777)
+            raise Invalid("Tracked files changed during worktree cleanup.")
+
+
 def discard_tracked_files(checkout, revision, run_git):
     # A writer can still reach the moved checkout through an open directory.
     # Capture each file by rename before comparing it with the approved tree.
     # Keep staging on the checkout filesystem and outside automatic cleanup
     # so a failed restore never discards the only copy of an edit.
     staging = Path(tempfile.mkdtemp(dir=checkout.parent, prefix=f"{checkout.name}-files-"))
-    captured = []
+    captured = set()
+    fingerprints = {}
     try:
         files = staging / "files"
         files.mkdir()
@@ -2244,10 +2270,19 @@ def discard_tracked_files(checkout, revision, run_git):
                 if str(path) not in tracked:
                     continue
                 os.rename(name, files / path, src_dir_fd=parent)
-                captured.append(path)
+                captured.add(path)
+                # Fingerprint the actual checkout bytes before Git validates
+                # them, since filters can make them differ from the blob.
+                metadata = (files / path).lstat()
+                if stat.S_ISREG(metadata.st_mode):
+                    with (files / path).open("rb") as stream:
+                        fingerprints[path] = (metadata.st_ctime_ns, file_digest(stream))
         if run_git(checkout, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", revision, "--",
                    absent_status=1, env=env) is None:
             raise Invalid("Tracked files changed during worktree cleanup.")
+        for path, (changed_at, digest) in fingerprints.items():
+            discard_captured_file(files / path, changed_at, digest)
+            captured.remove(path)
     except Exception:
         restore_error = None
         for path in captured:
@@ -2256,6 +2291,13 @@ def discard_tracked_files(checkout, revision, run_git):
                 os.link(files / path, checkout / path, follow_symlinks=False)
             except OSError as error:
                 restore_error = error
+        # Rebuild discarded files from the locked index without overwriting
+        # new saves. The merge control may already be cancelled.
+        discarded = fingerprints.keys() - captured
+        if discarded:
+            cleanup_git = guarded_local_git()
+            cleanup_git(checkout, "checkout-index", "-z", "--stdin", preserve_output=True,
+                        input_text="".join(f"{path}\0" for path in discarded))
         if restore_error:
             raise Invalid(f"Could not restore all captured files from {files}. {restore_error}") from restore_error
         shutil.rmtree(staging)

@@ -1026,6 +1026,41 @@ class Harness(unittest.TestCase):
             self.assertEqual((worktree / name).read_text(), contents)
         self.assertEqual(list(worktree.parent.iterdir()), [worktree])
 
+    def test_merge_preserves_a_tracked_append_through_an_open_file_at_unlink(self):
+        # The root file is discarded first, so recovery also has to restore it.
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/feature").write_text("original\n")
+        git(self.repo, "add", "nested/feature")
+        git(self.repo, "commit", "-qm", "Add nested file")
+        task = self.submit("Append during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        feature = worktree / "nested/feature"
+        unlink = os.unlink
+
+        with feature.open("a") as writer:
+            def save_before_unlink(path, *, dir_fd=None):
+                if (not writer.closed and Path(path).name == feature.name
+                        and os.path.samestat(os.stat(path, dir_fd=dir_fd), os.fstat(writer.fileno()))):
+                    writer.write("saved during cleanup\n")
+                    writer.close()
+                unlink(path, dir_fd=dir_fd)
+
+            with (patch("zavod.repositories.os.unlink", save_before_unlink),
+                  self.assertLogs("zavod.service", level="WARNING")):
+                result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved,
+                                  base="main", project=None)
+            self.assertTrue(writer.closed)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(feature.read_text(), "original\nsaved during cleanup\n")
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+
     def test_refresh_preserves_tracked_edits_hidden_from_git_status(self):
         task = self.submit("Edit a file marked assume-unchanged")
         self.service.start()
