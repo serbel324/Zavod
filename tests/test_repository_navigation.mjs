@@ -193,6 +193,13 @@ function mockWorkspace(repositories, tasks = [], {
           resolve(response(draft));
         }}));
       }
+      if (path === "/api/enable-auto-merge") {
+        const {task: id} = JSON.parse(body);
+        const task = tasks.find(candidate => candidate.id === id);
+        if (task?.state !== "active") return Promise.resolve(failure("Task is no longer active"));
+        task.auto_merge = 1;
+        return Promise.resolve(response(task));
+      }
       if (path === "/api/submit") {
         const request = JSON.parse(body);
         const {task: id, human_design_review: expected, expected_auto_merge} = request;
@@ -2141,6 +2148,38 @@ test("editing a draft reports a failure to save the requested automatic merge se
   await pending;
   assert.equal(element("#dialog").open, true);
   assert.match(element("#form-error").textContent, /did not save.*automatic merge/);
+});
+
+test("Task actions can enable automatic merge once for an active task", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Handle <input>", repository, state: "active", turns: [], auto_merge: 0};
+  const {element, clickButton, submitForm, renderView} = mockWorkspace([repository], [task]);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /data-action="enable-auto-merge"/);
+  await clickButton({action: "enable-auto-merge"});
+  assert.match(element("#dialog-title").textContent, /task #7/);
+  assert.match(element("#fields").innerHTML, /Handle &lt;input&gt;/);
+  assert.equal(task.auto_merge, 0);
+  await submitForm({}, element("#save"));
+  await renderView();
+  assert.match(content.innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  assert.doesNotMatch(content.innerHTML, /data-action="enable-auto-merge"/);
+});
+
+test("delivery while confirming automatic merge leaves the task unchanged", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Manual merge", repository, state: "active", turns: [], auto_merge: 0};
+  const {element, clickButton, submitForm, renderView} = mockWorkspace([repository], [task]);
+  await renderView();
+  await clickButton({action: "enable-auto-merge"});
+  task.state = "delivered";
+  await renderView();
+  assert.doesNotMatch(element("#content").innerHTML, /data-action="enable-auto-merge"/);
+  await submitForm({}, element("#save"));
+  assert.equal(element("#dialog").open, true);
+  assert.match(element("#form-error").textContent, /no longer active/);
+  assert.equal(task.auto_merge, 0);
 });
 
 test("immediate and saved draft submissions guard the displayed automatic merge setting across edits", async () => {

@@ -334,6 +334,13 @@ class CliTest(unittest.TestCase):
                     code, _, stderr, bodies = self.run_cli(*args, flag, responses=responses)
                     self.assertEqual((code, stderr, bodies), (0, "", expected))
 
+    def test_enable_auto_merge_targets_an_existing_task(self):
+        task = {"id": 8, "state": "active", "auto_merge": 1}
+        code, stdout, stderr, bodies = self.run_cli(
+            "enable-auto-merge", "8", responses=[task], commands=["enable-auto-merge"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 8}]))
+        self.assertEqual(json.loads(stdout), task)
+
     def test_submit_with_auto_merge_checks_server_support_before_queueing(self):
         code, stdout, stderr, bodies = self.run_cli("submit", "1", "--auto-merge", responses=[{"id": 1}])
         self.assertEqual((code, stdout, bodies), (1, "", [{"task": 1}]))

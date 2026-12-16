@@ -989,6 +989,54 @@ class Harness(unittest.TestCase):
         self.assertEqual(set(versions), {str(self.repo), str(linked)})
         self.assertEqual(versions[str(self.repo)], versions[str(linked)])
 
+    def test_enable_auto_merge_during_review_merges_only_the_final_approved_revision(self):
+        task = self.cmd("draft", title="cycle", experiments=False)["id"]
+        self.cmd("submit", task=task)
+        run = self.runner.run
+
+        def enable_during_first_review(context, control, record_model):
+            if context["turn"]["stage"] == "code_review" and not context["issues"]:
+                before = self.cmd("show", task=task)
+                for _ in range(2):
+                    self.assertTrue(self.cmd("enable-auto-merge", task=task)["auto_merge"])
+                self.assertEqual(self.cmd("show", task=task), dict(before, auto_merge=1))
+            return run(context, control, record_model)
+
+        with patch.object(self.runner, "run", enable_during_first_review):
+            self.service.start()
+            self.wait_idle()
+
+        result = self.cmd("show", task=task)
+        first, final = [turn for turn in result["turns"] if turn["stage"] == "code_review"]
+        self.assertEqual((first["outcome"], final["outcome"]), ("changes", "approve"))
+        self.assertNotEqual(first["revision"], final["revision"])
+        merge, = [turn for turn in result["turns"] if turn["stage"] == "auto_merge"]
+        self.assertEqual((result["state"], merge["outcome"]), ("merged", "merged"))
+        self.assertEqual(merge["revision"], final["revision"])
+        self.assertEqual(merge["result_revision"], final["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), final["revision"])
+
+    def test_enable_auto_merge_rejects_drafts_and_late_requests(self):
+        task = self.cmd("draft", title="Manual merge")["id"]
+
+        def reject(state):
+            before = self.cmd("show", task=task)
+            self.assertEqual((before["state"], before["auto_merge"]), (state, 0))
+            with self.assertRaises(Invalid):
+                self.cmd("enable-auto-merge", task=task)
+            self.assertEqual(self.cmd("show", task=task), before)
+
+        reject("draft")
+        submitted = self.cmd("submit", task=task)
+        with self.store.db:
+            for action in ("submit", "approve"):
+                turn = self.store.claim(0)
+                self.store.finish(turn, {"action": action, "message": action}, turn["revision"])
+        reject("delivered")
+        with self.store.db:
+            self.store.mark_merged(submitted["repository"], submitted["branch"], submitted["revision"])
+        reject("merged")
+
     def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
         draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)
         task = self.cmd("submit", task=draft["id"])

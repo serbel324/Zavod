@@ -89,6 +89,8 @@ Set **Branch name** to `area/component/feature`, for example `storage/disk/impro
 
 Open **Queue** to choose a task. On wider screens, use the arrows beside **Queue** to move between tasks. Expand **Details** on the task’s **Overview** to see its branch, revision and settings.
 
+To merge an active task automatically after code approval, choose **Enable auto-merge** in the **…** menu beside the task title or run `python3 -m zavod enable-auto-merge TASK_ID`. The current turn continues. If review requires changes, Zavod waits for approval of the revised code.
+
 When a task is **Waiting for input**, its question appears at the top of **Overview**. Choose a suggested answer or use **Write a custom answer** to resume that turn. You can also answer from **Turns**. Sending a message in **Discussion** resumes all turns waiting for answers on that task. Human design approval is a separate step.
 
 The **Discussion** panel shows recent messages beside the task. Select a message to open it in context, or select the panel heading for the full history. On narrow screens or with the panel hidden, use the **Discussion** tab.

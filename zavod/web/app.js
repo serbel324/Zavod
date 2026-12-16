@@ -675,6 +675,7 @@ function taskHeading(task) {
     ${draft ? `<div class="draft-actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     <details class="task-options" data-popup><summary aria-label="Task actions" title="Task actions">${reviewIcon("more")}</summary>
       <div>${action("open-discussion", "Full discussion")}${action("reply", "Add message")}
+        ${task.state === "active" && !task.auto_merge ? action("enable-auto-merge", "Enable auto-merge") : ""}
         ${registered ? action("task-helper", "Ask helper") : ""}${action("delete", "Delete task")}</div>
     </details>`;
 }
@@ -1301,6 +1302,8 @@ async function submitTask(task, settings) {
   }
 }
 
+const autoMergeWarning = '<p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>';
+
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
   const repository = selectedRepository;
@@ -1318,7 +1321,7 @@ function taskForm(edit) {
     <label class="check"><input type="checkbox" name="human_design_review" ${task.human_design_review ? "checked" : ""}> Require human approval after automated design review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
     <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
-    <p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>`;
+    ${autoMergeWarning}`;
   modal(edit ? "Edit draft" : "New task", fields, "Save draft", async (form, submitter, isCurrent) => {
     const submitNow = !edit && submitter === $("#submit-task");
     const values = {...Object.fromEntries(form), design: form.has("design"),
@@ -1660,6 +1663,11 @@ function handleAction(id) {
       });
   }
   if (id === "new" || id === "edit") return taskForm(id === "edit");
+  if (id === "enable-auto-merge") {
+    return modal(`Enable automatic merge for task #${task}?`, `<p>${escapeHTML(view.detail.title)}</p>
+      <p>Zavod will merge the approved revision automatically after code review.</p>
+      ${autoMergeWarning}`, "Enable automatic merge", () => api("enable-auto-merge", {task}));
+  }
   if (id === "delete") {
     return modal(`Delete task #${task}?`, `<p>${escapeHTML(view.detail.title)}</p>
       <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
