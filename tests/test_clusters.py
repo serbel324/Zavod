@@ -324,7 +324,8 @@ Path.mkdir = interrupted
         self.assertEqual(list(node.glob(name + "*")), [node / (name + ".lock")])
         self.assertTrue((foreign / "keep").exists())
 
-    def test_bare_metal_cleanup_read_only_tree_leaves_external_target_untouched(self):
+    @unittest.skipIf(os.geteuid() == 0, "Root can bypass directory permissions")
+    def test_bare_metal_cleanup_restricted_tree_leaves_external_target_untouched(self):
         snapshot = self.start_bare_node()
         root = self.root / "node1" / ("zavod-" + snapshot["run"])
         external = self.root / "external"
@@ -335,9 +336,12 @@ Path.mkdir = interrupted
         module.mkdir(parents=True)
         (module / "file").write_text("build output")
         (module / "link").symlink_to(external, target_is_directory=True)
-        for directory in (external, module, cache):
+        for directory in (external, cache):
             directory.chmod(0o555)
+        module.chmod(0)
         try:
+            with self.assertRaises(PermissionError):
+                os.listdir(module)
             self.recover()
             self.assert_bare_reassigned(snapshot)
             self.assertFalse(root.exists())

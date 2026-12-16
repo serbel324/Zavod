@@ -62,16 +62,34 @@ def receive(remaining):
     raise TimeoutError("Upload timed out")
 
 
+def restore_directory_access(path, parent_fd=None):
+    info = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o700 == 0o700:
+        return
+    mode = stat.S_IMODE(info.st_mode) | 0o700
+    if not hasattr(os, "O_PATH"):
+        os.chmod(path, mode, dir_fd=parent_fd, follow_symlinks=False)
+        return
+    # Linux O_PATH pins even a mode-000 directory without read access.
+    # Use its procfs handle because fchmod rejects O_PATH descriptors.
+    fd = os.open(path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if not os.path.samestat(info, os.fstat(fd)):
+            raise ValueError("Directory changed during cleanup")
+        os.chmod(f"/proc/self/fd/{fd}", mode)
+    finally:
+        os.close(fd)
+
+
 def remove_workspace(root):
     try:
         shutil.rmtree(root)
     except PermissionError:
-        # Build caches can contain read-only directories. Only change opened
-        # directories, never files (possibly hard-linked) or symlink targets.
-        for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
-            info = os.fstat(fd)
-            if info.st_uid == os.geteuid() and info.st_mode & 0o700 != 0o700:
-                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)
+        # Repair each directory before fwalk needs to open it for reading.
+        restore_directory_access(root)
+        for _, children, _, fd in os.fwalk(root, topdown=True, follow_symlinks=False):
+            for child in children:
+                restore_directory_access(child, fd)
         shutil.rmtree(root)
 
 
