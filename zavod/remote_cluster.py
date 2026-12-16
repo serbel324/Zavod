@@ -3,13 +3,35 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import sys
+from time import monotonic, time
 
 
 def operate(identity):
-    run, phase, machine, account, address, image = sys.argv[1:]
+    run, phase, machine, account, address, image, store, sent, timeout, run_remaining = sys.argv[1:]
+    # Charge SSH setup against both budgets, then use a monotonic clock. A
+    # slow host clock must never extend the durations supplied by the server.
+    origin = monotonic() - max(0, time() - float(sent))
+    run_deadline = origin + float(run_remaining)
+    deadline = min(origin + float(timeout), run_deadline)
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"{phase} timed out")
+        return seconds
+
+    def verify_store():
+        try:
+            current = store_identity(remaining())
+        except (KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            raise ValueError("Cannot verify Podman store") from None
+        if current != store:
+            raise ValueError("Podman store changed")
+
     directory = Path(os.environ.get("ZAVOD_BUILD_HOST_LOCK_DIR") or "~/.zavod-build-hosts").expanduser()
     if not directory.is_absolute() or directory.is_symlink() or os.geteuid() == 0:
         raise ValueError("Invalid execution account")
@@ -27,6 +49,7 @@ def operate(identity):
     # across SSH connections, and leave the closed marker for late arrivals.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     name = "zavod-" + run
+    cidfile = directory / (name + ".cid")
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
     lock = os.fdopen(os.open(directory / (name + ".lock"), flags, 0o600), "r+")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -44,38 +67,72 @@ def operate(identity):
     elif lock.read():
         raise ValueError("Run closed")
 
+    # Only creation can bring a workload back after cleanup. All other
+    # operations target a verified immutable ID and may race forced removal.
+    if phase not in ("deploy", "cleanup"):
+        lock.close()
+    verify_store()
+
     def podman(*args, stdin=None, allowed=(0,)):
         # Drain the entire pipe while retaining only a bounded tail. Keep the
         # lock in the client too if this SSH session dies during a mutation.
-        with subprocess.Popen(["podman", "--remote=false", *args], pass_fds=(lock.fileno(),),
+        remaining()
+        fds = () if lock.closed else (lock.fileno(),)
+        with subprocess.Popen(["podman", "--remote=false", *args], pass_fds=fds, start_new_session=True,
                               stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT if args[0] in ("exec", "logs") else subprocess.DEVNULL) as command:
             tail = b""
-            while chunk := command.stdout.read(8192):
-                tail = (tail + chunk)[-4096:]
+            try:
+                while select.select([command.stdout], [], [], remaining())[0]:
+                    chunk = os.read(command.stdout.fileno(), 8192)
+                    if not chunk:
+                        break
+                    tail = (tail + chunk)[-4096:]
+                command.wait(timeout=remaining())
+            except (TimeoutError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(command.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if args[0] == "exec":
+                    # Losing the exec client need not stop processes inside the
+                    # container. Reconciliation still has to verify removal.
+                    subprocess.run(["podman", "--remote=false", "kill", container], timeout=10,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raise TimeoutError(f"{phase} timed out") from None
         output = tail.decode(errors="replace").strip()
         if command.returncode not in allowed:
             raise RuntimeError(f"podman {args[0]} exited {command.returncode}: {output}")
         return command.returncode, output
 
     if phase == "deploy":
+        lifetime = int(run_deadline - monotonic())
+        if lifetime < 1:
+            raise TimeoutError("Experiment deadline exceeded")
         podman("run", "-d", "--pull=never", "--network=host", "--http-proxy=false", "--image-volume=ignore",
-               "--timeout=1800", "--log-driver=k8s-file", "--log-opt=max-size=1mb",
-               "--name", name, "--label", "zavod.run=" + run,
+               f"--timeout={lifetime}", "--log-driver=k8s-file", "--log-opt=max-size=1mb",
+               "--name", name, "--cidfile", str(cidfile), "--label", "zavod.run=" + run,
                "--entrypoint", "/bin/sh", image, "-c",
                "while [ ! -f /tmp/zavod-start ]; do sleep 1; done; "
                "cd /tmp/zavod && touch /tmp/zavod-started && exec sh .zavod/experiment start")
+        lock.close()
     elif phase == "cleanup" and podman("container", "exists", name, allowed=(0, 1))[0] == 1:
+        # Podman records the ID outside its store and removes it with the
+        # container. A configuration change between info and run can hide it.
+        if cidfile.exists():
+            raise ValueError("Recorded container missing from Podman store")
+        verify_store()
         return ""
 
     _, record = podman("container", "inspect", "--format", '{{.ID}} {{index .Config.Labels "zavod.run"}}', name)
     container, owner = record.split()
-    if owner != run:
+    if owner != run or (cidfile.exists() and cidfile.read_text().strip() != container):
         raise ValueError("Container ownership mismatch")
     # Use the immutable ID for mutations, even if the name is reassigned.
     if phase == "cleanup":
         podman("rm", "--force", "--volumes", container)
         podman("container", "exists", container, allowed=(1,))
+        verify_store()
         return ""
     if phase == "logs":
         return podman("logs", "--tail", "50", container)[1]
@@ -101,7 +158,7 @@ def operate(identity):
 def main(identity):
     try:
         output = operate(identity)
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"error": str(error)}))
         return 1
     print(json.dumps({"run": sys.argv[1], "phase": sys.argv[2], "output": output}))

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -12,19 +13,36 @@ def main():
     _, local, operation, *args = sys.argv
     assert local == "--remote=false"
     root = Path(os.environ["FIXTURE_NODE"])
-    container = root / "container"
+    store = root / "alternate" if (root / "alternate").exists() else root
+    container = store / "container"
     owner = container / "owner"
-    if operation == "run":
+    if operation == "info":
+        assert args == ["--format", "json"]
+        print(json.dumps({"host": {}, "store": {"graphRoot": str(store), "runRoot": str(root),
+                                                "graphDriverName": "fixture"}}))
+    elif operation == "image":
+        return int(args == ["exists", "missing"])
+    elif operation == "run":
         assert "--pull=never" in args
         container.mkdir()
         owner.write_text(args[args.index("--label") + 1].split("=")[1])
+        cidfile = Path(args[args.index("--cidfile") + 1])
+        cidfile.write_text("immutable-id")
+        (container / "cidfile").write_text(str(cidfile))
+        (container / "lifetime").write_text(next(arg.split("=")[1] for arg in args if arg.startswith("--timeout=")))
     elif operation == "container" and args[0] == "exists":
         return int(not container.exists())
     elif operation == "container" and args[0] == "inspect":
         print("immutable-id", owner.read_text())
-    elif operation == "rm":
+    elif operation in ("kill", "rm"):
         assert args[-1] == "immutable-id"
-        shutil.rmtree(container)
+        if (container / "worker").exists():
+            os.kill(int((container / "worker").read_text()), signal.SIGKILL)
+            (container / "worker").unlink()
+            (root / "stopped").write_text(operation)
+        if operation == "rm":
+            Path((container / "cidfile").read_text()).unlink()
+            shutil.rmtree(container)
     elif operation == "logs":
         print("service log", root.name)
     elif operation == "exec":
@@ -36,6 +54,14 @@ def main():
             (container / "config").write_bytes(sys.stdin.buffer.read())
         elif command[0] == "tar":
             return subprocess.call(command, cwd=work)
+        elif command[-1] == "scenario" and (root / "silent").exists():
+            # Like an in-container process, this worker survives client death.
+            worker = subprocess.Popen([sys.executable, "-c", "import signal; signal.alarm(20); signal.pause()"],
+                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            (container / "worker").write_text(str(worker.pid))
+            with (root / "silent").open("w") as ready:
+                ready.write("running")
+            return worker.wait()
         else:
             if command[:2] == ["sh", "-c"] and command[2].startswith("touch /tmp/zavod-start "):
                 command = ["sh", ".zavod/experiment", "start"]

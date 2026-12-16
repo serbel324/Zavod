@@ -55,6 +55,30 @@ def identity(directory, initialize=False):
                 address=os.environ["SSH_CONNECTION"].split()[2])
 """
 
+REMOTE_STORE = """
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+def store_identity(timeout):
+    output = subprocess.check_output(["podman", "--remote=false", "info", "--format", "json"],
+                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    info = json.loads(output)
+    store = info["store"]
+    graph = Path(store["graphRoot"])
+    runtime = Path(store["runRoot"])
+    driver = store["graphDriverName"]
+    if not graph.is_absolute() or not runtime.is_absolute() or not driver:
+        raise ValueError("Invalid Podman store")
+    # Detect a new filesystem mounted at the same path. The runtime directory
+    # itself can be recreated on reboot, so only bind its location.
+    stat = graph.stat()
+    values = [str(graph.resolve()), stat.st_dev, stat.st_ino, str(runtime.resolve()), driver,
+              store.get("transientStore"), info["host"].get("databaseBackend")]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+"""
+
 REMOTE_GUARD = REMOTE_IDENTITY + """
 import fcntl
 import os
@@ -162,7 +186,9 @@ def ssh_transport(host):
 def ssh_command(host):
     script = PROBE_SCRIPT
     if image := host.get("cluster_image"):
-        script += ("; test \"$(id -u)\" != 0 && podman --remote=false image exists " + shlex.quote(image)
+        store = REMOTE_STORE + '\nprint("zavod-store", store_identity(None))'
+        script += ("; test \"$(id -u)\" != 0 && python3 -I -c " + shlex.quote(f"exec({store!r})")
+                   + " 2>/dev/null && podman --remote=false image exists " + shlex.quote(image)
                    + " && echo zavod-image-ready; exit 0")
     # SSH passes the command through the login shell. The Python source stays
     # on one line for csh, and the metrics script still runs under /bin/sh.
@@ -224,7 +250,10 @@ def probe_host(host):
             except (ValueError, KeyError, TypeError):
                 pass
     if host.get("cluster_image"):
-        result["image_ready"] = "zavod-image-ready" in metrics
+        for line in metrics:
+            if "identity" in result and (match := re.fullmatch(r"zavod-store ([0-9a-f]{64})", line)):
+                result["identity"]["store"] = match[1]
+        result["image_ready"] = "zavod-image-ready" in metrics and "store" in result.get("identity", {})
     return result
 
 

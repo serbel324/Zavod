@@ -1,7 +1,9 @@
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,9 @@ class ClusterTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
+        self.fixtures = ExitStack()
+        self.addCleanup(self.fixtures.close)
+        self.stores = {}
         self.workspace = Workspace(self.root)
         self.open()
         self.addCleanup(self.close)
@@ -46,7 +51,8 @@ class ClusterTest(unittest.TestCase):
     def probe(self, host):
         index = host["id"]
         return {"status": "connected", "image_ready": True, "checked_at": int(time()),
-                "identity": {"machine": hashlib.sha256(f"{index:032x}".encode()).hexdigest(),
+                "identity": {"store": self.stores.get(index, "fixture"),
+                             "machine": hashlib.sha256(f"{index:032x}".encode()).hexdigest(),
                              "account": hashlib.sha256(f"{os.geteuid()}:{index:032x}".encode()).hexdigest(),
                              "address": f"10.0.0.{index}"}}
 
@@ -94,28 +100,151 @@ class ClusterTest(unittest.TestCase):
             self.assertTrue(self.service.changed.wait_for(predicate, timeout=20),
                             (self.store.turns(), self.store.rows("SELECT * FROM reservations")))
 
+    def fixture_hosts(self):
+        podman = self.root / "podman"
+        podman.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_podman.py").read_text())
+        podman.chmod(0o700)
+        for index in (1, 2):
+            node = self.root / f"node{index}"
+            node.mkdir(mode=0o700)
+            for name in ("machine-id", "account-id"):
+                (node / name).write_text(f"{index:032x}")
+
+        def transport(host):
+            node = self.root / host["hostname"]
+            return ["env", f"PATH={self.root}:{os.environ['PATH']}", f"FIXTURE_NODE={node}",
+                    f"ZAVOD_BUILD_HOST_LOCK_DIR={node}", f"SSH_CONNECTION=client 1 10.0.0.{host['id']} 22",
+                    "/bin/sh", "-c"]
+
+        code = distributed.REMOTE.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
+        code = code.replace("or os.geteuid() == 0", "")
+        guard = build_hosts.REMOTE_GUARD.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
+        if os.geteuid() == 0:
+            (self.root / "id").write_text("#!/bin/sh\necho 1000\n")
+            (self.root / "id").chmod(0o700)
+        for setting in (patch.object(build_hosts, "REMOTE_GUARD", guard),
+                        patch.object(build_hosts, "ssh_transport", transport),
+                        patch.object(distributed, "ssh_transport", transport),
+                        patch.object(distributed, "REMOTE", code),
+                        patch.dict(os.environ, ZAVOD_TOKEN="must-not-leak")):
+            self.fixtures.enter_context(setting)
+        for index in (1, 2):
+            host = self.service.host_snapshot()[index]
+            sample = build_hosts.probe_host({**host, "cluster_image": "localhost/test:1"})
+            self.assertTrue(sample["image_ready"], sample)
+            self.stores[index] = sample["identity"]["store"]
+        self.refresh()
+
     def test_probe_verifies_stable_machine_account_and_image(self):
-        node = self.root / "node"
-        node.mkdir(mode=0o700)
-        (node / "machine-id").write_text(f"{1:032x}")
-        image = node / "podman"
-        image.write_text('#!/bin/sh\ntest "$*" = "--remote=false image exists localhost/test:1"\n')
-        image.chmod(0o700)
-        host = {"cluster_image": "localhost/test:1"}
-        source = build_hosts.REMOTE_GUARD.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
-        with (patch.object(build_hosts, "REMOTE_GUARD", source),
-              patch.object(build_hosts, "ssh_transport", return_value=["/bin/sh", "-c"]),
-              patch.dict(os.environ, PATH=f"{node}:{os.environ['PATH']}", ZAVOD_BUILD_HOST_LOCK_DIR=str(node),
-                         SSH_CONNECTION="client 1 10.0.0.1 22")):
-            if os.geteuid() == 0:
-                (node / "id").write_text("#!/bin/sh\necho 1000\n")
-                (node / "id").chmod(0o700)
-            ready = build_hosts.probe_host(host)
-            self.assertTrue(ready["image_ready"], ready)
-            other = build_hosts.probe_host({"cluster_image": "missing"})
-            self.assertFalse(other["image_ready"])
-            self.assertEqual(ready["identity"], other["identity"])
-            self.assertEqual(ready["identity"]["machine"], self.probe({"id": 1})["identity"]["machine"])
+        self.fixture_hosts()
+        host = self.service.host_snapshot()[1]
+        other = build_hosts.probe_host({**host, "cluster_image": "missing"})
+        self.assertFalse(other["image_ready"])
+        self.assertEqual(host["identity"], other["identity"])
+
+    def deploy_fixture_node(self):
+        self.fixture_hosts()
+        self.create(1, 2)
+        self.request(self.task())
+        job = self.claim()
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(["git", "archive", job["revision"]], cwd=job["repository"], stdout=archive, check=True)
+            archive.seek(0)
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "deploy", 5, run_remaining=90, stdin=archive)
+        lifetime = int((self.root / "node1/container/lifetime").read_text())
+        self.assertTrue(0 < lifetime <= 90)
+        return snapshot
+
+    def recover(self):
+        self.close()
+        self.open()
+        self.service.command("halt", {})
+        self.service.start()
+
+    def assert_reassigned(self, snapshot):
+        self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
+        with self.service.changed:
+            self.assertFalse((self.root / "node1/container").exists())
+            self.refresh()
+            assignment = self.claim()["assignment"]
+            self.assertNotEqual(assignment["run"], snapshot["run"])
+            self.assertEqual(assignment["revision"], snapshot["revision"])
+        with self.assertRaisesRegex(Invalid, "closed"):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "deploy", 5)
+
+    def test_store_change_blocks_recovery_until_original_store_is_restored(self):
+        snapshot = self.deploy_fixture_node()
+        alternate = self.root / "node1/alternate"
+        alternate.mkdir()
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.wait(lambda: self.store.one("SELECT error FROM reservations")["error"])
+            with self.service.changed:
+                row = self.store.one("SELECT run,error FROM reservations")
+                self.assertEqual(row["run"], snapshot["run"])
+                self.assertIn("Podman store changed", row["error"])
+                self.assertEqual((self.root / "node1/container/owner").read_text(), snapshot["run"])
+                self.refresh()
+                self.assertIsNone(self.claim())
+            alternate.rmdir()
+            # Even with matching info, a missing lookup cannot override the
+            # container ID written by the original Podman invocation.
+            container = self.root / "node1/container"
+            hidden = container.rename(self.root / "node1/hidden")
+            with self.assertRaisesRegex(Invalid, "Recorded container missing"):
+                distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+            hidden.rename(container)
+            self.recover()
+            self.assert_reassigned(snapshot)
+
+    def disconnected_scenario(self, snapshot, timeout, run_remaining):
+        root = self.root / "node1"
+        os.mkfifo(root / "silent")
+        control = Control()
+        guard = control.command
+        session = None
+
+        def disconnect(kind, command, *, pass_fds):
+            nonlocal session
+            # The remote session has its own process group and output pipe.
+            # Only the local SSH client reports the connection loss.
+            env = {key: value for key, value in os.environ.items() if key != "ZAVOD_TOKEN"}
+            session = subprocess.Popen(command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.fixtures.enter_context(session)
+            with os.fdopen(os.open(root / "silent", os.O_RDONLY | os.O_NONBLOCK), "rb") as ready:
+                self.assertTrue(select.select([ready], [], [], 5)[0])
+                self.assertEqual(ready.read(), b"running")
+            return guard(kind, [sys.executable, "-c", "raise SystemExit(255)"], pass_fds=pass_fds)
+
+        with patch.object(control, "command", disconnect), self.assertRaisesRegex(Invalid, "SSH connection failed"):
+            distributed.remote(control, snapshot, snapshot["nodes"][0], "scenario", timeout, run_remaining=run_remaining)
+        self.assertIsNone(session.poll())
+        return session
+
+    def test_disconnected_scenario_obeys_remote_deadlines(self):
+        snapshot = self.deploy_fixture_node()
+        # A late SSH session must not start work when the shorter run budget
+        # has already elapsed, even if its own operation still has time.
+        with patch.object(distributed, "time", return_value=time() - 10), self.assertRaisesRegex(Invalid, "timed out"):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "logs", 60, run_remaining=5)
+        session = self.disconnected_scenario(snapshot, timeout=2, run_remaining=60)
+        output, error = session.communicate(timeout=6)
+        self.assertIn("timed out", json.loads(output)["error"], error)
+        self.assertEqual((self.root / "node1/stopped").read_text(), "kill")
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.assert_reassigned(snapshot)
+
+    def test_cleanup_can_remove_running_scenario_after_disconnect(self):
+        snapshot = self.deploy_fixture_node()
+        session = self.disconnected_scenario(snapshot, timeout=60, run_remaining=60)
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.assert_reassigned(snapshot)
+        self.assertEqual((self.root / "node1/stopped").read_text(), "rm")
+        self.assertNotEqual(session.wait(timeout=5), 0)
 
     def test_inventory_identity_overlap_and_stale_edits(self):
         with self.assertRaises(Invalid):
@@ -329,25 +458,8 @@ esac
         git("commit", "-qam", "advance branch while queued")
         self.service.command("config", {"allow_local_builds": False})
         self.create(1, 2)
-        podman = self.root / "podman"
-        podman.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_podman.py").read_text())
-        podman.chmod(0o700)
-        for index in (1, 2):
-            node = self.root / f"node{index}"
-            node.mkdir(mode=0o700)
-            for name in ("machine-id", "account-id"):
-                (node / name).write_text(f"{index:032x}")
-
-        def transport(host):
-            node = self.root / host["hostname"]
-            return ["env", f"PATH={self.root}:{os.environ['PATH']}", f"FIXTURE_NODE={node}",
-                    f"ZAVOD_BUILD_HOST_LOCK_DIR={node}", f"SSH_CONNECTION=client 1 10.0.0.{host['id']} 22",
-                    "/bin/sh", "-c"]
-
-        code = distributed.REMOTE.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
-        code = code.replace("or os.geteuid() == 0", "")
-        with (patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "ssh_transport", transport),
-              patch.object(distributed, "REMOTE", code), patch.dict(os.environ, ZAVOD_TOKEN="must-not-leak"),
+        self.fixture_hosts()
+        with (patch("zavod.build_hosts.probe_host", self.probe),
               patch.object(self.runner, "run", wraps=self.runner.run) as evaluate):
             self.service.start()
             self.wait(lambda: self.store.job(job)["status"] in ("failed", "done")
