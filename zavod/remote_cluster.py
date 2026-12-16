@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import stat
 import subprocess
 import sys
 from time import monotonic, time
@@ -120,6 +121,29 @@ def operate(identity):
     def removal_record(container):
         return "closed\n" + json.dumps([run, store, container])
 
+    def verify_cidfile(container):
+        if not cidfile.exists():
+            return
+        recorded = cidfile.read_bytes()
+        expected = container.encode()
+        if recorded.strip() == expected:
+            return
+        # Podman may create the labelled container but leave an empty or
+        # short initial write. Only finish that prefix under the cleanup
+        # lock, before any removal target has been recorded.
+        if phase != "cleanup" or state != "closed" or not expected.startswith(recorded):
+            raise ValueError("Container ownership mismatch")
+        fd = os.open(cidfile, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r+b") as receipt:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                raise ValueError("Invalid container ID file")
+            if receipt.read() != recorded:
+                raise ValueError("Container ownership mismatch")
+            receipt.write(expected[len(recorded):])
+            receipt.flush()
+            os.fsync(fd)
+
     def confirm_removal(container):
         # A hidden libpod database can make both the name and ID disappear.
         # Include the underlying container store in the immutable ID lookup.
@@ -161,8 +185,9 @@ def operate(identity):
 
     _, record = podman("container", "inspect", "--format", '{{.ID}} {{index .Config.Labels "zavod.run"}}', name)
     container, owner = record.split()
-    if owner != run or (cidfile.exists() and cidfile.read_text().strip() != container):
+    if owner != run:
         raise ValueError("Container ownership mismatch")
+    verify_cidfile(container)
     # Use the immutable ID for mutations, even if the name is reassigned.
     if phase == "cleanup":
         # Persist the verified target before rm can lose its acknowledgement.

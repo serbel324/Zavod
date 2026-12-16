@@ -27,7 +27,8 @@ def main():
         container.mkdir()
         owner.write_text(args[args.index("--label") + 1].split("=")[1])
         cidfile = Path(args[args.index("--cidfile") + 1])
-        cidfile.write_text("immutable-id")
+        # Podman can report success after creating the file but failing to write the ID.
+        cidfile.write_text("" if (root / "quota-full").exists() else "immutable-id")
         (container / "cidfile").write_text(str(cidfile))
         (container / "lifetime").write_text(next(arg.split("=")[1] for arg in args if arg.startswith("--timeout=")))
     elif operation == "ps":

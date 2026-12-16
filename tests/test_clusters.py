@@ -465,6 +465,62 @@ Path.mkdir = interrupted
             self.recover()
             self.assert_reassigned(snapshot)
 
+    def test_restart_recovers_empty_initial_cidfile_only_for_owned_container(self):
+        self.fixture_hosts()
+        self.create(1, 2)
+        self.request(self.task())
+        job = self.claim()
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
+        root = self.root / "node1"
+        quota = root / "quota-full"
+        quota.touch()
+        outcome, evidence = distributed.execute(job, snapshot, Control())
+        self.assertEqual(outcome, "inconclusive")
+        self.assertFalse(evidence["Host #1"]["deploy"]["ok"])
+        cidfile = root / f"zavod-{snapshot['run']}.cid"
+        self.assertEqual(cidfile.read_bytes(), b"")
+        quota.unlink()
+
+        owner = root / "container/owner"
+        self.assertEqual(owner.read_text(), snapshot["run"])
+        owner.write_text("foreign")
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        self.assertEqual(cidfile.read_bytes(), b"")
+        self.assertEqual(owner.read_text(), "foreign")
+        owner.write_text(snapshot["run"])
+        cidfile.write_text("different-id")
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        self.assertEqual(cidfile.read_text(), "different-id")
+        self.assertTrue(owner.exists())
+        cidfile.write_bytes(b"")
+        (root / "keep-cidfile").touch()
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.assert_reassigned(snapshot)
+            self.assertFalse(cidfile.exists())
+
+    def test_short_initial_cidfile_is_completed_before_removal(self):
+        snapshot = self.deploy_fixture_node()
+        root = self.root / "node1"
+        cidfile = root / f"zavod-{snapshot['run']}.cid"
+        recorded = cidfile.read_bytes()
+        cidfile.write_bytes(recorded[:3])
+        interrupt = root / "interrupt-before-rm"
+        interrupt.touch()
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        self.assertEqual(cidfile.read_bytes(), recorded)
+        interrupt.unlink()
+        # An established removal target rules out an interrupted initial write.
+        cidfile.write_bytes(b"")
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        self.assertTrue((root / "container").exists())
+        cidfile.write_bytes(recorded)
+        distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+
     def test_cleanup_retries_after_peer_failure_when_podman_leaves_cidfile(self):
         snapshot = self.deploy_fixture_node()
         (self.root / "node1/keep-cidfile").touch()
