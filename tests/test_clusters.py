@@ -215,6 +215,42 @@ class ClusterTest(unittest.TestCase):
             self.recover()
             self.assert_reassigned(snapshot)
 
+    def test_interrupted_removal_keeps_cluster_reserved_while_container_is_hidden(self):
+        snapshot = self.deploy_fixture_node()
+        self.request(self.task("beta"))
+        root = self.root / "node1"
+        cidfile = root / f"zavod-{snapshot['run']}.cid"
+        recorded = cidfile.read_text()
+        interrupt = root / "interrupt-before-rm"
+        interrupt.touch()
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        interrupt.unlink()
+
+        # Only the Podman database disappears. The underlying storage and
+        # the store fingerprint are unchanged when reconciliation restarts.
+        container = root / "container"
+        hidden = container.rename(root / "hidden")
+        storage_error = root / "storage-error"
+        storage_error.touch()
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "cleanup", 5)
+        self.assertEqual(cidfile.read_text(), recorded)
+        storage_error.unlink()
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.wait(lambda: not self.store.rows("SELECT 1 FROM reservations WHERE error IS NULL"))
+            with self.service.changed:
+                self.assertEqual(self.store.rows("SELECT run FROM reservations"), [{"run": snapshot["run"]}])
+                self.assertEqual(cidfile.read_text(), recorded)
+                self.assertEqual((hidden / "owner").read_text(), snapshot["run"])
+                self.refresh()
+                self.assertIsNone(self.claim())
+            hidden.rename(container)
+            self.recover()
+            self.assert_reassigned(snapshot)
+            self.assertFalse(cidfile.exists())
+
     def test_interrupted_removal_reconciles_only_the_verified_container_id(self):
         snapshot = self.deploy_fixture_node()
         node = snapshot["nodes"][0]

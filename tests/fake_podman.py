@@ -30,12 +30,28 @@ def main():
         cidfile.write_text("immutable-id")
         (container / "cidfile").write_text(str(cidfile))
         (container / "lifetime").write_text(next(arg.split("=")[1] for arg in args if arg.startswith("--timeout=")))
+    elif operation == "ps":
+        assert "--external" in args and "--no-trunc" in args
+        if (root / "storage-error").exists():
+            return 125
+        if container.exists() or (store / "hidden").exists():
+            print("immutable-id")
+            # The target can fall outside the retained output tail.
+            for index in range(70):
+                print(f"{index:064x}")
     elif operation == "container" and args[0] == "exists":
+        if (root / "storage-error").exists():
+            return 1
+        if "--external" in args and (store / "hidden").exists():
+            assert args[-1] == "immutable-id"
+            return 0
         return int(not container.exists())
     elif operation == "container" and args[0] == "inspect":
         print("immutable-id", owner.read_text())
     elif operation in ("kill", "rm"):
         assert args[-1] == "immutable-id"
+        if operation == "rm" and (root / "interrupt-before-rm").exists():
+            return 125
         if (container / "worker").exists():
             os.kill(int((container / "worker").read_text()), signal.SIGKILL)
             (container / "worker").unlink()

@@ -75,7 +75,7 @@ def operate(identity):
         lock.close()
     verify_store()
 
-    def podman(*args, stdin=None, allowed=(0,)):
+    def podman(*args, stdin=None, allowed=(0,), absent_id=None):
         # Drain the entire pipe while retaining only a bounded tail. Keep the
         # lock in the client too if this SSH session dies during a mutation.
         remaining()
@@ -84,12 +84,16 @@ def operate(identity):
                               stdin=stdin or subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT if args[0] in ("exec", "logs") else subprocess.DEVNULL) as command:
             tail = b""
+            found = False
             try:
                 while select.select([command.stdout], [], [], remaining())[0]:
                     chunk = os.read(command.stdout.fileno(), 8192)
                     if not chunk:
                         break
-                    tail = (tail + chunk)[-4096:]
+                    tail += chunk
+                    if absent_id and absent_id.encode() in tail:
+                        found = True
+                    tail = tail[-4096:]
                 command.wait(timeout=remaining())
             except (TimeoutError, subprocess.TimeoutExpired):
                 try:
@@ -105,13 +109,17 @@ def operate(identity):
         output = tail.decode(errors="replace").strip()
         if command.returncode not in allowed:
             raise RuntimeError(f"podman {args[0]} exited {command.returncode}: {output}")
+        if found:
+            raise ValueError("Recorded container still present in Podman storage")
         return command.returncode, output
 
     def removal_record(container):
         return "closed\n" + json.dumps([run, store, container])
 
     def confirm_removal(container):
-        podman("container", "exists", container, allowed=(1,))
+        # A hidden libpod database can make both the name and ID disappear.
+        # Include the underlying container store in the immutable ID lookup.
+        podman("container", "exists", "--external", container, allowed=(1,))
         verify_store()
         # Podman may leave --cidfile behind even after successful removal.
         if cidfile.exists():
@@ -132,13 +140,19 @@ def operate(identity):
                "cd /tmp/zavod && touch /tmp/zavod-started && exec sh .zavod/experiment start")
         lock.close()
     elif phase == "cleanup" and podman("container", "exists", name, allowed=(0, 1))[0] == 1:
-        if not cidfile.exists():
+        if state == "closed" and not cidfile.exists():
             verify_store()
             return ""
-        # Absence by name alone could mean the original store is hidden.
-        container = cidfile.read_text().strip()
-        if state != removal_record(container):
+        # The durable record only identifies the intended removal target.
+        # Podman may have removed the cidfile before we lost the response.
+        if not state.startswith("closed\n"):
             raise ValueError("Recorded container missing from Podman store")
+        recorded_run, recorded_store, container = json.loads(state.split("\n", 1)[1])
+        if (recorded_run, recorded_store) != (run, store):
+            raise ValueError("Container ownership mismatch")
+        # Some Podman versions report an external lookup error as absence.
+        # Require a successful storage enumeration on this uncertain path.
+        podman("ps", "--external", "--all", "--quiet", "--no-trunc", absent_id=container)
         return confirm_removal(container)
 
     _, record = podman("container", "inspect", "--format", '{{.ID}} {{index .Config.Labels "zavod.run"}}', name)
