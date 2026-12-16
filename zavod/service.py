@@ -401,8 +401,10 @@ class Service:
                     if name == "repository-status":
                         for published_task, pin in branch_status.published_heads:
                             self.store.remember_pull(published_task, pin)
-                    updated = sum(self.store.mark_merged(path, branch, revision, publication_target=publication_target)
-                                  for branch, revision in merged)
+                    merged_tasks = []
+                    for branch, revision in merged:
+                        merged_tasks.extend(self.store.mark_merged(
+                            path, branch, revision, publication_target=publication_target))
                     if name in ("create-pr", "update-pr"):
                         pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
                         self.store.remember_pull(task, pin)
@@ -411,9 +413,12 @@ class Service:
                         self.repository_history_starts.pop(path, None)
                     else:
                         self.repository_history_starts[path] = branch_status.next_history_start
-                    if updated:
+                    if merged_tasks:
                         self.notify()
-                    return result
+            for merged_task in merged_tasks:
+                self.remove_merged_worktree(merged_task)
+            if name == "repository-status":
+                return result
             try:
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
@@ -424,6 +429,23 @@ class Service:
                     self.invalidate_repository(path, linked=linked)
                     self.notify()
             return result
+
+    def remove_merged_worktree(self, task, control=None):
+        # Cleanup runs after the merge transaction, outside the scheduler lock.
+        path = self.workspace.task_worktree(task)
+        try:
+            if not path.exists():
+                return
+            run_git = guarded_local_git(control)
+            repo = self.workspace.checkout(task["repository"], run_git)
+            self.workspace.validate_worktree(repo, path, run_git)
+            head, untracked = repositories.check_merge_checkout(path, task["branch"], run_git=run_git)
+            # Even without --force, Git can remove ignored files.
+            if head != task["revision"] or untracked:
+                raise Invalid("The worktree changed since approval.")
+            run_git(repo, "worktree", "remove", "--", str(path))
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).warning("Could not remove merged task worktree %s: %s", path, error)
 
     def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs, *, run_git=git, automatic=False,
                                       check=None, destination=None):
@@ -951,8 +973,10 @@ class Service:
                     return
                 # Checkpoint the landed revision with the state transition. A resumed
                 # turn starts at the scan and never submits the merge again.
-                self.store.record_auto_merge(job, merged_revision, message)
+                newly_merged = self.store.record_auto_merge(job, merged_revision, message)
                 self.notify()
+            if newly_merged:
+                self.remove_merged_worktree(task, control)
             self.finish_auto_merge_scan(job, repository, destination, merged_revision, fetch_refs, run_git, control)
 
     def finish_auto_merge_scan(self, job, repository, destination, merged_revision, fetch_refs, run_git, control):

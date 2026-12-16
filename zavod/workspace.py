@@ -193,8 +193,11 @@ class Workspace:
         run_git(repository, "update-ref", "--no-deref", "--create-reflog", "-m", marker,
                 BRANCH_REF_PREFIX + branch, revision, "0" * len(revision))
 
+    def task_worktree(self, task):
+        return self.state / "worktrees" / str(task["id"])
+
     def prepare(self, task, job, run_git):
-        path = self.state / "worktrees" / str(task["id"])
+        path = self.task_worktree(task)
         path.parent.mkdir(exist_ok=True)
         branch = task["branch"]
         repo = Path(task["repository"])
@@ -204,16 +207,19 @@ class Workspace:
                 run_git(repo, "worktree", "add", str(path), branch)
             else:
                 run_git(repo, "worktree", "add", "-b", branch, str(path), task["base"])
+        self.validate_worktree(repo, path, run_git)
+        self.check(path, task, job, run_git)
+        if job["merge_target"]:
+            self.prepare_merge(path, job["merge_target"], run_git)
+        return path
+
+    def validate_worktree(self, repo, path, run_git):
         if Path(run_git(path, "rev-parse", "--show-toplevel")).resolve() != path:
             raise Invalid("Unexpected task worktree location")
         source_git = repo / run_git(repo, "rev-parse", "--git-common-dir")
         worktree_git = path / run_git(path, "rev-parse", "--git-common-dir")
         if source_git.resolve() != worktree_git.resolve():
             raise Invalid("The task worktree belongs to another repository")
-        self.check(path, task, job, run_git)
-        if job["merge_target"]:
-            self.prepare_merge(path, job["merge_target"], run_git)
-        return path
 
     def prepare_merge(self, path, target, run_git):
         git_dir = Path(run_git(path, "rev-parse", "--absolute-git-dir"))

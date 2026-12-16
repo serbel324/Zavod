@@ -526,9 +526,19 @@ class Store:
             branch_field = "legacy_publication_branch"
         elif publication_target is not None:
             branch_field = f"coalesce({PUBLICATION_COLUMNS[publication_target]}, branch)"
-        return self.db.execute(f"""UPDATE tasks SET state='merged'
-                                   WHERE repository=? AND {branch_field}=? AND revision=? AND state='delivered'""",
-                               (repository, branch, revision)).rowcount
+        # A PR's publication branch can differ from the branch in the task worktree.
+        tasks = self.rows(f"""SELECT id,repository,branch,revision FROM tasks
+                              WHERE repository=? AND {branch_field}=? AND revision=? AND state='delivered'""",
+                          repository, branch, revision)
+        merged = []
+        for task in tasks:
+            if self.mark_task_merged(task["id"], revision):
+                merged.append(task)
+        return merged
+
+    def mark_task_merged(self, task_id, revision):
+        return self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
+                               (task_id, revision)).rowcount == 1
 
     def reserved_branches(self, repository):
         branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
@@ -957,10 +967,10 @@ class Store:
     def record_auto_merge(self, job, merged_revision, message):
         updated = self.db.execute("UPDATE jobs SET auto_merge_scan_revision=? WHERE id=?", (merged_revision, job["id"]))
         if not updated.rowcount:
-            return
-        self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
-                        (job["task"], job["revision"]))
+            return False
+        merged = self.mark_task_merged(job["task"], job["revision"])
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
+        return merged
 
     def pin_auto_merge_destination(self, job, destination):
         self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
