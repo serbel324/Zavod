@@ -55,6 +55,7 @@ function mockWorkspace(repositories, tasks = [], {
   const drafts = [];
   const edits = [];
   const submissions = [];
+  const diffs = [];
   const replies = [];
   const designDecisions = [];
   const retries = [];
@@ -154,6 +155,10 @@ function mockWorkspace(repositories, tasks = [], {
     },
     fetch(path, {body, signal, headers}) {
       requests.push(path);
+      if (path === "/api/task-diff") {
+        return new Promise(resolve => diffs.push({request: JSON.parse(body),
+          finish: result => resolve(response(result)), reject: error => resolve(failure(error))}));
+      }
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/model-catalog") {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
@@ -197,6 +202,13 @@ function mockWorkspace(repositories, tasks = [], {
           draft.title = title;
           resolve(response(draft));
         }}));
+      }
+      if (path === "/api/enable-auto-merge") {
+        const {task: id} = JSON.parse(body);
+        const task = tasks.find(candidate => candidate.id === id);
+        if (task?.state !== "active") return Promise.resolve(failure("Task is no longer active"));
+        task.auto_merge = 1;
+        return Promise.resolve(response(task));
       }
       if (path === "/api/submit") {
         const request = JSON.parse(body);
@@ -276,8 +288,8 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, designDecisions, retries, configWrites, scheduleChanges, clusterWrites,
-    overviews, repositoryStatuses, timers,
+  return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
+    clusterWrites, overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -1090,6 +1102,73 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   await renderView();
   checkSort("turns", "oldest", "Turn #12", "Turn #18");
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
+});
+
+test("Code review follows the displayed commits and groups only code reviews and their Sceptic verdicts", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 4, title: "Review changes", repository, state: "active", base: "a".repeat(40),
+    revision: "b".repeat(40), turns: [
+      {id: 1, stage: "design_review", status: "done", outcome: "changes"},
+      {id: 2, stage: "sceptic", review_batch: {stage: "design_review"}, status: "done", outcome: "assess"},
+      {id: 3, stage: "code_review", status: "done", outcome: "changes", revision: "b".repeat(40)},
+      {id: 4, stage: "sceptic", review_batch: {stage: "code_review"}, status: "done", outcome: "assess"},
+    ]};
+  const messages = task.turns.map(({id, stage, outcome}) => ({id, job: id, created: "2026-12-10 10:00:00",
+    speaker: stage === "sceptic" ? "sceptic" : "reviewer", body: `[${outcome}] Feedback <${id}>`}));
+  const workspace = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
+  const {renderView, clickButton, diffs, element} = workspace;
+  const main = () => element("#content").innerHTML.split("<aside")[0];
+  await renderView();
+  assert.equal(diffs.length, 0);
+  assert.match(main(), /data-tab="code_review"[^>]*>Code review/);
+  await clickButton({tab: "code_review"});
+  assertTaskDetail(workspace, task.title, "code_review");
+  assert.equal(workspace.location.search, "?task=4&tab=code_review");
+  assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*bbbbbbbbbbbb.*Changes requested.*Feedback &lt;3&gt;/s);
+  assert.doesNotMatch(main(), /Turn #[12]/);
+  await element("#content").listeners.get("change")({target: {dataset: {sortOrder: "code_review"}, value: "oldest"}});
+  assert.match(main(), /Turn #3.*Turn #4/s);
+  assert.deepEqual(diffs[0].request, {task: 4, base: task.base, revision: task.revision});
+  await renderView();
+  assert.equal(diffs.length, 1);
+  task.revision = "c".repeat(40);
+  await renderView();
+  assert.equal(diffs[1].request.revision, task.revision);
+  diffs[1].finish({diff: "diff --git a/x b/x\n@@ -1 +1 @@\n-removed\n+<script>\n", truncated: true});
+  await setImmediate();
+  diffs[0].finish({diff: "+stale"});
+  await setImmediate();
+  assert.match(main(), /partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
+  assert.doesNotMatch(main(), /stale|<script>/);
+  await clickButton({tab: "discussion"});
+  assert.match(main(), /Turn #4.*Turn #3.*Turn #2.*Turn #1/s);
+  workspace.history.back();
+  await renderView();
+  assertTaskDetail(workspace, task.title, "code_review");
+  diffs[2].reject("Missing <commit>");
+  await setImmediate();
+  assert.match(main(), /Missing &lt;commit&gt;.*retry-diff/s);
+  await clickButton({action: "retry-diff"});
+  diffs[3].finish({diff: ""});
+  await setImmediate();
+  assert.match(main(), /No committed changes/);
+});
+
+test("Code review bookmarks handle drafts, unchanged revisions and removed checkouts without Git requests", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 1, title: "New task", repository, state: "draft", revision: "main", turns: []};
+  const workspace = mockWorkspace([repository], [task], {url: "http://localhost/?task=1&tab=code_review"});
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "code_review");
+  const content = workspace.element("#content");
+  assert.match(content.innerHTML, /Submit the task to see/);
+  Object.assign(task, {state: "active", base: "a", revision: "a"});
+  await workspace.renderView();
+  assert.match(content.innerHTML, /No code reviews yet.*No committed changes yet/s);
+  task.revision = "b";
+  await workspace.renderView(undefined, []);
+  assert.match(content.innerHTML, /Add the repository again/);
+  assert.equal(workspace.diffs.length, 0);
 });
 
 test("Discussion groups interleaved turns and preserves each original message in either order", async () => {
@@ -2183,6 +2262,38 @@ test("editing a draft reports a failure to save the requested automatic merge se
   await pending;
   assert.equal(element("#dialog").open, true);
   assert.match(element("#form-error").textContent, /did not save.*automatic merge/);
+});
+
+test("Task actions can enable automatic merge once for an active task", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Handle <input>", repository, state: "active", turns: [], auto_merge: 0};
+  const {element, clickButton, submitForm, renderView} = mockWorkspace([repository], [task]);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /data-action="enable-auto-merge"/);
+  await clickButton({action: "enable-auto-merge"});
+  assert.match(element("#dialog-title").textContent, /task #7/);
+  assert.match(element("#fields").innerHTML, /Handle &lt;input&gt;/);
+  assert.equal(task.auto_merge, 0);
+  await submitForm({}, element("#save"));
+  await renderView();
+  assert.match(content.innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
+  assert.doesNotMatch(content.innerHTML, /data-action="enable-auto-merge"/);
+});
+
+test("delivery while confirming automatic merge leaves the task unchanged", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Manual merge", repository, state: "active", turns: [], auto_merge: 0};
+  const {element, clickButton, submitForm, renderView} = mockWorkspace([repository], [task]);
+  await renderView();
+  await clickButton({action: "enable-auto-merge"});
+  task.state = "delivered";
+  await renderView();
+  assert.doesNotMatch(element("#content").innerHTML, /data-action="enable-auto-merge"/);
+  await submitForm({}, element("#save"));
+  assert.equal(element("#dialog").open, true);
+  assert.match(element("#form-error").textContent, /no longer active/);
+  assert.equal(task.auto_merge, 0);
 });
 
 test("immediate and saved draft submissions guard the displayed automatic merge setting across edits", async () => {

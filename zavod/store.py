@@ -862,6 +862,10 @@ class Store:
                 raise Invalid("Only an active task can be reprioritized")
             priority = integer(data.get("priority"), "priority")
             self.db.execute("UPDATE tasks SET priority=? WHERE id=?", (priority, task_id))
+        elif cmd == "enable-auto-merge":
+            if task["state"] != "active":
+                raise Invalid("Automatic merge can only be enabled on an active task")
+            self.db.execute("UPDATE tasks SET auto_merge=1 WHERE id=?", (task_id,))
         elif cmd == "reply":
             body = nonempty(data.get("message"), "message")
             turn_id = None

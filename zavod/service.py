@@ -4,6 +4,7 @@ from functools import partial
 import json
 import logging
 import subprocess
+import tempfile
 import threading
 from time import time
 import uuid
@@ -24,6 +25,7 @@ GITHUB_MERGE_RETRY_INTERVAL = 30
 SUBMISSION_TIMEOUT = 25
 SUBMISSION_REMOTE_TIMEOUT = 8
 MERGE_REF_TIMEOUT = 8
+TASK_DIFF_LIMIT = 512 * 1024
 
 
 class ShuttingDown(Invalid):
@@ -104,6 +106,8 @@ class Service:
             return self.model_catalog.read()
         if name == "submit":
             return self.submit(data)
+        if name == "task-diff":
+            return self.task_diff(data)
         if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
                     "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
@@ -155,6 +159,28 @@ class Service:
         if deleted_jobs:
             self.release_deleted_merge_targets(deleted_jobs)
         return result
+
+    def task_diff(self, data):
+        with self.changed:
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            task = self.store.command_task(data)
+            if task["state"] == "draft" or not task["base"] or not task["revision"]:
+                raise Invalid("Submit the task to compare its commits.")
+            if task["repository"] not in self.store.repositories():
+                raise Invalid("Add the repository again to view changes.")
+            if data.get("base") != task["base"] or data.get("revision") != task["revision"]:
+                raise Invalid("The task comparison has changed. Refresh the task.")
+
+        # Compare the saved commits outside the scheduler lock. Neither checkout needs to be clean.
+        run_git = guarded_local_git()
+        checkout = self.workspace.checkout(task["repository"], run_git)
+        with tempfile.NamedTemporaryFile() as output:
+            run_git(checkout, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+                    "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
+                    task["base"], task["revision"], "--")
+            patch = output.read(TASK_DIFF_LIMIT + 1)
+        return {"diff": patch[:TASK_DIFF_LIMIT].decode(errors="replace"), "truncated": len(patch) > TASK_DIFF_LIMIT}
 
     def delete_task(self, task_id):
         if task_id in self.deleting:

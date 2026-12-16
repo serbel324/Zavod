@@ -342,6 +342,42 @@ class Harness(unittest.TestCase):
         self.wait(lambda: not self.service.active and not self.store.rows(
             "SELECT id FROM jobs WHERE status IN ('queued','running')"))
 
+    def test_task_diff_uses_only_the_recorded_commits(self):
+        task = self.cmd("draft", title="Review changes", revision="main")
+        with self.assertRaises(Invalid):
+            self.cmd("task-diff", task=task["id"], base=None, revision="main")
+        task = self.cmd("submit", task=task["id"])
+        git(self.repo, "switch", task["branch"])
+        feature = self.repo / "feature"
+        feature.write_bytes(b"review this\xff\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Submitted change")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+
+        feature.write_text("later commit\n")
+        git(self.repo, "commit", "-qam", "Branch moved")
+        feature.write_text("unsaved work\n")
+        git(self.repo, "config", "diff.external", "false")
+        request = dict(task=task["id"], base=task["base"], revision=revision)
+        version = self.service.version("tasks")
+        result = self.cmd("task-diff", **request)
+        self.assertIn("diff --git a/feature b/feature", result["diff"])
+        self.assertIn("+review this\ufffd\n", result["diff"])
+        self.assertNotIn("later commit", result["diff"])
+        self.assertNotIn("unsaved work", result["diff"])
+        self.assertFalse(result["truncated"])
+        self.assertEqual(self.service.version("tasks"), version)
+        with patch("zavod.service.TASK_DIFF_LIMIT", 10):
+            self.assertEqual(self.cmd("task-diff", **request), {"diff": "diff --git", "truncated": True})
+        for field in ("base", "revision"):
+            with self.assertRaises(Invalid):
+                self.cmd("task-diff", **{**request, field: "HEAD"})
+        self.cmd("remove-repo", repo=str(self.repo))
+        with self.assertRaises(Invalid):
+            self.cmd("task-diff", **request)
+
     def test_draft_title_is_generated_and_used_for_submission(self):
         description = "\n  Handle   empty input\nReturn an empty result."
         task = self.cmd("draft", description=description)
@@ -988,6 +1024,54 @@ class Harness(unittest.TestCase):
         versions = self.service.view({"repo": str(linked)})["repository_versions"]
         self.assertEqual(set(versions), {str(self.repo), str(linked)})
         self.assertEqual(versions[str(self.repo)], versions[str(linked)])
+
+    def test_enable_auto_merge_during_review_merges_only_the_final_approved_revision(self):
+        task = self.cmd("draft", title="cycle", experiments=False)["id"]
+        self.cmd("submit", task=task)
+        run = self.runner.run
+
+        def enable_during_first_review(context, control, record_model):
+            if context["turn"]["stage"] == "code_review" and not context["issues"]:
+                before = self.cmd("show", task=task)
+                for _ in range(2):
+                    self.assertTrue(self.cmd("enable-auto-merge", task=task)["auto_merge"])
+                self.assertEqual(self.cmd("show", task=task), dict(before, auto_merge=1))
+            return run(context, control, record_model)
+
+        with patch.object(self.runner, "run", enable_during_first_review):
+            self.service.start()
+            self.wait_idle()
+
+        result = self.cmd("show", task=task)
+        first, final = [turn for turn in result["turns"] if turn["stage"] == "code_review"]
+        self.assertEqual((first["outcome"], final["outcome"]), ("changes", "approve"))
+        self.assertNotEqual(first["revision"], final["revision"])
+        merge, = [turn for turn in result["turns"] if turn["stage"] == "auto_merge"]
+        self.assertEqual((result["state"], merge["outcome"]), ("merged", "merged"))
+        self.assertEqual(merge["revision"], final["revision"])
+        self.assertEqual(merge["result_revision"], final["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main"), final["revision"])
+
+    def test_enable_auto_merge_rejects_drafts_and_late_requests(self):
+        task = self.cmd("draft", title="Manual merge")["id"]
+
+        def reject(state):
+            before = self.cmd("show", task=task)
+            self.assertEqual((before["state"], before["auto_merge"]), (state, 0))
+            with self.assertRaises(Invalid):
+                self.cmd("enable-auto-merge", task=task)
+            self.assertEqual(self.cmd("show", task=task), before)
+
+        reject("draft")
+        submitted = self.cmd("submit", task=task)
+        with self.store.db:
+            for action in ("submit", "approve"):
+                turn = self.store.claim(0)
+                self.store.finish(turn, {"action": action, "message": action}, turn["revision"])
+        reject("delivered")
+        with self.store.db:
+            self.store.mark_merged(submitted["repository"], submitted["branch"], submitted["revision"])
+        reject("merged")
 
     def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
         draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)

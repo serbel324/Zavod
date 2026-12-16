@@ -56,6 +56,7 @@ def parser():
     submit.add_argument("--revision", help="Override the saved base revision")
     submit.add_argument("--auto-merge", action=argparse.BooleanOptionalAction, default=None,
                         help="Override the draft's automatic merge setting")
+    command("enable-auto-merge", "Merge an active task automatically after code approval", True)
     priority = command("priority", "Change an active task's priority without interrupting running turns")
     priority.add_argument("task", metavar="TASK_ID", type=int, help="ID of an active task")
     priority.add_argument("priority", metavar="VALUE", type=int,
