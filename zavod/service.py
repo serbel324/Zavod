@@ -433,19 +433,41 @@ class Service:
     def remove_merged_worktree(self, task, control=None):
         # Cleanup runs after the merge transaction, outside the scheduler lock.
         path = self.workspace.task_worktree(task)
+        logger = logging.getLogger(__name__)
+        isolated = None
+
+        def check_checkout(checkout):
+            self.workspace.validate_worktree(repo, checkout, run_git)
+            head, untracked = repositories.check_merge_checkout(checkout, task["branch"], run_git=run_git)
+            if head != task["revision"]:
+                raise Invalid("The worktree changed since approval.")
+            if untracked:
+                raise Invalid("The worktree contains extra files.")
+
         try:
             if not path.exists():
                 return
             run_git = guarded_local_git(control)
             repo = self.workspace.checkout(task["repository"], run_git)
-            self.workspace.validate_worktree(repo, path, run_git)
-            head, untracked = repositories.check_merge_checkout(path, task["branch"], run_git=run_git)
-            # Even without --force, Git can remove ignored files.
-            if head != task["revision"] or untracked:
-                raise Invalid("The worktree changed since approval.")
-            run_git(repo, "worktree", "remove", "--", str(path))
+            check_checkout(path)
+            # Git removes ignored files even without --force. Separate the checkout
+            # from saves to its original path before checking it one last time.
+            isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
+            run_git(repo, "worktree", "move", "--", str(path), str(isolated))
+            check_checkout(isolated)
+            run_git(repo, "worktree", "remove", "--", str(isolated))
         except (OSError, ValueError) as error:
-            logging.getLogger(__name__).warning("Could not remove merged task worktree %s: %s", path, error)
+            logger.warning("Could not remove merged task worktree %s: %s", path, error)
+        finally:
+            try:
+                if isolated is not None and isolated.exists():
+                    if path.exists() or path.is_symlink():
+                        raise Invalid("The original path is occupied.")
+                    # The automatic merge's control may already be cancelled.
+                    restore_git = guarded_local_git()
+                    restore_git(repo, "worktree", "move", "--", str(isolated), str(path))
+            except (OSError, ValueError) as error:
+                logger.warning("Could not restore %s from %s: %s", path, isolated, error)
 
     def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs, *, run_git=git, automatic=False,
                                       check=None, destination=None):

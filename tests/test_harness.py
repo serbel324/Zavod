@@ -937,6 +937,33 @@ class Harness(unittest.TestCase):
         self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
         self.assertEqual(git(worktree, "rev-parse", "HEAD^"), approved)
 
+    def test_merge_preserves_an_ignored_file_saved_after_the_worktree_check(self):
+        task = self.submit("Save settings during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        settings = worktree / "settings.local"
+
+        def save_after_check(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if checkout == worktree:
+                settings.write_text("private")
+            elif base == task["branch"]:
+                self.assertFalse(worktree.exists())
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=save_after_check),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(settings.read_text(), "private")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        self.assertIn(f"worktree {worktree}\n", git(self.repo, "worktree", "list", "--porcelain"))
+
     def test_refresh_removes_only_clean_worktrees_after_external_merges(self):
         clean = self.submit("Clean delivery")
         edited = self.submit("Local edits after delivery")
