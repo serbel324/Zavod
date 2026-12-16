@@ -54,9 +54,11 @@ def operate(identity):
     lock = os.fdopen(os.open(directory / (name + ".lock"), flags, 0o600), "r+")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     lock.seek(0)
+    state = lock.read()
     if phase == "cleanup":
-        if not lock.read():
-            lock.write("closed")
+        if not state:
+            state = "closed"
+            lock.write(state)
             lock.flush()
             os.fsync(lock.fileno())
             directory_fd = os.open(directory, os.O_DIRECTORY)
@@ -64,7 +66,7 @@ def operate(identity):
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-    elif lock.read():
+    elif state:
         raise ValueError("Run closed")
 
     # Only creation can bring a workload back after cleanup. All other
@@ -105,6 +107,19 @@ def operate(identity):
             raise RuntimeError(f"podman {args[0]} exited {command.returncode}: {output}")
         return command.returncode, output
 
+    def removal_record(container):
+        return "closed\n" + json.dumps([run, store, container])
+
+    def confirm_removal(container):
+        podman("container", "exists", container, allowed=(1,))
+        verify_store()
+        # Podman may leave --cidfile behind even after successful removal.
+        if cidfile.exists():
+            if cidfile.read_text().strip() != container:
+                raise ValueError("Container ownership mismatch")
+            cidfile.unlink()
+        return ""
+
     if phase == "deploy":
         lifetime = int(run_deadline - monotonic())
         if lifetime < 1:
@@ -117,12 +132,14 @@ def operate(identity):
                "cd /tmp/zavod && touch /tmp/zavod-started && exec sh .zavod/experiment start")
         lock.close()
     elif phase == "cleanup" and podman("container", "exists", name, allowed=(0, 1))[0] == 1:
-        # Podman records the ID outside its store and removes it with the
-        # container. A configuration change between info and run can hide it.
-        if cidfile.exists():
+        if not cidfile.exists():
+            verify_store()
+            return ""
+        # Absence by name alone could mean the original store is hidden.
+        container = cidfile.read_text().strip()
+        if state != removal_record(container):
             raise ValueError("Recorded container missing from Podman store")
-        verify_store()
-        return ""
+        return confirm_removal(container)
 
     _, record = podman("container", "inspect", "--format", '{{.ID}} {{index .Config.Labels "zavod.run"}}', name)
     container, owner = record.split()
@@ -130,10 +147,17 @@ def operate(identity):
         raise ValueError("Container ownership mismatch")
     # Use the immutable ID for mutations, even if the name is reassigned.
     if phase == "cleanup":
+        # Persist the verified target before rm can lose its acknowledgement.
+        # Finish a torn append only for a matching target, keeping the same
+        # locked inode and the closed fence intact.
+        target = removal_record(container)
+        if not target.startswith(state):
+            raise ValueError("Container ownership mismatch")
+        lock.write(target[len(state):])
+        lock.flush()
+        os.fsync(lock.fileno())
         podman("rm", "--force", "--volumes", container)
-        podman("container", "exists", container, allowed=(1,))
-        verify_store()
-        return ""
+        return confirm_removal(container)
     if phase == "logs":
         return podman("logs", "--tail", "50", container)[1]
 

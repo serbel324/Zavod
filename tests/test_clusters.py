@@ -198,6 +198,44 @@ class ClusterTest(unittest.TestCase):
             self.recover()
             self.assert_reassigned(snapshot)
 
+    def test_cleanup_retries_after_peer_failure_when_podman_leaves_cidfile(self):
+        snapshot = self.deploy_fixture_node()
+        (self.root / "node1/keep-cidfile").touch()
+        alternate = self.root / "node2/alternate"
+        alternate.mkdir()
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.wait(lambda: self.store.one("SELECT error FROM reservations")["error"])
+            with self.service.changed:
+                self.assertFalse((self.root / "node1/container").exists())
+                self.assertFalse((self.root / f"node1/zavod-{snapshot['run']}.cid").exists())
+                self.refresh()
+                self.assertIsNone(self.claim())
+            alternate.rmdir()
+            self.recover()
+            self.assert_reassigned(snapshot)
+
+    def test_interrupted_removal_reconciles_only_the_verified_container_id(self):
+        snapshot = self.deploy_fixture_node()
+        node = snapshot["nodes"][0]
+        (self.root / "node1/interrupt-rm").touch()
+        cidfile = self.root / f"node1/zavod-{snapshot['run']}.cid"
+        recorded = cidfile.read_text()
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, node, "cleanup", 5)
+        self.assertFalse((self.root / "node1/container").exists())
+        self.assertEqual(cidfile.read_text(), recorded)
+        cidfile.write_text("different-id")
+        with self.assertRaises(Invalid):
+            distributed.remote(Control(), snapshot, node, "cleanup", 5)
+        self.assertEqual(cidfile.read_text(), "different-id")
+        cidfile.write_text(recorded)
+        distributed.remote(Control(), snapshot, node, "cleanup", 5)
+        self.assertFalse(cidfile.exists())
+        with patch("zavod.build_hosts.probe_host", self.probe):
+            self.recover()
+            self.assert_reassigned(snapshot)
+
     def disconnected_scenario(self, snapshot, timeout, run_remaining):
         root = self.root / "node1"
         os.mkfifo(root / "silent")

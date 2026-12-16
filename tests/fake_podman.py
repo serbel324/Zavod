@@ -41,8 +41,14 @@ def main():
             (container / "worker").unlink()
             (root / "stopped").write_text(operation)
         if operation == "rm":
-            Path((container / "cidfile").read_text()).unlink()
+            # Older Podman leaves --cidfile behind. Removal can also be
+            # interrupted after the container disappears from the store.
+            cidfile = Path((container / "cidfile").read_text())
             shutil.rmtree(container)
+            if (root / "interrupt-rm").exists():
+                return 125
+            if not (root / "keep-cidfile").exists():
+                cidfile.unlink()
     elif operation == "logs":
         print("service log", root.name)
     elif operation == "exec":
