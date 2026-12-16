@@ -2220,22 +2220,66 @@ def check_merge_checkout(checkout, base, *, run_git=git):
     return head, untracked_paths(checkout, run_git)
 
 
+def discard_tracked_files(checkout, revision, run_git):
+    # A writer can still reach the moved checkout through an open directory.
+    # Capture each file by rename before comparing it with the approved tree.
+    # Keep staging on the checkout filesystem and outside automatic cleanup
+    # so a failed restore never discards the only copy of an edit.
+    staging = Path(tempfile.mkdtemp(dir=checkout.parent, prefix=f"{checkout.name}-files-"))
+    captured = []
+    try:
+        files = staging / "files"
+        files.mkdir()
+        env = {"GIT_INDEX_FILE": str(staging / "index"), "GIT_WORK_TREE": str(files)}
+        # A fresh index has no cached stat information from before the move.
+        run_git(checkout, "read-tree", revision, env=env)
+        tracked = set(run_git(checkout, "ls-files", "-z", preserve_output=True, env=env).split("\0"))
+        for root, directories, names, parent in os.fwalk(checkout):
+            relative = Path(root).relative_to(checkout)
+            # Mirror empty submodule directories too, but move symlinks as files.
+            (files / relative).mkdir(exist_ok=True)
+            names.extend(name for name in directories if (Path(root) / name).is_symlink())
+            for name in names:
+                path = relative / name
+                if str(path) not in tracked:
+                    continue
+                os.rename(name, files / path, src_dir_fd=parent)
+                captured.append(path)
+        if run_git(checkout, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", revision, "--",
+                   absent_status=1, env=env) is None:
+            raise Invalid("Tracked files changed during worktree cleanup.")
+    except Exception:
+        restore_error = None
+        for path in captured:
+            try:
+                # Never replace a second save at the original name.
+                os.link(files / path, checkout / path, follow_symlinks=False)
+            except OSError as error:
+                restore_error = error
+        if restore_error:
+            raise Invalid(f"Could not restore all captured files from {files}. {restore_error}") from restore_error
+        shutil.rmtree(staging)
+        raise
+    shutil.rmtree(staging)
+
+
 def remove_isolated_worktree(repo, checkout, revision, run_git):
-    # Open directory handles survive the move. Never let Git recursively
-    # remove a live checkout, since that would also delete late ignored files.
-    git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir"))
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
-    empty_tree = run_git(checkout, "hash-object", "-t", "tree", "--stdin")
     # Finish recovery or deregistration even if the merge was cancelled.
     cleanup_git = guarded_local_git()
-    with tempfile.TemporaryDirectory(dir=git_dir) as scratch:
-        # A two-tree checkout removes only tracked paths and rejects local
-        # edits. Keep the real index intact for non-overwriting recovery.
+    with ExitStack() as cleanup:
+        # Keep the real index available for recovery and exclude concurrent staging.
+        index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        lock = index_lock_path(index)
+        lock.touch(exist_ok=False)
+        cleanup.callback(lock.unlink)
+        if run_git(checkout, "diff", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
+                   revision, "--", absent_status=1) is None:
+            raise Invalid("The worktree index changed during cleanup.")
+        discard_tracked_files(checkout, revision, run_git)
         try:
-            run_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules",
-                    f"--index-output={scratch}/index", revision, empty_tree)
-            # Git leaves empty directories that never contained tracked files.
+            # Remove only empty directories. Late creations must survive cleanup.
             for _, directories, _, parent in os.fwalk(checkout, topdown=False):
                 for name in directories:
                     os.rmdir(name, dir_fd=parent)

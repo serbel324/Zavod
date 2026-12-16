@@ -980,6 +980,52 @@ class Harness(unittest.TestCase):
         self.assertEqual((worktree / "feature").read_text(), "implemented\n")
         self.assertIn(f"worktree {worktree}\n", git(self.repo, "worktree", "list", "--porcelain"))
 
+    def test_merge_preserves_a_tracked_save_during_worktree_removal(self):
+        self.check_tracked_save_during_cleanup(recreate=False)
+
+    def test_merge_preserves_a_tracked_path_recreated_during_worktree_removal(self):
+        self.check_tracked_save_during_cleanup(recreate=True)
+
+    def check_tracked_save_during_cleanup(self, *, recreate):
+        (self.repo / "notes").write_text("original\n")
+        git(self.repo, "add", "notes")
+        git(self.repo, "commit", "-qm", "Add a second tracked file")
+        task = self.submit("Edit during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        directory = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        expected = {"notes": "original\n", "feature": "implemented\n"}
+        rename = os.rename
+        saved = None
+
+        def save_after_first_move(source, target, **kwargs):
+            nonlocal saved
+            rename(source, target, **kwargs)
+            if saved is not None or source not in expected:
+                return
+            self.assertNotIn(source, os.listdir(directory))
+            saved = source if recreate else next(name for name in expected if name != source)
+            flags = os.O_CREAT | os.O_EXCL if recreate else os.O_TRUNC
+            descriptor = os.open(saved, os.O_WRONLY | flags, dir_fd=directory)
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write("saved during cleanup\n")
+
+        with (patch("zavod.repositories.os.rename", save_after_first_move),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+        self.assertIsNotNone(saved)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        expected[saved] = "saved during cleanup\n"
+        for name, contents in expected.items():
+            self.assertEqual((worktree / name).read_text(), contents)
+        self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+
     def test_refresh_preserves_tracked_edits_hidden_from_git_status(self):
         task = self.submit("Edit a file marked assume-unchanged")
         self.service.start()
