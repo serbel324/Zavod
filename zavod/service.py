@@ -443,6 +443,10 @@ class Service:
                 raise Invalid("The worktree changed since approval.")
             if untracked:
                 raise Invalid("The worktree contains extra files.")
+            # Status can hide edits to assume-unchanged and skip-worktree entries.
+            entries = run_git(checkout, "ls-files", "-v", "-z", preserve_output=True)
+            if any(not entry.startswith("H ") for entry in entries.split("\0") if entry):
+                raise Invalid("The worktree index may hide local edits.")
 
         try:
             if not path.exists():
@@ -455,7 +459,7 @@ class Service:
             isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
             run_git(repo, "worktree", "move", "--", str(path), str(isolated))
             check_checkout(isolated)
-            run_git(repo, "worktree", "remove", "--", str(isolated))
+            repositories.remove_isolated_worktree(repo, isolated, task["revision"], run_git)
         except (OSError, ValueError) as error:
             logger.warning("Could not remove merged task worktree %s: %s", path, error)
         finally:

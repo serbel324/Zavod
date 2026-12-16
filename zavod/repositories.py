@@ -2220,6 +2220,39 @@ def check_merge_checkout(checkout, base, *, run_git=git):
     return head, untracked_paths(checkout, run_git)
 
 
+def remove_isolated_worktree(repo, checkout, revision, run_git):
+    # Open directory handles survive the move. Never let Git recursively
+    # remove a live checkout, since that would also delete late ignored files.
+    git_dir = Path(run_git(checkout, "rev-parse", "--absolute-git-dir"))
+    gitfile = checkout / ".git"
+    link = gitfile.read_bytes()
+    empty_tree = run_git(checkout, "hash-object", "-t", "tree", "--stdin")
+    # Finish recovery or deregistration even if the merge was cancelled.
+    cleanup_git = guarded_local_git()
+    with tempfile.TemporaryDirectory(dir=git_dir) as scratch:
+        # A two-tree checkout removes only tracked paths and rejects local
+        # edits. Keep the real index intact for non-overwriting recovery.
+        try:
+            run_git(checkout, "read-tree", "-m", "-u", "--no-recurse-submodules",
+                    f"--index-output={scratch}/index", revision, empty_tree)
+            # Git leaves empty directories that never contained tracked files.
+            for _, directories, _, parent in os.fwalk(checkout, topdown=False):
+                for name in directories:
+                    os.rmdir(name, dir_fd=parent)
+            gitfile.unlink()
+            try:
+                checkout.rmdir()
+            except OSError:
+                with gitfile.open("xb") as stream:
+                    stream.write(link)
+                raise
+        except Exception:
+            cleanup_git(checkout, "checkout-index", "--all", "--quiet")
+            raise
+    # The directory is gone. Only its registration remains to be removed.
+    cleanup_git(repo, "worktree", "remove", "--", str(checkout))
+
+
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
     # Keep Git's ref locks through the checkout update. Updating the current
     # branch also locks HEAD for its reflog, so recheck its identity after prepare.
