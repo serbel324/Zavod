@@ -323,6 +323,11 @@ label.check { display: flex; align-items: center; gap: 9px }
 .tabs .review-control, .panel-title .review-control { margin-left: auto }
 .order-body { padding: 16px var(--gutter); overflow-wrap: anywhere }
 .order-body .sections { gap: 17px; line-height: 1.53; grid-template-columns: minmax(0, 1fr) }
+.task-diff { margin: 10px 0 0; padding: 10px; white-space: pre-wrap; tab-size: 4;
+  font: .8125rem/1.5 var(--mono); background: var(--base); border: 1px solid var(--line); border-radius: 6px }
+.task-diff .hunk { color: var(--blue); background: var(--sky) }
+.task-diff .added { color: var(--green); background: var(--sage) }
+.task-diff .removed { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--paper)) }
 .task-facts { padding-top: 7px; border-top: 1px solid var(--line) }
 .task-facts summary { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: .75rem; list-style: none }
 .task-facts summary:hover { color: var(--ink) }

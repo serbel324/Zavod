@@ -15,7 +15,7 @@ const badge = (state, caption = label(state)) => `<span class="badge ${escapeHTM
 const action = (id, name, primary = false) =>
   `<button type="button" data-action="${id}" class="${primary ? "primary" : ""}">${name}</button>`;
 const hasApprovedRevision = task => ["delivered", "merged"].includes(task.state);
-const detailTabs = ["overview", "discussion", "issues", "turns"];
+const detailTabs = ["overview", "code_review", "discussion", "issues", "turns"];
 
 let token = sessionStorage.getItem("zavod.token") || "";
 let page = "tasks";
@@ -31,10 +31,11 @@ const replyDrafts = new Map();
 let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
+let taskDiff = null;
 let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
-const sortOrders = {discussion: "newest", issues: "newest", turns: "newest"};
+const sortOrders = {code_review: "newest", discussion: "newest", issues: "newest", turns: "newest"};
 const repositoryMessages = new Map();
 const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
@@ -110,6 +111,7 @@ function disconnect(message = "") {
   $("#provider-quotas").textContent = "Loading…";
   token = "";
   view = null;
+  taskDiff = null;
   taskRoute = null;
   displayedAutoMerge = null;
   taskSubmissions.clear();
@@ -379,7 +381,7 @@ const outcomeLabels = {
 
 function discussionTurn(messages, turn) {
   const job = messages[0].job;
-  const newestFirst = sortOrders.discussion === "newest" ? messages : [...messages].reverse();
+  const newestFirst = sortOrders[taskRoute.tab] === "newest" ? messages : [...messages].reverse();
   const agentMessages = newestFirst.filter(msg => msg.speaker !== "scheduler" && msg.speaker !== "user");
   // A turn may have several replies across attempts and issue events after its final reply.
   const prefix = turn?.outcome && `[${turn.outcome}] `;
@@ -387,6 +389,9 @@ function discussionTurn(messages, turn) {
   const representative = result || agentMessages[0] || newestFirst[0];
   const stage = label(turn?.stage || representative.speaker);
   let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
+  if (taskRoute.tab === "code_review" && turn?.revision) {
+    heading += `<span class="meta mono">${escapeHTML(turn.revision.slice(0, 12))}</span>`;
+  }
   if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
   if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
   let body = result ? result.body.slice(prefix.length) : representative.body;
@@ -417,6 +422,58 @@ function discussion(messages, turns) {
     const heading = `<strong>${escapeHTML(label(msg.speaker))}</strong><span class="meta">${escapeHTML(messageTime(msg))}</span>`;
     return discussionDisclosure("standalone", msg.id, heading, msg.body, group);
   }).join("");
+}
+
+function diffMarkup({diff, truncated}) {
+  if (!diff) return '<p class="hint">No committed changes.</p>';
+  // Bound the number of highlighted rows even for patches full of short lines.
+  const lineLimit = 10000;
+  const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
+  const warning = truncated || lines.length > lineLimit
+    ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : "";
+  const rows = lines.slice(0, lineLimit).map(line => {
+    const text = escapeHTML(line);
+    if (line.startsWith("diff --git ")) return `<strong>${text}</strong>`;
+    if (line.startsWith("@@")) return `<span class="hunk">${text}</span>`;
+    if (line.startsWith("+")) return `<span class="added">${text}</span>`;
+    if (line.startsWith("-")) return `<span class="removed">${text}</span>`;
+    return text;
+  });
+  return `${warning}<pre class="task-diff">${rows.join("\n")}</pre>`;
+}
+
+function committedChanges(task) {
+  const {id, repository, base, revision} = task;
+  if (!base || !revision || base === revision) return '<p class="hint">No committed changes yet.</p>';
+  if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
+  const key = JSON.stringify([view.version.split("-")[0], id, repository, base, revision]);
+  if (taskDiff?.key !== key) {
+    const panel = {key, html: '<p class="meta" role="status">Loading changes…</p>'};
+    taskDiff = panel;
+    api("task-diff", {task: id, base, revision})
+      .then(result => { panel.html = diffMarkup(result); })
+      .catch(error => {
+        panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
+      })
+      .finally(() => { if (taskDiff === panel) paint(); });
+  }
+  return `<p class="mono" title="${escapeHTML(base)} → ${escapeHTML(revision)}">${escapeHTML(base.slice(0, 12))} → ${escapeHTML(revision.slice(0, 12))}</p>
+    ${taskDiff.html}`;
+}
+
+function codeReview(task) {
+  if (task.state === "draft") return '<p class="hint">Submit the task to see committed changes and code reviews.</p>';
+  const reviews = task.turns.filter(turn => turn.stage === "code_review" ||
+    (turn.stage === "sceptic" && turn.review_batch?.stage === "code_review"));
+  const jobs = new Set(reviews.map(turn => turn.id));
+  const messages = view.thread.filter(message => jobs.has(message.job));
+  const history = messages.length
+    ? orderedList("code_review", messages, entries => discussion(entries, reviews))
+    : '<p class="hint">No code reviews yet.</p>';
+  return `<div class="sections">
+    <section data-discussion-task="${task.id}"><h3>Review history</h3>${history}</section>
+    <section><h3>Committed changes</h3>${committedChanges(task)}</section>
+  </div>`;
 }
 
 function issues(entries) {
@@ -579,6 +636,7 @@ function detail(task) {
     `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}${counts[key] ? ` <span class="count">${counts[key]}</span>` : ""}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
+  if (tab === "code_review") body = codeReview(task);
   if (tab === "issues") {
     body = orderedList("issues", task.issues, issues, hasApprovedRevision(task) ? "" : action("issue", "Open issue"));
   }
@@ -1114,7 +1172,7 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const order = view.detail && content.querySelector(`[data-current-task="${view.detail.id}"]`);
   const factsOpen = order?.querySelector(".task-facts")?.open;
   const optionsOpen = order?.querySelector(".task-options")?.open;
-  const onDiscussion = taskRoute?.tab === "discussion" && view.detail;
+  const onDiscussion = ["discussion", "code_review"].includes(taskRoute?.tab) && view.detail;
   const discussion = onDiscussion && order?.querySelector(".order-body [data-discussion-task]");
   const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
   const focusSelector = order && taskFocusSelector(order, focused);
@@ -1147,6 +1205,9 @@ function paintTaskBoard(content, liveUpdate, focused) {
 
 function paint({liveUpdate = false, pendingFocus} = {}) {
   if ($("#content").inert) return;
+  if (page !== "tasks" || taskRoute?.tab !== "code_review" || !view.repositories.includes(view.detail?.repository)) {
+    taskDiff = null;
+  }
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
   }
@@ -1588,6 +1649,10 @@ function schedulerForm() {
 
 function handleAction(id) {
   const task = view.detail?.id;
+  if (id === "retry-diff") {
+    taskDiff = null;
+    return paint();
+  }
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "waiting") {

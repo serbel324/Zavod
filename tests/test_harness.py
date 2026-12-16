@@ -342,6 +342,42 @@ class Harness(unittest.TestCase):
         self.wait(lambda: not self.service.active and not self.store.rows(
             "SELECT id FROM jobs WHERE status IN ('queued','running')"))
 
+    def test_task_diff_uses_only_the_recorded_commits(self):
+        task = self.cmd("draft", title="Review changes", revision="main")
+        with self.assertRaises(Invalid):
+            self.cmd("task-diff", task=task["id"], base=None, revision="main")
+        task = self.cmd("submit", task=task["id"])
+        git(self.repo, "switch", task["branch"])
+        feature = self.repo / "feature"
+        feature.write_bytes(b"review this\xff\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Submitted change")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+
+        feature.write_text("later commit\n")
+        git(self.repo, "commit", "-qam", "Branch moved")
+        feature.write_text("unsaved work\n")
+        git(self.repo, "config", "diff.external", "false")
+        request = dict(task=task["id"], base=task["base"], revision=revision)
+        version = self.service.version("tasks")
+        result = self.cmd("task-diff", **request)
+        self.assertIn("diff --git a/feature b/feature", result["diff"])
+        self.assertIn("+review this\ufffd\n", result["diff"])
+        self.assertNotIn("later commit", result["diff"])
+        self.assertNotIn("unsaved work", result["diff"])
+        self.assertFalse(result["truncated"])
+        self.assertEqual(self.service.version("tasks"), version)
+        with patch("zavod.service.TASK_DIFF_LIMIT", 10):
+            self.assertEqual(self.cmd("task-diff", **request), {"diff": "diff --git", "truncated": True})
+        for field in ("base", "revision"):
+            with self.assertRaises(Invalid):
+                self.cmd("task-diff", **{**request, field: "HEAD"})
+        self.cmd("remove-repo", repo=str(self.repo))
+        with self.assertRaises(Invalid):
+            self.cmd("task-diff", **request)
+
     def test_draft_title_is_generated_and_used_for_submission(self):
         description = "\n  Handle   empty input\nReturn an empty result."
         task = self.cmd("draft", description=description)
