@@ -63,7 +63,25 @@ def draft_values(data):
     return values
 
 
-def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False):
+def labels(values):
+    if not isinstance(values, list):
+        raise Invalid("Cluster labels must be an array")
+    names = {nonempty(value, "label") for value in values}
+    if any(not name.isprintable() or len(name) > 64 or "," in name for name in names):
+        raise Invalid("Use printable labels up to 64 characters without commas")
+    return sorted(names)
+
+
+def cluster_request(value):
+    if not isinstance(value, dict) or set(value) != {"min_hosts", "labels"}:
+        raise Invalid("Specify min_hosts and labels for a distributed experiment")
+    count = integer(value["min_hosts"], "minimum hosts")
+    if count < 2:
+        raise Invalid("A distributed experiment requires at least two hosts")
+    return {"min_hosts": count, "labels": labels(value["labels"])}
+
+
+def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False, clusters=False):
     actions = [action for action in ACTIONS[stage] if experiments or action != "experiment"]
     fields = {
         "action": {"type": "string", "enum": actions},
@@ -73,6 +91,13 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
         fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
+        if clusters:
+            fields["cluster"] = {
+                "type": ["object", "null"],
+                "properties": {"min_hosts": {"type": "integer"},
+                               "labels": {"type": "array", "items": {"type": "string"}}},
+                "required": ["min_hosts", "labels"], "additionalProperties": False,
+            }
     if resolve_conflicts:
         fields["resolved_conflicts"] = {"type": "array", "items": {"type": "string"}}
     if ROLES[stage] == "reviewer":
@@ -111,9 +136,9 @@ def integer(value, name):
 
 
 def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False,
-                    issues=(), candidates=()):
+                    issues=(), candidates=(), clusters=False):
     schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
-                           resolve_conflicts=resolve_conflicts)
+                           resolve_conflicts=resolve_conflicts, clusters=clusters)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
         raise Invalid("Agent response fields do not match the turn schema")
     if result["action"] not in schema["properties"]["action"]["enum"]:
@@ -155,6 +180,10 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
                 raise Invalid("A follow-up scenario belongs to an approved review")
             nonempty(result["followup_scenario"], "follow-up scenario")
             nonempty(result["pass_condition"], "follow-up pass condition")
+    if result.get("cluster") is not None:
+        if result["action"] != "experiment" and not result.get("followup_scenario"):
+            raise Invalid("Cluster requirements belong to an experiment")
+        cluster_request(result["cluster"])
     seen = set()
     for key in ("open_issues", "blocking_issues", "resolve_issues", "dismiss_issues"):
         if key not in result:

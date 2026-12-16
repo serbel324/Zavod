@@ -8,7 +8,7 @@ import threading
 from time import time
 import uuid
 
-from . import repositories
+from . import clusters, distributed, repositories
 from .build_hosts import BuildHostMonitor
 from .models import ModelCatalog, validate_model_choices
 from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
@@ -66,6 +66,8 @@ class Service:
         self.epoch = uuid.uuid4().hex
         self.serial = 0
         self.build_hosts_serial = 0
+        self.cleanup_control = Control()
+        self.cleaner = threading.Thread(target=self.reconcile_clusters, name="cluster-cleanup")
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
         self.build_hosts = BuildHostMonitor(self.build_hosts_changed, self.notify_build_hosts,
                                             lambda: self.closing, store.build_hosts())
@@ -91,6 +93,7 @@ class Service:
                 recover_local_publication(checkout, run_git=recovery_git, temporary_only=True)
             except (Invalid, OSError, ValueError) as error:
                 logging.getLogger(__name__).warning("Could not recover the temporary Git checkouts for %s: %s", path, error)
+        self.cleaner.start()
         self.scheduler.start()
         self.build_hosts.start()
 
@@ -113,6 +116,12 @@ class Service:
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if name in ("add-cluster", "edit-cluster", "remove-cluster"):
+                with self.store.db:
+                    result = clusters.configure(self.store, name, data, self.host_snapshot())
+                self.build_hosts.configure(self.store.build_hosts())
+                self.notify()
+                return result
             if name in ("add-build-host", "edit-build-host", "remove-build-host"):
                 with self.store.db:
                     result = self.store.configure_build_host(name, data)
@@ -134,6 +143,8 @@ class Service:
                         validate_model_choices(data, result, catalog)
                     if name == "config":
                         result.update(self.experiment_status())
+                if name in ("show", "jobs"):
+                    self.describe_clusters(result["turns"] if name == "show" else result)
                 if name in ("config", "halt", "resume"):
                     result.update(self.server_info)
                 if name == "halt":
@@ -561,7 +572,23 @@ class Service:
             for checkout in set(self.store.repositories()).intersection(linked):
                 self.repository_versions[checkout] = self.repository_version
 
+    def host_snapshot(self):
+        return {host["id"]: host for host in self.build_hosts.snapshot()}
+
+    def describe_clusters(self, turns):
+        inventory = None
+        for turn in turns:
+            if turn.get("cluster") and turn["status"] == "queued":
+                if inventory is None:
+                    inventory = clusters.inventory(self.store, self.host_snapshot())
+                if any(item["job"] == turn["id"] for item in inventory):
+                    turn["waiting"] = "Waiting for cleanup of the previous attempt"
+                else:
+                    _, turn["waiting"] = clusters.match(turn["cluster"], inventory)
+
     def notify_build_hosts(self):
+        if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
+            self.notify()
         self.build_hosts_serial += 1
         self.build_hosts_changed.notify_all()
 
@@ -608,7 +635,16 @@ class Service:
             missing_task = None
             build_info = {"build_slots": self.build_slots}
             if page == "build-hosts":
-                build_info = {**experiments, "build_hosts": self.build_hosts.snapshot()}
+                hosts = self.host_snapshot()
+                build_info = {**experiments, "clusters": clusters.inventory(self.store, hosts),
+                              "build_hosts": list(hosts.values())}
+                build_info["active_distributed"] = sum("cluster" in job for job, _ in self.active.values())
+                build_info["queued_distributed"] = self.store.one(
+                    "SELECT count(*) AS queued FROM jobs WHERE cluster IS NOT NULL AND status='queued'")["queued"]
+                for host in hosts.values():
+                    if clusters.observed(host):
+                        host["member_key"] = clusters.member_key(host)
+                    host.pop("identity", None)
             else:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
                                            self.workspace)
@@ -627,6 +663,10 @@ class Service:
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
                     detail = self.store.command("show", {"task": task_id}, self.workspace)
+            jobs = self.store.command("jobs", scope, self.workspace) if page == "turns" else []
+            self.describe_clusters(jobs)
+            if detail:
+                self.describe_clusters(detail["turns"])
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "missing_task": missing_task,
                     "repositories": self.store.repositories(), "repo": repository,
@@ -638,7 +678,7 @@ class Service:
                     "active": len(self.active),
                     "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
-                    "jobs": self.store.command("jobs", scope, self.workspace) if page == "turns" else [],
+                    "jobs": jobs,
                     **build_info}
 
     def dispatch(self):
@@ -648,10 +688,11 @@ class Service:
                 timeout = None
                 if not config["halted"] and len(self.active) < config["parallelism"]:
                     # A turn can be requeued before its worker releases its control and slots.
-                    active_stages = [job["stage"] for job, _ in self.active.values()]
+                    active_stages = [job["stage"] for job, _ in self.active.values() if not job.get("cluster")]
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
-                                               deleting=self.deleting, active_ids=self.active, config=config)
+                                               deleting=self.deleting, active_ids=self.active, config=config,
+                                               hosts=self.host_snapshot())
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -682,7 +723,12 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-            result, revision = self.runner.run(context, control, record_model_settings)
+                context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.host_snapshot()))
+            if job.get("cluster"):
+                result = self.run_distributed(job, context, control, record_model_settings)
+                revision = job["revision"]
+            else:
+                result, revision = self.runner.run(context, control, record_model_settings)
             stage = job["stage"]
             review_stage = job["review_batch"]["stage"] if stage == "sceptic" else stage
             if review_stage == "code_review" and result["action"] in ("changes", "approve", "assess"):
@@ -716,6 +762,10 @@ class Service:
                                            job["revision"], turn)
         finally:
             with self.changed:
+                if job.get("cluster"):
+                    with self.store.db:
+                        self.store.db.execute("UPDATE reservations SET cleaning=1 WHERE run=?",
+                                              (job["assignment"]["run"],))
                 release_target = job["merge_target"] and not self.store.rows(
                     "SELECT 1 FROM jobs WHERE id=? AND status!='done'", turn)
                 if not release_target:
@@ -941,13 +991,73 @@ class Service:
                                    job["revision"], job["id"])
             self.store.finish_auto_merge(job, "merged")
 
+    def run_distributed(self, job, context, control, record_model_settings):
+        run = job["assignment"]["run"]
+        with self.changed:
+            control.check()
+            reservation = self.store.one("SELECT snapshot FROM reservations WHERE job=? AND run=? AND cleaning=0",
+                                         job["id"], run)
+        snapshot = json.loads(reservation["snapshot"])
+        outcome, evidence = distributed.execute(job, snapshot, control)
+        title = f"{snapshot['name']} · run {run}"
+        # Preserve the measurements even if the evaluator fails or the server restarts.
+        with self.changed, self.store.db:
+            control.check()
+            self.store.message(job["task"], "scheduler", f"{title} · per-host results\n"
+                               + json.dumps(evidence, ensure_ascii=False, indent=2), job["revision"], job["id"])
+            self.notify()
+        if outcome:
+            result = {"action": outcome, "message": evidence["failure"]}
+        else:
+            context["distributed_evidence"] = evidence
+            try:
+                result, _ = self.runner.run(context, control, record_model_settings)
+            except subprocess.TimeoutExpired:
+                result = {"action": "inconclusive", "message": "Evidence evaluation timed out."}
+        return {**result, "message": f"{title} · " + result["message"]}
+
+    def reconcile_clusters(self):
+        # Cleanup has its own control and lifetime. Even a halted scheduler or
+        # a deleted task must eventually fence and release all its hosts.
+        while True:
+            with self.changed:
+                if self.closing:
+                    return
+                rows = self.store.rows("SELECT * FROM reservations WHERE cleaning=1 ORDER BY retry LIMIT 1")
+                if not rows:
+                    self.changed.wait()
+                    continue
+                reservation = rows[0]
+                delay = reservation["retry"] - time()
+                if delay > 0:
+                    self.changed.wait(delay)
+                    continue
+            snapshot = json.loads(reservation["snapshot"])
+            failures = []
+            for node in snapshot["nodes"]:
+                try:
+                    distributed.remote(self.cleanup_control, snapshot, node, "cleanup", 30)
+                except Interrupted:
+                    return
+                except (Invalid, OSError) as error:
+                    failures.append(f"Host #{node['id']}: {error}")
+            with self.changed, self.store.db:
+                if failures:
+                    self.store.db.execute("UPDATE reservations SET error=?,retry=? WHERE run=?",
+                                          ("; ".join(failures), time() + 30, snapshot["run"]))
+                else:
+                    self.store.db.execute("DELETE FROM reservations WHERE run=?", (snapshot["run"],))
+                self.notify()
+
     def close(self):
         with self.changed:
             self.closing = True
+            self.cleanup_control.cancel()
             for _, control in [*self.active.values(), *self.submissions.values()]:
                 control.cancel()
             self.changed.notify_all()
             self.build_hosts_changed.notify_all()
             self.changed.wait_for(lambda: not self.active and not self.submissions)
         self.scheduler.join()
+        self.cleaner.join()
         self.build_hosts.join()

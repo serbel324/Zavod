@@ -121,7 +121,7 @@ Open **Build Hosts** to save and monitor SSH connections across repositories. En
 
 Zavod checks saved hosts about once a minute and displays the last connection result, uptime and load, and disk usage for the SSH login directory. Use **Check now** to check a host after changing its SSH setup. The tab also shows local experiment capacity, active experiments, and queued experiments.
 
-Open **Local build settings** in **Build Hosts** to manage local experiment scheduling and build instructions across all repositories. Local builds are allowed by default. Turning off the setting keeps experiments queued and instructs new author and helper turns to skip builds and tests on the Zavod server. Active turns can finish, and Git commit hooks can still run local checks. The setting persists across restarts. In the CLI, use `python3 -m zavod config` with `--allow-local-builds` or `--no-allow-local-builds`.
+Open **Local build settings** in **Build Hosts** to manage local experiment scheduling and build instructions across all repositories. Local builds are allowed by default. Turning off the setting keeps local experiments queued and instructs new author and helper turns to skip builds and tests on the Zavod server. Active turns can finish, and Git commit hooks can still run local checks. The setting persists across restarts. In the CLI, use `python3 -m zavod config` with `--allow-local-builds` or `--no-allow-local-builds`.
 
 Monitoring requires `python3` on the remote account's PATH and a lock directory on a local filesystem. By default Zavod creates `~/.zavod-build-hosts` in the SSH account's home directory. If the home is on network storage or writable by other accounts, set `ZAVOD_BUILD_HOST_LOCK_DIR` in the remote SSH environment to the absolute path of an existing directory on a local filesystem, owned by the SSH account with mode `0700`. Use the same directory for every session and keep its lock file in place while probes may still be running.
 
@@ -150,9 +150,30 @@ The author edits a dedicated worktree based on the commit pinned at submission. 
 
 Tasks become **Merged** when Zavod confirms their approved revision was integrated into the merge target. To pick up merges made outside Zavod, open the checkout’s **Repo overview** and choose **Refresh**. Merged tasks are hidden from the task queue and `list` by default. While viewing tasks, choose **Show merged** in the repository menu or run `python3 -m zavod list --include-merged` to see them again.
 
-With `--build-slots N`, the server host provides N experiment slots when local builds are allowed, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps experiments queued until the server is started with capacity.
+With `--build-slots N`, the server host provides N experiment slots when local builds are allowed, also subject to the global parallel-agent limit. Each experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps local experiments queued until the server is started with capacity.
 
 To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. When local builds are allowed, authors can still run checks in their worktree.
+
+### Distributed experiments
+
+In **Build Hosts**, save SSH connections and wait for successful checks. Choose **Add cluster**, give it a unique name, specify a local image (prefer a digest), add capability labels and select at least two machines. Membership is exclusive across repositories. Remove an idle machine from its cluster before editing its connection. Use dedicated, trusted Linux machines with unique `/etc/machine-id` values, Python 3.8+, stable private monitoring directories and non-root SSH accounts with rootless Podman. Preload the image on each host. It must include `/bin/sh`, `tar`, `mkdir`, `touch`, `sleep`, `cat` and the tools needed by the repository. Containers use host networking. Isolate that network from sensitive services and make the SSH server addresses reachable between peers.
+
+In **Schedule experiment**, specify the minimum host count or required labels. In the CLI, for example, use the following command.
+
+```sh
+python3 -m zavod experiment 12 'Write on one node and read on another' --min-hosts 3 --label linux --pass-condition 'The peer returns the written value'
+```
+
+The scheduler reserves the smallest healthy match and uses every member. Distributed requests share the global turn limit and task experiment permission. They never use local build slots. **Turns** shows the assignment or waiting reason. Agents see cluster names, sizes, labels and availability and can include requirements in blocking requests and review follow-ups.
+
+Commit a shell script named `.zavod/experiment`. Zavod extracts `git archive` of the pinned revision into each container’s `/tmp/zavod` and runs `sh .zavod/experiment PHASE` there. Read `/tmp/zavod.json` for the unique `run`, `revision`, zero-based node `index`, ordered peer `addresses`, `scenario` and `pass_condition`. Treat request text as data. Use the same fixed service port across these dedicated hosts.
+
+1. `prepare` builds or configures each node. All preparations finish before startup.
+2. `start` runs the service in the foreground on each node.
+3. `ready` waits for local readiness after all starts have been signaled. Return zero only when ready.
+4. `scenario` runs on node zero after every readiness check succeeds. Print cross-node observations for the experimenter to evaluate. Exit zero for evaluation, one for a failed assertion, or another code for incomplete execution.
+
+Keep secrets out of logs. The thread records the last 4 KiB per phase and a bounded tail of each service log. Remote execution has a 30-minute deadline and a 10-minute limit per operation. Failed setup yields an inconclusive result. After cancellation or restart, interrupted turns wait for cleanup before retry. Zavod checks the original machine, account and container ownership during cleanup, even after task deletion. If cleanup is blocked, restore the original SSH target, account, private monitoring directory and Podman storage. **Build Hosts** shows the error while Zavod retries. Keep the account identity and per-run lock files in place to prevent late operations from reopening a closed run.
 
 ## Verification
 

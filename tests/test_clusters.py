@@ -1,0 +1,380 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+from time import time
+import unittest
+from unittest.mock import patch
+
+from zavod import build_hosts, clusters, distributed
+from zavod.protocol import Invalid, validate_result
+from zavod.runner import Control, Runner, prompt
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace
+
+
+REQUEST = {"min_hosts": 2, "labels": ["linux"]}
+
+
+class ClusterTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.workspace = Workspace(self.root)
+        self.open()
+        self.addCleanup(self.close)
+        for index in range(1, 5):
+            self.service.command("add-build-host", {"name": f"Node {index}", "hostname": f"node{index}"})
+        self.refresh()
+
+    def open(self):
+        self.store = Store(self.root / "state.db")
+        self.runner = Runner(self.workspace, str(Path(__file__).with_name("fake_codex.py").resolve()))
+        self.service = Service(self.store, self.runner, self.workspace, 0)
+
+    def close(self):
+        if self.service.scheduler.is_alive():
+            self.service.close()
+        self.store.db.close()
+
+    def probe(self, host):
+        index = host["id"]
+        return {"status": "connected", "image_ready": True, "checked_at": int(time()),
+                "identity": {"machine": hashlib.sha256(f"{index:032x}".encode()).hexdigest(),
+                             "account": hashlib.sha256(f"{os.geteuid()}:{index:032x}".encode()).hexdigest(),
+                             "address": f"10.0.0.{index}"}}
+
+    def refresh(self):
+        for check in self.service.build_hosts.hosts.values():
+            check.sample = self.probe(check.config)
+
+    def form(self, *ids, name="Pair"):
+        hosts = self.service.host_snapshot()
+        return dict(name=name, image="localhost/service:v1", labels=["linux"],
+                    members=[{"host": index, "key": clusters.member_key(hosts[index])} for index in ids])
+
+    def create(self, *ids, name="Pair"):
+        saved = self.service.command("add-cluster", self.form(*ids, name=name))
+        self.refresh()
+        return {"cluster": saved["id"], "version": saved["version"]}
+
+    def task(self, repository="alpha", revision=None):
+        if revision is None:
+            repo = self.root / repository
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                            "commit", "--allow-empty", "-qm", "base"], cwd=repo, check=True)
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            repository = str(repo)
+        with self.store.db:
+            self.store.register(repository)
+            task = self.store.next_id("tasks")
+            self.store.db.execute("""INSERT INTO tasks(id,title,description,criteria,design,state,repository,revision)
+                                     VALUES(?,'test','','',0,'delivered',?,?)""", (task, repository, revision))
+            return task
+
+    def request(self, task, requirements=REQUEST, **kwargs):
+        self.service.command("cluster-experiment", dict(task=task, scenario="read peer", pass_condition="pinned",
+                                                       cluster=requirements, **kwargs))
+        return self.store.turns(task=task)[-1]["id"]
+
+    def claim(self, slots=0):
+        with self.store.db:
+            return self.store.claim(slots, hosts=self.service.host_snapshot())
+
+    def wait(self, predicate):
+        with self.service.changed:
+            self.assertTrue(self.service.changed.wait_for(predicate, timeout=20),
+                            (self.store.turns(), self.store.rows("SELECT * FROM reservations")))
+
+    def test_probe_verifies_stable_machine_account_and_image(self):
+        node = self.root / "node"
+        node.mkdir(mode=0o700)
+        (node / "machine-id").write_text(f"{1:032x}")
+        image = node / "podman"
+        image.write_text('#!/bin/sh\ntest "$*" = "--remote=false image exists localhost/test:1"\n')
+        image.chmod(0o700)
+        host = {"cluster_image": "localhost/test:1"}
+        source = build_hosts.REMOTE_GUARD.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
+        with (patch.object(build_hosts, "REMOTE_GUARD", source),
+              patch.object(build_hosts, "ssh_transport", return_value=["/bin/sh", "-c"]),
+              patch.dict(os.environ, PATH=f"{node}:{os.environ['PATH']}", ZAVOD_BUILD_HOST_LOCK_DIR=str(node),
+                         SSH_CONNECTION="client 1 10.0.0.1 22")):
+            if os.geteuid() == 0:
+                (node / "id").write_text("#!/bin/sh\necho 1000\n")
+                (node / "id").chmod(0o700)
+            ready = build_hosts.probe_host(host)
+            self.assertTrue(ready["image_ready"], ready)
+            other = build_hosts.probe_host({"cluster_image": "missing"})
+            self.assertFalse(other["image_ready"])
+            self.assertEqual(ready["identity"], other["identity"])
+            self.assertEqual(ready["identity"]["machine"], self.probe({"id": 1})["identity"]["machine"])
+
+    def test_inventory_identity_overlap_and_stale_edits(self):
+        with self.assertRaises(Invalid):
+            self.create(1)
+        self.service.build_hosts.hosts[2].sample["identity"]["machine"] = self.probe({"id": 1})["identity"]["machine"]
+        with self.assertRaises(Invalid):
+            self.create(1, 2)
+        self.refresh()
+        original = self.create(1, 2)
+        with self.assertRaises(Invalid):
+            self.create(2, 3, name="Overlap")
+        with self.assertRaises(Invalid):
+            self.service.command("remove-build-host", {"host": 1})
+        edit = {**original, **self.form(1, 3, name="Replacement")}
+        self.service.command("edit-build-host", {"host": 3, "hostname": "changed"})
+        with self.assertRaises(Invalid):
+            self.service.command("edit-cluster", edit)
+        self.refresh()
+        saved = self.service.command("edit-cluster", {**original, **self.form(1, 3, name="Updated")})
+        with self.assertRaises(Invalid):
+            self.service.command("remove-cluster", original)
+        self.close()
+        self.open()
+        inventory = self.service.view({"page": "build-hosts"})["clusters"]
+        self.assertEqual([(item["name"], item["hosts"]) for item in inventory], [("Updated", [1, 3])])
+        self.service.command("remove-cluster", {**original, "version": saved["version"]})
+        self.assertEqual(self.service.view({"page": "build-hosts"})["clusters"], [])
+
+    def test_contention_across_repositories_and_independent_local_slots(self):
+        original = self.create(1, 2)
+        first = self.task()
+        second = self.task("beta")
+        job = self.request(first)
+        self.request(second)
+        self.service.build_hosts.hosts[2].sample["status"] = "ssh_failed"
+        self.assertIsNone(self.claim(8))
+        self.assertIn("unavailable", self.service.command("jobs", {})[0]["waiting"])
+        self.refresh()
+        self.assertEqual(self.claim()["id"], job)
+        self.assertIsNone(self.claim(8))
+        self.assertIn("reserved", self.service.command("show", {"task": second})["turns"][0]["waiting"])
+        for command, data in [("remove-cluster", original), ("edit-cluster", {**original, **self.form(3, 4)}),
+                              ("edit-build-host", {"host": 1, "hostname": "other"})]:
+            with self.assertRaises(Invalid):
+                self.service.command(command, data)
+        self.service.command("experiment", dict(task=second, scenario="local", pass_condition="passes"))
+        self.assertIsNone(self.claim())
+        self.assertNotIn("cluster", self.claim(1))
+        self.create(3, 4, name="Second")
+        self.assertEqual(self.claim()["assignment"]["name"], "Second")
+
+    def test_agent_requests_followups_and_permissions(self):
+        task = self.task()
+        revision = self.store.task(task)["revision"]
+        with self.assertRaises(Invalid):
+            self.request(task, revision="stale")
+        for value in (None, {}, {"min_hosts": 1, "labels": []}, {"min_hosts": 2, "labels": "wrong"}):
+            with self.assertRaises(Invalid):
+                self.request(task, value)
+        result = dict(action="experiment", message="probe", pass_condition="pinned", input_options=[], cluster=REQUEST)
+        validate_result("implement", result, clusters=True)
+        with self.assertRaises(Invalid):
+            validate_result("implement", result, experiments=False, clusters=True)
+        with self.store.db:
+            self.store.enqueue(task, "implement", revision)
+            self.store.finish(self.claim(), result, revision)
+        self.assertIsNone(self.claim(2))
+        self.create(1, 2)
+        experiment = self.claim()
+        self.assertEqual(experiment["cluster"], REQUEST)
+        self.assertEqual(experiment["revision"], revision)
+        with self.store.db:
+            self.store.finish(experiment, {"action": "fail", "message": "mismatch"}, revision)
+            self.assertEqual(self.claim()["stage"], "implement")
+            self.store.enqueue(task, "code_review", revision)
+            self.store.finish(self.claim(), dict(result, action="approve", followup_scenario="peer"), revision)
+        self.assertEqual(self.store.turns(task=task)[-1]["cluster"], REQUEST)
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET experiments=0 WHERE id=?", (task,))
+        with self.assertRaises(Invalid):
+            self.request(task)
+
+    def test_recovery_after_task_deletion_keeps_unreachable_cluster_reserved(self):
+        self.create(1, 2)
+        task = self.task()
+        self.request(task)
+        old = self.claim()
+        self.close()
+        self.open()
+        self.refresh()
+        self.assertEqual(self.store.job(old["id"])["status"], "queued")
+        self.service.command("delete", {"task": task})
+        self.request(self.task("beta"))
+        self.assertIsNone(self.claim())
+        calls = []
+
+        def cleanup(control, snapshot, node, phase, timeout):
+            calls.append((snapshot["run"], node["id"], phase))
+            if node["id"] == 2:
+                raise Invalid("unreachable")
+
+        with patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "remote", cleanup):
+            self.service.command("halt", {})
+            self.service.start()
+            self.wait(lambda: self.store.one("SELECT error FROM reservations")["error"])
+            self.assertEqual(calls, [(old["assignment"]["run"], host, "cleanup") for host in (1, 2)])
+            with self.service.changed:
+                self.assertIsNone(self.claim())
+        self.close()
+        self.open()
+        with patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "remote", return_value=""):
+            self.service.start()
+            self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
+            with self.service.changed:
+                self.refresh()
+                self.assertNotEqual(self.claim()["assignment"]["run"], old["assignment"]["run"])
+
+    def test_halt_during_second_start_cleans_both_and_fences_retry(self):
+        self.create(1, 2)
+        job = self.request(self.task())
+        started = threading.Event()
+        cleaned = []
+
+        def remote(control, snapshot, node, phase, timeout, **options):
+            if phase == "start" and node["id"] == 2:
+                started.set()
+                control.run("probe", [sys.executable, "-c", "import signal; signal.pause()"],
+                            timeout=10, pass_fds=())
+            if phase == "cleanup":
+                cleaned.append(node["id"])
+            return ""
+
+        with (patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "remote", remote)):
+            self.service.start()
+            self.assertTrue(started.wait(10))
+            self.service.command("halt", {})
+            self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
+            self.assertEqual(cleaned, [1, 2])
+            self.assertEqual(self.store.job(job)["status"], "queued")
+
+    def test_partial_deployment_and_timeout_cannot_pass(self):
+        self.create(1, 2)
+        task = self.task()
+        job = self.request(task)
+        cleaned = []
+
+        def remote(control, snapshot, node, phase, timeout, **options):
+            if phase == "deploy" and node["id"] == 2:
+                raise Invalid("deployment timed out")
+            if phase == "cleanup":
+                cleaned.append(node["id"])
+            return ""
+
+        with (patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "remote", remote)):
+            self.service.start()
+            self.wait(lambda: self.store.job(job)["status"] == "done" and not self.store.rows("SELECT * FROM reservations"))
+            self.assertEqual(self.store.job(job)["outcome"], "inconclusive")
+            self.assertEqual(cleaned, [1, 2])
+            self.assertIn("deployment timed out", self.store.chat(task)[-1]["body"])
+
+    def test_scenario_contradiction_and_transport_limits(self):
+        self.create(1, 2)
+        self.request(self.task())
+        job = self.claim()
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
+
+        def remote(control, snapshot, node, phase, timeout, **options):
+            if phase == "scenario":
+                return {"exit_code": 1, "output": "peer returned stale data"}
+            return ""
+
+        with patch.object(distributed, "remote", remote):
+            outcome, evidence = distributed.execute(job, snapshot, Control())
+        self.assertEqual(outcome, "fail")
+        self.assertEqual(evidence["Host #1"]["scenario"]["exit_code"], 1)
+        for script, timeout, reason in [
+            ("import signal; signal.pause()", 0.1, "timed out"),
+            ("print('x' * 65536)", 5, "too much output"),
+            ("print('{}')", 5, "acknowledgement"),
+        ]:
+            with (patch.object(distributed, "ssh_transport", return_value=[sys.executable, "-c", script]),
+                  self.assertRaisesRegex(Invalid, reason)):
+                distributed.remote(Control(), snapshot, snapshot["nodes"][0], "ready", timeout)
+
+    def test_pinned_archive_phase_barriers_evaluation_and_remote_fencing(self):
+        repo = self.root / "source"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                            *args], cwd=repo, text=True).strip()
+
+        git("init", "--quiet")
+        (repo / ".zavod").mkdir()
+        (repo / ".zavod/experiment").write_text("""set -eu
+case "$1" in
+  prepare) test "$(cat value)" = pinned && touch "$BUS/prepared-$NODE" ;;
+  start) test -f "$BUS/prepared-1" && cat value > "$BUS/service-$NODE" ;;
+  ready) test -f "$BUS/service-0" && test -f "$BUS/service-1" && echo "ready $NODE" ;;
+  scenario) test "$NODE" = 0 && echo "$REVISION peer replied $(cat "$BUS/service-1")" ;;
+  *) exit 2 ;;
+esac
+""")
+        (repo / "value").write_text("pinned")
+        git("add", ".")
+        git("commit", "-qm", "pinned")
+        revision = git("rev-parse", "HEAD")
+        task = self.task(str(repo), revision)
+        job = self.request(task, revision=revision)
+        (repo / "value").write_text("newer")
+        git("commit", "-qam", "advance branch while queued")
+        self.service.command("config", {"allow_local_builds": False})
+        self.create(1, 2)
+        podman = self.root / "podman"
+        podman.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_podman.py").read_text())
+        podman.chmod(0o700)
+        for index in (1, 2):
+            node = self.root / f"node{index}"
+            node.mkdir(mode=0o700)
+            for name in ("machine-id", "account-id"):
+                (node / name).write_text(f"{index:032x}")
+
+        def transport(host):
+            node = self.root / host["hostname"]
+            return ["env", f"PATH={self.root}:{os.environ['PATH']}", f"FIXTURE_NODE={node}",
+                    f"ZAVOD_BUILD_HOST_LOCK_DIR={node}", f"SSH_CONNECTION=client 1 10.0.0.{host['id']} 22",
+                    "/bin/sh", "-c"]
+
+        code = distributed.REMOTE.replace('Path("/etc/machine-id")', '(Path(directory) / "machine-id")')
+        code = code.replace("or os.geteuid() == 0", "")
+        with (patch("zavod.build_hosts.probe_host", self.probe), patch.object(distributed, "ssh_transport", transport),
+              patch.object(distributed, "REMOTE", code), patch.dict(os.environ, ZAVOD_TOKEN="must-not-leak"),
+              patch.object(self.runner, "run", wraps=self.runner.run) as evaluate):
+            self.service.start()
+            self.wait(lambda: self.store.job(job)["status"] in ("failed", "done")
+                      and not self.store.rows("SELECT * FROM reservations"))
+            turn = self.store.job(job)
+            self.assertEqual(turn["outcome"], "pass", (turn, self.store.chat(task)))
+            self.assertEqual(turn["result_revision"], revision)
+            context = evaluate.call_args.args[0]
+            self.assertEqual(context["clusters"][0]["hosts"], 2)
+            self.assertNotIn("ssh_user", prompt(context))
+            evidence = context["distributed_evidence"]
+            self.assertEqual(evidence["Host #1"]["scenario"]["output"], f"{revision} peer replied pinned")
+            self.assertEqual(evidence["Host #2"]["ready"]["output"], "ready 1")
+            self.assertIn("service log node2", self.store.chat(task)[-2]["body"])
+            for index in (1, 2):
+                self.assertFalse((self.root / f"node{index}/container").exists())
+            node = self.service.host_snapshot()[1]
+            snapshot = {**turn["assignment"], "image": "fixture"}
+            with self.assertRaisesRegex(Invalid, "closed"):
+                distributed.remote(Control(), snapshot, node, "deploy", 5)
+            (self.root / "node1/machine-id").write_text("f" * 32)
+            with self.assertRaisesRegex(Invalid, "identity"):
+                distributed.remote(Control(), snapshot, node, "cleanup", 5)
+            (self.root / "node1/machine-id").write_text(f"{1:032x}")
+            foreign = self.root / "node1/container"
+            foreign.mkdir()
+            (foreign / "owner").write_text("other-run")
+            with self.assertRaisesRegex(Invalid, "ownership"):
+                distributed.remote(Control(), snapshot, node, "cleanup", 5)
+            self.assertTrue(foreign.exists())

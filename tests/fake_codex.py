@@ -184,6 +184,8 @@ def main():
     schema = json.loads(Path(sys.argv[sys.argv.index("--output-schema") + 1]).read_text())
     fields = schema["properties"]
     result = {key: "" for key in ("pass_condition", "followup_scenario") if key in fields}
+    if "cluster" in fields:
+        result["cluster"] = None
     if "input_options" in fields:
         result["input_options"] = []
     if stage == "help":
@@ -211,7 +213,12 @@ def main():
     elif stage == "experiment":
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         assert revision == job["revision"]
-        Path("experiment-artifact").write_text("only in build checkout")
+        if job.get("cluster"):
+            assert sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
+            assert len(context["distributed_evidence"]) == job["assignment"]["hosts"]
+            assert all(node["ready"]["ok"] for node in context["distributed_evidence"].values())
+        else:
+            Path("experiment-artifact").write_text("only in build checkout")
         action, message = "pass", f"Verified {job['pass_condition']} at {revision}"
     elif stage == "implement":
         if title == "pause" and job["attempts"] == 1:

@@ -59,6 +59,7 @@ function mockWorkspace(repositories, tasks = [], {
   const designDecisions = [];
   const retries = [];
   const configWrites = [];
+  const clusterWrites = [];
   const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
@@ -156,6 +157,10 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/model-catalog") {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
+      }
+      if (["add-cluster", "edit-cluster", "remove-cluster", "experiment", "cluster-experiment"].includes(path.slice(5))) {
+        clusterWrites.push([path, JSON.parse(body)]);
+        return Promise.resolve(response({}));
       }
       if (path === "/api/config") {
         const request = JSON.parse(body);
@@ -271,7 +276,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, replies, designDecisions, retries, configWrites, scheduleChanges,
+  return {element, requests, views, drafts, edits, submissions, replies, designDecisions, retries, configWrites, scheduleChanges, clusterWrites,
     overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
@@ -924,6 +929,43 @@ test("Scheduler retains custom model settings when the catalog is unavailable", 
   await submitForm({limit: "1", "model-helper": "custom model", "custom-helper": "custom/helper",
     "effort-helper": "future", "fast-helper": "on"}, element("#save"));
   assert.deepEqual(configWrites, []);
+});
+
+test("cluster editing pins the displayed version and host identities across refreshes", async () => {
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
+  await renderView();
+  await clickButton({page: "build-hosts"});
+  const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
+  const cluster = {id: 3, version: 4, name: "<pair>", image: "demo", hosts: [1, 2], labels: ["ssd"], status: "available"};
+  await renderView(undefined, [], {build_hosts: hosts, clusters: [cluster]});
+  assert.match(element("#content").innerHTML, /Dedicated to &lt;pair&gt;/);
+  await clickButton({cluster: "3", clusterAction: "edit"});
+  assert.match(element("#fields").innerHTML, /member-2"\s+checked/);
+  await renderView(undefined, [], {build_hosts: hosts.map(host => ({...host, member_key: "changed"})),
+    clusters: [{...cluster, version: 5, job: 17, status: "cleaning"}]});
+  assert.match(element("#content").innerHTML, /Cleaning.*Turn #17/s);
+  await submitForm({name: "Pair", image: "demo", labels: "ssd, linux", "member-1": "on", "member-2": "on"}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/edit-cluster", {cluster: 3, version: 4, name: "Pair", image: "demo",
+    labels: ["ssd", "linux"], members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}]]);
+});
+
+test("distributed requests retain the displayed commit and show cluster waits without local slot advice", async () => {
+  const repository = "/source";
+  const task = {id: 5, title: "Test", repository, revision: "pinned", state: "delivered", experiments: 1, turns: []};
+  const jobs = [{id: 7, stage: "experiment", repository, status: "queued", cluster: {min_hosts: 3, labels: ["ssd"]},
+    waiting: "Waiting for lab (reserved)"}];
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([repository], [task], {jobs});
+  await renderView();
+  await clickButton({action: "experiment"});
+  task.revision = "later";
+  await renderView();
+  await submitForm({scenario: "read", pass_condition: "consistent", min_hosts: "3", labels: " ssd "}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "read",
+    pass_condition: "consistent", cluster: {min_hosts: 3, labels: ["ssd"]}}]]);
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.match(element("#content").innerHTML, /Waiting for lab \(reserved\)/);
+  assert.doesNotMatch(element("#content").innerHTML, /build slot/);
 });
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {
