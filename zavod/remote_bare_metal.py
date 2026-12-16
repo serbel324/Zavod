@@ -62,6 +62,19 @@ def receive(remaining):
     raise TimeoutError("Upload timed out")
 
 
+def remove_workspace(root):
+    try:
+        shutil.rmtree(root)
+    except PermissionError:
+        # Build caches can contain read-only directories. Only change opened
+        # directories, never files (possibly hard-linked) or symlink targets.
+        for _, _, _, fd in os.fwalk(root, follow_symlinks=False):
+            info = os.fstat(fd)
+            if info.st_uid == os.geteuid() and info.st_mode & 0o700 != 0o700:
+                os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)
+        shutil.rmtree(root)
+
+
 def bare_metal(directory, name, phase, lock, upload, remaining, run_deadline):
     root = directory / name
     owner = directory / (name + ".owner")
@@ -76,23 +89,36 @@ def bare_metal(directory, name, phase, lock, upload, remaining, run_deadline):
             raise RuntimeError(f"{args[0]} exited {result.returncode}")
         return result.stdout.decode()
 
-    def workspace_id():
-        info = root.lstat()
+    def workspace_id(path):
+        info = path.lstat()
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("Invalid run directory")
         return f"{name}-{info.st_dev}-{info.st_ino}"
 
-    if phase == "deploy":
-        root.mkdir(mode=0o700)
-        with owner.open("x") as stream:
-            stream.write(workspace_id())
-            stream.flush()
-            os.fsync(stream.fileno())
+    def sync_directory():
         directory_fd = os.open(directory, os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
         finally:
             os.close(directory_fd)
+
+    def staging_path(receipt):
+        return directory / f"{name}.init-{os.fstat(receipt.fileno()).st_ino}"
+
+    if phase == "deploy":
+        # Persist the exclusive receipt first so even an interrupted write
+        # identifies the empty staging directory. Publish only after fsync.
+        with owner.open("x") as receipt:
+            sync_directory()
+            staging = staging_path(receipt)
+            staging.mkdir(mode=0o700)
+            receipt.write(workspace_id(staging))
+            receipt.flush()
+            os.fsync(receipt.fileno())
+            if os.path.lexists(root):
+                raise ValueError("Run directory already exists")
+            staging.rename(root)
+            sync_directory()
         (root / "source").mkdir()
         (root / "tmp").mkdir()
         (root / "worker.py").write_text(WORKER)
@@ -108,7 +134,7 @@ def bare_metal(directory, name, phase, lock, upload, remaining, run_deadline):
 
     def verified_workspace():
         try:
-            current = workspace_id()
+            current = workspace_id(root)
         except FileNotFoundError:
             if phase == "cleanup":
                 return False
@@ -144,7 +170,13 @@ def bare_metal(directory, name, phase, lock, upload, remaining, run_deadline):
                 except BlockingIOError:
                     raise RuntimeError("Bare-metal worker still running") from None
                 if verified_workspace():
-                    shutil.rmtree(root)
+                    remove_workspace(root)
+                else:
+                    # An unpublished directory never contains workload data.
+                    try:
+                        staging_path(receipt).rmdir()
+                    except FileNotFoundError:
+                        pass
             owner.unlink()
         return ""
 

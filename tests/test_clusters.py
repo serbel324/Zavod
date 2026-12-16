@@ -277,6 +277,75 @@ esac
         (self.root / "ready-1").touch()
         return snapshot
 
+    def assert_bare_reassigned(self, snapshot):
+        self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
+        with self.service.changed:
+            self.refresh_bare()
+            self.assertNotEqual(self.claim()["assignment"]["run"], snapshot["run"])
+        with self.assertRaisesRegex(Invalid, "closed"):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "deploy", 5)
+
+    def test_bare_metal_interrupted_workspace_initialization(self):
+        self.bare_cluster()
+        self.request(self.task(), BARE)
+        self.claim()
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
+        self.request(self.task("beta"), BARE)
+        node = self.root / "node1"
+        name = "zavod-" + snapshot["run"]
+        # Lose the remote process after mkdir, before it can record the inode.
+        interrupt = """
+from pathlib import Path
+import os
+mkdir = Path.mkdir
+def interrupted(path, *args, **kwargs):
+    mkdir(path, *args, **kwargs)
+    if path.parent == Path(os.environ["FIXTURE_NODE"]):
+        os._exit(1)
+Path.mkdir = interrupted
+"""
+        with patch.object(distributed, "REMOTE", interrupt + distributed.REMOTE), self.assertRaisesRegex(
+                Invalid, "Missing remote acknowledgement"):
+            distributed.remote(Control(), snapshot, snapshot["nodes"][0], "deploy", 5)
+        staging, = (path for path in node.glob(name + "*") if path.is_dir())
+        # A foreign directory at the published path must still block cleanup.
+        foreign = node / name
+        foreign.mkdir(mode=0o700)
+        (foreign / "keep").touch()
+        self.recover()
+        self.wait(lambda: self.store.one("SELECT error FROM reservations")["error"])
+        with self.service.changed:
+            self.refresh_bare()
+            self.assertIsNone(self.claim())
+        self.assertTrue(staging.is_dir())
+        foreign = foreign.rename(node / "foreign")
+        self.recover()
+        self.assert_bare_reassigned(snapshot)
+        self.assertEqual(list(node.glob(name + "*")), [node / (name + ".lock")])
+        self.assertTrue((foreign / "keep").exists())
+
+    def test_bare_metal_cleanup_read_only_tree_leaves_external_target_untouched(self):
+        snapshot = self.start_bare_node()
+        root = self.root / "node1" / ("zavod-" + snapshot["run"])
+        external = self.root / "external"
+        external.mkdir()
+        (external / "keep").write_text("outside")
+        cache = root / "source/cache"
+        module = cache / "module"
+        module.mkdir(parents=True)
+        (module / "file").write_text("build output")
+        (module / "link").symlink_to(external, target_is_directory=True)
+        for directory in (external, module, cache):
+            directory.chmod(0o555)
+        try:
+            self.recover()
+            self.assert_bare_reassigned(snapshot)
+            self.assertFalse(root.exists())
+            self.assertEqual(external.stat().st_mode & 0o777, 0o555)
+            self.assertEqual((external / "keep").read_text(), "outside")
+        finally:
+            external.chmod(0o700)
+
     def test_bare_metal_disconnected_scenario_expires_without_cleanup(self):
         snapshot = self.start_bare_node()
         node = snapshot["nodes"][0]
@@ -325,14 +394,9 @@ esac
             self.assertIsNone(self.claim())
         (start / "description").write_text(token)
         self.recover()
-        self.wait(lambda: not self.store.rows("SELECT * FROM reservations"))
-        with self.service.changed:
-            self.refresh_bare()
-            self.assertNotEqual(self.claim()["assignment"]["run"], snapshot["run"])
+        self.assert_bare_reassigned(snapshot)
         self.assertTrue((start / "inactive").exists())
         self.assertFalse((root / name).exists())
-        with self.assertRaisesRegex(Invalid, "closed"):
-            distributed.remote(Control(), snapshot, node, "deploy", 5)
 
     def test_probe_verifies_stable_machine_account_and_image(self):
         self.fixture_hosts()
