@@ -33,7 +33,7 @@ def operate(identity):
         if current != store:
             raise ValueError("Podman store changed")
 
-    directory = Path(os.environ.get("ZAVOD_BUILD_HOST_LOCK_DIR") or "~/.zavod-build-hosts").expanduser()
+    directory = Path(os.environ.get("ZAVOD_CLUSTER_HOST_LOCK_DIR") or "~/.zavod-cluster-hosts").expanduser()
     if not directory.is_absolute() or directory.is_symlink() or os.geteuid() == 0:
         raise ValueError("Invalid execution account")
     info = directory.stat()

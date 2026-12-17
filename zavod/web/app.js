@@ -32,7 +32,7 @@ let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
 let taskDiff = null;
-let buildHostsMarkup = null;
+let hostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
 const sortOrders = {discussion: "newest", issues: "newest", turns: "newest"};
@@ -119,7 +119,7 @@ function disconnect(message = "") {
   discussionHidden = false;
   selectedRepository = "";
   repositoryPanel = null;
-  buildHostsMarkup = null;
+  hostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
   turnRetries = null;
@@ -1066,22 +1066,36 @@ function paintRepositoryMenu(activeRepository) {
   }
 }
 
+function cleanupDetails({run, hosts}) {
+  return `<p>Run <code>${escapeHTML(run)}</code> on <code>${escapeHTML(hosts.join(", "))}</code></p>
+    <p class="hint">Zavod won’t run automatic cleanup on shared hosts.
+      Verify that the run has stopped and its resources have been removed from every host before confirming.</p>`;
+}
+
 function clusterCard(cluster) {
-  const members = cluster.hosts.map(id => view.build_hosts.find(host => host.id === id)?.name);
+  const members = cluster.hosts.map(id => view.cluster_hosts.find(host => host.id === id)?.name);
+  let controls = "";
+  if (cluster.manual_cleanup) {
+    controls = `${cleanupDetails(cluster.manual_cleanup)}
+      <div class="actions"><button data-cluster="${cluster.id}" data-cluster-action="confirm-cleanup">Confirm manual cleanup</button></div>`;
+  } else if (!cluster.job) {
+    controls = `${members.length ? "" : '<p class="hint">Edit this cluster to assign dedicated hosts before running experiments.</p>'}
+      <div class="actions">
+        <button data-cluster="${cluster.id}" data-cluster-action="edit">Edit</button>
+        <button data-cluster="${cluster.id}" data-cluster-action="remove">Remove</button></div>`;
+  }
   return `<article class="panel panel-pad host-card">
     <div class="item-head"><h3>${escapeHTML(cluster.name)}</h3>${badge(cluster.status)}</div>
-    <p>${escapeHTML(members.join(" · "))}</p>
+    ${members.length ? `<p>${escapeHTML(members.join(" · "))}</p>` : ""}
     <p class="meta">${cluster.deployment === "bare-metal" ? "Bare metal · systemd" : "Podman · " + escapeHTML(cluster.image)}</p>
     <p class="meta">Labels · ${escapeHTML(cluster.labels.join(", ") || "None")}</p>
     ${cluster.error ? `<p class="error">${escapeHTML(cluster.error)}</p>` : ""}
-    ${cluster.job ? `<p>Turn #${cluster.job}</p>` : `<div class="actions">
-      <button data-cluster="${cluster.id}" data-cluster-action="edit">Edit</button>
-      <button data-cluster="${cluster.id}" data-cluster-action="remove">Remove</button></div>`}
+    ${cluster.job ? `<p>Turn #${cluster.job}</p>` : ""}
+    ${controls}
     </article>`;
 }
 
-function buildHostCard(host) {
-  const owner = view.clusters?.find(cluster => cluster.hosts.includes(host.id));
+function hostCard(host, owner) {
   const hostname = host.port && host.hostname.includes(":") ? `[${host.hostname}]` : host.hostname;
   const destination = `${host.ssh_user ? host.ssh_user + "@" : ""}${hostname}${host.port ? ":" + host.port : ""}`;
   const checked = host.checked_at && new Date(host.checked_at * 1000);
@@ -1105,39 +1119,55 @@ function buildHostCard(host) {
     </div></article>`;
 }
 
-function paintBuildHosts() {
+function buildHostsPage() {
   const hosts = view.build_hosts ?? [];
   const allowed = view.config.allow_local_builds;
   const slots = view.build_slots;
-  const remoteActive = view.active_distributed ?? 0;
-  const remoteQueued = view.queued_distributed ?? 0;
   const localBuildStatus = allowed ? "Local builds and tests allowed."
     : "Local experiment scheduling paused. New author and helper turns are instructed to skip local builds and tests. " +
       "Git hooks can still run local checks.";
-  const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
-    <p>${(view.active_experiments ?? 0) - remoteActive} active · ${(view.queued_experiments ?? 0) - remoteQueued} queued · ${slots} configured slots</p>
+  return `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
+    <p>${view.active_experiments ?? 0} active · ${view.queued_experiments ?? 0} queued · ${slots} configured ${slots === 1 ? "slot" : "slots"}</p>
     ${typeof allowed === "boolean" ? `<p>${localBuildStatus}</p>
       <div class="actions">${action("local-build-settings", "Local build settings")}</div>` : ""}
     ${slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to configure experiment slots.</p>'}
     </section>
-    ${view.clusters ? `<section class="host-section">
-      <div class="item-head"><h2>Experiment clusters</h2>${action("add-cluster", "Add cluster")}</div>
-      <p>${remoteActive} active · ${remoteQueued} queued</p>
-      <p class="hint">Each run reserves all members. Use dedicated Linux hosts with rootless Podman or a systemd user manager.</p>
-      <div class="host-grid">${view.clusters.map(clusterCard).join("")}</div></section>` : ""}
-    <section class="host-section"><h2>SSH connections</h2>
-    ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
+    <section class="host-section"><h2>Shared build hosts</h2>
+    <p class="hint">Use these servers only for builds and tests. Never deploy here, format disks or change the shared environment.</p>
+    ${hosts.length ? `<div class="host-grid">${hosts.map(host => hostCard(host)).join("")}</div>`
     : '<p class="hint">Add a build host to check its SSH connection, load, and disk usage.</p>'}
     </section>`;
-  if (html === buildHostsMarkup) return;
+}
+
+function clustersPage() {
+  const hosts = view.cluster_hosts ?? [];
+  const clusters = view.clusters ?? [];
+  const cards = hosts.map(host => hostCard(host, clusters.find(cluster => cluster.hosts.includes(host.id))));
+  return `<section class="host-section">
+    <div class="item-head"><h2>Experiment clusters</h2>${action("add-cluster", "Add cluster")}</div>
+    <p>${view.active_distributed ?? 0} active · ${view.queued_distributed ?? 0} queued</p>
+    <p class="hint">Each run reserves the entire cluster. Use Linux hosts with rootless Podman or a systemd user manager.</p>
+    ${clusters.length ? `<div class="host-grid">${clusters.map(clusterCard).join("")}</div>` : ""}
+    </section>
+    <section class="host-section"><h2>Dedicated cluster hosts</h2>
+    <p class="hint">Each machine must belong to one cluster only. Never share it with other users or use it as a build host.</p>
+    ${cards.length ? `<div class="host-grid">${cards.join("")}</div>`
+    : '<p class="hint">Add at least two cluster hosts and wait for successful SSH checks before creating a cluster.</p>'}
+    </section>`;
+}
+
+function paintHosts(html) {
+  if (html === hostsMarkup) return;
   const content = $("#content");
-  const {host, hostAction, action: focusedAction} = document.activeElement?.dataset ?? {};
+  const {host, hostAction, cluster, clusterAction, action: focusedAction} = document.activeElement?.dataset ?? {};
   content.innerHTML = html;
-  buildHostsMarkup = html;
+  hostsMarkup = html;
   if (host && hostAction) {
     content.querySelector(`[data-host="${host}"][data-host-action="${hostAction}"]`)?.focus({preventScroll: true});
-  } else if (focusedAction === "local-build-settings") {
-    content.querySelector('[data-action="local-build-settings"]')?.focus({preventScroll: true});
+  } else if (cluster && clusterAction) {
+    content.querySelector(`[data-cluster="${cluster}"][data-cluster-action="${clusterAction}"]`)?.focus({preventScroll: true});
+  } else if (focusedAction === "local-build-settings" || focusedAction === "add-cluster") {
+    content.querySelector(`[data-action="${focusedAction}"]`)?.focus({preventScroll: true});
   }
 }
 
@@ -1283,17 +1313,18 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   } else if (page === "build-hosts") {
     headerAction = "add-build-host";
     headerLabel = "Add build host";
+  } else if (page === "clusters") {
+    headerAction = "add-cluster-host";
+    headerLabel = "Add cluster host";
   }
   const actions = $("#page-actions");
   // Keep the focused action button when repository details finish loading.
   if (actions.firstElementChild?.dataset.action !== headerAction) {
     actions.innerHTML = headerAction ? action(headerAction, headerLabel, true) : "";
   }
-  if (page === "build-hosts") {
-    paintBuildHosts();
-    return;
-  }
-  buildHostsMarkup = null;
+  if (page === "build-hosts") return paintHosts(buildHostsPage());
+  if (page === "clusters") return paintHosts(clustersPage());
+  hostsMarkup = null;
   const content = $("#content");
   const focusOnBody = document.activeElement === document.body;
   const focused = focusOnBody ? pendingFocus : document.activeElement;
@@ -1453,7 +1484,7 @@ function clusterLabels(form) {
 }
 
 function clusterForm(cluster) {
-  const hosts = view.build_hosts.filter(host =>
+  const hosts = view.cluster_hosts.filter(host =>
     !view.clusters.some(item => item.id !== cluster?.id && item.hosts.includes(host.id)));
   const fields = field("name", "Cluster name", cluster?.name, "text", true) +
     `<label class="check"><input name="bare-metal" type="checkbox" ${cluster?.deployment === "bare-metal" ? "checked" : ""}>
@@ -1461,7 +1492,7 @@ function clusterForm(cluster) {
     <p class="hint">Bare metal needs a dedicated account without secrets and a lingering systemd user manager. The image is ignored.</p>` +
     field("image", "Local image (required for Podman)", cluster?.image) +
     field("labels", "Capability labels (comma-separated)", cluster?.labels.join(", ")) +
-    `<p class="hint">Choose at least two verified hosts. Check SSH connections first if unavailable.</p>` +
+    `<p class="hint">Choose at least two verified cluster hosts. Add dedicated machines and check SSH connections first if unavailable.</p>` +
     hosts.map(host => `<label class="check"><input type="checkbox" name="member-${host.id}"
       ${cluster?.hosts.includes(host.id) ? "checked" : ""} ${host.member_key || cluster?.hosts.includes(host.id) ? "" : "disabled"}>
       ${escapeHTML(host.name)} · ${escapeHTML(host.hostname)}${host.member_key ? "" : " (unavailable)"}</label>`).join("");
@@ -1476,14 +1507,20 @@ function clusterForm(cluster) {
   });
 }
 
-function buildHostForm(host) {
-  const fields = field("name", "Display name", host?.name, "text", true) +
+function hostForm(kind, host) {
+  const policy = kind === "cluster"
+    ? "Reserve this machine for one cluster. Do not share it with other users or use it as a build host. " +
+      "As the SSH user, create <code>~/.zavod-cluster-hosts</code> with mode <code>0700</code> on local storage " +
+      "or set <code>ZAVOD_CLUSTER_HOST_LOCK_DIR</code> to an existing private directory."
+    : "Shared build hosts are for builds and tests only.";
+  const fields = `<p class="hint">${policy}</p>` + field("name", "Display name", host?.name, "text", true) +
     field("hostname", "Hostname, IP address, or SSH alias", host?.hostname, "text", true) +
     `<div class="draft-settings">
       ${field("ssh_user", "SSH user (optional)", host?.ssh_user)}
       <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" value="${escapeHTML(host?.port)}"></label>
     </div><p class="hint">Leave user and port blank to use the SSH defaults. The Zavod server account supplies credentials and trusted host keys.</p>`;
-  modal(host ? "Edit build host" : "Add build host", fields, "Save build host", form => {
+  const operation = host ? "edit" : "add";
+  modal(`${label(operation)} ${kind} host`, fields, `Save ${kind} host`, form => {
     const port = form.get("port");
     const values = {name: form.get("name"), hostname: form.get("hostname"),
       ssh_user: form.get("ssh_user").trim() || null, port: port ? Number(port) : null};
@@ -1492,7 +1529,7 @@ function buildHostForm(host) {
         if (values[key] === host[key]) delete values[key];
       }
     }
-    return api(host ? "edit-build-host" : "add-build-host", {host: host?.id, ...values});
+    return api(`${operation}-${kind}-host`, {host: host?.id, ...values});
   });
 }
 
@@ -1740,7 +1777,8 @@ function handleAction(id) {
     return watch({deferHistory: refreshDefault});
   }
   if (id === "add-cluster") return clusterForm();
-  if (id === "add-build-host") return buildHostForm();
+  if (id === "add-build-host") return hostForm("build");
+  if (id === "add-cluster-host") return hostForm("cluster");
   if (id === "local-build-settings") {
     const initiallyAllowed = view.config.allow_local_builds;
     return modal("Local build settings", `<label class="check">
@@ -1863,6 +1901,11 @@ document.addEventListener("click", async event => {
     else if (data.clusterAction) {
       const cluster = view.clusters.find(item => item.id === Number(data.cluster));
       if (!cluster) return;
+      if (data.clusterAction === "confirm-cleanup" && cluster.manual_cleanup) {
+        modal("Confirm manual cleanup?", `<p>${escapeHTML(cluster.name)}</p>${cleanupDetails(cluster.manual_cleanup)}
+          <p class="hint">Confirming releases the reservation so you can edit or remove the cluster.</p>`,
+          "Confirm manual cleanup", () => api("confirm-cluster-cleanup", {cluster: cluster.id, run: cluster.manual_cleanup.run}));
+      }
       if (data.clusterAction === "edit") clusterForm(cluster);
       if (data.clusterAction === "remove") {
         modal("Remove cluster?", `<p>${escapeHTML(cluster.name)}</p>`, "Remove cluster",
@@ -1870,14 +1913,15 @@ document.addEventListener("click", async event => {
       }
     }
     else if (data.hostAction) {
-      const host = view.build_hosts?.find(item => item.id === Number(data.host));
+      const kind = page === "clusters" ? "cluster" : "build";
+      const host = view[`${kind}_hosts`]?.find(item => item.id === Number(data.host));
       if (!host) return;
-      if (data.hostAction === "edit") buildHostForm(host);
+      if (data.hostAction === "edit") hostForm(kind, host);
       if (data.hostAction === "remove") {
-        modal("Remove build host?", `<p>${escapeHTML(host.name)}</p>`, "Remove build host",
-          () => api("remove-build-host", {host: host.id}));
+        modal(`Remove ${kind} host?`, `<p>${escapeHTML(host.name)}</p>`, `Remove ${kind} host`,
+          () => api(`remove-${kind}-host`, {host: host.id}));
       }
-      if (data.hostAction === "check" && !host.checking) await api("check-build-host", {host: host.id});
+      if (data.hostAction === "check" && !host.checking) await api(`check-${kind}-host`, {host: host.id});
     }
     else if (data.task) { selectTasks(selectedRepository, Number(data.task)); watch({focusTaskTab: true}); }
     else if (data.tab || data.action === "open-discussion") {

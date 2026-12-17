@@ -133,9 +133,9 @@ select { padding: 6px 9px; font-size: .8125rem }
 .badge.fail, .badge.failed, .badge.ssh_failed, .badge.probe_failed { background: color-mix(in srgb, var(--red) 10%, var(--paper)); color: var(--red) }
 .host-local { margin-bottom: 24px }
 .host-local > p, .host-card > p, .host-card > .actions { margin-top: 6px }
-.host-section > h2 { margin-bottom: 12px }
-.host-grid { display: grid; align-items: start; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)) }
-.host-card h3, .host-card dd { overflow-wrap: anywhere }
+.host-section + .host-section { margin-top: 24px }
+.host-grid { margin-top: 12px; display: grid; align-items: start; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)) }
+.host-card { overflow-wrap: anywhere }
 .host-card .badge { flex: none }
 .host-card .host-metrics { margin: 12px 0 }
 .host-card [aria-disabled="true"] { opacity: .55; cursor: wait }

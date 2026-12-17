@@ -119,7 +119,9 @@ Before restarting, open **Scheduler** or run `python3 -m zavod config` to read t
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Active turns return to the queue with their worktrees intact. A halted scheduler stays halted.
 
-Open **Build Hosts** to save and monitor SSH connections across repositories. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.
+Open **Build Hosts** to monitor shared servers used for builds and tests. Zavod never selects these connections for deployment, runtime checks or cluster cleanup. Agents must never format disks or change the shared environment. Scheduled local experiments still run on the Zavod server.
+
+To add a build host, choose **Add build host**. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.
 
 Zavod checks saved hosts about once a minute and displays the last connection result, uptime and load, and disk usage for the SSH login directory. Use **Check now** to check a host after changing its SSH setup. The tab also shows local experiment capacity, active experiments, and queued experiments.
 
@@ -158,7 +160,13 @@ To disable scheduled experiments for a task, clear **Allow experiments** in the 
 
 ### Distributed experiments
 
-In **Build Hosts**, save SSH connections and wait for successful checks. Choose **Add cluster**, give it a unique name, add capability labels and select at least two machines. Membership is exclusive across repositories. Remove an idle machine from its cluster before editing its connection. Use dedicated, trusted Linux machines with unique `/etc/machine-id` values, Python 3.8+, stable private monitoring directories and non-root SSH accounts. Isolate the network from sensitive services and make the SSH server addresses reachable between peers.
+Use a separate set of trusted Linux machines for each cluster. Reserve them exclusively for that cluster, including across users and Zavod instances. Use unique `/etc/machine-id` values, Python 3.8+ and non-root SSH accounts. Isolate the network from sensitive services and make the SSH server addresses reachable between peers.
+
+On each dedicated machine, run `mkdir -m 700 ~/.zavod-cluster-hosts` as the SSH user. If the home directory is on network storage, set `ZAVOD_CLUSTER_HOST_LOCK_DIR` in the remote SSH environment to a private, persistent directory on a local filesystem with mode `0700`. Zavod requires this directory to exist before it initializes cluster state. Keep it off shared build servers.
+
+In **Clusters**, choose **Add cluster host** for each dedicated SSH connection and wait for successful checks. Choose **Add cluster**, give it a unique name, add capability labels and select at least two machines. Remove an idle machine from its cluster before editing its connection. Zavod rejects matching build hostnames and blocks machines recognized through a build host’s SSH alias, even across restarts. It can only detect aliases for which it has observed a machine ID. Operators must ensure that other accounts and services do not share these machines.
+
+**Upgrading from clusters that used Build Hosts** keeps saved build connections and cluster definitions. Edit each cluster to assign dedicated hosts before using it again. For an unfinished run, **Clusters** shows the run ID and previous hosts. Zavod skips automatic cleanup for those runs. After verifying that the run has stopped and its resources have been removed on every listed host, choose **Confirm manual cleanup** to release the reservation.
 
 Choose one deployment mode per cluster.
 
@@ -180,7 +188,7 @@ Commit a shell script named `.zavod/experiment`. Zavod extracts `git archive` of
 3. `ready` waits for local readiness after all starts have been signaled. Return zero only when ready.
 4. `scenario` runs on node zero after every readiness check succeeds. Print cross-node observations for the experimenter to evaluate. Exit zero for evaluation, one for a failed assertion, or another code for incomplete execution.
 
-Keep secrets out of logs. The thread records the last 4 KiB per phase and a bounded tail of each service log. Keep host clocks synchronized with the server so that SSH connection time counts against the 30-minute run deadline and the 10-minute limit per operation. Failed setup yields an inconclusive result. After cancellation or restart, interrupted turns wait for cleanup before retry. Zavod verifies the original machine and account during cleanup, even after task deletion. **Build Hosts** shows any error while Zavod retries. Keep the account identity and per-run lock files in place to prevent late operations from reopening a closed run.
+Keep secrets out of logs. The thread records the last 4 KiB per phase and a bounded tail of each service log. Keep host clocks synchronized with the server so that SSH connection time counts against the 30-minute run deadline and the 10-minute limit per operation. Failed setup yields an inconclusive result. After cancellation or restart, interrupted turns wait for cleanup before retry. Zavod verifies the original machine and account during cleanup, even after task deletion. **Clusters** shows any error while Zavod retries. Keep the account identity and per-run lock files in place to prevent late operations from reopening a closed run.
 
 If cleanup is blocked, restore the original SSH target, account and private monitoring directory. For bare metal, restore the user manager and retain the run directory and its ownership record. Zavod verifies transient service ownership before stopping services and checks the directory identity before removing files. For Podman, restore the original Podman store. Leave container ID files in the private monitoring directory. Zavod removes any file left by Podman only after confirming that the recorded container is gone from the original store.
 

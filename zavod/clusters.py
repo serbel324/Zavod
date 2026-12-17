@@ -7,8 +7,8 @@ import sqlite3
 from time import time
 import uuid
 
-from .build_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
 from .protocol import Invalid, deployment, integer, labels, nonempty
+from .ssh_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
 
 
 SCHEMA = """
@@ -16,28 +16,45 @@ CREATE TABLE IF NOT EXISTS clusters (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL COLLATE NOCASE,
     image TEXT NOT NULL, labels TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
 );
-CREATE TABLE IF NOT EXISTS cluster_members (
-    cluster INTEGER NOT NULL REFERENCES clusters ON DELETE CASCADE,
-    host INTEGER PRIMARY KEY REFERENCES build_hosts,
-    machine TEXT UNIQUE NOT NULL, account TEXT NOT NULL
+CREATE TABLE IF NOT EXISTS cluster_hosts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
+    ssh_user TEXT, port INTEGER
 );
 -- A reservation survives deletion of the requesting task and its job.
 CREATE TABLE IF NOT EXISTS reservations (
     cluster INTEGER PRIMARY KEY REFERENCES clusters, job INTEGER UNIQUE NOT NULL,
     run TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL, cleaning INTEGER NOT NULL DEFAULT 0,
-    error TEXT, retry REAL NOT NULL DEFAULT 0
+    error TEXT, retry REAL NOT NULL DEFAULT 0, manual_cleanup INTEGER NOT NULL DEFAULT 0
 );
 """
+
+
+def initialize(store):
+    # Earlier versions selected deployment targets from the shared builder
+    # list. Keep the connections and cluster definitions, but never infer
+    # permission to run on those machines, even for a pending cleanup.
+    if "manual_cleanup" not in {row["name"] for row in store.rows("PRAGMA table_info(reservations)")}:
+        store.db.execute("ALTER TABLE reservations ADD COLUMN manual_cleanup INTEGER NOT NULL DEFAULT 0")
+        store.db.execute("UPDATE reservations SET manual_cleanup=1")
+    if any(row["table"] == "build_hosts" for row in store.rows("PRAGMA foreign_key_list(cluster_members)")):
+        store.db.execute("INSERT OR IGNORE INTO build_host_machines SELECT host,machine FROM cluster_members")
+        store.db.execute("UPDATE clusters SET version=version+1")
+        store.db.execute("DROP TABLE cluster_members")
+    store.db.execute("""CREATE TABLE IF NOT EXISTS cluster_members (
+        cluster INTEGER NOT NULL REFERENCES clusters ON DELETE CASCADE,
+        host INTEGER PRIMARY KEY REFERENCES cluster_hosts,
+        machine TEXT UNIQUE NOT NULL, account TEXT NOT NULL
+    )""")
 
 
 def member_key(host):
     # A form may stay open while a connection is edited or an alias changes targets.
     values = [host[key] for key in ("id", "hostname", "ssh_user", "port", "identity")]
-    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(b"cluster-host:" + json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
 def observed(host):
-    return (host and host["status"] == "connected" and host.get("identity")
+    return (host and "cluster_id" in host and host["status"] == "connected" and host.get("identity")
             and time() - host["checked_at"] <= CHECK_INTERVAL + CHECK_TIMEOUT)
 
 
@@ -45,6 +62,13 @@ def configure(store, command, data, hosts):
     cluster = None
     if command != "add-cluster":
         cluster = integer(data.get("cluster"), "cluster")
+        if command == "confirm-cluster-cleanup":
+            run = nonempty(data.get("run"), "Run ID")
+            deleted = store.db.execute("DELETE FROM reservations WHERE cluster=? AND run=? AND manual_cleanup=1",
+                                       (cluster, run))
+            if not deleted.rowcount:
+                raise Invalid("No matching run awaiting manual cleanup")
+            return {"id": cluster}
         current = store.one("SELECT version FROM clusters WHERE id=?", cluster)
         if current["version"] != integer(data.get("version"), "version"):
             raise Invalid("Cluster changed. Reopen the form.")
@@ -93,18 +117,19 @@ def configure(store, command, data, hosts):
 
 
 def inventory(store, hosts):
-    clusters = store.rows("""SELECT c.*, r.job,r.cleaning,r.error FROM clusters c
+    clusters = store.rows("""SELECT c.*, r.job,r.cleaning,r.error,
+                             CASE WHEN r.manual_cleanup THEN r.snapshot END AS legacy FROM clusters c
                              LEFT JOIN reservations r ON r.cluster=c.id ORDER BY c.id""")
     for cluster in clusters:
         cluster["deployment"] = "podman" if cluster["image"] else "bare-metal"
         cluster["labels"] = json.loads(cluster["labels"])
         members = store.rows("SELECT * FROM cluster_members WHERE cluster=? ORDER BY host", cluster["id"])
         cluster["hosts"] = [member["host"] for member in members]
-        cluster["status"] = "available"
+        cluster["status"] = "available" if len(members) >= 2 else "needs dedicated hosts"
         addresses = set()
         for member in members:
             host = hosts.get(member["host"])
-            if not observed(host):
+            if not observed(host) or host["cluster_id"] != cluster["id"]:
                 cluster["status"] = "host unavailable"
             elif any(host["identity"][key] != member[key] for key in ("machine", "account")):
                 cluster["status"] = "identity changed"
@@ -119,6 +144,11 @@ def inventory(store, hosts):
                 addresses.add(address)
         if cluster["job"] is not None:
             cluster["status"] = "cleaning" if cluster["cleaning"] else "reserved"
+        if legacy := cluster.pop("legacy"):
+            snapshot = json.loads(legacy)
+            cluster["status"] = "manual cleanup required"
+            cluster["manual_cleanup"] = {"run": snapshot["run"],
+                                         "hosts": [node["hostname"] for node in snapshot["nodes"]]}
     return clusters
 
 
@@ -143,9 +173,9 @@ def match(request, clusters):
 def reserve(store, job, cluster, hosts):
     assignment = {"name": cluster["name"], "run": uuid.uuid4().hex, "attempt": job["attempts"] + 1,
                   "revision": job["revision"], "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
-    nodes = [{key: hosts[host][key] for key in ("id", "hostname", "ssh_user", "port", "identity")}
+    nodes = [{key: hosts[host][key] for key in ("id", "cluster_id", "hostname", "ssh_user", "port", "identity")}
              for host in cluster["hosts"]]
-    snapshot = {**assignment, "nodes": nodes, "image": cluster["image"]}
+    snapshot = {**assignment, "cluster_id": cluster["id"], "nodes": nodes, "image": cluster["image"]}
     store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(?,?,?,?)",
                      (cluster["id"], job["id"], assignment["run"], json.dumps(snapshot)))
     store.db.execute("UPDATE jobs SET assignment=? WHERE id=?", (json.dumps(assignment), job["id"]))

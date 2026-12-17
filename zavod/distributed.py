@@ -7,8 +7,9 @@ import subprocess
 import tempfile
 from time import monotonic, time
 
-from .build_hosts import REMOTE_IDENTITY, REMOTE_STORE, read_output, ssh_transport
+from .cluster_hosts import REMOTE_IDENTITY, REMOTE_STORE
 from .protocol import Invalid
+from .ssh_hosts import read_output, ssh_transport
 
 
 REMOTE = (REMOTE_IDENTITY + REMOTE_STORE + Path(__file__).with_name("remote_bare_metal.py").read_text()
@@ -18,6 +19,9 @@ RUN_TIMEOUT = 1800
 
 
 def remote(control, snapshot, node, phase, timeout, *, run_remaining=RUN_TIMEOUT, stdin=subprocess.DEVNULL):
+    # Never open an SSH session for a shared host or a pre-separation snapshot.
+    if not snapshot.get("cluster_id") or node.get("cluster_id") != snapshot["cluster_id"]:
+        raise Invalid("The host is not assigned to the reserved cluster")
     observed = node["identity"]
     bare = snapshot.get("deployment", "podman") == "bare-metal"
     if bare != (snapshot["image"] == ""):

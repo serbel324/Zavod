@@ -380,7 +380,7 @@ def prompt(context):
             instructions += (
                 " Use experiment when evidence is needed: put the scenario in message and its pass condition "
                 "in pass_condition. Leave pass_condition empty for actions that request no testing. "
-                f"{local} experiments run on the Zavod host, even when SSH build hosts are listed. "
+                f"{local} experiments run on the Zavod host. "
                 "In the scenario, cite relevant prior results from the thread by turn and revision. "
                 "State what new evidence the run can establish and how the method can observe the "
                 "pass condition on this host. The run can first check an unknown prerequisite. "
@@ -411,6 +411,12 @@ def prompt(context):
                 )
         else:
             instructions += " Scheduled experiments are disabled for this task."
+    instructions += (
+        "\n\nBuild hosts are shared servers for builds and tests only. Never deploy to build hosts, "
+        "format disks, or modify the shared environment. Do not SSH directly to build or cluster hosts. "
+        "Leave distributed deployments to Zavod. The scheduler reserves one cluster. Its hosts must be "
+        "dedicated to that cluster and never shared with other users or clusters."
+    )
     return (f"You are the {ROLES[stage]} for Zavod. {instructions}\n"
             "Use the supplied response schema. Write messages for the human-readable task thread.\n"
             + json.dumps(context, ensure_ascii=False))

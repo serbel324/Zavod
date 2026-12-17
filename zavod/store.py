@@ -6,9 +6,9 @@ from pathlib import Path
 from time import time
 
 from . import clusters
-from .build_hosts import host_values
 from .models import role_overrides
 from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, cluster_request, draft_values, integer, nonempty
+from .ssh_hosts import host_key, host_values
 
 
 GENERATED_TITLE_CHARS = 80
@@ -81,6 +81,10 @@ class Store:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
                 ssh_user TEXT, port INTEGER
             );
+            CREATE TABLE IF NOT EXISTS build_host_machines (
+                host INTEGER NOT NULL REFERENCES build_hosts ON DELETE CASCADE,
+                machine TEXT NOT NULL, PRIMARY KEY(host, machine)
+            );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
             );
@@ -123,6 +127,7 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
+            clusters.initialize(self)
             if self.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_models'"):
                 self.db.execute("INSERT INTO agent_settings(role,model) SELECT role,model FROM agent_models")
                 self.db.execute("DROP TABLE agent_models")
@@ -410,29 +415,45 @@ class Store:
         self.db.execute("UPDATE repositories SET pr_upstream=?,pr_fork=? WHERE path=?", (upstream, fork, repository))
 
     def build_hosts(self):
-        hosts = self.rows("""SELECT h.*, c.image AS cluster_image FROM build_hosts h
-                             LEFT JOIN cluster_members m ON m.host=h.id
-                             LEFT JOIN clusters c ON c.id=m.cluster ORDER BY h.id""")
-        for host in hosts:
-            if host["cluster_image"] is None:
-                del host["cluster_image"]
-        return hosts
+        return self.rows("SELECT * FROM build_hosts ORDER BY id")
 
-    def configure_build_host(self, cmd, data):
-        if cmd == "add-build-host":
-            host = self.db.execute("INSERT INTO build_hosts(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
-                                   host_values(data)).lastrowid
-        else:
+    def cluster_hosts(self):
+        return self.rows("""SELECT h.*, m.cluster AS cluster_id, c.image AS cluster_image, m.machine AS expected_machine,
+                            m.account AS expected_account FROM cluster_hosts h
+                            LEFT JOIN cluster_members m ON m.host=h.id
+                            LEFT JOIN clusters c ON c.id=m.cluster ORDER BY h.id""")
+
+    def excluded_machines(self):
+        machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}
+        # A legacy reservation must outlive removal of its old SSH connections.
+        for row in self.rows("SELECT snapshot FROM reservations WHERE manual_cleanup=1"):
+            machines.update(node["identity"]["machine"] for node in json.loads(row["snapshot"])["nodes"])
+        return machines
+
+    def configure_host(self, cmd, data):
+        dedicated = cmd.endswith("-cluster-host")
+        table, other = ("cluster_hosts", "build_hosts") if dedicated else ("build_hosts", "cluster_hosts")
+        current = {}
+        if not cmd.startswith("add-"):
             host = integer(data.get("host"), "host")
-            current = self.one("SELECT * FROM build_hosts WHERE id=?", host)
-            if self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
+            current = self.one(f"SELECT * FROM {table} WHERE id=?", host)
+            if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
-            if cmd == "remove-build-host":
-                self.db.execute("DELETE FROM build_hosts WHERE id=?", (host,))
+            if cmd.startswith("remove-"):
+                self.db.execute(f"DELETE FROM {table} WHERE id=?", (host,))
                 return {"id": host}
-            self.db.execute("UPDATE build_hosts SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?",
-                            (*host_values({**current, **data}), host))
-        return self.one("SELECT * FROM build_hosts WHERE id=?", host)
+        values = host_values({**current, **data})
+        hostname = host_key(values[1])
+        if any(host_key(row["hostname"]) == hostname for row in self.rows(f"SELECT hostname FROM {other}")):
+            raise Invalid("Build hosts and dedicated cluster hosts must be separate machines")
+        if current:
+            if not dedicated and host_key(current["hostname"]) != hostname:
+                self.db.execute("DELETE FROM build_host_machines WHERE host=?", (host,))
+            self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?", (*values, host))
+        else:
+            host = self.db.execute(f"INSERT INTO {table}(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
+                                   values).lastrowid
+        return self.one(f"SELECT * FROM {table} WHERE id=?", host)
 
     def select_repository(self, selector):
         paths = self.repositories()
@@ -930,11 +951,11 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, hosts=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None):
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows(
                 "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
-        hosts = hosts or {}
+        cluster_hosts = cluster_hosts or {}
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
@@ -958,10 +979,10 @@ class Store:
             if row["cluster"] is None:
                 break
             if inventory is None:
-                inventory = clusters.inventory(self, hosts)
+                inventory = clusters.inventory(self, cluster_hosts)
             cluster, _ = clusters.match(json.loads(row["cluster"]), inventory)
             if cluster:
-                clusters.reserve(self, row, cluster, hosts)
+                clusters.reserve(self, row, cluster, cluster_hosts)
                 break
         else:
             return None

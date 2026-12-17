@@ -12,10 +12,11 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from zavod.build_hosts import PROBE_MARKER, probe_host, ssh_command
+from zavod.build_hosts import probe_host, ssh_command
 from zavod.protocol import Invalid
 from zavod.runner import Runner
 from zavod.service import Service
+from zavod.ssh_hosts import PROBE_MARKER
 from zavod.store import Store
 from zavod.workspace import Workspace
 
@@ -35,16 +36,35 @@ class SshProbeTest(unittest.TestCase):
                           "disk_available_kib": 1024000, "disk_used_percent": 12})
         self.assertEqual(self.run_probe(f"print({PROBE_MARKER!r})"), {"status": "connected", "uptime": ""})
 
+    def test_build_probe_never_uses_deployment_settings_or_creates_cluster_state(self):
+        command = ssh_command(SSH_HOST)
+        for image in ("", "localhost/demo"):
+            self.assertEqual(ssh_command({**SSH_HOST, "cluster_image": image}), command)
+        for operation in ("podman", "systemd-run", "account-id", "mkfs", "ZAVOD_CLUSTER_HOST_LOCK_DIR"):
+            self.assertNotIn(operation, command[-1])
+        with tempfile.TemporaryDirectory() as directory:
+            with (patch.dict(os.environ, ZAVOD_BUILD_HOST_LOCK_DIR=directory, SSH_CONNECTION="client 1 10.0.0.1 22"),
+                  patch("zavod.ssh_hosts.ssh_transport", return_value=["/bin/sh", "-c"])):
+                sample = probe_host(SSH_HOST)
+            self.assertEqual(sample["status"], "connected")
+            self.assertNotIn("identity", sample)
+            self.assertEqual(list(Path(directory).iterdir()), [Path(directory) / "probe.lock"])
+
     def test_handles_connection_failure_missing_metrics_response_and_timeout(self):
         self.assertEqual(self.run_probe("print('Permission denied'); raise SystemExit(255)"),
                          {"status": "ssh_failed", "error": "Permission denied"})
         self.assertEqual(self.run_probe("print('Forced command')"),
                          {"status": "probe_failed", "error": "Forced command"})
-        with patch("zavod.build_hosts.CHECK_TIMEOUT", 0.1):
+        with patch("zavod.ssh_hosts.CHECK_TIMEOUT", 0.1):
             timeout = self.run_probe("import time; time.sleep(3600)")
         self.assertEqual(timeout["status"], "ssh_failed")
         self.assertIn("timed out", timeout["error"])
         self.assertEqual(self.run_probe("print('x' * 9000)")["status"], "probe_failed")
+
+    def test_metrics_failure_preserves_the_build_machine_for_alias_detection(self):
+        machine = "a" * 64
+        result = self.run_probe(f"print('zavod-machine {machine}'); print('metrics failed'); raise SystemExit(1)")
+        self.assertEqual(result, {"status": "probe_failed", "machine": machine, "error": "metrics failed"})
 
     def test_uses_noninteractive_verified_ssh_and_optional_overrides(self):
         defaults = ssh_command(SSH_HOST)
@@ -109,7 +129,7 @@ class SshProbeTest(unittest.TestCase):
             self.assertFalse((Path(directory) / "probe.lock").exists())
 
     def test_remote_probe_timeout_kills_stalled_metrics(self):
-        with tempfile.TemporaryDirectory() as directory, patch("zavod.build_hosts.REMOTE_CHECK_TIMEOUT", 1):
+        with tempfile.TemporaryDirectory() as directory, patch("zavod.ssh_hosts.REMOTE_CHECK_TIMEOUT", 1):
             result = subprocess.run(
                 ["/bin/sh", "-c", ssh_command(SSH_HOST)[-1]], capture_output=True, text=True, timeout=5,
                 env=self.stalled_metrics_env(Path(directory)),
@@ -181,8 +201,8 @@ with open({str(ready)!r}, "wb") as lifetime:
         signal.pause()
 """
             owner = f"""
-from zavod import build_hosts
-build_hosts.CHECK_TIMEOUT = 30
+from zavod import build_hosts, ssh_hosts
+ssh_hosts.CHECK_TIMEOUT = 30
 build_hosts.ssh_command = lambda host: [{sys.executable!r}, "-c", {stalled_ssh!r}]
 build_hosts.probe_host({{}})
 """

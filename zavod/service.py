@@ -9,8 +9,7 @@ import threading
 from time import time
 import uuid
 
-from . import clusters, distributed, repositories
-from .build_hosts import BuildHostMonitor
+from . import build_hosts, cluster_hosts, clusters, distributed, repositories
 from .models import ModelCatalog, validate_model_choices
 from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
@@ -18,6 +17,7 @@ from .repositories import (GitHubError, MergePending, Repository, guarded_local_
                            recover_temporary_refs, retry_github_reads)
 from .runner import AgentExit, Control, Interrupted
 from .server_info import server_info
+from .ssh_hosts import HostMonitor
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -51,10 +51,11 @@ class Service:
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
         self.model_catalog = ModelCatalog(runner.codex)
-        # A Build Hosts view reads scheduler and probe state under the same lock.
+        # Host views read scheduler and probe state under the same lock.
         lock = threading.RLock()
         self.changed = threading.Condition(lock)
         self.build_hosts_changed = threading.Condition(lock)
+        self.cluster_hosts_changed = threading.Condition(lock)
         self.active = {}
         self.deleting = set()
         self.publishing_local = set()
@@ -68,11 +69,15 @@ class Service:
         self.epoch = uuid.uuid4().hex
         self.serial = 0
         self.build_hosts_serial = 0
+        self.cluster_hosts_serial = 0
         self.cleanup_control = Control()
         self.cleaner = threading.Thread(target=self.reconcile_clusters, name="cluster-cleanup")
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
-        self.build_hosts = BuildHostMonitor(self.build_hosts_changed, self.notify_build_hosts,
-                                            lambda: self.closing, store.build_hosts())
+        self.excluded_machines = store.excluded_machines()
+        self.build_hosts = HostMonitor(self.build_hosts_changed, self.notify_build_hosts,
+                                       lambda: self.closing, store.build_hosts(), "build", build_hosts)
+        self.cluster_hosts = HostMonitor(self.cluster_hosts_changed, self.notify_cluster_hosts,
+                                         lambda: self.closing, self.cluster_connections(), "cluster", cluster_hosts)
 
     def start(self):
         self.reconcile_merge_targets()
@@ -98,6 +103,7 @@ class Service:
         self.cleaner.start()
         self.scheduler.start()
         self.build_hosts.start()
+        self.cluster_hosts.start()
 
     def command(self, name, data):
         if name == "provider-quotas":
@@ -120,22 +126,33 @@ class Service:
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
-            if name in ("add-cluster", "edit-cluster", "remove-cluster"):
+            if name in ("add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup"):
                 with self.store.db:
-                    result = clusters.configure(self.store, name, data, self.host_snapshot())
-                self.build_hosts.configure(self.store.build_hosts())
+                    result = clusters.configure(self.store, name, data, self.cluster_snapshot())
+                if name == "confirm-cluster-cleanup":
+                    self.update_excluded_machines()
+                else:
+                    self.cluster_hosts.configure(self.cluster_connections())
                 self.notify()
+                return result
+            if name in ("add-cluster-host", "edit-cluster-host", "remove-cluster-host"):
+                with self.store.db:
+                    result = self.store.configure_host(name, data)
+                self.cluster_hosts.configure(self.cluster_connections())
+                self.notify_cluster_hosts()
                 return result
             if name in ("add-build-host", "edit-build-host", "remove-build-host"):
                 with self.store.db:
-                    result = self.store.configure_build_host(name, data)
+                    result = self.store.configure_host(name, data)
                 self.build_hosts.configure(self.store.build_hosts())
+                self.update_excluded_machines()
                 self.notify_build_hosts()
                 return result
-            if name == "check-build-host":
+            if name in ("check-build-host", "check-cluster-host"):
                 host = integer(data.get("host"), "host")
-                self.build_hosts.refresh(host)
-                self.build_hosts_changed.notify_all()
+                monitor = self.build_hosts if name == "check-build-host" else self.cluster_hosts
+                monitor.refresh(host)
+                monitor.changed.notify_all()
                 return {"id": host}
             if name == "delete":
                 result, deleted_jobs = self.delete_task(self.store.command_task(data)["id"])
@@ -614,6 +631,7 @@ class Service:
         self.serial += 1
         self.changed.notify_all()
         self.build_hosts_changed.notify_all()
+        self.cluster_hosts_changed.notify_all()
 
     def linked_checkouts(self, path):
         try:
@@ -646,30 +664,71 @@ class Service:
             for checkout in set(self.store.repositories()).intersection(linked):
                 self.repository_versions[checkout] = self.repository_version
 
-    def host_snapshot(self):
-        return {host["id"]: host for host in self.build_hosts.snapshot()}
+    def cluster_connections(self):
+        hosts = self.store.cluster_hosts()
+        for host in hosts:
+            if host["expected_machine"] in self.excluded_machines:
+                host["blocked"] = True
+        return hosts
+
+    def cluster_snapshot(self):
+        hosts = self.cluster_hosts.snapshot()
+        for host in hosts:
+            if host.get("blocked") or host.get("identity", {}).get("machine") in self.excluded_machines:
+                host.update(status="host unavailable",
+                            error="This machine is registered as a build host or awaiting manual cleanup.")
+        return {host["id"]: host for host in hosts}
 
     def describe_clusters(self, turns):
         inventory = None
         for turn in turns:
             if turn.get("cluster") and turn["status"] == "queued":
                 if inventory is None:
-                    inventory = clusters.inventory(self.store, self.host_snapshot())
-                if any(item["job"] == turn["id"] for item in inventory):
+                    inventory = clusters.inventory(self.store, self.cluster_snapshot())
+                reserved = next((item for item in inventory if item["job"] == turn["id"]), None)
+                if reserved and reserved.get("manual_cleanup"):
+                    turn["waiting"] = "Waiting for manual cleanup confirmation in Clusters"
+                elif reserved:
                     turn["waiting"] = "Waiting for cleanup of the previous attempt"
                 else:
                     _, turn["waiting"] = clusters.match(turn["cluster"], inventory)
 
-    def notify_build_hosts(self):
-        if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
-            self.notify()
+    def update_excluded_machines(self):
+        machines = self.store.excluded_machines()
+        if machines == self.excluded_machines:
+            return
+        self.excluded_machines = machines
+        self.cluster_hosts.configure(self.cluster_connections())
+        for member in self.store.rows("""SELECT r.job FROM reservations r JOIN cluster_members m ON m.cluster=r.cluster
+                                          JOIN build_host_machines b ON b.machine=m.machine"""):
+            if member["job"] in self.active:
+                self.active[member["job"]][1].cancel()
+        self.notify_cluster_hosts()
+
+    def notify_build_hosts(self, host=None, sample=None):
+        # Remember aliases across restarts and failed checks. A build server
+        # becoming unreachable does not grant permission to deploy there.
+        if sample and sample.get("machine"):
+            with self.store.db:
+                added = self.store.db.execute("INSERT OR IGNORE INTO build_host_machines VALUES(?,?)",
+                                              (host, sample["machine"]))
+            if added.rowcount:
+                self.update_excluded_machines()
         self.build_hosts_serial += 1
         self.build_hosts_changed.notify_all()
+
+    def notify_cluster_hosts(self, host=None, sample=None):
+        if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
+            self.notify()
+        self.cluster_hosts_serial += 1
+        self.cluster_hosts_changed.notify_all()
 
     def version(self, page):
         version = f"{self.epoch}-{self.serial}"
         if page == "build-hosts":
             return f"{version}-build-hosts-{self.build_hosts_serial}"
+        if page == "clusters":
+            return f"{version}-clusters-{self.cluster_hosts_serial}"
         return version
 
     def effective_build_slots(self, config):
@@ -683,10 +742,36 @@ class Service:
                 "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
         }
 
+    def host_view(self, page, experiments):
+        active = sum("cluster" in job for job, _ in self.active.values())
+        queued = self.store.one(
+            "SELECT count(*) AS queued FROM jobs WHERE cluster IS NOT NULL AND status='queued'")["queued"]
+        if page == "build-hosts":
+            builders = self.build_hosts.snapshot()
+            for host in builders:
+                host.pop("machine", None)
+            return {"build_hosts": builders,
+                    "active_experiments": experiments["active_experiments"] - active,
+                    "queued_experiments": experiments["queued_experiments"] - queued}
+
+        hosts = self.cluster_snapshot()
+        inventory = clusters.inventory(self.store, hosts)
+        for host in hosts.values():
+            if clusters.observed(host):
+                host["member_key"] = clusters.member_key(host)
+            host.pop("identity", None)
+            del host["expected_machine"], host["expected_account"]
+        return {"clusters": inventory, "cluster_hosts": list(hosts.values()),
+                "active_distributed": active, "queued_distributed": queued}
+
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
         page = data.get("page", "tasks")
-        changed = self.build_hosts_changed if page == "build-hosts" else self.changed
+        changed = self.changed
+        if page == "build-hosts":
+            changed = self.build_hosts_changed
+        elif page == "clusters":
+            changed = self.cluster_hosts_changed
         with changed:
             if data.get("after") == self.version(page):
                 changed.wait_for(lambda: self.closing or data["after"] != self.version(page), timeout=20)
@@ -707,18 +792,9 @@ class Service:
             tasks = []
             detail = None
             missing_task = None
-            build_info = {"build_slots": self.build_slots}
-            if page == "build-hosts":
-                hosts = self.host_snapshot()
-                build_info = {**experiments, "clusters": clusters.inventory(self.store, hosts),
-                              "build_hosts": list(hosts.values())}
-                build_info["active_distributed"] = sum("cluster" in job for job, _ in self.active.values())
-                build_info["queued_distributed"] = self.store.one(
-                    "SELECT count(*) AS queued FROM jobs WHERE cluster IS NOT NULL AND status='queued'")["queued"]
-                for host in hosts.values():
-                    if clusters.observed(host):
-                        host["member_key"] = clusters.member_key(host)
-                    host.pop("identity", None)
+            host_info = {"build_slots": self.build_slots}
+            if page in ("build-hosts", "clusters"):
+                host_info.update(self.host_view(page, experiments))
             else:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
                                            self.workspace)
@@ -753,7 +829,7 @@ class Service:
                     "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
                     "jobs": jobs,
-                    **build_info}
+                    **host_info}
 
     def dispatch(self):
         with self.changed:
@@ -766,7 +842,7 @@ class Service:
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
                                                deleting=self.deleting, active_ids=self.active, config=config,
-                                               hosts=self.host_snapshot())
+                                               cluster_hosts=self.cluster_snapshot())
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -797,7 +873,7 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-                context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.host_snapshot()))
+                context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.cluster_snapshot()))
             if job.get("cluster"):
                 result = self.run_distributed(job, context, control, record_model_settings)
                 revision = job["revision"]
@@ -1099,7 +1175,8 @@ class Service:
             with self.changed:
                 if self.closing:
                     return
-                rows = self.store.rows("SELECT * FROM reservations WHERE cleaning=1 ORDER BY retry LIMIT 1")
+                rows = self.store.rows("""SELECT * FROM reservations WHERE cleaning=1 AND manual_cleanup=0
+                                          ORDER BY retry LIMIT 1""")
                 if not rows:
                     self.changed.wait()
                     continue
@@ -1112,6 +1189,9 @@ class Service:
             failures = []
             for node in snapshot["nodes"]:
                 try:
+                    with self.changed:
+                        if node["identity"]["machine"] in self.excluded_machines:
+                            raise Invalid("Cleanup blocked by a shared build host connection")
                     distributed.remote(self.cleanup_control, snapshot, node, "cleanup", 30)
                 except Interrupted:
                     return
@@ -1133,7 +1213,9 @@ class Service:
                 control.cancel()
             self.changed.notify_all()
             self.build_hosts_changed.notify_all()
+            self.cluster_hosts_changed.notify_all()
             self.changed.wait_for(lambda: not self.active and not self.submissions)
         self.scheduler.join()
         self.cleaner.join()
         self.build_hosts.join()
+        self.cluster_hosts.join()

@@ -61,6 +61,7 @@ function mockWorkspace(repositories, tasks = [], {
   const retries = [];
   const configWrites = [];
   const clusterWrites = [];
+  const hostWrites = [];
   const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
@@ -163,7 +164,11 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/model-catalog") {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
       }
-      if (["add-cluster", "edit-cluster", "remove-cluster", "experiment", "cluster-experiment"].includes(path.slice(5))) {
+      if (path.endsWith("-host")) {
+        hostWrites.push([path, JSON.parse(body)]);
+        return Promise.resolve(response({}));
+      }
+      if (["add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup", "experiment", "cluster-experiment"].includes(path.slice(5))) {
         clusterWrites.push([path, JSON.parse(body)]);
         return Promise.resolve(response({}));
       }
@@ -289,7 +294,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
-    clusterWrites, overviews, repositoryStatuses, timers,
+    clusterWrites, hostWrites, overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -943,17 +948,86 @@ test("Scheduler retains custom model settings when the catalog is unavailable", 
   assert.deepEqual(configWrites, []);
 });
 
+test("Build Hosts and Clusters keep SSH connections and controls separate even when host IDs overlap", async () => {
+  const {element, clickButton, submitForm, renderView, views, hostWrites} = mockWorkspace([]);
+  await renderView();
+  const shared = {id: 1, name: "Shared builder", hostname: "builder", status: "connected", ssh_user: null, port: null};
+  const dedicated = {...shared, name: "Dedicated node", hostname: "node", member_key: "key"};
+  const inventory = {build_hosts: [shared], cluster_hosts: [dedicated], clusters: [], active_distributed: 2,
+    queued_distributed: 3, active_experiments: 1, queued_experiments: 4, build_slots: 1};
+  const content = element("#content");
+  for (const [page, kind, host] of [["build-hosts", "build", shared], ["clusters", "cluster", dedicated]]) {
+    await clickButton({page});
+    assert.equal(views.at(-1).request.page, page);
+    await renderView(undefined, [], inventory);
+    if (kind === "build") {
+      assert.match(content.innerHTML, /1 active · 4 queued · 1 configured slot</);
+      assert.match(content.innerHTML, /Shared builder/);
+      assert.doesNotMatch(content.innerHTML, /Dedicated node|add-cluster|Dedicated to/);
+    } else {
+      assert.match(content.innerHTML, /2 active · 3 queued/);
+      assert.match(content.innerHTML, /Dedicated node/);
+      assert.doesNotMatch(content.innerHTML, /Shared builder|Server build slots/);
+      await clickButton({action: "add-cluster"});
+      assert.match(element("#fields").innerHTML, /Dedicated node/);
+      assert.doesNotMatch(element("#fields").innerHTML, /Shared builder/);
+      await clickButton({action: "close"});
+    }
+    assert.equal(element("#page-actions").firstElementChild.dataset.action, `add-${kind}-host`);
+    await clickButton({action: `add-${kind}-host`});
+    assert.equal(element("#dialog-title").textContent, `Add ${kind} host`);
+    const fields = {name: host.name, hostname: host.hostname, ssh_user: "", port: ""};
+    await submitForm(fields, element("#save"));
+    await renderView(undefined, [], inventory);
+    await clickButton({host: "1", hostAction: "check"});
+    await clickButton({host: "1", hostAction: "edit"});
+    assert.match(element("#fields").innerHTML, new RegExp(host.name));
+    await submitForm({...fields, port: "2222"}, element("#save"));
+    await renderView(undefined, [], inventory);
+    await clickButton({host: "1", hostAction: "remove"});
+    assert.equal(element("#dialog-title").textContent, `Remove ${kind} host?`);
+    await submitForm({}, element("#save"));
+    assert.deepEqual(hostWrites.splice(0), [
+      [`/api/add-${kind}-host`, {...fields, ssh_user: null, port: null}],
+      [`/api/check-${kind}-host`, {host: 1}],
+      [`/api/edit-${kind}-host`, {host: 1, port: 2222}],
+      [`/api/remove-${kind}-host`, {host: 1}],
+    ]);
+  }
+});
+
+test("manual cleanup confirmation pins the displayed run and blocks cluster edits while reserved", async () => {
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
+  await renderView();
+  await clickButton({page: "clusters"});
+  const cluster = {id: 7, name: "Old pair", image: "demo", hosts: [], labels: [], status: "manual cleanup",
+    job: 17, manual_cleanup: {run: "previous", hosts: ["<one>", "two"]}};
+  await renderView(undefined, [], {clusters: [cluster], cluster_hosts: []});
+  const content = element("#content");
+  assert.match(content.innerHTML, /previous.*&lt;one&gt;, two.*Confirm manual cleanup/s);
+  assert.doesNotMatch(content.innerHTML, /data-cluster-action="(edit|remove)"/);
+  await clickButton({cluster: "7", clusterAction: "confirm-cleanup"});
+  assert.match(element("#fields").innerHTML, /previous.*&lt;one&gt;, two/s);
+  assert.deepEqual(clusterWrites, []);
+  await renderView(undefined, [], {clusters: [{...cluster, manual_cleanup: {...cluster.manual_cleanup, run: "later"}}]});
+  await submitForm({}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/confirm-cluster-cleanup", {cluster: 7, run: "previous"}]]);
+  await renderView(undefined, [], {clusters: [{...cluster, manual_cleanup: null, job: null, status: "no hosts"}]});
+  assert.match(content.innerHTML, /assign dedicated hosts.*data-cluster-action="edit"/s);
+  assert.doesNotMatch(content.innerHTML, /Confirm manual cleanup/);
+});
+
 test("cluster editing pins the displayed version and host identities across refreshes", async () => {
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
   await renderView();
-  await clickButton({page: "build-hosts"});
+  await clickButton({page: "clusters"});
   const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
   const cluster = {id: 3, version: 4, name: "<pair>", image: "demo", hosts: [1, 2], labels: ["ssd"], status: "available"};
-  await renderView(undefined, [], {build_hosts: hosts, clusters: [cluster]});
+  await renderView(undefined, [], {cluster_hosts: hosts, clusters: [cluster]});
   assert.match(element("#content").innerHTML, /Dedicated to &lt;pair&gt;/);
   await clickButton({cluster: "3", clusterAction: "edit"});
   assert.match(element("#fields").innerHTML, /member-2"\s+checked/);
-  await renderView(undefined, [], {build_hosts: hosts.map(host => ({...host, member_key: "changed"})),
+  await renderView(undefined, [], {cluster_hosts: hosts.map(host => ({...host, member_key: "changed"})),
     clusters: [{...cluster, version: 5, job: 17, status: "cleaning"}]});
   assert.match(element("#content").innerHTML, /Cleaning.*Turn #17/s);
   await submitForm({name: "Pair", image: "demo", labels: "ssd, linux", "member-1": "on", "member-2": "on"}, element("#save"));
@@ -968,10 +1042,10 @@ test("bare-metal clusters and experiments explicitly opt in without a Podman ima
   await renderView();
   await clickButton({action: "experiment"});
   await submitForm({scenario: "read", pass_condition: "consistent", labels: "", "bare-metal": "on"}, element("#save"));
-  await clickButton({page: "build-hosts"});
+  await clickButton({page: "clusters"});
   const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
   const cluster = {id: 3, version: 4, name: "Lab", deployment: "bare-metal", image: "", hosts: [1, 2], labels: [], status: "available"};
-  await renderView(undefined, [repository], {build_hosts: hosts, clusters: [cluster]});
+  await renderView(undefined, [repository], {cluster_hosts: hosts, clusters: [cluster]});
   assert.match(element("#content").innerHTML, /Bare metal · systemd/);
   await clickButton({cluster: "3", clusterAction: "edit"});
   assert.match(element("#fields").innerHTML, /name="bare-metal" type="checkbox" checked/);

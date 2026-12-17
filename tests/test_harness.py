@@ -225,6 +225,23 @@ class ReviewPrompt(unittest.TestCase):
                     instructions, _ = prompt(context).rsplit("\n", 1)
                     self.assertEqual(instruction in instructions, not allowed)
 
+    def test_build_host_restrictions_reach_every_role_and_distributed_evaluators(self):
+        for stage in ("design", "implement", "design_review", "code_review", "sceptic", "help", "experiment"):
+            context = {"turn": {"stage": stage}, "clusters": [],
+                       "task": None if stage == "help" else {"experiments": stage == "experiment"}}
+            cases = [context]
+            if stage == "experiment":
+                cases.append({**context, "distributed_evidence": {}})
+            for case in cases:
+                with self.subTest(stage=stage, distributed="distributed_evidence" in case):
+                    instructions, _ = prompt(case).rsplit("\n", 1)
+                    self.assertIn("Build hosts are shared servers for builds and tests only", instructions)
+                    self.assertIn("Never deploy to build hosts, format disks, or modify the shared environment",
+                                  instructions)
+                    self.assertIn("Do not SSH directly to build or cluster hosts", instructions)
+                    self.assertIn("Leave distributed deployments to Zavod", instructions)
+                    self.assertIn("dedicated to that cluster and never shared with other users or clusters", instructions)
+
 
 class ReviewProtocol(unittest.TestCase):
     def test_changes_requires_new_candidates_or_open_issue_ids(self):
