@@ -313,6 +313,7 @@ label.check { display: flex; align-items: center; gap: 9px }
 
 .review-layout { flex: 1; min-width: 0 }
 .task-main { min-width: 0; width: 100%; max-width: 980px; margin-inline: auto }
+.task-main:has(.branch-diff) { max-width: none }
 .tabs, .panel-title { min-height: 36px; border-bottom: 1px solid var(--line) }
 .tabs { padding: 0 var(--gutter); gap: 0 clamp(12px, 2vw, 22px) }
 .tabs button[data-tab], .panel-title [data-action="open-discussion"] { display: inline-flex; align-items: center;

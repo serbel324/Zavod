@@ -1062,9 +1062,9 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
 });
 
-test("Code review follows the displayed commits and groups only code reviews and their Sceptic verdicts", async () => {
+test("Code review dedicates the tab to the branch diff and follows the displayed commits", async () => {
   const repository = "/checkouts/source";
-  const task = {id: 4, title: "Review changes", repository, state: "active", base: "a".repeat(40),
+  const task = {id: 4, title: "Review changes", repository, state: "active", branch: "topic/<fix>", base: "a".repeat(40),
     revision: "b".repeat(40), turns: [
       {id: 1, stage: "design_review", status: "done", outcome: "changes"},
       {id: 2, stage: "sceptic", review_batch: {stage: "design_review"}, status: "done", outcome: "assess"},
@@ -1075,17 +1075,15 @@ test("Code review follows the displayed commits and groups only code reviews and
     speaker: stage === "sceptic" ? "sceptic" : "reviewer", body: `[${outcome}] Feedback <${id}>`}));
   const workspace = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
   const {renderView, clickButton, diffs, element} = workspace;
-  const main = () => element("#content").innerHTML.split("<aside")[0];
+  const main = () => element("#content").innerHTML;
   await renderView();
   assert.equal(diffs.length, 0);
   assert.match(main(), /data-tab="code_review"[^>]*>Code review/);
   await clickButton({tab: "code_review"});
   assertTaskDetail(workspace, task.title, "code_review");
   assert.equal(workspace.location.search, "?task=4&tab=code_review");
-  assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*bbbbbbbbbbbb.*Changes requested.*Feedback &lt;3&gt;/s);
-  assert.doesNotMatch(main(), /Turn #[12]/);
-  await element("#content").listeners.get("change")({target: {dataset: {sortOrder: "code_review"}, value: "oldest"}});
-  assert.match(main(), /Turn #3.*Turn #4/s);
+  assert.match(main(), /Branch diff.*topic\/&lt;fix&gt;.*aaaaaaaaaaaa → bbbbbbbbbbbb.*Loading changes/s);
+  assert.doesNotMatch(main(), /Review history|Feedback|data-sort-order|discussion-panel|toggle-discussion/);
   assert.deepEqual(diffs[0].request, {task: 4, base: task.base, revision: task.revision});
   await renderView();
   assert.equal(diffs.length, 1);
@@ -1096,10 +1094,10 @@ test("Code review follows the displayed commits and groups only code reviews and
   await setImmediate();
   diffs[0].finish({diff: "+stale"});
   await setImmediate();
-  assert.match(main(), /partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
+  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
   assert.doesNotMatch(main(), /stale|<script>/);
   await clickButton({tab: "discussion"});
-  assert.match(main(), /Turn #4.*Turn #3.*Turn #2.*Turn #1/s);
+  assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
   workspace.history.back();
   await renderView();
   assertTaskDetail(workspace, task.title, "code_review");
@@ -1110,6 +1108,8 @@ test("Code review follows the displayed commits and groups only code reviews and
   diffs[3].finish({diff: ""});
   await setImmediate();
   assert.match(main(), /No committed changes/);
+  await clickButton({tab: "overview"});
+  assert.match(main(), /<aside class="discussion-panel"/);
 });
 
 test("Code review bookmarks handle drafts, unchanged revisions and removed checkouts without Git requests", async () => {
@@ -1122,7 +1122,8 @@ test("Code review bookmarks handle drafts, unchanged revisions and removed check
   assert.match(content.innerHTML, /Submit the task to see/);
   Object.assign(task, {state: "active", base: "a", revision: "a"});
   await workspace.renderView();
-  assert.match(content.innerHTML, /No code reviews yet.*No committed changes yet/s);
+  assert.match(content.innerHTML, /No committed changes yet/);
+  assert.doesNotMatch(content.innerHTML, /No code reviews yet/);
   task.revision = "b";
   await workspace.renderView(undefined, []);
   assert.match(content.innerHTML, /Add the repository again/);

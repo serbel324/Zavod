@@ -35,7 +35,7 @@ let taskDiff = null;
 let buildHostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
-const sortOrders = {code_review: "newest", discussion: "newest", issues: "newest", turns: "newest"};
+const sortOrders = {discussion: "newest", issues: "newest", turns: "newest"};
 const repositoryMessages = new Map();
 const quotaResetFormat = new Intl.DateTimeFormat(undefined, {
   month: "short", day: "numeric", hour: "numeric", minute: "2-digit",
@@ -381,7 +381,7 @@ const outcomeLabels = {
 
 function discussionTurn(messages, turn) {
   const job = messages[0].job;
-  const newestFirst = sortOrders[taskRoute.tab] === "newest" ? messages : [...messages].reverse();
+  const newestFirst = sortOrders.discussion === "newest" ? messages : [...messages].reverse();
   const agentMessages = newestFirst.filter(msg => msg.speaker !== "scheduler" && msg.speaker !== "user");
   // A turn may have several replies across attempts and issue events after its final reply.
   const prefix = turn?.outcome && `[${turn.outcome}] `;
@@ -389,9 +389,6 @@ function discussionTurn(messages, turn) {
   const representative = result || agentMessages[0] || newestFirst[0];
   const stage = label(turn?.stage || representative.speaker);
   let heading = `<span class="meta mono">Turn #${escapeHTML(job)}</span><strong>${escapeHTML(stage)}</strong>`;
-  if (taskRoute.tab === "code_review" && turn?.revision) {
-    heading += `<span class="meta mono">${escapeHTML(turn.revision.slice(0, 12))}</span>`;
-  }
   if (turn?.outcome) heading += badge(turn.outcome, outcomeLabels[turn.outcome]);
   if (turn?.status && (!turn.outcome || turn.status !== "done")) heading += badge(turn.status);
   let body = result ? result.body.slice(prefix.length) : representative.body;
@@ -462,18 +459,11 @@ function committedChanges(task) {
 }
 
 function codeReview(task) {
-  if (task.state === "draft") return '<p class="hint">Submit the task to see committed changes and code reviews.</p>';
-  const reviews = task.turns.filter(turn => turn.stage === "code_review" ||
-    (turn.stage === "sceptic" && turn.review_batch?.stage === "code_review"));
-  const jobs = new Set(reviews.map(turn => turn.id));
-  const messages = view.thread.filter(message => jobs.has(message.job));
-  const history = messages.length
-    ? orderedList("code_review", messages, entries => discussion(entries, reviews))
-    : '<p class="hint">No code reviews yet.</p>';
-  return `<div class="sections">
-    <section data-discussion-task="${task.id}"><h3>Review history</h3>${history}</section>
-    <section><h3>Committed changes</h3>${committedChanges(task)}</section>
-  </div>`;
+  if (task.state === "draft") return '<p class="hint">Submit the task to see the branch diff.</p>';
+  return `<section class="branch-diff">
+    <h3>Branch diff ${task.branch ? `<code>${escapeHTML(task.branch)}</code>` : ""}</h3>
+    ${committedChanges(task)}
+  </section>`;
 }
 
 function issues(entries) {
@@ -646,12 +636,13 @@ function detail(task) {
       action("reply", "Add message") + (view.repositories.includes(task.repository) ? action("task-helper", "Ask helper") : ""));
     body = `<div data-discussion-task="${task.id}">${list}</div>`;
   }
-  return `<nav class="tabs" aria-label="Task details">${names}${showDiscussionPanel() ? "" : discussionToggle()}</nav>
+  const toggle = tab !== "code_review" && !showDiscussionPanel() ? discussionToggle() : "";
+  return `<nav class="tabs" aria-label="Task details">${names}${toggle}</nav>
     <div class="order-body">${body}</div>`;
 }
 
 function showDiscussionPanel() {
-  return view.detail && taskRoute.tab !== "discussion" && !discussionHidden;
+  return view.detail && taskRoute.tab !== "discussion" && taskRoute.tab !== "code_review" && !discussionHidden;
 }
 
 function discussionToggle() {
@@ -1172,7 +1163,7 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const order = view.detail && content.querySelector(`[data-current-task="${view.detail.id}"]`);
   const factsOpen = order?.querySelector(".task-facts")?.open;
   const optionsOpen = order?.querySelector(".task-options")?.open;
-  const onDiscussion = ["discussion", "code_review"].includes(taskRoute?.tab) && view.detail;
+  const onDiscussion = taskRoute?.tab === "discussion" && view.detail;
   const discussion = onDiscussion && order?.querySelector(".order-body [data-discussion-task]");
   const opened = discussion ? [...discussion.querySelectorAll("details[open] > summary")].map(row => row.id) : [];
   const focusSelector = order && taskFocusSelector(order, focused);
