@@ -1,5 +1,6 @@
 """Inspect and integrate the exact branch revisions delivered by review."""
 from contextlib import ExitStack, contextmanager, nullcontext
+import ctypes
 from dataclasses import dataclass, field
 import fcntl
 from functools import partial
@@ -13,6 +14,7 @@ import re
 import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -40,6 +42,13 @@ SCRATCH_CONFIG_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnul
                       "GIT_CONFIG_COUNT": "0", "GIT_CONFIG_PARAMETERS": ""}
 CONFIG_VALUE_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\b": "\\b"})
 CONFIG_SUBSECTION_ESCAPES = str.maketrans({"\\": "\\\\", '"': '\\"'})
+
+if sys.platform == "darwin":
+    # Darwin's delete(2) refuses to unlink busy files, unlike POSIX unlink(2).
+    delete_if_idle = getattr(ctypes.CDLL(None, use_errno=True), "__delete", None)
+    if delete_if_idle is not None:
+        delete_if_idle.argtypes = [ctypes.c_char_p]
+        delete_if_idle.restype = ctypes.c_int
 
 
 class GitHubError(Invalid):
@@ -2229,20 +2238,23 @@ def file_digest(stream):
     return digest.digest()
 
 
-def discard_captured_file(path, changed_at, digest):
-    # Rename cannot revoke an existing writer's descriptor. Keep the inode
-    # readable through unlink, then check the bytes including any last write.
-    with path.open("rb") as stream:
-        metadata = os.fstat(stream.fileno())
-        if metadata.st_ctime_ns != changed_at:
-            raise Invalid("Tracked files changed during worktree cleanup.")
-        path.unlink()
-        if file_digest(stream) != digest:
-            stream.seek(0)
-            with path.open("xb") as restored:
-                shutil.copyfileobj(stream, restored)
-                os.fchmod(restored.fileno(), metadata.st_mode & 0o777)
-            raise Invalid("Tracked files changed during worktree cleanup.")
+def check_captured_writers(path, probe):
+    # The checkout name is gone. Check for writers that still have the inode
+    # open before the final read, while rollback can still link the original.
+    if sys.platform == "darwin" and delete_if_idle is not None:
+        # Only the disposable link is removed on success.
+        os.link(path, probe)
+        if delete_if_idle(os.fsencode(probe)) != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), path)
+    elif sys.platform == "linux" and hasattr(fcntl, "F_SETLEASE") and hasattr(fcntl, "F_SETSIG"):
+        with path.open("rb") as stream:
+            # A read lease conflicts with existing writers. Avoid the default
+            # fatal SIGIO if another open races the lease before close.
+            fcntl.fcntl(stream, fcntl.F_SETSIG, signal.SIGURG)
+            fcntl.fcntl(stream, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+    else:
+        raise Invalid("Cannot check for open writers during worktree cleanup.")
 
 
 def discard_tracked_files(checkout, revision, run_git):
@@ -2280,9 +2292,16 @@ def discard_tracked_files(checkout, revision, run_git):
         if run_git(checkout, "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=none", revision, "--",
                    absent_status=1, env=env) is None:
             raise Invalid("Tracked files changed during worktree cleanup.")
+        # Keep every original linked until all checks pass. An unlinked edit
+        # might be impossible to copy back on a full filesystem.
         for path, (changed_at, digest) in fingerprints.items():
-            discard_captured_file(files / path, changed_at, digest)
-            captured.remove(path)
+            original = files / path
+            if original.stat().st_ctime_ns != changed_at:
+                raise Invalid("Tracked files changed during worktree cleanup.")
+            check_captured_writers(original, staging / "probe")
+            with original.open("rb") as stream:
+                if file_digest(stream) != digest:
+                    raise Invalid("Tracked files changed during worktree cleanup.")
     except Exception:
         restore_error = None
         for path in captured:
@@ -2291,13 +2310,6 @@ def discard_tracked_files(checkout, revision, run_git):
                 os.link(files / path, checkout / path, follow_symlinks=False)
             except OSError as error:
                 restore_error = error
-        # Rebuild discarded files from the locked index without overwriting
-        # new saves. The merge control may already be cancelled.
-        discarded = fingerprints.keys() - captured
-        if discarded:
-            cleanup_git = guarded_local_git()
-            cleanup_git(checkout, "checkout-index", "-z", "--stdin", preserve_output=True,
-                        input_text="".join(f"{path}\0" for path in discarded))
         if restore_error:
             raise Invalid(f"Could not restore all captured files from {files}. {restore_error}") from restore_error
         shutil.rmtree(staging)

@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+import errno
 from functools import partial
 from io import BytesIO
 import json
@@ -1027,7 +1028,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(list(worktree.parent.iterdir()), [worktree])
 
     def test_merge_preserves_a_tracked_append_through_an_open_file_at_unlink(self):
-        # The root file is discarded first, so recovery also has to restore it.
+        # The root file passes validation before cleanup reaches the open file.
         (self.repo / "nested").mkdir()
         (self.repo / "nested/feature").write_text("original\n")
         git(self.repo, "add", "nested/feature")
@@ -1040,15 +1041,22 @@ class Harness(unittest.TestCase):
         feature = worktree / "nested/feature"
         unlink = os.unlink
 
+        def partial_copy(source, destination):
+            destination.write(source.read(3))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
         with feature.open("a") as writer:
+            original = os.fstat(writer.fileno())
+
             def save_before_unlink(path, *, dir_fd=None):
                 if (not writer.closed and Path(path).name == feature.name
-                        and os.path.samestat(os.stat(path, dir_fd=dir_fd), os.fstat(writer.fileno()))):
+                        and os.path.samestat(os.stat(path, dir_fd=dir_fd), original)):
                     writer.write("saved during cleanup\n")
                     writer.close()
                 unlink(path, dir_fd=dir_fd)
 
             with (patch("zavod.repositories.os.unlink", save_before_unlink),
+                  patch("zavod.repositories.shutil.copyfileobj", partial_copy),
                   self.assertLogs("zavod.service", level="WARNING")):
                 result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved,
                                   base="main", project=None)
@@ -1057,9 +1065,51 @@ class Harness(unittest.TestCase):
         merged = self.store.task(task["id"])
         self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
         self.assertEqual(feature.read_text(), "original\nsaved during cleanup\n")
+        self.assertTrue(os.path.samestat(original, feature.stat()))
         self.assertEqual((worktree / "feature").read_text(), "implemented\n")
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
         self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+
+    def test_merge_retains_the_edited_original_if_rollback_cannot_link_it(self):
+        task = self.submit("Append before cleanup runs out of space")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        feature = worktree / "feature"
+        check_writers = repositories.check_captured_writers
+        link = os.link
+        retained = None
+
+        with feature.open("a") as writer:
+            original = os.fstat(writer.fileno())
+
+            def save_before_check(path, probe):
+                if os.path.samestat(path.stat(), original):
+                    writer.write("saved during cleanup\n")
+                    writer.close()
+                check_writers(path, probe)
+
+            def fail_restore(source, target, **kwargs):
+                nonlocal retained
+                if target.name == feature.name and os.path.samestat(source.stat(), original):
+                    retained = source
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                link(source, target, **kwargs)
+
+            with (patch("zavod.repositories.check_captured_writers", save_before_check),
+                  patch("zavod.repositories.os.link", fail_restore),
+                  self.assertLogs("zavod.service", level="WARNING") as warnings):
+                result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved,
+                                  base="main", project=None)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertIsNotNone(retained)
+        self.assertTrue(os.path.samestat(original, retained.stat()))
+        self.assertEqual(retained.read_text(), "implemented\nsaved during cleanup\n")
+        self.assertIn(str(retained.parent), "\n".join(warnings.output))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
 
     def test_refresh_preserves_tracked_edits_hidden_from_git_status(self):
         task = self.submit("Edit a file marked assume-unchanged")
