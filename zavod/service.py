@@ -401,8 +401,10 @@ class Service:
                     if name == "repository-status":
                         for published_task, pin in branch_status.published_heads:
                             self.store.remember_pull(published_task, pin)
-                    updated = sum(self.store.mark_merged(path, branch, revision, publication_target=publication_target)
-                                  for branch, revision in merged)
+                    merged_tasks = []
+                    for branch, revision in merged:
+                        merged_tasks.extend(self.store.mark_merged(
+                            path, branch, revision, publication_target=publication_target))
                     if name in ("create-pr", "update-pr"):
                         pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
                         self.store.remember_pull(task, pin)
@@ -411,9 +413,12 @@ class Service:
                         self.repository_history_starts.pop(path, None)
                     else:
                         self.repository_history_starts[path] = branch_status.next_history_start
-                    if updated:
+                    if merged_tasks:
                         self.notify()
-                    return result
+            for merged_task in merged_tasks:
+                self.remove_merged_worktree(merged_task)
+            if name == "repository-status":
+                return result
             try:
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
@@ -424,6 +429,49 @@ class Service:
                     self.invalidate_repository(path, linked=linked)
                     self.notify()
             return result
+
+    def remove_merged_worktree(self, task, control=None):
+        # Cleanup runs after the merge transaction, outside the scheduler lock.
+        path = self.workspace.task_worktree(task)
+        logger = logging.getLogger(__name__)
+        isolated = None
+
+        def check_checkout(checkout):
+            self.workspace.validate_worktree(repo, checkout, run_git)
+            head, untracked = repositories.check_merge_checkout(checkout, task["branch"], run_git=run_git)
+            if head != task["revision"]:
+                raise Invalid("The worktree changed since approval.")
+            if untracked:
+                raise Invalid("The worktree contains extra files.")
+            # Status can hide edits to assume-unchanged and skip-worktree entries.
+            entries = run_git(checkout, "ls-files", "-v", "-z", preserve_output=True)
+            if any(not entry.startswith("H ") for entry in entries.split("\0") if entry):
+                raise Invalid("The worktree index may hide local edits.")
+
+        try:
+            if not path.exists():
+                return
+            run_git = guarded_local_git(control)
+            repo = self.workspace.checkout(task["repository"], run_git)
+            check_checkout(path)
+            # Git removes ignored files even without --force. Separate the checkout
+            # from saves to its original path before checking it one last time.
+            isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
+            run_git(repo, "worktree", "move", "--", str(path), str(isolated))
+            check_checkout(isolated)
+            repositories.remove_isolated_worktree(repo, isolated, task["revision"], run_git)
+        except (OSError, ValueError) as error:
+            logger.warning("Could not remove merged task worktree %s: %s", path, error)
+        finally:
+            try:
+                if isolated is not None and isolated.exists():
+                    if path.exists() or path.is_symlink():
+                        raise Invalid("The original path is occupied.")
+                    # The automatic merge's control may already be cancelled.
+                    restore_git = guarded_local_git()
+                    restore_git(repo, "worktree", "move", "--", str(isolated), str(path))
+            except (OSError, ValueError) as error:
+                logger.warning("Could not restore %s from %s: %s", path, isolated, error)
 
     def schedule_post_merge_conflicts(self, repository, path, base, merged_revision, fetch_refs, *, run_git=git, automatic=False,
                                       check=None, destination=None):
@@ -951,8 +999,10 @@ class Service:
                     return
                 # Checkpoint the landed revision with the state transition. A resumed
                 # turn starts at the scan and never submits the merge again.
-                self.store.record_auto_merge(job, merged_revision, message)
+                newly_merged = self.store.record_auto_merge(job, merged_revision, message)
                 self.notify()
+            if newly_merged:
+                self.remove_merged_worktree(task, control)
             self.finish_auto_merge_scan(job, repository, destination, merged_revision, fetch_refs, run_git, control)
 
     def finish_auto_merge_scan(self, job, repository, destination, merged_revision, fetch_refs, run_git, control):

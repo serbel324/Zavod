@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+import errno
 from functools import partial
 from io import BytesIO
 import json
@@ -906,11 +907,252 @@ class Harness(unittest.TestCase):
         self.assertEqual(result, {"revision": git(self.repo, "rev-parse", "HEAD"),
                                   "conflict_check_error": "Conflict check failed"})
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        self.assertFalse(worktree.exists())
+        registrations = git(self.repo, "worktree", "list", "--porcelain").splitlines()
+        self.assertNotIn(f"worktree {worktree}", registrations)
+        self.assertNotIn(f"branch refs/heads/{task['branch']}", registrations)
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), branch["revision"])
+        self.assertTrue(self.ws.task_worktree(compatible).is_dir())
         self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), branch["revision"])
         self.assertEqual((self.repo / "feature").read_text(), "implemented\n")
         self.assertEqual([entry["id"] for entry in status()["branches"]], [compatible["id"]])
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
+
+    def test_merge_preserves_a_task_worktree_advanced_during_integration(self):
+        task = self.submit("Follow-up during merge")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        integrate = Repository.integrate
+
+        def advance_after_merge(*args, **kwargs):
+            result = integrate(*args, **kwargs)
+            git(worktree, "commit", "--allow-empty", "-qm", "Start follow-up")
+            return result
+
+        with (patch.object(Repository, "integrate", autospec=True, side_effect=advance_after_merge),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD^"), approved)
+
+    def test_merge_preserves_an_ignored_file_saved_after_the_worktree_check(self):
+        self.check_ignored_save_during_cleanup(after_move=False)
+
+    def test_merge_preserves_an_ignored_file_saved_through_an_open_directory_after_the_final_check(self):
+        self.check_ignored_save_during_cleanup(after_move=True)
+
+    def check_ignored_save_during_cleanup(self, *, after_move):
+        task = self.submit("Save settings during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        settings = worktree / "settings.local"
+        directory = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+
+        def save_after_check(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if checkout == worktree and not after_move:
+                settings.write_text("private")
+            elif base == task["branch"] and checkout != worktree:
+                self.assertFalse(worktree.exists())
+                if after_move:
+                    descriptor = os.open(settings.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, dir_fd=directory)
+                    with os.fdopen(descriptor, "w") as stream:
+                        stream.write("private")
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=save_after_check),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(settings.read_text(), "private")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertIn(f"worktree {worktree}\n", git(self.repo, "worktree", "list", "--porcelain"))
+
+    def test_merge_preserves_a_tracked_save_during_worktree_removal(self):
+        self.check_tracked_save_during_cleanup(recreate=False)
+
+    def test_merge_preserves_a_tracked_path_recreated_during_worktree_removal(self):
+        self.check_tracked_save_during_cleanup(recreate=True)
+
+    def check_tracked_save_during_cleanup(self, *, recreate):
+        (self.repo / "notes").write_text("original\n")
+        git(self.repo, "add", "notes")
+        git(self.repo, "commit", "-qm", "Add a second tracked file")
+        task = self.submit("Edit during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        directory = os.open(worktree, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, directory)
+        expected = {"notes": "original\n", "feature": "implemented\n"}
+        rename = os.rename
+        saved = None
+
+        def save_after_first_move(source, target, **kwargs):
+            nonlocal saved
+            rename(source, target, **kwargs)
+            if saved is not None or source not in expected:
+                return
+            self.assertNotIn(source, os.listdir(directory))
+            saved = source if recreate else next(name for name in expected if name != source)
+            flags = os.O_CREAT | os.O_EXCL if recreate else os.O_TRUNC
+            descriptor = os.open(saved, os.O_WRONLY | flags, dir_fd=directory)
+            with os.fdopen(descriptor, "w") as stream:
+                stream.write("saved during cleanup\n")
+
+        with (patch("zavod.repositories.os.rename", save_after_first_move),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved, base="main", project=None)
+        self.assertIsNotNone(saved)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        expected[saved] = "saved during cleanup\n"
+        for name, contents in expected.items():
+            self.assertEqual((worktree / name).read_text(), contents)
+        self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+
+    def test_merge_preserves_a_tracked_append_through_an_open_file_at_unlink(self):
+        # The root file passes validation before cleanup reaches the open file.
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/feature").write_text("original\n")
+        git(self.repo, "add", "nested/feature")
+        git(self.repo, "commit", "-qm", "Add nested file")
+        task = self.submit("Append during cleanup")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        feature = worktree / "nested/feature"
+        unlink = os.unlink
+
+        def partial_copy(source, destination):
+            destination.write(source.read(3))
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with feature.open("a") as writer:
+            original = os.fstat(writer.fileno())
+
+            def save_before_unlink(path, *, dir_fd=None):
+                if (not writer.closed and Path(path).name == feature.name
+                        and os.path.samestat(os.stat(path, dir_fd=dir_fd), original)):
+                    writer.write("saved during cleanup\n")
+                    writer.close()
+                unlink(path, dir_fd=dir_fd)
+
+            with (patch("zavod.repositories.os.unlink", save_before_unlink),
+                  patch("zavod.repositories.shutil.copyfileobj", partial_copy),
+                  self.assertLogs("zavod.service", level="WARNING")):
+                result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved,
+                                  base="main", project=None)
+            self.assertTrue(writer.closed)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual(feature.read_text(), "original\nsaved during cleanup\n")
+        self.assertTrue(os.path.samestat(original, feature.stat()))
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+        self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+
+    def test_merge_retains_the_edited_original_if_rollback_cannot_link_it(self):
+        task = self.submit("Append before cleanup runs out of space")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        feature = worktree / "feature"
+        check_writers = repositories.check_captured_writers
+        link = os.link
+        retained = None
+
+        with feature.open("a") as writer:
+            original = os.fstat(writer.fileno())
+
+            def save_before_check(path, probe):
+                if os.path.samestat(path.stat(), original):
+                    writer.write("saved during cleanup\n")
+                    writer.close()
+                check_writers(path, probe)
+
+            def fail_restore(source, target, **kwargs):
+                nonlocal retained
+                if target.name == feature.name and os.path.samestat(source.stat(), original):
+                    retained = source
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                link(source, target, **kwargs)
+
+            with (patch("zavod.repositories.check_captured_writers", save_before_check),
+                  patch("zavod.repositories.os.link", fail_restore),
+                  self.assertLogs("zavod.service", level="WARNING") as warnings):
+                result = self.cmd("merge-branch", repo="source", task=task["id"], revision=approved,
+                                  base="main", project=None)
+        self.assertEqual(result, {"revision": approved})
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertIsNotNone(retained)
+        self.assertTrue(os.path.samestat(original, retained.stat()))
+        self.assertEqual(retained.read_text(), "implemented\nsaved during cleanup\n")
+        self.assertIn(str(retained.parent), "\n".join(warnings.output))
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), approved)
+
+    def test_refresh_preserves_tracked_edits_hidden_from_git_status(self):
+        task = self.submit("Edit a file marked assume-unchanged")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        worktree = self.ws.task_worktree(task)
+        git(worktree, "update-index", "--assume-unchanged", "feature")
+        (worktree / "feature").write_text("local edit")
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        merged = self.store.task(task["id"])
+        self.assertEqual((merged["state"], merged["revision"]), ("merged", approved))
+        self.assertEqual((worktree / "feature").read_text(), "local edit")
+        self.assertEqual(git(worktree, "ls-files", "-v", "feature"), "h feature")
+
+    def test_refresh_removes_only_clean_worktrees_after_external_merges(self):
+        clean = self.submit("Clean delivery")
+        edited = self.submit("Local edits after delivery")
+        locked = self.submit("Locked delivery")
+        ignored = self.submit("Ignored local files")
+        self.service.start()
+        self.wait_idle()
+        for task in (clean, edited, locked, ignored):
+            git(self.repo, "merge", "--no-edit", task["branch"])
+        (self.ws.task_worktree(clean) / "empty" / "nested").mkdir(parents=True)
+        notes = self.ws.task_worktree(edited) / "notes"
+        notes.write_text("unsaved")
+        git(self.repo, "worktree", "lock", str(self.ws.task_worktree(locked)))
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        settings = self.ws.task_worktree(ignored) / "settings.local"
+        settings.write_text("private")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        for task in (clean, edited, locked, ignored):
+            self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertFalse(self.ws.task_worktree(clean).exists())
+        self.assertTrue(self.ws.task_worktree(locked).is_dir())
+        self.assertEqual(notes.read_text(), "unsaved")
+        self.assertEqual(settings.read_text(), "private")
 
     def test_manual_fast_forward_releases_the_target_with_legacy_git(self):
         task = self.submit("Fast-forward an unchecked target")
@@ -1091,6 +1333,7 @@ class Harness(unittest.TestCase):
         merge = approved["turns"][-1]
         self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
                          ("auto_merge", "failed", approved["revision"]))
+        self.assertTrue(self.ws.task_worktree(task).is_dir())
         self.assertEqual(notes.read_text(), "uncommitted")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
 
@@ -1106,6 +1349,7 @@ class Harness(unittest.TestCase):
         landed = self.cmd("show", task=task["id"])
         self.assertEqual(landed["state"], "merged")
         self.assertEqual(landed["turns"][-1]["outcome"], "merged")
+        self.assertFalse(self.ws.task_worktree(task).exists())
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved["revision"])
         self.assertEqual(git(self.repo, "rev-parse", "ORIG_HEAD"), task["base"])
 
@@ -3950,7 +4194,9 @@ signal.pause()
                 with self.subTest(field=field), patch.dict(record, {field: value}):
                     self.assertEqual(self.cmd("merge-pr", **request), expected)
                     self.assertEqual(self.cmd("show", task=task["id"])["state"], "delivered")
+            self.assertTrue(self.ws.task_worktree(task).is_dir())
             self.assertEqual(self.cmd("merge-pr", **request), expected)
+            self.assertFalse(self.ws.task_worktree(task).exists())
             self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
@@ -7046,6 +7292,7 @@ signal.pause()
             self.wait_idle()
             landed = self.cmd("show", task=task["id"])
             self.assertEqual(landed["state"], "merged")
+            self.assertFalse(self.ws.task_worktree(task).exists())
             merge = landed["turns"][-1]
             self.assertEqual(merge["outcome"], "merged")
             self.assertEqual(len(posts), 1)
@@ -7279,6 +7526,7 @@ signal.pause()
             merged = True
             self.assertEqual(self.cmd("repository-status", repo="source")["branches"], [])
         self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+        self.assertFalse(self.ws.task_worktree(task).exists())
 
     def test_resolve_conflicts_with_competing_pull(self):
         self.recover_conflicts_with_competing_pull(automatic=False)
