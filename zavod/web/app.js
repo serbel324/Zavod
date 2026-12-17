@@ -544,9 +544,18 @@ function turnList(turns, {retries, compact = false} = {}) {
     }
     if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
+    if (turn.cluster) {
+      const needs = [turn.cluster.deployment === "bare-metal" ? "Bare metal" : "Podman",
+        turn.cluster.min_hosts + "+ hosts", ...turn.cluster.labels].join(" · ");
+      const assigned = turn.assignment && turn.status !== "queued"
+        ? " · " + turn.assignment.name + " · " + turn.assignment.hosts + " hosts · attempt " + turn.assignment.attempt : "";
+      html += `<p class="meta">Distributed · ${escapeHTML(needs + assigned)}</p>`;
+    }
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
       html += '<p class="hint">Paused until the repository is added again.</p>';
-    else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
+    else if (turn.cluster && turn.status === "queued") {
+      html += `<p class="hint">${escapeHTML(turn.waiting || "Waiting for a cluster")}</p>`;
+    } else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
@@ -1057,7 +1066,22 @@ function paintRepositoryMenu(activeRepository) {
   }
 }
 
+function clusterCard(cluster) {
+  const members = cluster.hosts.map(id => view.build_hosts.find(host => host.id === id)?.name);
+  return `<article class="panel panel-pad host-card">
+    <div class="item-head"><h3>${escapeHTML(cluster.name)}</h3>${badge(cluster.status)}</div>
+    <p>${escapeHTML(members.join(" · "))}</p>
+    <p class="meta">${cluster.deployment === "bare-metal" ? "Bare metal · systemd" : "Podman · " + escapeHTML(cluster.image)}</p>
+    <p class="meta">Labels · ${escapeHTML(cluster.labels.join(", ") || "None")}</p>
+    ${cluster.error ? `<p class="error">${escapeHTML(cluster.error)}</p>` : ""}
+    ${cluster.job ? `<p>Turn #${cluster.job}</p>` : `<div class="actions">
+      <button data-cluster="${cluster.id}" data-cluster-action="edit">Edit</button>
+      <button data-cluster="${cluster.id}" data-cluster-action="remove">Remove</button></div>`}
+    </article>`;
+}
+
 function buildHostCard(host) {
+  const owner = view.clusters?.find(cluster => cluster.hosts.includes(host.id));
   const hostname = host.port && host.hostname.includes(":") ? `[${host.hostname}]` : host.hostname;
   const destination = `${host.ssh_user ? host.ssh_user + "@" : ""}${hostname}${host.port ? ":" + host.port : ""}`;
   const checked = host.checked_at && new Date(host.checked_at * 1000);
@@ -1075,8 +1099,9 @@ function buildHostCard(host) {
     ${checked ? `<p class="meta">Last checked <time datetime="${checked.toISOString()}">${escapeHTML(checked.toLocaleString())}</time></p>` : ""}
     <div class="actions">
       <button type="button" data-host="${host.id}" data-host-action="check" aria-disabled="${host.checking}">${host.checking ? "Checking…" : "Check now"}</button>
+      ${owner ? `<span class="meta">Dedicated to ${escapeHTML(owner.name)}</span>` : `
       <button type="button" data-host="${host.id}" data-host-action="edit">Edit</button>
-      <button type="button" data-host="${host.id}" data-host-action="remove">Remove</button>
+      <button type="button" data-host="${host.id}" data-host-action="remove">Remove</button>`}
     </div></article>`;
 }
 
@@ -1084,15 +1109,22 @@ function paintBuildHosts() {
   const hosts = view.build_hosts ?? [];
   const allowed = view.config.allow_local_builds;
   const slots = view.build_slots;
+  const remoteActive = view.active_distributed ?? 0;
+  const remoteQueued = view.queued_distributed ?? 0;
   const localBuildStatus = allowed ? "Local builds and tests allowed."
     : "Local experiment scheduling paused. New author and helper turns are instructed to skip local builds and tests. " +
       "Git hooks can still run local checks.";
   const html = `<section class="panel panel-pad host-local"><h2>Server build slots</h2>
-    <p>${view.active_experiments ?? 0} active · ${view.queued_experiments ?? 0} queued · ${slots} configured slots</p>
+    <p>${(view.active_experiments ?? 0) - remoteActive} active · ${(view.queued_experiments ?? 0) - remoteQueued} queued · ${slots} configured slots</p>
     ${typeof allowed === "boolean" ? `<p>${localBuildStatus}</p>
       <div class="actions">${action("local-build-settings", "Local build settings")}</div>` : ""}
     ${slots ? "" : '<p class="hint">Start the server with <code>--build-slots N</code> to configure experiment slots.</p>'}
     </section>
+    ${view.clusters ? `<section class="host-section">
+      <div class="item-head"><h2>Experiment clusters</h2>${action("add-cluster", "Add cluster")}</div>
+      <p>${remoteActive} active · ${remoteQueued} queued</p>
+      <p class="hint">Each run reserves all members. Use dedicated Linux hosts with rootless Podman or a systemd user manager.</p>
+      <div class="host-grid">${view.clusters.map(clusterCard).join("")}</div></section>` : ""}
     <section class="host-section"><h2>SSH connections</h2>
     ${hosts.length ? `<div class="host-grid">${hosts.map(buildHostCard).join("")}</div>`
     : '<p class="hint">Add a build host to check its SSH connection, load, and disk usage.</p>'}
@@ -1416,6 +1448,34 @@ function taskForm(edit) {
   if (edit) displayedAutoMerge = {id: task.id, enabled: Boolean(task.auto_merge)};
 }
 
+function clusterLabels(form) {
+  return form.get("labels").split(",").map(label => label.trim()).filter(Boolean);
+}
+
+function clusterForm(cluster) {
+  const hosts = view.build_hosts.filter(host =>
+    !view.clusters.some(item => item.id !== cluster?.id && item.hosts.includes(host.id)));
+  const fields = field("name", "Cluster name", cluster?.name, "text", true) +
+    `<label class="check"><input name="bare-metal" type="checkbox" ${cluster?.deployment === "bare-metal" ? "checked" : ""}>
+      Bare metal · run trusted code directly on the SSH account</label>
+    <p class="hint">Bare metal needs a dedicated account without secrets and a lingering systemd user manager. The image is ignored.</p>` +
+    field("image", "Local image (required for Podman)", cluster?.image) +
+    field("labels", "Capability labels (comma-separated)", cluster?.labels.join(", ")) +
+    `<p class="hint">Choose at least two verified hosts. Check SSH connections first if unavailable.</p>` +
+    hosts.map(host => `<label class="check"><input type="checkbox" name="member-${host.id}"
+      ${cluster?.hosts.includes(host.id) ? "checked" : ""} ${host.member_key || cluster?.hosts.includes(host.id) ? "" : "disabled"}>
+      ${escapeHTML(host.name)} · ${escapeHTML(host.hostname)}${host.member_key ? "" : " (unavailable)"}</label>`).join("");
+  modal(cluster ? "Edit cluster" : "Add cluster", fields, "Save cluster", form => {
+    const members = hosts.filter(host => form.has("member-" + host.id))
+      .map(host => ({host: host.id, key: host.member_key}));
+    const deployment = form.has("bare-metal") ? {deployment: "bare-metal"} : {image: form.get("image")};
+    return api(cluster ? "edit-cluster" : "add-cluster", {
+      cluster: cluster?.id, version: cluster?.version, name: form.get("name"), ...deployment,
+      labels: clusterLabels(form), members,
+    });
+  });
+}
+
 function buildHostForm(host) {
   const fields = field("name", "Display name", host?.name, "text", true) +
     field("hostname", "Hostname, IP address, or SSH alias", host?.hostname, "text", true) +
@@ -1679,13 +1739,14 @@ function handleAction(id) {
     selectTasks("");
     return watch({deferHistory: refreshDefault});
   }
+  if (id === "add-cluster") return clusterForm();
   if (id === "add-build-host") return buildHostForm();
   if (id === "local-build-settings") {
     const initiallyAllowed = view.config.allow_local_builds;
     return modal("Local build settings", `<label class="check">
       <input type="checkbox" name="allow_local_builds" ${initiallyAllowed ? "checked" : ""}>
       Allow local builds and tests</label>
-      <p class="hint">When disabled, queued experiments wait and new agent turns are instructed to skip local builds
+      <p class="hint">When disabled, queued local experiments wait and new agent turns are instructed to skip local builds
       and tests. Running turns can finish.</p>`, "Save settings",
       form => {
         const allowed = form.has("allow_local_builds");
@@ -1736,9 +1797,22 @@ function handleAction(id) {
   if (id === "helper" || id === "task-helper") return messageForm("helper", id === "helper" ? null : task);
   if (id === "reply" || id === "issue") return messageForm(id, task);
   if (id === "experiment") {
+    const revision = view.detail.revision;
     modal("Schedule experiment", field("scenario", "Scenario", "", "textarea", true) +
-      field("pass_condition", "Pass condition", "", "textarea", true), "Schedule experiment",
-      form => api("experiment", {task, ...Object.fromEntries(form)}));
+      field("pass_condition", "Pass condition", "", "textarea", true) +
+      `<label>Minimum cluster hosts<input type="number" min="2" name="min_hosts" placeholder="Local"></label>` +
+      field("labels", "Required cluster labels (comma-separated)") +
+      `<label class="check"><input name="bare-metal" type="checkbox">Request bare metal for trusted code</label>
+      <p class="hint">Leave all cluster fields blank for a local run. Distributed runs default to Podman and at least two hosts.
+      They require .zavod/experiment at this revision.</p>`,
+      "Schedule experiment", form => {
+        const labels = clusterLabels(form);
+        const request = {task, revision, scenario: form.get("scenario"), pass_condition: form.get("pass_condition")};
+        if (!form.get("min_hosts") && !labels.length && !form.has("bare-metal")) return api("experiment", request);
+        const cluster = {min_hosts: Number(form.get("min_hosts") || 2), labels};
+        if (form.has("bare-metal")) cluster.deployment = "bare-metal";
+        return api("cluster-experiment", {...request, cluster});
+      });
   }
   if (id === "config") return schedulerForm();
   if (id === "restart") {
@@ -1786,6 +1860,15 @@ document.addEventListener("click", async event => {
     else if (data.integrate) integrateBranch(Number(data.integrate));
     else if (data.resolveConflicts) resolveConflicts(Number(data.resolveConflicts));
     else if (data.mergePr) mergePull(Number(data.mergePr));
+    else if (data.clusterAction) {
+      const cluster = view.clusters.find(item => item.id === Number(data.cluster));
+      if (!cluster) return;
+      if (data.clusterAction === "edit") clusterForm(cluster);
+      if (data.clusterAction === "remove") {
+        modal("Remove cluster?", `<p>${escapeHTML(cluster.name)}</p>`, "Remove cluster",
+          () => api("remove-cluster", {cluster: cluster.id, version: cluster.version}));
+      }
+    }
     else if (data.hostAction) {
       const host = view.build_hosts?.find(item => item.id === Number(data.host));
       if (!host) return;

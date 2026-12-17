@@ -5,9 +5,10 @@ import uuid
 from pathlib import Path
 from time import time
 
+from . import clusters
 from .build_hosts import host_values
 from .models import role_overrides
-from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, draft_values, integer, nonempty
+from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, cluster_request, draft_values, integer, nonempty
 
 
 GENERATED_TITLE_CHARS = 80
@@ -28,6 +29,9 @@ def load_model_info(record):
 
 
 def load_turn(record):
+    for key in ("cluster", "assignment"):
+        if value := record.pop(key, None):
+            record[key] = json.loads(value)
     batch = record.pop("review_batch")
     if batch is not None:
         record["review_batch"] = json.loads(batch)
@@ -115,6 +119,7 @@ class Store:
                 decision_message INTEGER REFERENCES messages(id)
             );
         """)
+        self.db.executescript(clusters.SCHEMA)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
@@ -144,6 +149,9 @@ class Store:
             if "human_design_review" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
+            for column in ("cluster", "assignment"):
+                if column not in job_columns:
+                    self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN review_batch TEXT")
             if "model_info" not in job_columns:
@@ -210,6 +218,11 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_upstream_branches
                                ON tasks(repository, coalesce(upstream_publication_branch, branch), revision)
                                WHERE state='delivered'""")
+            for interrupted in self.rows("""SELECT j.* FROM jobs j JOIN reservations r ON j.id=r.job
+                                             WHERE j.status='running'"""):
+                self.message(interrupted["task"], "scheduler", "Distributed attempt interrupted by restart. "
+                             "Waiting for cleanup before retry.", interrupted["revision"], interrupted["id"])
+            self.db.execute("UPDATE reservations SET cleaning=1,retry=0")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
 
     def recover_retired_publications(self, version):
@@ -397,7 +410,13 @@ class Store:
         self.db.execute("UPDATE repositories SET pr_upstream=?,pr_fork=? WHERE path=?", (upstream, fork, repository))
 
     def build_hosts(self):
-        return self.rows("SELECT * FROM build_hosts ORDER BY id")
+        hosts = self.rows("""SELECT h.*, c.image AS cluster_image FROM build_hosts h
+                             LEFT JOIN cluster_members m ON m.host=h.id
+                             LEFT JOIN clusters c ON c.id=m.cluster ORDER BY h.id""")
+        for host in hosts:
+            if host["cluster_image"] is None:
+                del host["cluster_image"]
+        return hosts
 
     def configure_build_host(self, cmd, data):
         if cmd == "add-build-host":
@@ -406,6 +425,8 @@ class Store:
         else:
             host = integer(data.get("host"), "host")
             current = self.one("SELECT * FROM build_hosts WHERE id=?", host)
+            if self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
+                raise Invalid("Remove this host from its cluster before changing the connection")
             if cmd == "remove-build-host":
                 self.db.execute("DELETE FROM build_hosts WHERE id=?", (host,))
                 return {"id": host}
@@ -683,7 +704,7 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None):
+                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None, cluster=None):
         if task_id is not None:
             task = self.task(task_id)
             if stage == "experiment" and not task["experiments"]:
@@ -697,6 +718,8 @@ class Store:
                                             merge_target,request_message,review_batch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
                          request_message, json.dumps(review_batch) if review_batch is not None else None, status))
+        if cluster is not None:
+            self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
         if human_review:
             message = f"Waiting for human review of design proposal in message #{request_message}."
         else:
@@ -840,7 +863,7 @@ class Store:
         if cmd == "edit":
             self.update_draft(task, data)
             return self.task(task_id)
-        if cmd in ("helper", "experiment"):
+        if cmd in ("helper", "experiment", "cluster-experiment"):
             self.select_repository(task["repository"])
         if cmd == "helper":
             return self.queue_helper(task_id, data)
@@ -882,12 +905,17 @@ class Store:
             nonempty(reason, "reason")
             self.close_issue(task_id, data.get("issue"), "user",
                              "dismissed" if cmd == "dismiss" else "resolved", reason)
-        elif cmd == "experiment":
+        elif cmd in ("experiment", "cluster-experiment"):
+            if cmd == "experiment" and data.get("cluster") is not None:
+                raise Invalid("Use cluster-experiment for distributed requests")
+            if "revision" in data and data["revision"] != task["revision"]:
+                raise Invalid("The delivered revision changed. Reopen the experiment form.")
+            requirements = cluster_request(data.get("cluster")) if cmd == "cluster-experiment" else None
             if task["state"] not in ("delivered", "merged"):
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),
-                         nonempty(data.get("pass_condition"), "pass condition"))
+                         nonempty(data.get("pass_condition"), "pass condition"), cluster=requirements)
         else:
             raise Invalid("Unknown command")
         return self.task(task_id)
@@ -902,11 +930,13 @@ class Store:
         self.message(task, "user", request, job=job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, hosts=None):
         if active_stages is None:
-            active_stages = [row["stage"] for row in self.rows("SELECT stage FROM jobs WHERE status='running'")]
+            active_stages = [row["stage"] for row in self.rows(
+                "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
+        hosts = hosts or {}
         # Queued helpers in unregistered repositories yield their place to eligible requests.
-        row = self.db.execute(f"""
+        candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
                  active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
             SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
@@ -918,11 +948,22 @@ class Store:
                  SELECT 1 FROM jobs h JOIN repositories hr ON hr.path=h.repository
                  WHERE h.stage='help' AND h.status='queued' AND hr.registered=1 AND h.id<j.id
                    AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=h.task))))
-              AND (j.stage!='experiment' OR ?)
-            ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id LIMIT 1
+              AND (j.stage!='experiment' OR ? OR j.cluster IS NOT NULL)
+              AND NOT EXISTS (SELECT 1 FROM reservations WHERE job=j.id)
+            ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id
         """, (*deleting, *active_ids, time(), "help" not in active_stages,
-              active_stages.count("experiment") < build_slots)).fetchone()
-        if row is None:
+              active_stages.count("experiment") < build_slots))
+        inventory = None
+        for row in candidates:
+            if row["cluster"] is None:
+                break
+            if inventory is None:
+                inventory = clusters.inventory(self, hosts)
+            cluster, _ = clusters.match(json.loads(row["cluster"]), inventory)
+            if cluster:
+                clusters.reserve(self, row, cluster, hosts)
+                break
+        else:
             return None
         model_info = None
         if row["stage"] != "auto_merge":
@@ -1065,7 +1106,7 @@ class Store:
                             (revision, request, turn))
         elif action == "experiment":
             self.enqueue(task, "experiment", revision, message, result["pass_condition"], stage,
-                         request_message=message_id)
+                         request_message=message_id, cluster=result.get("cluster"))
         elif action == "submit":
             if stage == "design":
                 self.enqueue(task, "design_review", revision, request_message=message_id)
@@ -1101,4 +1142,5 @@ class Store:
                 if self.task(task)["auto_merge"]:
                     self.enqueue(task, "auto_merge", revision)
                 if result.get("followup_scenario"):
-                    self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"])
+                    self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"],
+                                 cluster=result.get("cluster"))

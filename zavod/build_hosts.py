@@ -1,6 +1,7 @@
 """SSH health checks for saved build hosts."""
 from dataclasses import dataclass
-from ipaddress import IPv6Address
+from ipaddress import IPv6Address, ip_address
+import json
 import os
 import re
 import selectors
@@ -28,7 +29,57 @@ PROBE_SCRIPT = (
     "{ print substr($0, RSTART, RLENGTH) }'"
 )
 
-REMOTE_GUARD = """
+# Shared by the monitoring probe and every lifecycle operation. A changed
+# SSH alias, account or private state directory must fail closed on recovery.
+REMOTE_IDENTITY = """
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import uuid
+
+def identity(directory, initialize=False):
+    machine = Path("/etc/machine-id").read_text().strip().lower()
+    if not re.fullmatch("[0-9a-f]{32}", machine) or int(machine, 16) == 0:
+        raise ValueError("Missing machine identity")
+    account = Path(directory) / "account-id"
+    if initialize and not account.exists():
+        with account.open("x") as stream:
+            stream.write(uuid.uuid4().hex)
+    token = account.read_text()
+    if not re.fullmatch("[0-9a-f]{32}", token):
+        raise ValueError("Invalid account identity")
+    return dict(machine=hashlib.sha256(machine.encode()).hexdigest(),
+                account=hashlib.sha256(f"{os.geteuid()}:{token}".encode()).hexdigest(),
+                address=os.environ["SSH_CONNECTION"].split()[2])
+"""
+
+REMOTE_STORE = """
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+
+def store_identity(timeout):
+    output = subprocess.check_output(["podman", "--remote=false", "info", "--format", "json"],
+                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+    info = json.loads(output)
+    store = info["store"]
+    graph = Path(store["graphRoot"])
+    runtime = Path(store["runRoot"])
+    driver = store["graphDriverName"]
+    if not graph.is_absolute() or not runtime.is_absolute() or not driver:
+        raise ValueError("Invalid Podman store")
+    # Detect a new filesystem mounted at the same path. The runtime directory
+    # itself can be recreated on reboot, so only bind its location.
+    stat = graph.stat()
+    values = [str(graph.resolve()), stat.st_dev, stat.st_ino, str(runtime.resolve()), driver,
+              store.get("transientStore"), info["host"].get("databaseBackend")]
+    return hashlib.sha256(json.dumps(values).encode()).hexdigest()
+"""
+
+REMOTE_GUARD = REMOTE_IDENTITY + """
 import fcntl
 import os
 import signal
@@ -75,6 +126,13 @@ with os.fdopen(lock_fd, "rb") as lock:
     except BlockingIOError:
         sys.exit("A previous monitoring check is still running on this SSH account")
 
+    try:
+        observation = identity(lock_dir, initialize=True)
+    except (OSError, ValueError, KeyError, IndexError):
+        pass  # Ordinary monitoring also supports hosts without a Linux machine ID.
+    else:
+        print("zavod-identity " + json.dumps(observation), flush=True)
+
     # Keep the lock in the metrics processes. A process blocked in kernel I/O
     # can keep running after SIGKILL and must exclude subsequent checks.
     with subprocess.Popen(["/bin/sh", "-c", script], pass_fds=(lock.fileno(),),
@@ -113,7 +171,7 @@ def host_values(data):
     return name, hostname, user, port
 
 
-def ssh_command(host):
+def ssh_transport(host):
     command = ["ssh", "-T", "-a", "-x", "-S", "none",
                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
                "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes", "-o", "Tunnel=no",
@@ -122,16 +180,34 @@ def ssh_command(host):
         command.extend(("-l", host["ssh_user"]))
     if host["port"] is not None:
         command.extend(("-p", str(host["port"])))
+    return [*command, "--", host["hostname"]]
+
+
+def ssh_command(host):
+    script = PROBE_SCRIPT
+    if image := host.get("cluster_image"):
+        store = REMOTE_STORE + '\nprint("zavod-store", store_identity(None))'
+        script += ("; test \"$(id -u)\" != 0 && python3 -I -c " + shlex.quote(f"exec({store!r})")
+                   + " 2>/dev/null && podman --remote=false image exists " + shlex.quote(image)
+                   + " && echo zavod-image-ready; exit 0")
+    elif host.get("cluster_image") == "":
+        # A lingering user manager keeps services alive between SSH sessions.
+        script += ('; unset DBUS_SESSION_BUS_ADDRESS; export XDG_RUNTIME_DIR=/run/user/$(id -u); '
+                   'test "$(id -u)" != 0 && command -v tar >/dev/null '
+                   '&& test "$(loginctl show-user "$(id -u)" -p Linger --value)" = yes '
+                   '&& systemctl --user show -p Version >/dev/null '
+                   '&& systemd-run --user --quiet --collect --wait --property=ExitType=cgroup /bin/true '
+                   '&& echo zavod-bare-metal-ready; exit 0')
     # SSH passes the command through the login shell. The Python source stays
     # on one line for csh, and the metrics script still runs under /bin/sh.
     remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({REMOTE_GUARD!r})",
-                         str(REMOTE_CHECK_TIMEOUT), PROBE_SCRIPT))
-    return [*command, "--", host["hostname"], remote]
+                         str(REMOTE_CHECK_TIMEOUT), script))
+    return [*ssh_transport(host), remote]
 
 
-def read_output(process):
+def read_output(process, timeout, limit):
     output = bytearray()
-    deadline = time.monotonic() + CHECK_TIMEOUT
+    deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
         selector.register(process.stdout, selectors.EVENT_READ)
         while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
@@ -140,9 +216,9 @@ def read_output(process):
                 process.wait(timeout=max(0, deadline - time.monotonic()))
                 return output.decode(errors="replace").strip()
             output.extend(chunk)
-            if len(output) > OUTPUT_LIMIT:
+            if len(output) > limit:
                 raise Invalid("SSH check produced too much output")
-    raise subprocess.TimeoutExpired(process.args, CHECK_TIMEOUT)
+    raise subprocess.TimeoutExpired(process.args, timeout)
 
 
 def probe_host(host):
@@ -154,7 +230,7 @@ def probe_host(host):
                              pass_fds=guard_fds, start_new_session=True, env=env) as process,
         ):
             try:
-                output = read_output(process)
+                output = read_output(process, CHECK_TIMEOUT, OUTPUT_LIMIT)
             finally:
                 if process.returncode is None:
                     writer.close()
@@ -172,6 +248,22 @@ def probe_host(host):
     result = {"status": "connected", "uptime": metrics[0].strip()[:250] if metrics else ""}
     if len(metrics) > 1 and (disk := re.fullmatch(r"\s*(-?\d{1,20})\s+(\d{1,10})%\s*", metrics[1], re.ASCII)):
         result.update(disk_available_kib=int(disk[1]), disk_used_percent=int(disk[2]))
+    for line in lines[:lines.index(PROBE_MARKER)]:
+        if line.startswith("zavod-identity "):
+            try:
+                observation = json.loads(line.split(" ", 1)[1])
+                if all(isinstance(observation[key], str) and observation[key] for key in ("machine", "account", "address")):
+                    ip_address(observation["address"])
+                    result["identity"] = observation
+            except (ValueError, KeyError, TypeError):
+                pass
+    if host.get("cluster_image"):
+        for line in metrics:
+            if "identity" in result and (match := re.fullmatch(r"zavod-store ([0-9a-f]{64})", line)):
+                result["identity"]["store"] = match[1]
+        result["image_ready"] = "zavod-image-ready" in metrics and "store" in result.get("identity", {})
+    elif host.get("cluster_image") == "":
+        result["bare_metal_ready"] = "zavod-bare-metal-ready" in metrics
     return result
 
 

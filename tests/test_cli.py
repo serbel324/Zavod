@@ -24,6 +24,19 @@ class CliTest(unittest.TestCase):
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
 
+    def test_distributed_experiment_uses_distinct_command_for_legacy_servers(self):
+        for options, endpoint, extra in [
+            ([], "experiment", {}),
+            (["--label", "ssd"], "cluster-experiment", {"cluster": {"min_hosts": 2, "labels": ["ssd"]}}),
+            (["--min-hosts", "3"], "cluster-experiment", {"cluster": {"min_hosts": 3, "labels": []}}),
+            (["--deployment", "bare-metal"], "cluster-experiment",
+             {"cluster": {"min_hosts": 2, "labels": [], "deployment": "bare-metal"}}),
+        ]:
+            code, _, stderr, bodies = self.run_cli("experiment", "8", "run", "--pass-condition", "passes",
+                                                   *options, responses=[{}], commands=[endpoint])
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertEqual(bodies, [{"task": 8, "scenario": "run", "pass_condition": "passes", **extra}])
+
     def test_priority_sends_signed_value_and_prints_updated_task(self):
         for options, value in (([], "+7"), (["--json"], "-3")):
             with self.subTest(value=value):
