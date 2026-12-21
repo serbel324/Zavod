@@ -404,6 +404,7 @@ class ReadyBranch:
 class BranchStatus:
     ready: list[ReadyBranch] = field(default_factory=list)
     conflicts: list[dict] = field(default_factory=list)
+    conflict_pins: dict[int, dict] = field(default_factory=dict)
     merged: list[dict] = field(default_factory=list)
     published_heads: list[tuple[dict, dict]] = field(default_factory=list)
     tip: str | None = None
@@ -788,7 +789,7 @@ class Repository:
             # The paired destination can supply an approved SHA, but its PR number belongs to that repository.
             revisions = {saved["revision"] for saved in task["pull_pins"]
                          if saved["host"] == self.host and saved["repository_id"] == paired_repository_id}
-            revisions.update(task["rework_revisions"])
+            revisions.update(task.get("rework_revisions", ()))
             if pin:
                 pinned_numbers.add(pin["number"])
                 revisions.add(pin["revision"])
@@ -806,7 +807,7 @@ class Repository:
                 direct_head = task["publication_branches"]["fork"] or task["branch"]
                 if direct_head != legacy_head:
                     additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
-            for publication in task["retired_publications"]:
+            for publication in task.get("retired_publications", ()):
                 recorded_host = publication["host"]
                 if recorded_host is not None and recorded_host != self.host:
                     continue
@@ -939,7 +940,7 @@ class Repository:
                 raise Invalid("The original repository changed. Refresh the repository and retry.")
         return repository["base"]
 
-    def pinned_pull(self, task, destination, repository_id):
+    def pinned_pull(self, task, destination, repository_id, *, expected_revision=None):
         base, number = destination["base"], destination["number"]
         head = destination.get("head")
         if head is None:
@@ -950,7 +951,7 @@ class Repository:
                                      "{number,state,merged,merge_revision:.merge_commit_sha,base:.base.ref,"
                                      "head:.head.ref,revision:.head.sha,source_id:.head.repo.id,base_id:.base.repo.id}"))
         if (pull["number"] != number or pull["base"] != base or pull["head"] != head
-                or pull["revision"] != task["revision"] or pull["source_id"] != source_id
+                or pull["revision"] != (expected_revision or task["revision"]) or pull["source_id"] != source_id
                 or pull["base_id"] != repository_id):
             if pull["merged"]:
                 raise Invalid(f"GitHub merged PR #{number} with a different head or target than the approved delivery.")
@@ -1213,6 +1214,10 @@ class Repository:
                 entry["pull"] = pull
             if conflicted:
                 result.conflicts.append(entry)
+                if pull:
+                    pin = self.pull_pin(base, pull)
+                    pin["auto_update"] = {"head": source, "source_id": pr["source_id"]}
+                    result.conflict_pins[task["id"]] = pin
             else:
                 result.ready.append(ReadyBranch(entry, push_destination))
         if start_index:
@@ -1373,6 +1378,37 @@ class Repository:
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
+
+    def periodic_pull_status(self, tasks, fetch_refs, *, run_git, check, history_start):
+        self.check_auto_merge_confirmation()
+        base, repository_id = self.auto_merge_target(None)
+        pulls, _ = self.overview_pulls(tasks)
+        by_number = {pull["number"]: pull for pull in pulls if pull["base"] == base}
+        heads = {(pull["head"], pull["revision"]) for pull in by_number.values()}
+        candidates = []
+        pending = {}
+        for task in tasks:
+            pin = next((pin for pin in task["pull_pins"]
+                        if pin["host"] == self.host and pin["repository_id"] == repository_id), None)
+            if pin:
+                pull = by_number.get(pin["number"])
+                if not pull or pin["base"] != base:
+                    continue
+                if update := pin.get("auto_update"):
+                    if (pull["head"] != update["head"] or pull["source_id"] != update["source_id"]
+                            or pull["revision"] not in (pin["revision"], task["revision"])):
+                        continue
+                    pending[task["id"]] = pin
+                elif pull["revision"] != task["revision"]:
+                    # A manually resolved branch still needs a manual update.
+                    continue
+            elif ((self.delivery_head(task), task["revision"]) not in heads
+                  and (task["legacy_publication_branch"], task["revision"]) not in heads):
+                continue
+            candidates.append(task)
+        status = self.branch_status(candidates, base, pulls, fetch_refs, history_start=history_start,
+                                    include_published=True, run_git=run_git, automatic=True, check=check)
+        return base, status, pending
 
     def conflicts_after_merge(self, tasks, base, merged_revision, fetch_refs, *, run_git=git, automatic=False, check=None,
                               destination=None):

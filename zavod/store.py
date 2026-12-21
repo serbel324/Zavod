@@ -505,7 +505,7 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,
+        columns = """id,title,state,branch,revision,auto_merge,conflict_pull,pull_pins,
                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
             # The first message is written by enqueue and records the approved starting SHA.
@@ -540,19 +540,26 @@ class Store:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
         return load_delivery(task)
 
-    def remember_pull(self, task, pull_pin):
-        if pull_pin is None:
+    def remember_pull(self, task, pull_pin, *, new_resolution=False):
+        previous = task.get("pull_pins", [])
+        pins = previous
+        if new_resolution:
+            # A new resolution supersedes any pending push, even for another PR target.
+            pins = [{key: value for key, value in pin.items() if key != "auto_update"} for pin in pins]
+        if pull_pin is not None:
+            destination = (pull_pin["host"], pull_pin["repository_id"])
+            pins = [pin for pin in pins if (pin["host"], pin["repository_id"]) != destination]
+            pins.append(pull_pin)
+        if pins == previous:
             return
-        destination = (pull_pin["host"], pull_pin["repository_id"])
-        pins = [pin for pin in task["pull_pins"] if (pin["host"], pin["repository_id"]) != destination]
         self.db.execute("UPDATE tasks SET pull_pins=? WHERE id=? AND revision=? AND state='delivered'",
-                        (json.dumps([*pins, pull_pin]), task["id"], task["revision"]))
+                        (json.dumps(pins), task["id"], task["revision"]))
 
     def queue_conflict_resolution(self, task, base, target, pull_pin, *, job_id, automatic=False):
         task_id = task["id"]
         request = f"Resolve the merge conflicts with {base} at commit {target}."
         # Older deliveries may still rely on conflict_pull for another destination.
-        self.remember_pull(task, pull_pin)
+        self.remember_pull(task, pull_pin, new_resolution=True)
         self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
         self.enqueue(task_id, "implement", task["revision"], request, merge_target=target, job_id=job_id)
         if automatic:
