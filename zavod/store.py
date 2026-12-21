@@ -1077,10 +1077,12 @@ class Store:
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
         return merged
 
-    def save_auto_merge_destination(self, job, destination):
-        self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
+    def save_auto_merge_destination(self, job, destination, *, retry_at=0):
+        self.db.execute("UPDATE jobs SET auto_merge_destination=?,retry_at=max(retry_at,?) WHERE id=?",
+                        (json.dumps(destination), retry_at, job["id"]))
 
     def pin_manual_auto_merge(self, task, destination):
+        pinned = []
         jobs = self.rows("""SELECT id,auto_merge_destination FROM jobs
                             WHERE task=? AND repository=? AND revision=? AND stage='auto_merge'
                               AND status IN ('queued','running') AND auto_merge_scan_revision IS NULL""",
@@ -1096,6 +1098,8 @@ class Store:
                         or current.get("creating_head", destination["head"]) != destination["head"]):
                     continue
             self.save_auto_merge_destination(job, destination)
+            pinned.append(job)
+        return pinned
 
     def pin_auto_merge_destination(self, job, destination):
         self.save_auto_merge_destination(job, destination)
@@ -1107,7 +1111,7 @@ class Store:
                          job["revision"], job["id"])
 
     def defer_auto_merge(self, job, retry_at, reason):
-        self.db.execute("UPDATE jobs SET status='queued',retry_at=?,error=? WHERE id=? AND status='running'",
+        self.db.execute("UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=? WHERE id=? AND status='running'",
                         (retry_at, reason, job["id"]))
 
     def has_open_issues(self, task, *, after_review=None):

@@ -51,9 +51,27 @@ if sys.platform == "darwin":
         delete_if_idle.restype = ctypes.c_int
 
 
+def graphql_rate_limited(response):
+    # gh emits the unfiltered GraphQL body on server errors, even with --jq.
+    # A partial result can mean a mutation ran before a nested field failed.
+    try:
+        body = json.loads(response)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(body, dict) or body.get("data") is not None:
+        return False
+    errors = body.get("errors")
+    return (isinstance(errors, list) and bool(errors)
+            and all(isinstance(error, dict) and error.get("type") == "RATE_LIMITED" for error in errors))
+
+
 class GitHubError(Invalid):
-    def __init__(self, message, status=None, headers=None, *, response=""):
+    def __init__(self, message, status=None, headers=None, *, response="", graphql=False):
         super().__init__(message)
+        self.graphql_rate_limited = graphql and status == HTTPStatus.OK and graphql_rate_limited(response)
+        if status is not None and status < HTTPStatus.BAD_REQUEST and not self.graphql_rate_limited:
+            # The last page may have succeeded before a transport or output failure.
+            status, headers = None, {}
         self.status = status
         self.headers = headers or {}
         self.response = response
@@ -65,8 +83,8 @@ class GitHubError(Invalid):
     def rate_limit_retry_at(self):
         retry_after = self.headers.get("retry-after")
         exhausted = self.headers.get("x-ratelimit-remaining") == "0"
-        if self.status != HTTPStatus.TOO_MANY_REQUESTS and (
-                self.status != HTTPStatus.FORBIDDEN or (retry_after is None and not exhausted)):
+        forbidden = self.status == HTTPStatus.FORBIDDEN and (retry_after is not None or exhausted)
+        if not (self.graphql_rate_limited or forbidden or self.status == HTTPStatus.TOO_MANY_REQUESTS):
             return None
         now = time()
         deadlines = []
@@ -754,11 +772,8 @@ class Repository:
                 bodies.append(body.strip())
             output = "\n".join(body for body in bodies if body)
         if result.returncode:
-            if status is not None and status < HTTPStatus.BAD_REQUEST:
-                # The last page may have succeeded before a transport or output failure.
-                status, headers = None, {}
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
-                              status, headers, response=output)
+                              status, headers, response=output, graphql=resource == "graphql")
         return output.strip()
 
     def open_pulls(self):

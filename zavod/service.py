@@ -1031,6 +1031,7 @@ class Service:
     def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, enable_job=None):
         control.check()
         repository.check_auto_merge_write(destination)
+        retry_jobs = ()
         with self.changed:
             if manual_revision is not None:
                 task = self.store.delivered_task(task_id, str(repository.path), manual_revision)
@@ -1038,12 +1039,13 @@ class Service:
                     raise Invalid("The task is no longer awaiting automatic merge.")
                 # GitHub can land this PR before the waiting worker sees it open.
                 with self.store.db:
-                    self.store.pin_manual_auto_merge(task, destination)
+                    retry_jobs = self.store.pin_manual_auto_merge(task, destination)
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
             if enable_job is not None:
                 # Retry failed preparation, but reconcile a possibly sent mutation by reading the pinned PR.
+                retry_jobs = (enable_job,)
                 del destination["enable_auto_merge"]
                 with self.store.db:
                     self.store.save_auto_merge_destination(enable_job, destination)
@@ -1053,11 +1055,12 @@ class Service:
             yield
         except GitHubError as error:
             may_have_changed = error.is_ambiguous()
-            if enable_job is not None and error.rate_limit_retry_at() is not None:
+            if retry_jobs and (retry_at := error.rate_limit_retry_at()) is not None:
                 # GitHub explicitly rejected the mutation, so it is safe to retry after the deadline.
                 with self.changed, self.store.db:
                     destination["enable_auto_merge"] = True
-                    self.store.save_auto_merge_destination(enable_job, destination)
+                    for job in retry_jobs:
+                        self.store.save_auto_merge_destination(job, destination, retry_at=retry_at)
             raise
         finally:
             path = str(repository.path)
@@ -1079,8 +1082,11 @@ class Service:
             fetch_refs.callback(lock.release)
             with self.changed:
                 control.check()
-                # Manual creation may have pinned a PR while this claimed job waited for the checkout.
-                destination = json.loads(self.store.job(job["id"])["auto_merge_destination"] or "null")
+                # Manual creation may have pinned and deferred this job while it waited for the checkout.
+                current = self.store.job(job["id"])
+                if current["retry_at"] > time():
+                    raise MergePending("Waiting for GitHub's rate limit to reset.", retry_at=current["retry_at"])
+                destination = json.loads(current["auto_merge_destination"] or "null")
                 upstream_id, fork_identity = self.store.pr_target(path)
             if scan_revision is None:
                 with self.changed, self.store.db:
