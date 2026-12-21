@@ -80,6 +80,25 @@ class HttpClientTest(unittest.TestCase):
     def view(self, **data):
         return self.api("view", **data)
 
+    def test_deploy_script_queues_only_the_requested_slice_and_revision(self):
+        self.cli("add-repo", str(self.repo))
+        task = self.cli("draft", "YDB smoke test")
+        self.cli("submit", str(task["id"]))
+        snapshot = self.view(task=task["id"])
+        while snapshot["detail"]["state"] != "delivered":
+            self.assertFalse(any(t["status"] == "failed" for t in snapshot["detail"]["turns"]))
+            snapshot = self.view(task=task["id"], after=snapshot["version"])
+        revision = snapshot["detail"]["revision"]
+        for expected in ("stale", revision):
+            process = subprocess.run([ROOT / "scripts/deploy-ydb.sh", str(task["id"]), expected, "pair"],
+                                     env=self.env, cwd=self.root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(process.returncode == 0, expected == revision, process.stderr)
+        turn, = [turn for turn in self.cli("jobs") if turn["stage"] == "experiment"]
+        self.assertEqual(turn["status"], "queued")
+        self.assertEqual(turn["revision"], revision)
+        self.assertEqual(turn["cluster"], {"deployment": "ydb", "slice": "pair", "min_hosts": 1, "labels": []})
+        self.assertEqual(turn["request"], "SELECT 1 AS ready;")
+
     def test_browser_merges_delivery_while_another_branch_is_checked_out(self):
         self.cli("add-repo", str(self.repo))
         task = self.cli("draft", "Merge from the browser")

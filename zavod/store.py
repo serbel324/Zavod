@@ -223,12 +223,24 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_upstream_branches
                                ON tasks(repository, coalesce(upstream_publication_branch, branch), revision)
                                WHERE state='delivered'""")
-            for interrupted in self.rows("""SELECT j.* FROM jobs j JOIN reservations r ON j.id=r.job
-                                             WHERE j.status='running'"""):
-                self.message(interrupted["task"], "scheduler", "Distributed attempt interrupted by restart. "
-                             "Waiting for cleanup before retry.", interrupted["revision"], interrupted["id"])
-            self.db.execute("UPDATE reservations SET cleaning=1,retry=0")
+            # A stopped controller cannot know which services restarted or whether
+            # a query committed. Never run remote cleanup or blindly replay it.
+            self.db.execute("UPDATE reservations SET cleaning=1,manual_cleanup=1")
+            for old in self.rows("""SELECT * FROM jobs WHERE stage='experiment' AND cluster IS NOT NULL
+                                    AND status IN ('queued','running','failed')"""):
+                job = load_turn(old)
+                if job["cluster"].get("deployment") != "ydb":
+                    self.finish(job, {"action": "inconclusive", "message":
+                                "Generic deployments have been retired. Submit a new YDB experiment with YQL."},
+                                job["revision"])
+                elif job["status"] == "running":
+                    self.interrupt_ydb(job)
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+
+    def interrupt_ydb(self, job):
+        self.finish(job, {"action": "inconclusive", "message":
+                    "YDB run interrupted. Verify the installation and query outcome before scheduling another run."},
+                    job["revision"])
 
     def recover_retired_publications(self, version):
         # Older stores logged each new reservation but kept only the current head in tasks.
@@ -418,10 +430,9 @@ class Store:
         return self.rows("SELECT * FROM build_hosts ORDER BY id")
 
     def cluster_hosts(self):
-        return self.rows("""SELECT h.*, m.cluster AS cluster_id, c.image AS cluster_image, m.machine AS expected_machine,
+        return self.rows("""SELECT h.*, m.cluster AS cluster_id, m.machine AS expected_machine,
                             m.account AS expected_account FROM cluster_hosts h
-                            LEFT JOIN cluster_members m ON m.host=h.id
-                            LEFT JOIN clusters c ON c.id=m.cluster ORDER BY h.id""")
+                            LEFT JOIN cluster_members m ON m.host=h.id ORDER BY h.id""")
 
     def excluded_machines(self):
         machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}

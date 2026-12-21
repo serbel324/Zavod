@@ -198,6 +198,8 @@ dialog::backdrop { background: #11162566 }
 label { display: grid; font-size: .88rem; font-weight: 600; gap: 5px; margin-top: 14px }
 input, textarea { width: 100%; padding: 7px 9px; font-weight: 400 }
 textarea { min-height: 80px; resize: vertical }
+#local-experiment, #ydb-experiment { border: 0; padding: 0; margin: 0; min-width: 0 }
+#ydb-experiment textarea { font-family: var(--mono) }
 .draft-settings { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 12px }
 dialog:has(.agent-models) { width: min(760px, calc(100% - 28px)) }
 .agent-models, .agent-role { border: 0; padding: 0; margin: 18px 0; min-width: 0 }

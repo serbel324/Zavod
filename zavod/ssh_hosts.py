@@ -150,7 +150,7 @@ def monitor_command(host, script, observation, *args):
     return [*ssh_transport(host), remote]
 
 
-def read_output(process, timeout, limit):
+def read_output(process, timeout, limit, *, operation="SSH check"):
     output = bytearray()
     deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
@@ -162,7 +162,7 @@ def read_output(process, timeout, limit):
                 return output.decode(errors="replace").strip()
             output.extend(chunk)
             if len(output) > limit:
-                raise Invalid("SSH check produced too much output")
+                raise Invalid(f"{operation} produced too much output")
     raise subprocess.TimeoutExpired(process.args, timeout)
 
 

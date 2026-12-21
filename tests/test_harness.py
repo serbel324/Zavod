@@ -21,7 +21,7 @@ import unittest
 from unittest.mock import patch
 
 from zavod import repositories
-from zavod.protocol import DRAFT_FIELDS, Invalid, validate_result
+from zavod.protocol import DRAFT_FIELDS, Invalid, result_schema, validate_result
 from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFIX, GitHubError, GitHubTimeout,
                                 GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
@@ -209,11 +209,32 @@ class ReviewPrompt(unittest.TestCase):
     def test_requester_prompt_omits_experiment_instructions_when_disabled(self):
         for stage in ("design", "implement", "design_review", "code_review"):
             with self.subTest(stage=stage):
-                instructions, _ = prompt({"task": {"experiments": False}, "turn": {"stage": stage}}).rsplit("\n", 1)
+                instructions, _ = prompt({"task": {"experiments": False}, "turn": {"stage": stage},
+                                          "clusters": []}).rsplit("\n", 1)
                 self.assertIn("Scheduled experiments are disabled for this task", instructions)
                 self.assertNotIn("request a focused experiment", instructions)
                 self.assertNotIn("pass_condition", instructions)
                 self.assertNotIn("followup_scenario", instructions)
+                self.assertNotIn("YQL", instructions)
+
+    def test_ydb_experiments_request_literal_queries_and_evaluate_only_recorded_results(self):
+        context = {"task": {"experiments": True}, "clusters": []}
+        for stage in ("implement", "code_review"):
+            with self.subTest(stage=stage):
+                instructions, _ = prompt({**context, "turn": {"stage": stage}}).rsplit("\n", 1)
+                self.assertIn('{"deployment": "ydb", "min_hosts": 1, "labels": []}', instructions)
+                self.assertIn("ydbd_slice", instructions)
+                self.assertIn("pre-staged artifact for the pinned revision", instructions)
+                self.assertIn("Supply only literal YQL in message", instructions)
+                self.assertEqual("literal YQL in followup_scenario" in instructions, stage == "code_review")
+                self.assertIn("never wipe the database", instructions)
+                self.assertNotIn(".zavod/experiment", instructions)
+        instructions, _ = prompt({**context, "turn": {"stage": "experiment"},
+                                  "distributed_evidence": {"query": {"output": "1"}}}).rsplit("\n", 1)
+        self.assertIn("solely from distributed_evidence", instructions)
+        self.assertIn("Do not execute commands or run additional tests", instructions)
+        self.assertIn("YDB data persists across runs", instructions)
+        self.assertNotIn("cross-node", instructions)
 
     def test_local_build_policy_reaches_author_and_helper_prompts(self):
         instruction = "Do not build or run tests on the Zavod server."
@@ -244,6 +265,21 @@ class ReviewPrompt(unittest.TestCase):
 
 
 class ReviewProtocol(unittest.TestCase):
+    def test_agent_cluster_requests_require_ydb_and_at_least_one_host(self):
+        schema = result_schema("implement", clusters=True)["properties"]["cluster"]
+        self.assertEqual(schema["properties"]["deployment"]["enum"], ["ydb"])
+        self.assertIn("deployment", schema["required"])
+        self.assertEqual(schema["properties"]["min_hosts"]["minimum"], 1)
+        request = {"min_hosts": 1, "labels": [], "deployment": "ydb"}
+        response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[])
+        validate_result("implement", dict(response, cluster=request), clusters=True)
+        validate_result("implement", dict(response, cluster=None), clusters=True)
+        for cluster in ({"min_hosts": 2, "labels": []}, dict(request, deployment="podman"),
+                        dict(request, deployment="bare-metal"), dict(request, min_hosts=0),
+                        dict(request, min_hosts=True), dict(request, image="demo")):
+            with self.subTest(cluster=cluster), self.assertRaises(Invalid):
+                validate_result("implement", dict(response, cluster=cluster), clusters=True)
+
     def test_changes_requires_new_candidates_or_open_issue_ids(self):
         issues = [{"id": 7, "state": "open"}, {"id": 8, "state": "resolved"}]
         review = dict(action="changes", message="Review complete", input_options=[], pass_condition="",
