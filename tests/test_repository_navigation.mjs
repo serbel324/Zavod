@@ -1000,7 +1000,7 @@ test("manual cleanup confirmation pins the displayed run and blocks cluster edit
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
   await renderView();
   await clickButton({page: "clusters"});
-  const cluster = {id: 7, name: "Old pair", image: "demo", hosts: [], labels: [], status: "manual cleanup",
+  const cluster = {id: 7, name: "Old pair", deployment: null, slice: null, hosts: [], labels: [], status: "manual cleanup",
     job: 17, manual_cleanup: {run: "previous", hosts: ["<one>", "two"]}};
   await renderView(undefined, [], {clusters: [cluster], cluster_hosts: []});
   const content = element("#content");
@@ -1012,9 +1012,27 @@ test("manual cleanup confirmation pins the displayed run and blocks cluster edit
   await renderView(undefined, [], {clusters: [{...cluster, manual_cleanup: {...cluster.manual_cleanup, run: "later"}}]});
   await submitForm({}, element("#save"));
   assert.deepEqual(clusterWrites, [["/api/confirm-cluster-cleanup", {cluster: 7, run: "previous"}]]);
-  await renderView(undefined, [], {clusters: [{...cluster, manual_cleanup: null, job: null, status: "no hosts"}]});
-  assert.match(content.innerHTML, /assign dedicated hosts.*data-cluster-action="edit"/s);
+  await renderView(undefined, [], {clusters: [{...cluster, manual_cleanup: null, job: null, status: "needs YDB configuration"}]});
+  assert.match(content.innerHTML, /Needs YDB configuration.*set its YDB slice and assign dedicated hosts.*data-cluster-action="edit"/s);
   assert.doesNotMatch(content.innerHTML, /Confirm manual cleanup/);
+});
+
+test("recovery guidance for an interrupted YDB update keeps the installation and data", async () => {
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
+  await renderView();
+  await clickButton({page: "clusters"});
+  const cluster = {id: 3, name: "Lab", deployment: "ydb", slice: "lab", labels: [], hosts: [1], job: 17,
+    status: "manual recovery required", manual_cleanup: {run: "abc", hosts: ["node"]}};
+  const host = {id: 1, name: "Node", hostname: "node", status: "connected", ydb_ready: false};
+  await renderView(undefined, [], {clusters: [cluster], cluster_hosts: [host]});
+  const content = element("#content").innerHTML;
+  assert.match(content, /YDB installation.*Unavailable/s);
+  assert.match(content, /Confirm recovery/);
+  assert.doesNotMatch(content, /data-cluster-action="(edit|remove)"|resources have been removed/);
+  await clickButton({cluster: "3", clusterAction: "confirm-cleanup"});
+  assert.match(element("#fields").innerHTML, /interrupted update.*database health.*Data changes persist/s);
+  await submitForm({}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/confirm-cluster-cleanup", {cluster: 3, run: "abc"}]]);
 });
 
 test("cluster editing pins the displayed version and host identities across refreshes", async () => {
@@ -1022,60 +1040,96 @@ test("cluster editing pins the displayed version and host identities across refr
   await renderView();
   await clickButton({page: "clusters"});
   const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
-  const cluster = {id: 3, version: 4, name: "<pair>", image: "demo", hosts: [1, 2], labels: ["ssd"], status: "available"};
+  const cluster = {id: 3, version: 4, name: "<pair>", deployment: "ydb", slice: "pair-1",
+    hosts: [1, 2], labels: ["ssd"], status: "available"};
   await renderView(undefined, [], {cluster_hosts: hosts, clusters: [cluster]});
   assert.match(element("#content").innerHTML, /Dedicated to &lt;pair&gt;/);
+  assert.match(element("#content").innerHTML, /YDB slice · <code>pair-1<\/code>/);
   await clickButton({cluster: "3", clusterAction: "edit"});
   assert.match(element("#fields").innerHTML, /member-2"\s+checked/);
+  assert.match(element("#fields").innerHTML, /name="slice".*value="pair-1" required/);
   await renderView(undefined, [], {cluster_hosts: hosts.map(host => ({...host, member_key: "changed"})),
-    clusters: [{...cluster, version: 5, job: 17, status: "cleaning"}]});
-  assert.match(element("#content").innerHTML, /Cleaning.*Turn #17/s);
-  await submitForm({name: "Pair", image: "demo", labels: "ssd, linux", "member-1": "on", "member-2": "on"}, element("#save"));
-  assert.deepEqual(clusterWrites, [["/api/edit-cluster", {cluster: 3, version: 4, name: "Pair", image: "demo",
+    clusters: [{...cluster, version: 5, job: 17, status: "reserved"}]});
+  assert.match(element("#content").innerHTML, /Reserved.*Turn #17/s);
+  await submitForm({name: "Pair", slice: "pair-1", labels: "ssd, linux", "member-1": "on", "member-2": "on"}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/edit-cluster", {cluster: 3, version: 4, name: "Pair", deployment: "ydb", slice: "pair-1",
     labels: ["ssd", "linux"], members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}]]);
 });
 
-test("bare-metal clusters and experiments explicitly opt in without a Podman image", async () => {
+test("YDB clusters accept one dedicated machine and a provisioned slice name", async () => {
+  const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
+  await renderView();
+  await clickButton({page: "clusters"});
+  const host = {id: 1, name: "Node", hostname: "node", status: "connected", ydb_ready: true, member_key: "k1"};
+  await renderView(undefined, [], {cluster_hosts: [host], clusters: []});
+  assert.match(element("#content").innerHTML, /YDB installation.*Ready/s);
+  await clickButton({action: "add-cluster"});
+  assert.match(element("#fields").innerHTML, /YDB slice name/);
+  assert.doesNotMatch(element("#fields").innerHTML, /image|bare-metal|Podman/i);
+  const fields = {name: "Lab", labels: "", "member-1": "on"};
+  for (const slice of ["", "../lab", "-lab", "lab.yaml", "a".repeat(65)]) {
+    await submitForm({...fields, slice}, element("#save"));
+    assert.match(element("#form-error").textContent, /slice name/);
+  }
+  await submitForm({name: "Lab", slice: "lab", labels: ""}, element("#save"));
+  assert.match(element("#form-error").textContent, /at least one/);
+  await submitForm({...fields, slice: "lab_1-a"}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/add-cluster", {name: "Lab", deployment: "ydb", slice: "lab_1-a", labels: [],
+    members: [{host: 1, key: "k1"}]}]]);
+});
+
+test("experiment target defaults to local and YDB takes literal YQL on one or more hosts", async () => {
   const repository = "/source";
   const task = {id: 5, title: "Test", repository, revision: "pinned", state: "delivered", experiments: 1, turns: []};
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([repository], [task]);
   await renderView();
   await clickButton({action: "experiment"});
-  await submitForm({scenario: "read", pass_condition: "consistent", labels: "", "bare-metal": "on"}, element("#save"));
-  await clickButton({page: "clusters"});
-  const hosts = [1, 2].map(id => ({id, name: "Node " + id, hostname: "ssh" + id, status: "connected", member_key: "k" + id}));
-  const cluster = {id: 3, version: 4, name: "Lab", deployment: "bare-metal", image: "", hosts: [1, 2], labels: [], status: "available"};
-  await renderView(undefined, [repository], {cluster_hosts: hosts, clusters: [cluster]});
-  assert.match(element("#content").innerHTML, /Bare metal · systemd/);
-  await clickButton({cluster: "3", clusterAction: "edit"});
-  assert.match(element("#fields").innerHTML, /name="bare-metal" type="checkbox" checked/);
-  assert.doesNotMatch(element("#fields").innerHTML, /name="image"[^>]*required/);
-  await submitForm({name: "Lab", "bare-metal": "on", image: "ignored", labels: "", "member-1": "on", "member-2": "on"}, element("#save"));
+  const fields = element("#fields").innerHTML;
+  assert.match(fields, /value="local">Local.*value="ydb">YDB cluster/);
+  assert.match(fields, /id="ydb-experiment" hidden disabled.*ydbd_slice.*YQL query.*min="1" name="min_hosts" value="1"/s);
+  assert.doesNotMatch(fields, /bare-metal|Podman|\.zavod\/experiment/i);
+  await submitForm({deployment: "local", scenario: "Run tests", pass_condition: "pass"}, element("#save"));
+  await renderView();
+  await clickButton({action: "experiment"});
+  const change = element("#fields #experiment-target").listeners.get("change");
+  for (const value of ["ydb", "local", "ydb"]) {
+    change({target: {value}});
+    for (const target of ["ydb", "local"]) {
+      const section = element("#fields #" + target + "-experiment");
+      assert.equal(section.disabled, value !== target);
+      assert.equal(section.hidden, value !== target);
+    }
+  }
+  const scenario = 'SELECT "one";\nSELECT "two";';
+  await submitForm({deployment: "ydb", slice: "pair", scenario, pass_condition: "two results", min_hosts: "1", labels: ""}, element("#save"));
   assert.deepEqual(clusterWrites, [
-    ["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "read", pass_condition: "consistent",
-      cluster: {deployment: "bare-metal", min_hosts: 2, labels: []}}],
-    ["/api/edit-cluster", {cluster: 3, version: 4, name: "Lab", deployment: "bare-metal", labels: [],
-      members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}],
+    ["/api/experiment", {task: 5, revision: "pinned", scenario: "Run tests", pass_condition: "pass"}],
+    ["/api/cluster-experiment", {task: 5, revision: "pinned", scenario, pass_condition: "two results",
+      cluster: {deployment: "ydb", slice: "pair", min_hosts: 1, labels: []}}],
   ]);
 });
 
 test("distributed requests retain the displayed commit and show cluster waits without local slot advice", async () => {
   const repository = "/source";
   const task = {id: 5, title: "Test", repository, revision: "pinned", state: "delivered", experiments: 1, turns: []};
-  const jobs = [{id: 7, stage: "experiment", repository, status: "queued", cluster: {min_hosts: 3, labels: ["ssd"]},
+  const jobs = [{id: 7, stage: "experiment", repository, status: "queued", cluster: {deployment: "ydb", min_hosts: 3, labels: ["ssd"]},
     waiting: "Waiting for lab (reserved)"}];
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([repository], [task], {jobs});
   await renderView();
   await clickButton({action: "experiment"});
   task.revision = "later";
   await renderView();
-  await submitForm({scenario: "read", pass_condition: "consistent", min_hosts: "3", labels: " ssd "}, element("#save"));
-  assert.deepEqual(clusterWrites, [["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "read",
-    pass_condition: "consistent", cluster: {min_hosts: 3, labels: ["ssd"]}}]]);
+  await submitForm({deployment: "ydb", scenario: "SELECT 1;", pass_condition: "one", min_hosts: "3", labels: " ssd "}, element("#save"));
+  assert.deepEqual(clusterWrites, [["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "SELECT 1;",
+    pass_condition: "one", cluster: {deployment: "ydb", min_hosts: 3, labels: ["ssd"]}}]]);
   await clickButton({page: "turns"});
   await renderView();
+  assert.match(element("#content").innerHTML, /YDB cluster · 3\+ hosts · ssd/);
   assert.match(element("#content").innerHTML, /Waiting for lab \(reserved\)/);
   assert.doesNotMatch(element("#content").innerHTML, /build slot/);
+  const assignment = {name: "Lab <west>", hosts: 3, attempt: 2};
+  await renderView(undefined, [repository], {jobs: [{...jobs[0], status: "running", assignment}]});
+  assert.match(element("#content").innerHTML, /YDB cluster · 3\+ hosts · ssd · Lab &lt;west&gt; · 3 hosts · attempt 2/);
 });
 
 test("Build Hosts changes local build permission and Turns shows how to resume experiments", async () => {

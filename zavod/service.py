@@ -9,7 +9,7 @@ import threading
 from time import time
 import uuid
 
-from . import build_hosts, cluster_hosts, clusters, distributed, repositories
+from . import build_hosts, cluster_hosts, clusters, repositories, ydb_deploy
 from .models import ModelCatalog, validate_model_choices
 from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
@@ -72,8 +72,6 @@ class Service:
         self.serial = 0
         self.build_hosts_serial = 0
         self.cluster_hosts_serial = 0
-        self.cleanup_control = Control()
-        self.cleaner = threading.Thread(target=self.reconcile_clusters, name="cluster-cleanup")
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
         self.pull_control = Control()
         self.pull_monitor = threading.Thread(target=self.monitor_pulls, name="pull-monitor")
@@ -104,7 +102,6 @@ class Service:
                 recover_local_publication(checkout, run_git=recovery_git, temporary_only=True)
             except (Invalid, OSError, ValueError) as error:
                 logging.getLogger(__name__).warning("Could not recover the temporary Git checkouts for %s: %s", path, error)
-        self.cleaner.start()
         self.scheduler.start()
         self.pull_monitor.start()
         self.build_hosts.start()
@@ -357,6 +354,10 @@ class Service:
             self.notify()
         return branch
 
+    def remember_pr_commit(self, task, revision):
+        with self.changed, self.store.db:
+            self.store.remember_pr_commit(task, revision)
+
     def repository_command(self, name, data):
         with self.changed:
             path = self.store.select_repository(nonempty(data.get("repo"), "repo"))
@@ -371,6 +372,8 @@ class Service:
                 if name == "repository-status":
                     tasks = self.store.delivered_tasks(path, include_publications=True)
                     history_start = self.repository_history_starts.get(path)
+                elif name == "merge-pr":
+                    tasks = self.store.delivered_tasks(path)
                 elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
@@ -400,7 +403,6 @@ class Service:
                 repository.check_project(project, source_project, origin_confirmation=data.get("origin_confirmation"))
             base = data.get("base")
             merged = []
-            publication_target = None
             if name == "repository-status":
                 result, branch_status = repository.status(
                     tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity,
@@ -417,18 +419,16 @@ class Service:
                     raise Invalid("Choose a positive pull request number.")
                 revision = data.get("revision")
                 details = repository.destination_details()
-                result, publication = repository.merge_pull(
-                    number, base, revision, repository_id=details["id"] if details else None)
-                if publication is not None:
-                    branch, publication_target = publication
-                    merged.append((branch, revision))
+                result, merged = repository.merge_pull(
+                    number, base, revision, repository_id=details["id"] if details else None, deliveries=tasks)
             else:
                 expected_pull = None
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
                 result = repository.integrate(name, task, base, expected_pull=expected_pull,
-                                              reserve_publication_branch=self.reserve_publication_branch)
+                                              reserve_publication_branch=self.reserve_publication_branch,
+                                              remember_pr_commit=self.remember_pr_commit)
                 if name == "merge-branch":
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
@@ -438,10 +438,12 @@ class Service:
                             self.store.remember_pull(published_task, pin)
                     merged_tasks = []
                     for branch, revision in merged:
-                        merged_tasks.extend(self.store.mark_merged(
-                            path, branch, revision, publication_target=publication_target))
+                        merged_tasks.extend(self.store.mark_merged(path, branch, revision))
                     if name in ("create-pr", "update-pr"):
-                        pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
+                        pull = {"number": result["number"], "revision": result.pop("pull_revision")}
+                        pin = repository.pull_pin(base, pull)
+                        if name == "create-pr":
+                            pin["single_commit"] = True
                         self.store.remember_pull(task, pin)
                 if name == "repository-status":
                     if branch_status.next_history_start is None:
@@ -556,25 +558,28 @@ class Service:
                 task_id = ready.entry["id"]
                 if task_id in pending:
                     try:
-                        self.update_resolved_pull(repository, by_id[task_id], pending[task_id], ready, status.tip, control)
+                        self.update_resolved_pull(repository, by_id[task_id], pending[task_id], ready, status.tip,
+                                                  control, run_git)
                     except (Invalid, OSError) as error:
                         logging.getLogger(__name__).warning("Could not update PR for task %s: %s", task_id, error)
 
-    def update_resolved_pull(self, repository, task, pin, ready, tip, control):
+    def update_resolved_pull(self, repository, task, pin, ready, tip, control, run_git):
         path, task_id, revision = str(repository.path), task["id"], task["revision"]
         destination = {**pin, **pin["auto_update"], "project": repository.project}
         number = pin["number"]
+        control.check()
+        pr_revision = repository.pr_revision(task, ready, tip, self.remember_pr_commit, run_git=run_git)
 
         def record_update():
             with self.changed, self.store.db:
                 current = self.store.delivered_task(task_id, path, revision)
-                updated = repository.pull_pin(pin["base"], {"number": number, "revision": revision})
+                updated = repository.pull_pin(pin["base"], {"number": number, "revision": pr_revision})
                 self.store.remember_pull(current, updated)
                 self.store.message(task_id, "scheduler", f"Confirmed reviewed conflict resolution on PR #{number}.", revision)
 
         @contextmanager
         def publish():
-            with self.publish_pull_update(repository, task, control, destination, pin["revision"]):
+            with self.publish_pull_update(repository, task, control, destination):
                 with self.changed:
                     control.check()
                     self.store.select_repository(path)
@@ -583,12 +588,12 @@ class Service:
                 record_update()
 
         control.check()
-        already_published = ready.entry["pull"]["revision"] == revision
+        already_published = ready.entry["pull"]["revision"] == pr_revision
         if already_published:
             # A previous push may have succeeded before its transaction committed.
             record_update()
         else:
-            repository.update_pull(task, ready, tip, publish=publish, automatic=True)
+            repository.update_pull(pr_revision, ready, tip, publish=publish, automatic=True)
         with self.changed:
             if already_published:
                 self.invalidate_repository(path)
@@ -780,9 +785,9 @@ class Service:
                     inventory = clusters.inventory(self.store, self.cluster_snapshot())
                 reserved = next((item for item in inventory if item["job"] == turn["id"]), None)
                 if reserved and reserved.get("manual_cleanup"):
-                    turn["waiting"] = "Waiting for manual cleanup confirmation in Clusters"
+                    turn["waiting"] = "Waiting for operator confirmation in Clusters"
                 elif reserved:
-                    turn["waiting"] = "Waiting for cleanup of the previous attempt"
+                    turn["waiting"] = "Waiting for the previous attempt to finish"
                 else:
                     _, turn["waiting"] = clusters.match(turn["cluster"], inventory)
 
@@ -968,7 +973,7 @@ class Service:
                 context["allow_local_builds"] = config["allow_local_builds"]
                 context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.cluster_snapshot()))
             if job.get("cluster"):
-                result = self.run_distributed(job, context, control, record_model_settings)
+                result, recovery_required = self.run_ydb_experiment(job, context, control, record_model_settings)
                 revision = job["revision"]
             else:
                 result, revision = self.runner.run(context, control, record_model_settings)
@@ -980,11 +985,19 @@ class Service:
                 with self.changed, self.store.db:
                     control.check()
                     self.store.finish(job, result, revision, draft_snapshot=context["task"])
+                    if job.get("cluster") and not recovery_required:
+                        # Release only with a committed result and a known installation state.
+                        self.store.db.execute("DELETE FROM reservations WHERE run=?",
+                                              (job["assignment"]["run"],))
         except Exception as error:
             with self.changed, self.store.db:
                 if job["task"] in self.deleting:
                     return
                 if isinstance(error, Interrupted) or control.stopped:
+                    if job.get("cluster"):
+                        if self.store.rows("SELECT 1 FROM jobs WHERE id=? AND status='running'", turn):
+                            self.store.interrupt_ydb(job)
+                        return
                     updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'",
                                                     (turn,))
                     if updated.rowcount:
@@ -1007,8 +1020,11 @@ class Service:
             with self.changed:
                 if job.get("cluster"):
                     with self.store.db:
-                        self.store.db.execute("UPDATE reservations SET cleaning=1 WHERE run=?",
-                                              (job["assignment"]["run"],))
+                        # Interrupted updates and queries may still be running remotely.
+                        held = self.store.db.execute("UPDATE reservations SET cleaning=1,manual_cleanup=1 WHERE run=?",
+                                                     (job["assignment"]["run"],))
+                    if held.rowcount:
+                        self.update_excluded_machines()
                 release_target = job["merge_target"] and not self.store.rows(
                     "SELECT 1 FROM jobs WHERE id=? AND status!='done'", turn)
                 if not release_target:
@@ -1110,11 +1126,10 @@ class Service:
                     self.invalidate_repository(path, linked=linked)
 
     @contextmanager
-    def publish_pull_update(self, repository, task, control, destination, expected_revision):
+    def publish_pull_update(self, repository, task, control, destination):
         with self.publish_remote(repository, task["id"], control, destination):
             # The Git lease cannot detect a PR closed or retargeted during readiness checks.
-            pull = repository.pinned_pull(task, destination, destination["repository_id"],
-                                          expected_revision=expected_revision)
+            pull = repository.pinned_pull(task, destination, destination["repository_id"])
             if pull["merged"]:
                 raise Invalid(f"PR #{destination['number']} was already merged.")
             control.check()
@@ -1193,30 +1208,45 @@ class Service:
                     raise Invalid("The pull request changed since automatic merge started.")
                 source = ready.push_destination
                 source_id = source.details["id"] if source else repository.source_details["id"]
+                with retry_github_reads():
+                    pr_revision = repository.pr_revision(task, ready, status.tip, self.remember_pr_commit, run_git=run_git)
                 if pull:
                     number = pull["number"]
                     head = ready.entry["branch"]
                 else:
                     reserve = partial(self.reserve_publication_branch, control=control, run_git=run_git)
                     fork_tip = status.tip if not repository.original_target else None
-                    created = repository.create_pr(task, base, reserve, fork_tip, publish=publish, automatic=True)
+                    created = repository.create_pr(task, base, pr_revision, reserve, fork_tip, publish=publish,
+                                                   automatic=True)
                     number = created["number"]
                     head = created.get("branch", repository.delivery_head(task))
                 if pinned_number is None:
                     destination = {**destination, "number": number, "head": head, "source_id": source_id}
-                if pull and pull["revision"] != revision:
-                    publish_update = partial(self.publish_pull_update, repository, task, control, destination,
-                                             pull["revision"])
-                    repository.update_pull(task, ready, status.tip, publish=publish_update, automatic=True)
+                if pull and pull["revision"] != pr_revision:
+                    publish_update = partial(self.publish_pull_update, repository, task, control,
+                                             {**destination, "revision": pull["revision"]})
+                    repository.update_pull(pr_revision, ready, status.tip, publish=publish_update, automatic=True)
                 with self.changed, self.store.db:
                     control.check()
-                    self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": revision}))
+                    pin = repository.pull_pin(base, {"number": number, "revision": pr_revision})
+                    if not pull or ready.single_commit or destination.get("single_commit"):
+                        pin["single_commit"] = True
+                    self.store.remember_pull(task, pin)
                     if pinned_number is None:
+                        if pin.get("single_commit"):
+                            destination["single_commit"] = True
+                        if pr_revision != revision:
+                            destination["revision"] = pr_revision
                         self.store.pin_auto_merge_destination(job, destination)
-                result, _ = repository.merge_pull(number, base, revision, expected_branch=head, source_id=source_id,
+                result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
+                                                  single_commit=destination.get("single_commit", False),
+                                                  verified_tip=status.tip if pr_revision != revision else None,
                                                   repository_id=destination["repository_id"])
                 merged_revision = result["revision"]
+                if pr_revision != revision:
+                    with retry_github_reads(), repository.branch_tip(base, run_git=run_git) as tip:
+                        repository.check_landed_merge(tip, merged_revision, revision, run_git)
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
                 publish = partial(self.publish_local, path, task_id, control)
@@ -1250,72 +1280,36 @@ class Service:
                                    job["revision"], job["id"])
             self.store.finish_auto_merge(job, "merged")
 
-    def run_distributed(self, job, context, control, record_model_settings):
+    def run_ydb_experiment(self, job, context, control, record_model_settings):
         run = job["assignment"]["run"]
         with self.changed:
             control.check()
             reservation = self.store.one("SELECT snapshot FROM reservations WHERE job=? AND run=? AND cleaning=0",
                                          job["id"], run)
         snapshot = json.loads(reservation["snapshot"])
-        outcome, evidence = distributed.execute(job, snapshot, control)
+        evidence = ydb_deploy.execute(job, snapshot, control)
         title = f"{snapshot['name']} · run {run}"
         # Preserve the measurements even if the evaluator fails or the server restarts.
         with self.changed, self.store.db:
             control.check()
-            self.store.message(job["task"], "scheduler", f"{title} · per-host results\n"
+            if evidence.get("recovery_required"):
+                self.store.db.execute("UPDATE reservations SET error=? WHERE run=?", (evidence["failure"], run))
+            self.store.message(job["task"], "scheduler", f"{title} · YDB results\n"
                                + json.dumps(evidence, ensure_ascii=False, indent=2), job["revision"], job["id"])
             self.notify()
-        if outcome:
-            result = {"action": outcome, "message": evidence["failure"]}
+        if not evidence["ok"]:
+            result = {"action": "inconclusive", "message": evidence["failure"]}
         else:
             context["distributed_evidence"] = evidence
             try:
                 result, _ = self.runner.run(context, control, record_model_settings)
             except subprocess.TimeoutExpired:
                 result = {"action": "inconclusive", "message": "Evidence evaluation timed out."}
-        return {**result, "message": f"{title} · " + result["message"]}
-
-    def reconcile_clusters(self):
-        # Cleanup has its own control and lifetime. Even a halted scheduler or
-        # a deleted task must eventually fence and release all its hosts.
-        while True:
-            with self.changed:
-                if self.closing:
-                    return
-                rows = self.store.rows("""SELECT * FROM reservations WHERE cleaning=1 AND manual_cleanup=0
-                                          ORDER BY retry LIMIT 1""")
-                if not rows:
-                    self.changed.wait()
-                    continue
-                reservation = rows[0]
-                delay = reservation["retry"] - time()
-                if delay > 0:
-                    self.changed.wait(delay)
-                    continue
-            snapshot = json.loads(reservation["snapshot"])
-            failures = []
-            for node in snapshot["nodes"]:
-                try:
-                    with self.changed:
-                        if node["identity"]["machine"] in self.excluded_machines:
-                            raise Invalid("Cleanup blocked by a shared build host connection")
-                    distributed.remote(self.cleanup_control, snapshot, node, "cleanup", 30)
-                except Interrupted:
-                    return
-                except (Invalid, OSError) as error:
-                    failures.append(f"Host #{node['id']}: {error}")
-            with self.changed, self.store.db:
-                if failures:
-                    self.store.db.execute("UPDATE reservations SET error=?,retry=? WHERE run=?",
-                                          ("; ".join(failures), time() + 30, snapshot["run"]))
-                else:
-                    self.store.db.execute("DELETE FROM reservations WHERE run=?", (snapshot["run"],))
-                self.notify()
+        return {**result, "message": f"{title} · " + result["message"]}, evidence.get("recovery_required", False)
 
     def close(self):
         with self.changed:
             self.closing = True
-            self.cleanup_control.cancel()
             self.pull_control.cancel()
             for _, control in [*self.active.values(), *self.submissions.values()]:
                 control.cancel()
@@ -1325,6 +1319,5 @@ class Service:
             self.changed.wait_for(lambda: not self.active and not self.submissions)
         self.scheduler.join()
         self.pull_monitor.join()
-        self.cleaner.join()
         self.build_hosts.join()
         self.cluster_hosts.join()

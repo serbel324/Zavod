@@ -38,9 +38,10 @@ class SshProbeTest(unittest.TestCase):
 
     def test_build_probe_never_uses_deployment_settings_or_creates_cluster_state(self):
         command = ssh_command(SSH_HOST)
-        for image in ("", "localhost/demo"):
-            self.assertEqual(ssh_command({**SSH_HOST, "cluster_image": image}), command)
-        for operation in ("podman", "systemd-run", "account-id", "mkfs", "ZAVOD_CLUSTER_HOST_LOCK_DIR"):
+        for settings in ({"deployment": "ydb", "cluster_id": 1, "slice": "pair"}, {"cluster_image": "localhost/demo"}):
+            self.assertEqual(ssh_command({**SSH_HOST, **settings}), command)
+        for operation in ("ydbd_slice", "/Berkanavt", "sudo", "rsync", "obliterate", "podman", "systemd-run",
+                          "account-id", "mkfs", "ZAVOD_CLUSTER_HOST_LOCK_DIR"):
             self.assertNotIn(operation, command[-1])
         with tempfile.TemporaryDirectory() as directory:
             with (patch.dict(os.environ, ZAVOD_BUILD_HOST_LOCK_DIR=directory, SSH_CONNECTION="client 1 10.0.0.1 22"),

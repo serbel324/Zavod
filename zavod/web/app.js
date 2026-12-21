@@ -542,14 +542,18 @@ function turnList(turns, {retries, compact = false} = {}) {
         ${choices ? `<div class="answer-options">${choices}</div>` : ""}
         <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
     }
-    if (turn.request) html += `<p>${escapeHTML(turn.request)}</p>`;
+    const ydb = turn.cluster?.deployment === "ydb";
+    if (turn.request) html += `<p${ydb ? ' class="mono"' : ""}>${escapeHTML(turn.request)}</p>`;
     if (turn.pass_condition) html += `<p class="meta">Pass condition · ${escapeHTML(turn.pass_condition)}</p>`;
     if (turn.cluster) {
-      const needs = [turn.cluster.deployment === "bare-metal" ? "Bare metal" : "Podman",
-        turn.cluster.min_hosts + "+ hosts", ...turn.cluster.labels].join(" · ");
-      const assigned = turn.assignment && turn.status !== "queued"
-        ? " · " + turn.assignment.name + " · " + turn.assignment.hosts + " hosts · attempt " + turn.assignment.attempt : "";
-      html += `<p class="meta">Distributed · ${escapeHTML(needs + assigned)}</p>`;
+      const needs = [ydb ? "YDB cluster" : "Legacy cluster",
+        turn.cluster.min_hosts + "+ hosts", ...turn.cluster.labels];
+      if (turn.cluster.slice) needs.push("Slice " + turn.cluster.slice);
+      if (turn.assignment && turn.status !== "queued") {
+        const {name, hosts, attempt} = turn.assignment;
+        needs.push(name, `${hosts} ${hosts === 1 ? "host" : "hosts"}`, "attempt " + attempt);
+      }
+      html += `<p class="meta">${escapeHTML(needs.join(" · "))}</p>`;
     }
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
       html += '<p class="hint">Paused until the repository is added again.</p>';
@@ -1066,20 +1070,27 @@ function paintRepositoryMenu(activeRepository) {
   }
 }
 
-function cleanupDetails({run, hosts}) {
+function cleanupDetails(cluster) {
+  const {run, hosts} = cluster.manual_cleanup;
+  const guidance = cluster.deployment === "ydb"
+    ? "Check that the interrupted update and query have stopped. Verify the installed YDB version and database health on every host. Data changes persist."
+    : "Zavod won’t clean up earlier deployments automatically. Verify that the run has stopped and its resources have been removed from every host.";
   return `<p>Run <code>${escapeHTML(run)}</code> on <code>${escapeHTML(hosts.join(", "))}</code></p>
-    <p class="hint">Zavod won’t run automatic cleanup on shared hosts.
-      Verify that the run has stopped and its resources have been removed from every host before confirming.</p>`;
+    <p class="hint">${guidance}</p>`;
+}
+
+function cleanupLabel(cluster) {
+  return cluster.deployment === "ydb" ? "Confirm recovery" : "Confirm manual cleanup";
 }
 
 function clusterCard(cluster) {
   const members = cluster.hosts.map(id => view.cluster_hosts.find(host => host.id === id)?.name);
   let controls = "";
   if (cluster.manual_cleanup) {
-    controls = `${cleanupDetails(cluster.manual_cleanup)}
-      <div class="actions"><button data-cluster="${cluster.id}" data-cluster-action="confirm-cleanup">Confirm manual cleanup</button></div>`;
+    controls = `${cleanupDetails(cluster)}
+      <div class="actions"><button data-cluster="${cluster.id}" data-cluster-action="confirm-cleanup">${cleanupLabel(cluster)}</button></div>`;
   } else if (!cluster.job) {
-    controls = `${members.length ? "" : '<p class="hint">Edit this cluster to assign dedicated hosts before running experiments.</p>'}
+    controls = `${cluster.slice && members.length ? "" : '<p class="hint">Edit this cluster to set its YDB slice and assign dedicated hosts.</p>'}
       <div class="actions">
         <button data-cluster="${cluster.id}" data-cluster-action="edit">Edit</button>
         <button data-cluster="${cluster.id}" data-cluster-action="remove">Remove</button></div>`;
@@ -1087,7 +1098,7 @@ function clusterCard(cluster) {
   return `<article class="panel panel-pad host-card">
     <div class="item-head"><h3>${escapeHTML(cluster.name)}</h3>${badge(cluster.status)}</div>
     ${members.length ? `<p>${escapeHTML(members.join(" · "))}</p>` : ""}
-    <p class="meta">${cluster.deployment === "bare-metal" ? "Bare metal · systemd" : "Podman · " + escapeHTML(cluster.image)}</p>
+    ${cluster.slice ? `<p class="meta">YDB slice · <code>${escapeHTML(cluster.slice)}</code></p>` : ""}
     <p class="meta">Labels · ${escapeHTML(cluster.labels.join(", ") || "None")}</p>
     ${cluster.error ? `<p class="error">${escapeHTML(cluster.error)}</p>` : ""}
     ${cluster.job ? `<p>Turn #${cluster.job}</p>` : ""}
@@ -1102,9 +1113,11 @@ function hostCard(host, owner) {
   const status = host.checking && host.status === "pending" ? "checking" : host.status;
   const disk = host.disk_available_kib == null ? "Unavailable"
     : `${host.disk_used_percent}% used · ${(host.disk_available_kib / 1048576).toFixed(1)} GiB available`;
+  const installation = typeof host.ydb_ready === "boolean"
+    ? `<dt>YDB installation</dt><dd>${host.ydb_ready ? "Ready" : "Unavailable"}</dd>` : "";
   const metrics = host.status === "connected" ? `<dl class="refs host-metrics">
     <dt>Uptime and load</dt><dd>${escapeHTML(host.uptime || "Unavailable")}</dd>
-    <dt>Login disk</dt><dd>${escapeHTML(disk)}</dd></dl>` : "";
+    <dt>Login disk</dt><dd>${escapeHTML(disk)}</dd>${installation}</dl>` : "";
   return `<article class="panel panel-pad host-card"><div class="item-head">
     <h3>${escapeHTML(host.name)}</h3>${badge(status)}</div>
     <p class="meta mono">${escapeHTML(destination)}</p>
@@ -1144,15 +1157,16 @@ function clustersPage() {
   const clusters = view.clusters ?? [];
   const cards = hosts.map(host => hostCard(host, clusters.find(cluster => cluster.hosts.includes(host.id))));
   return `<section class="host-section">
-    <div class="item-head"><h2>Experiment clusters</h2>${action("add-cluster", "Add cluster")}</div>
+    <div class="item-head"><h2>YDB clusters</h2>${action("add-cluster", "Add cluster")}</div>
     <p>${view.active_distributed ?? 0} active · ${view.queued_distributed ?? 0} queued</p>
-    <p class="hint">Each run reserves the entire cluster. Use Linux hosts with rootless Podman or a systemd user manager.</p>
+    <p class="hint">Each run reserves the entire cluster and updates the existing YDB installation.
+      The installed binary and database changes persist between runs.</p>
     ${clusters.length ? `<div class="host-grid">${clusters.map(clusterCard).join("")}</div>` : ""}
     </section>
     <section class="host-section"><h2>Dedicated cluster hosts</h2>
     <p class="hint">Each machine must belong to one cluster only. Never share it with other users or use it as a build host.</p>
     ${cards.length ? `<div class="host-grid">${cards.join("")}</div>`
-    : '<p class="hint">Add at least two cluster hosts and wait for successful SSH checks before creating a cluster.</p>'}
+    : '<p class="hint">Add at least one cluster host and wait for a successful SSH check before creating a cluster.</p>'}
     </section>`;
 }
 
@@ -1483,25 +1497,60 @@ function clusterLabels(form) {
   return form.get("labels").split(",").map(label => label.trim()).filter(Boolean);
 }
 
+function experimentForm({id: task, revision}) {
+  const fields = `<label>Run on<select id="experiment-target" name="deployment">
+      <option value="local">Local</option><option value="ydb">YDB cluster</option>
+    </select></label>
+    <fieldset id="local-experiment">${field("scenario", "Scenario", "", "textarea", true)}</fieldset>
+    <fieldset id="ydb-experiment" hidden disabled>
+      <p class="hint">Zavod uses <code>ydbd_slice</code> to update the installed YDB binary to revision
+        <code>${escapeHTML(revision.slice(0, 12))}</code>. The YDB CLI then runs the YQL below as written.
+        Database changes persist.</p>
+      ${field("scenario", "YQL query", "", "textarea", true)}
+      ${field("slice", "YDB slice name (optional)")}
+      <label>Minimum cluster hosts<input type="number" min="1" name="min_hosts" value="1" required></label>
+      ${field("labels", "Required cluster labels (comma-separated)")}
+    </fieldset>
+    ${field("pass_condition", "Pass condition", "", "textarea", true)}`;
+  modal("Schedule experiment", fields, "Schedule experiment", form => {
+    const request = {task, revision, scenario: form.get("scenario"), pass_condition: form.get("pass_condition")};
+    if (form.get("deployment") !== "ydb") return api("experiment", request);
+    const cluster = {deployment: "ydb", min_hosts: Number(form.get("min_hosts")), labels: clusterLabels(form)};
+    const slice = form.get("slice")?.trim();
+    if (slice) cluster.slice = slice;
+    return api("cluster-experiment", {...request, cluster});
+  });
+  $("#fields #experiment-target").addEventListener("change", ({target}) => {
+    const ydb = target.value === "ydb";
+    const localFields = $("#fields #local-experiment");
+    const ydbFields = $("#fields #ydb-experiment");
+    localFields.hidden = localFields.disabled = ydb;
+    ydbFields.hidden = ydbFields.disabled = !ydb;
+  });
+}
+
 function clusterForm(cluster) {
   const hosts = view.cluster_hosts.filter(host =>
     !view.clusters.some(item => item.id !== cluster?.id && item.hosts.includes(host.id)));
   const fields = field("name", "Cluster name", cluster?.name, "text", true) +
-    `<label class="check"><input name="bare-metal" type="checkbox" ${cluster?.deployment === "bare-metal" ? "checked" : ""}>
-      Bare metal · run trusted code directly on the SSH account</label>
-    <p class="hint">Bare metal needs a dedicated account without secrets and a lingering systemd user manager. The image is ignored.</p>` +
-    field("image", "Local image (required for Podman)", cluster?.image) +
+    field("slice", "YDB slice name", cluster?.slice, "text", true) +
+    `<p class="hint">Use the name of the slice description provisioned on the controller.
+      Select every host in that description.</p>` +
     field("labels", "Capability labels (comma-separated)", cluster?.labels.join(", ")) +
-    `<p class="hint">Choose at least two verified cluster hosts. Add dedicated machines and check SSH connections first if unavailable.</p>` +
+    `<p class="hint">Choose at least one verified cluster host. Check the SSH connection if a host is unavailable.</p>` +
     hosts.map(host => `<label class="check"><input type="checkbox" name="member-${host.id}"
       ${cluster?.hosts.includes(host.id) ? "checked" : ""} ${host.member_key || cluster?.hosts.includes(host.id) ? "" : "disabled"}>
       ${escapeHTML(host.name)} · ${escapeHTML(host.hostname)}${host.member_key ? "" : " (unavailable)"}</label>`).join("");
   modal(cluster ? "Edit cluster" : "Add cluster", fields, "Save cluster", form => {
+    const slice = form.get("slice").trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(slice)) {
+      throw new Error("Use up to 64 letters, digits, underscores or hyphens for the slice name. Start with a letter or digit.");
+    }
     const members = hosts.filter(host => form.has("member-" + host.id))
       .map(host => ({host: host.id, key: host.member_key}));
-    const deployment = form.has("bare-metal") ? {deployment: "bare-metal"} : {image: form.get("image")};
+    if (!members.length) throw new Error("Select at least one dedicated cluster host.");
     return api(cluster ? "edit-cluster" : "add-cluster", {
-      cluster: cluster?.id, version: cluster?.version, name: form.get("name"), ...deployment,
+      cluster: cluster?.id, version: cluster?.version, name: form.get("name"), deployment: "ydb", slice,
       labels: clusterLabels(form), members,
     });
   });
@@ -1509,12 +1558,13 @@ function clusterForm(cluster) {
 
 function hostForm(kind, host) {
   const policy = kind === "cluster"
-    ? "Reserve this machine for one cluster. Do not share it with other users or use it as a build host. " +
+    ? "Reserve this machine for one YDB cluster. It must already have YDB installed and be free of other users and build workloads. " +
       "As the SSH user, create <code>~/.zavod-cluster-hosts</code> with mode <code>0700</code> on local storage " +
       "or set <code>ZAVOD_CLUSTER_HOST_LOCK_DIR</code> to an existing private directory."
     : "Shared build hosts are for builds and tests only.";
+  const destination = kind === "cluster" ? "Hostname, IPv4 address, or SSH alias" : "Hostname, IP address, or SSH alias";
   const fields = `<p class="hint">${policy}</p>` + field("name", "Display name", host?.name, "text", true) +
-    field("hostname", "Hostname, IP address, or SSH alias", host?.hostname, "text", true) +
+    field("hostname", destination, host?.hostname, "text", true) +
     `<div class="draft-settings">
       ${field("ssh_user", "SSH user (optional)", host?.ssh_user)}
       <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" value="${escapeHTML(host?.port)}"></label>
@@ -1834,24 +1884,7 @@ function handleAction(id) {
   }
   if (id === "helper" || id === "task-helper") return messageForm("helper", id === "helper" ? null : task);
   if (id === "reply" || id === "issue") return messageForm(id, task);
-  if (id === "experiment") {
-    const revision = view.detail.revision;
-    modal("Schedule experiment", field("scenario", "Scenario", "", "textarea", true) +
-      field("pass_condition", "Pass condition", "", "textarea", true) +
-      `<label>Minimum cluster hosts<input type="number" min="2" name="min_hosts" placeholder="Local"></label>` +
-      field("labels", "Required cluster labels (comma-separated)") +
-      `<label class="check"><input name="bare-metal" type="checkbox">Request bare metal for trusted code</label>
-      <p class="hint">Leave all cluster fields blank for a local run. Distributed runs default to Podman and at least two hosts.
-      They require .zavod/experiment at this revision.</p>`,
-      "Schedule experiment", form => {
-        const labels = clusterLabels(form);
-        const request = {task, revision, scenario: form.get("scenario"), pass_condition: form.get("pass_condition")};
-        if (!form.get("min_hosts") && !labels.length && !form.has("bare-metal")) return api("experiment", request);
-        const cluster = {min_hosts: Number(form.get("min_hosts") || 2), labels};
-        if (form.has("bare-metal")) cluster.deployment = "bare-metal";
-        return api("cluster-experiment", {...request, cluster});
-      });
-  }
+  if (id === "experiment") return experimentForm(view.detail);
   if (id === "config") return schedulerForm();
   if (id === "restart") {
     modal("Restart server?", "<p>Restarting interrupts active turns across all repositories. " +
@@ -1902,9 +1935,10 @@ document.addEventListener("click", async event => {
       const cluster = view.clusters.find(item => item.id === Number(data.cluster));
       if (!cluster) return;
       if (data.clusterAction === "confirm-cleanup" && cluster.manual_cleanup) {
-        modal("Confirm manual cleanup?", `<p>${escapeHTML(cluster.name)}</p>${cleanupDetails(cluster.manual_cleanup)}
-          <p class="hint">Confirming releases the reservation so you can edit or remove the cluster.</p>`,
-          "Confirm manual cleanup", () => api("confirm-cluster-cleanup", {cluster: cluster.id, run: cluster.manual_cleanup.run}));
+        const confirm = cleanupLabel(cluster);
+        modal(confirm + "?", `<p>${escapeHTML(cluster.name)}</p>${cleanupDetails(cluster)}
+          <p class="hint">Confirming releases the reservation. Queued experiments can resume once the YDB cluster is ready.</p>`,
+          confirm, () => api("confirm-cluster-cleanup", {cluster: cluster.id, run: cluster.manual_cleanup.run}));
       }
       if (data.clusterAction === "edit") clusterForm(cluster);
       if (data.clusterAction === "remove") {

@@ -17,6 +17,7 @@ PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publi
 
 def load_delivery(task):
     task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
+    task["pr_commits"] = json.loads(task["pr_commits"] or "{}")
     task["pull_pins"] = json.loads(task["pull_pins"] or "[]")
     task["publication_branches"] = {target: task.pop(column) for target, column in PUBLICATION_COLUMNS.items()}
     return task
@@ -92,7 +93,7 @@ class Store:
                 id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
                 criteria TEXT NOT NULL, design INTEGER NOT NULL, priority INTEGER NOT NULL DEFAULT 0,
                 state TEXT NOT NULL DEFAULT 'draft', branch TEXT, base TEXT, revision TEXT,
-                conflict_pull TEXT, pull_pins TEXT, branch_reservation TEXT, publication_branch TEXT,
+                conflict_pull TEXT, pull_pins TEXT, pr_commits TEXT, branch_reservation TEXT, publication_branch TEXT,
                 upstream_publication_branch TEXT, legacy_publication_branch TEXT, retired_publications TEXT,
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
@@ -189,7 +190,7 @@ class Store:
                         request = json.dumps({"question": turn["question"], "options": []})
                         self.db.execute("UPDATE jobs SET input_request=? WHERE id=?", (request, turn["id"]))
             for name in ("conflict_pull", "branch_reservation", "publication_branch", "pull_pins",
-                         "upstream_publication_branch", "retired_publications"):
+                         "upstream_publication_branch", "retired_publications", "pr_commits"):
                 if name not in task_columns:
                     self.db.execute(f"ALTER TABLE tasks ADD COLUMN {name} TEXT")
             if "legacy_publication_branch" not in task_columns:
@@ -223,12 +224,24 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS delivered_upstream_branches
                                ON tasks(repository, coalesce(upstream_publication_branch, branch), revision)
                                WHERE state='delivered'""")
-            for interrupted in self.rows("""SELECT j.* FROM jobs j JOIN reservations r ON j.id=r.job
-                                             WHERE j.status='running'"""):
-                self.message(interrupted["task"], "scheduler", "Distributed attempt interrupted by restart. "
-                             "Waiting for cleanup before retry.", interrupted["revision"], interrupted["id"])
-            self.db.execute("UPDATE reservations SET cleaning=1,retry=0")
+            # A stopped controller cannot know which services restarted or whether
+            # a query committed. Never run remote cleanup or blindly replay it.
+            self.db.execute("UPDATE reservations SET cleaning=1,manual_cleanup=1")
+            for old in self.rows("""SELECT * FROM jobs WHERE stage='experiment' AND cluster IS NOT NULL
+                                    AND status IN ('queued','running','failed')"""):
+                job = load_turn(old)
+                if job["cluster"].get("deployment") != "ydb":
+                    self.finish(job, {"action": "inconclusive", "message":
+                                "Generic deployments have been retired. Submit a new YDB experiment with YQL."},
+                                job["revision"])
+                elif job["status"] == "running":
+                    self.interrupt_ydb(job)
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+
+    def interrupt_ydb(self, job):
+        self.finish(job, {"action": "inconclusive", "message":
+                    "YDB run interrupted. Verify the installation and query outcome before scheduling another run."},
+                    job["revision"])
 
     def recover_retired_publications(self, version):
         # Older stores logged each new reservation but kept only the current head in tasks.
@@ -418,10 +431,9 @@ class Store:
         return self.rows("SELECT * FROM build_hosts ORDER BY id")
 
     def cluster_hosts(self):
-        return self.rows("""SELECT h.*, m.cluster AS cluster_id, c.image AS cluster_image, m.machine AS expected_machine,
+        return self.rows("""SELECT h.*, m.cluster AS cluster_id, m.machine AS expected_machine,
                             m.account AS expected_account FROM cluster_hosts h
-                            LEFT JOIN cluster_members m ON m.host=h.id
-                            LEFT JOIN clusters c ON c.id=m.cluster ORDER BY h.id""")
+                            LEFT JOIN cluster_members m ON m.host=h.id ORDER BY h.id""")
 
     def excluded_machines(self):
         machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}
@@ -505,7 +517,7 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,
+        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,pr_commits,
                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
             # The first message is written by enqueue and records the approved starting SHA.
@@ -539,13 +551,19 @@ class Store:
         return [task for task in self.delivered_tasks(repository) if (task["id"], task["revision"]) not in merging]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,pr_commits,
                                   publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)
         if task["repository"] != repository or task["state"] not in states or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
         return load_delivery(task)
+
+    def remember_pr_commit(self, task, revision):
+        commits = {**task["pr_commits"], revision: task["revision"]}
+        if not self.db.execute("UPDATE tasks SET pr_commits=? WHERE id=? AND revision=? AND state='delivered'",
+                               (json.dumps(commits), task["id"], task["revision"])).rowcount:
+            raise Invalid("The approved revision changed before publication.")
 
     def remember_pull(self, task, pull_pin, *, new_resolution=False):
         previous = task.get("pull_pins", [])
@@ -576,19 +594,13 @@ class Store:
             self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
-    def mark_merged(self, repository, branch, revision, *, publication_target=None):
-        branch_field = "branch"
-        if publication_target == "legacy":
-            branch_field = "legacy_publication_branch"
-        elif publication_target is not None:
-            branch_field = f"coalesce({PUBLICATION_COLUMNS[publication_target]}, branch)"
-        # A PR's publication branch can differ from the branch in the task worktree.
-        tasks = self.rows(f"""SELECT id,repository,branch,revision FROM tasks
-                              WHERE repository=? AND {branch_field}=? AND revision=? AND state='delivered'""",
+    def mark_merged(self, repository, branch, revision):
+        tasks = self.rows("""SELECT id,repository,branch,revision FROM tasks
+                             WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
                           repository, branch, revision)
         merged = []
         for task in tasks:
-            if self.mark_task_merged(task["id"], revision):
+            if self.mark_task_merged(task["id"], task["revision"]):
                 merged.append(task)
         return merged
 

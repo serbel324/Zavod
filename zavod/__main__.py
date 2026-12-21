@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS
+from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request
 
 
 def parser():
@@ -84,12 +84,15 @@ def parser():
         sub = command(name, f"Record a human decision to {name} an issue", True)
         sub.add_argument("issue", type=int)
         sub.add_argument("reason")
-    experiment = command("experiment", "Test a delivered revision locally or on a dedicated cluster", True)
-    experiment.add_argument("scenario")
+    experiment = command("experiment", "Test a delivered revision locally or on a dedicated YDB cluster", True)
+    experiment.add_argument("scenario", help="Local test instructions or literal YQL for --deployment ydb")
     experiment.add_argument("--pass-condition", required=True)
-    experiment.add_argument("--min-hosts", type=int, help="Request a dedicated cluster with at least this many hosts")
-    experiment.add_argument("--label", action="append", help="Required cluster capability (repeatable)")
-    experiment.add_argument("--deployment", choices=DEPLOYMENTS, help="Request a cluster with this deployment mode")
+    experiment.add_argument("--revision", help="Require this full delivered commit ID when scheduling")
+    experiment.add_argument("--deployment", choices=DEPLOYMENTS,
+                            help="Update the installed YDB binary for this revision and run YQL. Data persists.")
+    experiment.add_argument("--slice", help="Require a specific YDB slice name")
+    experiment.add_argument("--min-hosts", type=int, help="Minimum YDB cluster size (default 1)")
+    experiment.add_argument("--label", action="append", help="Required YDB cluster capability (repeatable)")
     command("model-catalog", "List Codex models, reasoning levels and fast mode support")
     config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
@@ -250,12 +253,16 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
-        if command == "experiment" and {"min_hosts", "label", "deployment"} & body.keys():
+        if command == "experiment" and {"min_hosts", "label", "deployment", "slice"} & body.keys():
+            if "deployment" not in body:
+                raise ValueError("--slice, --min-hosts and --label require --deployment ydb and a YQL scenario")
             # An older server must reject this request instead of silently running it locally.
             command = "cluster-experiment"
-            body["cluster"] = {"min_hosts": body.pop("min_hosts", 2), "labels": body.pop("label", [])}
-            if "deployment" in body:
-                body["cluster"]["deployment"] = body.pop("deployment")
+            cluster = {"deployment": body.pop("deployment"), "min_hosts": body.pop("min_hosts", 1),
+                       "labels": body.pop("label", [])}
+            if "slice" in body:
+                cluster["slice"] = body.pop("slice")
+            body["cluster"] = cluster_request(cluster)
         if command == "retry":
             jobs = body["jobs"]
             if len(jobs) == 1:

@@ -215,8 +215,9 @@ def main():
         assert revision == job["revision"]
         if job.get("cluster"):
             assert sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
-            assert len(context["distributed_evidence"]) == job["assignment"]["hosts"]
-            assert all(node["ready"]["ok"] for node in context["distributed_evidence"].values())
+            assert job["cluster"]["deployment"] == job["assignment"]["deployment"] == "ydb"
+            assert job["assignment"]["revision"] == revision
+            assert isinstance(context["distributed_evidence"]["query"]["output"], str)
         else:
             Path("experiment-artifact").write_text("only in build checkout")
         action, message = "pass", f"Verified {job['pass_condition']} at {revision}"

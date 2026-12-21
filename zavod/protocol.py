@@ -1,4 +1,6 @@
 """The small structured envelope around each agent's human-readable message."""
+import re
+
 
 class Invalid(ValueError):
     pass
@@ -72,25 +74,32 @@ def labels(values):
     return sorted(names)
 
 
-DEPLOYMENTS = ("podman", "bare-metal")
+DEPLOYMENTS = ("ydb",)
 
 
 def deployment(value):
-    mode = value.get("deployment", "podman")
+    mode = value.get("deployment")
     if mode not in DEPLOYMENTS:
-        raise Invalid("Choose Podman or bare-metal deployment")
+        raise Invalid("Specify ydb deployment for a dedicated YDB cluster")
     return mode
 
 
+def validate_slice_name(value):
+    slice_name = nonempty(value, "YDB slice name")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", slice_name):
+        raise Invalid("Use a YDB slice name of up to 64 letters, digits, underscores or hyphens")
+    return slice_name
+
+
 def cluster_request(value):
-    if not isinstance(value, dict) or set(value) - {"deployment"} != {"min_hosts", "labels"}:
-        raise Invalid("Specify min_hosts and labels for a distributed experiment")
+    if not isinstance(value, dict) or set(value) - {"slice"} != {"deployment", "min_hosts", "labels"}:
+        raise Invalid("Specify deployment, min_hosts and labels for a YDB experiment")
     count = integer(value["min_hosts"], "minimum hosts")
-    if count < 2:
-        raise Invalid("A distributed experiment requires at least two hosts")
-    request = {"min_hosts": count, "labels": labels(value["labels"])}
-    if "deployment" in value:
-        request["deployment"] = deployment(value)
+    if count < 1:
+        raise Invalid("A YDB experiment requires at least one host")
+    request = {"deployment": deployment(value), "min_hosts": count, "labels": labels(value["labels"])}
+    if "slice" in value:
+        request["slice"] = validate_slice_name(value["slice"])
     return request
 
 
@@ -108,7 +117,7 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
             fields["cluster"] = {
                 "type": ["object", "null"],
                 "properties": {"deployment": {"type": "string", "enum": list(DEPLOYMENTS)},
-                               "min_hosts": {"type": "integer"},
+                               "min_hosts": {"type": "integer", "minimum": 1},
                                "labels": {"type": "array", "items": {"type": "string"}}},
                 "required": ["deployment", "min_hosts", "labels"], "additionalProperties": False,
             }
@@ -197,7 +206,9 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
     if result.get("cluster") is not None:
         if result["action"] != "experiment" and not result.get("followup_scenario"):
             raise Invalid("Cluster requirements belong to an experiment")
-        cluster_request(result["cluster"])
+        request = cluster_request(result["cluster"])
+        if set(request) != set(schema["properties"]["cluster"]["required"]):
+            raise Invalid("Agent cluster requests must use capabilities")
     seen = set()
     for key in ("open_issues", "blocking_issues", "resolve_issues", "dismiss_issues"):
         if key not in result:

@@ -25,17 +25,29 @@ class CliTest(unittest.TestCase):
         return code, stdout.getvalue(), stderr.getvalue(), bodies
 
     def test_distributed_experiment_uses_distinct_command_for_legacy_servers(self):
-        for options, endpoint, extra in [
-            ([], "experiment", {}),
-            (["--label", "ssd"], "cluster-experiment", {"cluster": {"min_hosts": 2, "labels": ["ssd"]}}),
-            (["--min-hosts", "3"], "cluster-experiment", {"cluster": {"min_hosts": 3, "labels": []}}),
-            (["--deployment", "bare-metal"], "cluster-experiment",
-             {"cluster": {"min_hosts": 2, "labels": [], "deployment": "bare-metal"}}),
+        query = 'SELECT "literal $value";\nSELECT 2;'
+        for scenario, options, endpoint, extra in [
+            ("run", [], "experiment", {}),
+            (query, ["--deployment", "ydb", "--slice", "pair", "--revision", "a" * 40], "cluster-experiment",
+             {"revision": "a" * 40, "cluster": {"slice": "pair", "min_hosts": 1, "labels": [], "deployment": "ydb"}}),
+            (query, ["--deployment", "ydb", "--min-hosts", "3", "--label", "ssd", "--label", "test"],
+             "cluster-experiment", {"cluster": {"min_hosts": 3, "labels": ["ssd", "test"], "deployment": "ydb"}}),
         ]:
-            code, _, stderr, bodies = self.run_cli("experiment", "8", "run", "--pass-condition", "passes",
-                                                   *options, responses=[{}], commands=[endpoint])
+            code, _, stderr, bodies = self.run_cli("experiment", "8", scenario, "--pass-condition", "passes",
+                                                  *options, responses=[{}], commands=[endpoint])
             self.assertEqual((code, stderr), (0, ""))
-            self.assertEqual(bodies, [{"task": 8, "scenario": "run", "pass_condition": "passes", **extra}])
+            self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
+
+    def test_cluster_options_require_explicit_ydb_and_positive_host_count(self):
+        args = ("experiment", "8", "SELECT 1;", "--pass-condition", "one row")
+        for options in (("--label", "ssd"), ("--min-hosts", "3"), ("--deployment", "ydb", "--min-hosts", "0")):
+            with self.subTest(options=options):
+                code, _, _, _ = self.run_cli(*args, *options, responses=[], commands=[])
+                self.assertEqual(code, 1)
+        for mode in ("podman", "bare-metal"):
+            with self.subTest(mode=mode), self.assertRaises(SystemExit) as rejected:
+                self.run_cli(*args, "--deployment", mode, responses=[])
+            self.assertEqual(rejected.exception.code, 2)
 
     def test_priority_sends_signed_value_and_prints_updated_task(self):
         for options, value in (([], "+7"), (["--json"], "-3")):

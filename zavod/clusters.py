@@ -2,19 +2,18 @@
 import hashlib
 from ipaddress import ip_address
 import json
-import re
 import sqlite3
 from time import time
 import uuid
 
-from .protocol import Invalid, deployment, integer, labels, nonempty
+from .protocol import Invalid, deployment, integer, labels, nonempty, validate_slice_name
 from .ssh_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clusters (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE NOT NULL COLLATE NOCASE,
-    image TEXT NOT NULL, labels TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
+    slice TEXT NOT NULL, labels TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS cluster_hosts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, hostname TEXT NOT NULL,
@@ -30,12 +29,16 @@ CREATE TABLE IF NOT EXISTS reservations (
 
 
 def initialize(store):
+    if "image" in {row["name"] for row in store.rows("PRAGMA table_info(clusters)")}:
+        # An image or an old opt-in to bare metal grants no permission to update YDB.
+        store.db.execute("ALTER TABLE clusters RENAME COLUMN image TO slice")
+        store.db.execute("UPDATE clusters SET slice='',version=version+1")
+    store.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS ydb_slices ON clusters(slice) WHERE slice!=''")
     # Earlier versions selected deployment targets from the shared builder
     # list. Keep the connections and cluster definitions, but never infer
     # permission to run on those machines, even for a pending cleanup.
     if "manual_cleanup" not in {row["name"] for row in store.rows("PRAGMA table_info(reservations)")}:
         store.db.execute("ALTER TABLE reservations ADD COLUMN manual_cleanup INTEGER NOT NULL DEFAULT 0")
-        store.db.execute("UPDATE reservations SET manual_cleanup=1")
     if any(row["table"] == "build_hosts" for row in store.rows("PRAGMA foreign_key_list(cluster_members)")):
         store.db.execute("INSERT OR IGNORE INTO build_host_machines SELECT host,machine FROM cluster_members")
         store.db.execute("UPDATE clusters SET version=version+1")
@@ -78,21 +81,15 @@ def configure(store, command, data, hosts):
             store.db.execute("DELETE FROM clusters WHERE id=?", (cluster,))
             return {"id": cluster}
     name = nonempty(data.get("name"), "Cluster name")
-    # Existing rows always have a nonempty image. Only an explicit opt-in
-    # can store an empty image and execute repository code on the host.
-    if deployment(data) == "bare-metal":
-        if data.get("image"):
-            raise Invalid("Bare-metal clusters do not use an image")
-        image = ""
-    else:
-        image = nonempty(data.get("image"), "Podman image")
+    deployment(data)
+    if "image" in data:
+        raise Invalid("YDB clusters do not use an image")
+    slice_name = validate_slice_name(data.get("slice"))
     if len(name) > 100 or not name.isprintable():
         raise Invalid("Enter a printable cluster name up to 100 characters")
-    if image and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}", image):
-        raise Invalid("Enter a local Podman image name or digest")
     members = data.get("members")
-    if not isinstance(members, list) or len(members) < 2:
-        raise Invalid("Select at least two distinct hosts")
+    if not isinstance(members, list) or not members:
+        raise Invalid("Select at least one dedicated YDB host")
     selected = []
     for member in members:
         if not isinstance(member, dict):
@@ -100,19 +97,21 @@ def configure(store, command, data, hosts):
         host = hosts.get(integer(member.get("host"), "host"))
         if not observed(host) or member.get("key") != member_key(host):
             raise Invalid("Host unavailable or changed. Check the connection and reopen the form.")
+        if ":" in host["hostname"]:
+            raise Invalid("Use a DNS name or SSH alias for IPv6 hosts with ydbd_slice")
         selected.append((host["id"], host["identity"]["machine"], host["identity"]["account"]))
-    values = (name, image, json.dumps(labels(data.get("labels", []))))
+    values = (name, slice_name, json.dumps(labels(data.get("labels", []))))
     try:
         if cluster is None:
-            cluster = store.db.execute("INSERT INTO clusters(name,image,labels) VALUES(?,?,?)", values).lastrowid
+            cluster = store.db.execute("INSERT INTO clusters(name,slice,labels) VALUES(?,?,?)", values).lastrowid
         else:
-            store.db.execute("UPDATE clusters SET name=?,image=?,labels=?,version=version+1 WHERE id=?",
+            store.db.execute("UPDATE clusters SET name=?,slice=?,labels=?,version=version+1 WHERE id=?",
                              (*values, cluster))
             store.db.execute("DELETE FROM cluster_members WHERE cluster=?", (cluster,))
         store.db.executemany("INSERT INTO cluster_members(cluster,host,machine,account) VALUES(?,?,?,?)",
                              [(cluster, *entry) for entry in selected])
     except sqlite3.IntegrityError:
-        raise Invalid("Use a unique cluster name and distinct machines dedicated to this cluster") from None
+        raise Invalid("Use a unique cluster name, YDB slice and distinct machines dedicated to this cluster") from None
     return store.one("SELECT id,version FROM clusters WHERE id=?", cluster)
 
 
@@ -121,11 +120,12 @@ def inventory(store, hosts):
                              CASE WHEN r.manual_cleanup THEN r.snapshot END AS legacy FROM clusters c
                              LEFT JOIN reservations r ON r.cluster=c.id ORDER BY c.id""")
     for cluster in clusters:
-        cluster["deployment"] = "podman" if cluster["image"] else "bare-metal"
+        cluster["slice"] = cluster["slice"] or None
+        cluster["deployment"] = "ydb" if cluster["slice"] else None
         cluster["labels"] = json.loads(cluster["labels"])
         members = store.rows("SELECT * FROM cluster_members WHERE cluster=? ORDER BY host", cluster["id"])
         cluster["hosts"] = [member["host"] for member in members]
-        cluster["status"] = "available" if len(members) >= 2 else "needs dedicated hosts"
+        cluster["status"] = "available" if members else "needs dedicated hosts"
         addresses = set()
         for member in members:
             host = hosts.get(member["host"])
@@ -133,20 +133,20 @@ def inventory(store, hosts):
                 cluster["status"] = "host unavailable"
             elif any(host["identity"][key] != member[key] for key in ("machine", "account")):
                 cluster["status"] = "identity changed"
-            elif not cluster["image"] and not host.get("bare_metal_ready"):
-                cluster["status"] = "bare-metal runtime unavailable"
-            elif cluster["image"] and (not host.get("image_ready") or host.get("cluster_image") != cluster["image"]):
-                cluster["status"] = "image unavailable"
+            elif not host.get("ydb_ready"):
+                cluster["status"] = "YDB installation unavailable"
             else:
                 address = ip_address(host["identity"]["address"])
                 if address.is_loopback or address.is_unspecified or address in addresses:
                     cluster["status"] = "invalid peer addresses"
                 addresses.add(address)
+        if not cluster["slice"]:
+            cluster["status"] = "needs YDB configuration"
         if cluster["job"] is not None:
             cluster["status"] = "cleaning" if cluster["cleaning"] else "reserved"
         if legacy := cluster.pop("legacy"):
             snapshot = json.loads(legacy)
-            cluster["status"] = "manual cleanup required"
+            cluster["status"] = "manual recovery required" if cluster["slice"] else "manual cleanup required"
             cluster["manual_cleanup"] = {"run": snapshot["run"],
                                          "hosts": [node["hostname"] for node in snapshot["nodes"]]}
     return clusters
@@ -159,11 +159,14 @@ def capabilities(clusters):
 
 
 def match(request, clusters):
-    mode = deployment(request)
-    suitable = [item for item in clusters if item["deployment"] == mode and len(item["hosts"]) >= request["min_hosts"]
+    if request.get("deployment") != "ydb":
+        return None, "Generic deployments have been retired. Submit a YDB experiment."
+    suitable = [item for item in clusters if item["deployment"] == "ydb"
+                and ("slice" not in request or item["slice"] == request["slice"])
+                and len(item["hosts"]) >= request["min_hosts"]
                 and set(request["labels"]).issubset(item["labels"])]
     if not suitable:
-        return None, f"No {mode} cluster matches the requested host count and labels"
+        return None, "No YDB cluster matches the requested slice, host count and labels"
     for item in sorted(suitable, key=lambda item: len(item["hosts"])):
         if item["status"] == "available":
             return item, "Waiting for scheduler capacity"
@@ -171,11 +174,12 @@ def match(request, clusters):
 
 
 def reserve(store, job, cluster, hosts):
-    assignment = {"name": cluster["name"], "run": uuid.uuid4().hex, "attempt": job["attempts"] + 1,
-                  "revision": job["revision"], "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
+    assignment = {"name": cluster["name"], "slice": cluster["slice"], "run": uuid.uuid4().hex,
+                  "attempt": job["attempts"] + 1, "revision": job["revision"],
+                  "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
     nodes = [{key: hosts[host][key] for key in ("id", "cluster_id", "hostname", "ssh_user", "port", "identity")}
              for host in cluster["hosts"]]
-    snapshot = {**assignment, "cluster_id": cluster["id"], "nodes": nodes, "image": cluster["image"]}
+    snapshot = {**assignment, "cluster_id": cluster["id"], "nodes": nodes}
     store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(?,?,?,?)",
                      (cluster["id"], job["id"], assignment["run"], json.dumps(snapshot)))
     store.db.execute("UPDATE jobs SET assignment=? WHERE id=?", (json.dumps(assignment), job["id"]))
