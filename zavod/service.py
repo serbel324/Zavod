@@ -457,10 +457,13 @@ class Service:
                                              "the squash against the target.")
                     else:
                         # The publication is already recorded even if the second write fails.
-                        destination = {**pin, "project": repository.project}
+                        head = result.get("branch", repository.delivery_head(task))
+                        destination = {**pin, "project": repository.project, "head": head,
+                                       "source_id": repository.source_details["id"]}
+                        if repository.original_target:
+                            destination["publishing_id"] = destination["source_id"]
                         publish = partial(self.publish_remote, repository, task["id"], Control(), destination,
                                           manual_revision=task["revision"])
-                        head = result.get("branch", repository.delivery_head(task))
                         try:
                             if not repository.destination_details().get("allow_auto_merge"):
                                 raise Invalid("The target repository does not report auto-merge as enabled.")
@@ -1033,6 +1036,9 @@ class Service:
                 task = self.store.delivered_task(task_id, str(repository.path), manual_revision)
                 if task_id in self.deleting or not task["auto_merge"]:
                     raise Invalid("The task is no longer awaiting automatic merge.")
+                # GitHub can land this PR before the waiting worker sees it open.
+                with self.store.db:
+                    self.store.pin_manual_auto_merge(task, destination)
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
@@ -1047,6 +1053,11 @@ class Service:
             yield
         except GitHubError as error:
             may_have_changed = error.is_ambiguous()
+            if enable_job is not None and error.rate_limit_retry_at() is not None:
+                # GitHub explicitly rejected the mutation, so it is safe to retry after the deadline.
+                with self.changed, self.store.db:
+                    destination["enable_auto_merge"] = True
+                    self.store.save_auto_merge_destination(enable_job, destination)
             raise
         finally:
             path = str(repository.path)
@@ -1058,7 +1069,6 @@ class Service:
 
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
-        destination = json.loads(job["auto_merge_destination"] or "null")
         scan_revision = job["auto_merge_scan_revision"]
         with self.changed:
             lock = self.repository_locks[path]
@@ -1069,6 +1079,8 @@ class Service:
             fetch_refs.callback(lock.release)
             with self.changed:
                 control.check()
+                # Manual creation may have pinned a PR while this claimed job waited for the checkout.
+                destination = json.loads(self.store.job(job["id"])["auto_merge_destination"] or "null")
                 upstream_id, fork_identity = self.store.pr_target(path)
             if scan_revision is None:
                 with self.changed, self.store.db:

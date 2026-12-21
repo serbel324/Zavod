@@ -1080,6 +1080,23 @@ class Store:
     def save_auto_merge_destination(self, job, destination):
         self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
 
+    def pin_manual_auto_merge(self, task, destination):
+        jobs = self.rows("""SELECT id,auto_merge_destination FROM jobs
+                            WHERE task=? AND repository=? AND revision=? AND stage='auto_merge'
+                              AND status IN ('queued','running') AND auto_merge_scan_revision IS NULL""",
+                         task["id"], task["repository"], task["revision"])
+        for job in jobs:
+            current = json.loads(job["auto_merge_destination"] or "null")
+            if current is not None:
+                host = (current["project"] or "").split("/", 1)[0]
+                if (current["number"] is not None or host != destination["host"]
+                        or current.get("repository_id") != destination["repository_id"]
+                        or current["base"] != destination["base"]
+                        or current.get("publishing_id", current["repository_id"]) != destination["source_id"]
+                        or current.get("creating_head", destination["head"]) != destination["head"]):
+                    continue
+            self.save_auto_merge_destination(job, destination)
+
     def pin_auto_merge_destination(self, job, destination):
         self.save_auto_merge_destination(job, destination)
         if destination["project"] and destination["number"] is None:
