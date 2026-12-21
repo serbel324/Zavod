@@ -1548,12 +1548,27 @@ class Repository:
                 published_tree, reviewed_tree = trees.splitlines()
                 if published_tree == reviewed_tree:
                     return
-        if self.has_merge_driver(self.path, run_git):
-            raise Invalid("Cannot verify the published merge with custom merge drivers configured.")
-        merge_tree = partial(run_git, self.path, "merge-tree", "--write-tree", "--no-messages", tip, absent_status=1)
-        expected = merge_tree(reviewed)
-        if not expected or merge_tree(published) != expected:
-            raise Invalid("The PR merge does not match the reviewed revision. Check the target before continuing.")
+        with self.pr_merge_git(tip, run_git) as merge_git:
+            merge_tree = partial(merge_git, "merge-tree", "--write-tree", "--no-messages", tip, absent_status=1)
+            expected = merge_tree(reviewed)
+            if not expected or merge_tree(published) != expected:
+                raise Invalid("The PR merge does not match the reviewed revision. Check the target before continuing.")
+
+    @contextmanager
+    def pr_merge_git(self, tip, run_git):
+        if not self.has_merge_driver(self.path, run_git):
+            yield partial(run_git, self.path)
+            return
+        # GitHub doesn't run local merge drivers. Share only the objects and
+        # use the target's committed attributes for both sides of the comparison.
+        env = dict.fromkeys(run_git(self.path, "rev-parse", "--local-env-vars").splitlines())
+        env.update(SCRATCH_CONFIG_ENV)
+        with tempfile.TemporaryDirectory(prefix="zavod-pr-") as directory:
+            object_format = run_git(self.path, "rev-parse", "--show-object-format")
+            run_git(directory, "init", "--bare", "--template=", f"--object-format={object_format}", env=env)
+            objects = run_git(self.path, "rev-parse", "--path-format=absolute", "--git-path", "objects")
+            env.update(GIT_OBJECT_DIRECTORY=objects, GIT_ATTR_SOURCE=tip, GIT_ATTR_NOSYSTEM="1")
+            yield partial(run_git, directory, "-c", f"core.attributesFile={os.devnull}", env=env)
 
     def update_pull(self, revision, ready, base_tip, *, publish=nullcontext, automatic=False):
         published_tip = base_tip if not self.original_target or ready.push_destination is not None else None

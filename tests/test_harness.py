@@ -4481,6 +4481,103 @@ signal.pause()
         delivery = self.store.delivered_task(task["id"], str(self.repo), job["revision"])
         self.assertEqual(delivery["pull_pins"], [pin] if refresh or manual else [])
 
+    def test_auto_merge_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash_with_unused_driver("automatic")
+
+    def test_manual_merge_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash_with_unused_driver("manual")
+
+    def test_refresh_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash_with_unused_driver("refresh")
+
+    def check_divergent_squash_with_unused_driver(self, mode):
+        draft = self.cmd("draft", title="cycle", auto_merge=mode == "automatic", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "switch", "-qc", "stable")
+        (self.repo / "target-only").write_text("keep")
+        git(self.repo, "add", "target-only")
+        git(self.repo, "commit", "-qm", "Advance the remote target")
+        target = git(self.repo, "rev-parse", "stable")
+        git(self.repo, "switch", "main")
+        git(self.repo, "config", "merge.unused.driver", "true")
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        pull = {}
+
+        def land():
+            tree = git(remote, "merge-tree", "--write-tree", target, pull["revision"])
+            self.assertEqual(git(remote, "ls-tree", "--name-only", tree), "feature\ntarget-only")
+            landed = git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                         "commit-tree", tree, "-p", target, "-m", "Squash on divergent target")
+            git(remote, "update-ref", "refs/heads/stable", landed, target)
+            pull.update(merged=True, state="closed", merge_revision=landed)
+            return landed
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?") or endpoint.startswith("/rules/"):
+                return ""
+            if "state=closed" in args:
+                return json.dumps(pull) if pull.get("merged") else ""
+            if endpoint == "/pulls":
+                approved = git(self.repo, "rev-parse", task["branch"])
+                published = self.assert_squashed_pr(remote, task["branch"], target, approved)
+                pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
+                            base_revision=target, commits=1, state="open", merged=False, mergeable=True, draft=False)
+                return "8"
+            if endpoint == "/pulls/8":
+                return json.dumps(pull)
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            self.assertIn(f"sha={pull['revision']}", args)
+            return json.dumps(dict(merged=True, sha=land()))
+
+        request = dict(repo="source", project="github.com/team/project", base="stable")
+        schedule = self.service.schedule_post_merge_conflicts
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github),
+              patch.object(self.service, "schedule_post_merge_conflicts", wraps=schedule) as scan):
+            self.service.start()
+            self.wait_idle()
+            if mode != "automatic":
+                approved = self.store.task(task["id"])["revision"]
+                self.cmd("create-pr", **request, task=task["id"], revision=approved)
+                if mode == "manual":
+                    result = self.cmd("merge-pr", **request, number=8, revision=pull["revision"])
+                    self.assertEqual(result["revision"], pull["merge_revision"])
+                else:
+                    land()
+                    self.assertNotIn("branch_error", self.cmd("repository-status", repo="source"))
+            detail = self.cmd("show", task=task["id"])
+            self.assertEqual(detail["state"], "merged", detail["turns"][-1])
+            self.assertEqual(detail["revision"], git(self.repo, "rev-parse", task["branch"]))
+            self.assertFalse(self.ws.task_worktree(task).exists())
+            if mode != "refresh":
+                scan.assert_called_once()
+                self.assertEqual(scan.call_args.args[3], pull["merge_revision"])
+
+    def test_landed_merge_cannot_use_a_local_driver_to_discard_a_reviewed_change(self):
+        (self.repo / ".gitattributes").write_text("feature merge=local\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Common feature")
+        git(self.repo, "switch", "-qc", "review")
+        (self.repo / "feature").write_text("reviewed\n")
+        git(self.repo, "commit", "-qam", "Edit feature on task")
+        reviewed = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "main")
+        (self.repo / "feature").write_text("target\n")
+        git(self.repo, "commit", "-qam", "Edit feature on target")
+        git(self.repo, "config", "merge.local.driver", "true")
+        # The local driver silently keeps the target's version of the file.
+        tree = git(self.repo, "merge-tree", "--write-tree", "main", reviewed)
+        self.assertEqual(tree, git(self.repo, "rev-parse", "main^{tree}"))
+        landed = git(self.repo, "commit-tree", tree, "-p", "main", "-m", "Drop the task change")
+        with self.assertRaises(Invalid):
+            Repository(self.repo).check_landed_merge(landed, landed, reviewed, git)
+
     def test_auto_merge_stops_when_a_target_advance_changes_the_squashed_deletion(self):
         self.check_squashed_deletion(automatic=True)
 
