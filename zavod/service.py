@@ -1122,6 +1122,7 @@ class Service:
                 result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
                                                   single_commit=destination.get("single_commit", False),
+                                                  verified_tip=status.tip if pr_revision != revision else None,
                                                   repository_id=destination["repository_id"])
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."

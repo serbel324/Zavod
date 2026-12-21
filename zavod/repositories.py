@@ -1161,13 +1161,20 @@ class Repository:
                                    and pr["head"] == legacy_head and pr["base"] == base for pr in closed_pulls):
                                 result.merged.append(task)
                                 continue
-                        if can_integrate and not pinned and pr and pr["revision"] in task["pr_commits"]:
+                        creation = pr if not pinned else None
+                        if pinned and pinned.get("single_commit"):
+                            # Overview may have recovered a lost POST before the merge job
+                            # could pin its number. Recheck only that exact publication.
+                            opened = open_pulls[pinned["number"]]
+                            if pinned["base"] == base and pinned["revision"] == opened["revision"] in approved_heads:
+                                creation = opened
+                        if can_integrate and creation and creation["revision"] in task["pr_commits"]:
                             # The POST response may have been lost. The open list omits
                             # the count, and a target rewind can expose extra commits.
                             remaining = history_time_remaining(history_deadline, monotonic())
-                            opened = self.pinned_pull(task, pr, repository_id, timeout=remaining)
+                            opened = self.pinned_pull(task, creation, repository_id, timeout=remaining)
                             if opened["merged"] or opened.get("commits") != 1:
-                                raise Invalid(f"Could not confirm exactly one commit on open PR #{pr['number']}.")
+                                raise Invalid(f"Could not confirm exactly one commit on open PR #{creation['number']}.")
                             recovered_creation = True
                 except MergePending:
                     raise
@@ -1210,6 +1217,8 @@ class Repository:
             if pull and pull["revision"] in approved_heads:
                 # Git can publish a head before Zavod commits the corresponding pin.
                 pin = self.pull_pin(base, pull)
+                if recovered_creation:
+                    pin["single_commit"] = True
                 if pin not in task["pull_pins"]:
                     result.published_heads.append((task, pin))
             conflicted = conflicts_only or has_conflicts(revision, common)
@@ -1446,16 +1455,17 @@ class Repository:
             reviewed = task["pr_commits"].get(previous, previous)
             if reviewed == previous:
                 return revision
-            if reviewed == revision:
-                return previous
-            # Keep updates fast-forward even though the original PR commit is
-            # outside the reviewed history. Include the resolved target as well.
             if not run_git(self.path, "rev-parse", "--verify", "--quiet", previous + "^{commit}", absent_status=1):
                 source = ready.push_destination
                 remote, url = (source.name, source.url) if source else (self.remote, self.remote_url)
                 with self.fetch_tip(remote, url, ready.entry["branch"]) as fetched:
                     if fetched != previous:
                         raise Invalid("The pull request changed. Refresh before updating it.")
+            if reviewed == revision:
+                self.check_pr_merge_tree(ready, tip, previous, revision, run_git)
+                return previous
+            # Keep updates fast-forward even though the original PR commit is
+            # outside the reviewed history. Include the resolved target as well.
             parents.extend(("-p", previous))
         elif run_git(self.path, "rev-list", "--max-count=2", f"{tip}..{revision}") == revision:
             # Remember unsquashed creation attempts too, so recovery verifies
@@ -1486,6 +1496,23 @@ class Repository:
         # A push or PR creation can succeed without returning a response.
         remember_pr_commit(task, commit)
         return commit
+
+    def check_pr_merge_tree(self, ready, tip, published, reviewed, run_git):
+        # A target advance can change the reviewed merge base without changing
+        # the PR's commit count. Equal three-way inputs still give the same merge.
+        if len(ready.merge_bases) == 1:
+            common = run_git(self.path, "merge-base", "--all", tip, published, absent_status=1)
+            if common == ready.merge_bases[0]:
+                trees = run_git(self.path, "rev-parse", published + "^{tree}", reviewed + "^{tree}")
+                published_tree, reviewed_tree = trees.splitlines()
+                if published_tree == reviewed_tree:
+                    return
+        if self.has_merge_driver(self.path, run_git):
+            raise Invalid("Cannot verify the published merge with custom merge drivers configured.")
+        merge_tree = partial(run_git, self.path, "merge-tree", "--write-tree", "--no-messages", tip, absent_status=1)
+        expected = merge_tree(reviewed)
+        if not expected or merge_tree(published) != expected:
+            raise Invalid("The published PR no longer merges like the reviewed revision. Republish before merging.")
 
     def update_pull(self, revision, ready, base_tip, *, publish=nullcontext, automatic=False):
         published_tip = base_tip if not self.original_target or ready.push_destination is not None else None
@@ -1719,7 +1746,7 @@ class Repository:
         return result["canBeRebased"]
 
     def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
-                   publish=nullcontext, automatic=False, single_commit=False):
+                   publish=nullcontext, automatic=False, single_commit=False, verified_tip=None):
         if not self.project:
             raise Invalid("Choose a GitHub repository before merging a pull request.")
         endpoint = f"/pulls/{number}"
@@ -1741,7 +1768,8 @@ class Repository:
                     raise Invalid(f"No repository-enabled merge method is allowed by the GitHub rules for {base}.")
             pull = json.loads(self.github(endpoint, *options, "--jq",
                                          "{node_id,state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
-                                         "base_id:.base.repo.id,revision:.head.sha,mergeable,commits}"))
+                                         "base_id:.base.repo.id,base_revision:.base.sha,revision:.head.sha,"
+                                         "mergeable,commits}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
@@ -1754,6 +1782,8 @@ class Repository:
             raise Invalid("The pull request belongs to a different GitHub repository.")
         if single_commit and pull.get("commits") != 1:
             raise Invalid(f"PR #{number} must contain exactly one commit before automatic merge.")
+        if verified_tip is not None and pull.get("base_revision") != verified_tip:
+            raise MergePending(f"The target of PR #{number} moved. Rechecking the published merge.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:
