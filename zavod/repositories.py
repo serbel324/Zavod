@@ -1024,17 +1024,17 @@ class Repository:
                 nonlocal checkout, attribute_options, isolate, use_merge_command, scratch_git
                 if common == tip:
                     return False
+                if self.project:
+                    if scratch_git is None:
+                        scratch_git = stack.enter_context(self.pr_merge_git(tip, run_git))
+                    return scratch_git("merge-tree", "--write-tree", tip, revision, absent_status=1) is None
                 if checkout is None:
-                    if not self.project:
-                        checkout, tree_attributes = stack.enter_context(
-                            self.local_target(base, run_git=run_git, check=check, probe=True))
-                        if tree_attributes:
-                            attribute_options = (f"--attr-source={tip}",)
-                        use_merge_command = self.has_merge_options(checkout, base, run_git)
-                    else:
-                        checkout = self.path
-                    isolate = use_merge_command or (
-                        (automatic or not self.project) and self.has_merge_driver(checkout, run_git))
+                    checkout, tree_attributes = stack.enter_context(
+                        self.local_target(base, run_git=run_git, check=check, probe=True))
+                    if tree_attributes:
+                        attribute_options = (f"--attr-source={tip}",)
+                    use_merge_command = self.has_merge_options(checkout, base, run_git)
+                    isolate = use_merge_command or self.has_merge_driver(checkout, run_git)
                 if not isolate:
                     return run_git(checkout, *attribute_options, "merge-tree", "--write-tree", tip, revision,
                                    absent_status=1) is None
@@ -1501,7 +1501,8 @@ class Repository:
             # output must not become part of the published tree without review.
             if self.has_merge_driver(self.path, run_git):
                 raise Invalid("Cannot squash multiple merge bases with custom merge drivers configured.")
-            tree = run_git(self.path, "merge-tree", "--write-tree", "--no-messages", tip, revision)
+            with self.pr_merge_git(tip, run_git) as merge_git:
+                tree = merge_git("merge-tree", "--write-tree", "--no-messages", tip, revision)
             parents.extend(("-p", tip))
 
         # Reuse the reviewed metadata so retries produce the same object ID.
@@ -1556,19 +1557,36 @@ class Repository:
 
     @contextmanager
     def pr_merge_git(self, tip, run_git):
-        if not self.has_merge_driver(self.path, run_git):
-            yield partial(run_git, self.path)
-            return
-        # GitHub doesn't run local merge drivers. Share only the objects and
-        # use the target's committed attributes for both sides of the comparison.
+        # Even built-in merge rules can come from .git/info/attributes. Share
+        # only objects and use the fetched target's attributes for hosted merges.
         env = dict.fromkeys(run_git(self.path, "rev-parse", "--local-env-vars").splitlines())
         env.update(SCRATCH_CONFIG_ENV)
+        env.update(GIT_ATTR_SOURCE=None, GIT_ATTR_NOSYSTEM="1")
         with tempfile.TemporaryDirectory(prefix="zavod-pr-") as directory:
+            scratch = Path(directory)
+            modules = run_git(self.path, "rev-parse", "--verify", "--quiet", tip + ":.gitmodules", absent_status=1)
+            configured_paths = modules and run_git(self.path, "config", "--local", "--bool", "--get",
+                                                   "extensions.submodulePathConfig", absent_status=1) == "true"
+            options = ("-c", "init.defaultSubmodulePathConfig=true") if configured_paths else ()
             object_format = run_git(self.path, "rev-parse", "--show-object-format")
-            run_git(directory, "init", "--bare", "--template=", f"--object-format={object_format}", env=env)
+            run_git(scratch, *options, "init", "--template=", f"--object-format={object_format}", env=env)
             objects = run_git(self.path, "rev-parse", "--path-format=absolute", "--git-path", "objects")
-            env.update(GIT_OBJECT_DIRECTORY=objects, GIT_ATTR_SOURCE=tip, GIT_ATTR_NOSYSTEM="1")
-            yield partial(run_git, directory, "-c", f"core.attributesFile={os.devnull}", env=env)
+            merge_env = dict(env, GIT_OBJECT_DIRECTORY=objects)
+            merge_git = partial(run_git, scratch, "-c", f"core.attributesFile={os.devnull}", env=merge_env)
+            if not modules and supports_tree_attributes(self.path, run_git):
+                merge_env["GIT_ATTR_SOURCE"] = tip
+            else:
+                # Older merge-tree reads attributes from the worktree, not the index.
+                info = scratch / ".git/info"
+                info.mkdir(exist_ok=True)
+                (info / "sparse-checkout").write_text(".gitattributes\n/.gitmodules\n")
+                merge_git("-c", "core.sparseCheckout=true", "read-tree", "--reset", "-u", tip)
+            if modules:
+                # Git needs the fetched submodule history to compare divergent gitlinks.
+                clone = partial(run_git, scratch, "clone", "--quiet", "--shared", "--mirror", "--template=", "--",
+                                env=dict(env, GIT_ALLOW_PROTOCOL="file"))
+                mirror_submodules(self.path, scratch, run_git, merge_git, clone, configured_paths=configured_paths)
+            yield merge_git
 
     def update_pull(self, revision, ready, base_tip, *, publish=nullcontext, automatic=False):
         published_tip = base_tip if not self.original_target or ready.push_destination is not None else None
@@ -2676,6 +2694,12 @@ def remove_temporary_target(path, directory, lock_fd):
     record.unlink()
 
 
+def supports_tree_attributes(checkout, run_git):
+    # Git 2.43 fixed merge-tree with --attr-source.
+    version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
+    return version is not None and tuple(map(int, version.groups())) >= (2, 43)
+
+
 def target_checkout(path, base, run_git):
     checkout = run_git(path, "for-each-ref", "--format=%(worktreepath)", f"refs/heads/{base}",
                        preserve_output=True).removesuffix("\n")
@@ -2726,10 +2750,7 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
             attributes_file = run_git(checkout, "config", "--path", "--get", "core.attributesFile", absent_status=1)
             needs_checkout = bool(attributes_file and not Path(attributes_file).is_absolute())
             if not needs_checkout and delivery_tip is None:
-                version = re.match(r"git version (\d+)\.(\d+)", run_git(checkout, "version"))
-                supports_tree_attributes = version is not None and tuple(map(int, version.groups())) >= (2, 43)
-                # Git 2.43 fixed merge-tree with --attr-source. An explicit source takes precedence.
-                tree_attributes = (supports_tree_attributes and "GIT_ATTR_SOURCE" not in os.environ
+                tree_attributes = (supports_tree_attributes(checkout, run_git) and "GIT_ATTR_SOURCE" not in os.environ
                                    and run_git(checkout, "config", "--get", "attr.tree", absent_status=1) is None)
                 needs_checkout = not tree_attributes
         if needs_checkout:
