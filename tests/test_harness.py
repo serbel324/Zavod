@@ -7324,11 +7324,26 @@ signal.pause()
     def test_manual_pr_defers_claimed_auto_merge_until_retry_after(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=403, claim_before_creation=True)
 
+    def test_manual_pr_retries_auto_merge_after_rate_limited_rules_lookup(self):
+        self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, claim_before_creation=True)
+
+    def test_manual_pr_rejects_a_replaced_head_after_rate_limited_rules_lookup(self):
+        self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, replace_head=True)
+
+    def test_manual_pr_recovers_auto_merge_after_lost_creation_response_on_reserved_ref(self):
+        self.check_created_pr_auto_merge(manual=True, timeout_at="creation")
+
+    def test_manual_pr_clears_creation_intent_after_rejection(self):
+        self.check_created_pr_auto_merge(manual=True, reject_creation=True)
+
     def test_manual_pr_rejects_a_replaced_head_after_rate_limit(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=403, replace_head=True)
 
     def test_created_pr_does_not_repeat_an_unconfirmed_auto_merge_mutation(self):
         self.check_created_pr_auto_merge(manual=False, timeout_at="mutation")
+
+    def test_manual_pr_does_not_repeat_an_unconfirmed_auto_merge_mutation(self):
+        self.check_created_pr_auto_merge(manual=True, timeout_at="mutation")
 
     def test_manual_squash_keeps_target_validation_in_zavod(self):
         self.check_created_pr_auto_merge(manual=True, squash=True)
@@ -7344,7 +7359,7 @@ signal.pause()
 
     def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False,
                                     merge_during_poll=False, refresh_overview=False, rate_limit_status=None,
-                                    claim_before_creation=False):
+                                    claim_before_creation=False, reject_creation=False):
         if merge_during_poll or refresh_overview:
             other = self.cmd("draft", title="cycle", experiments=False)
             self.cmd("submit", task=other["id"])
@@ -7353,6 +7368,8 @@ signal.pause()
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
+        if manual and timeout_at == "creation":
+            git(self.repo, "push", str(remote), f"main:refs/heads/{task['branch']}")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=8, node_id="PR_fixture", head=task["branch"], base="stable", base_revision=task["base"],
                     draft=False, state="open", mergeable=None, commits=1, source_id=1, base_id=1, merged=False)
@@ -7360,7 +7377,8 @@ signal.pause()
         if rate_limit_status == 200:
             github_api = Repository(self.repo).github_api
         defer_listing = manual
-        defer_rules = timeout_at == "rules"
+        rules_limited = rate_limit_status == 429
+        defer_rules = timeout_at == "rules" or rules_limited
 
         def land_pull():
             git(self.repo, "merge", "--no-ff", "-m", "GitHub auto-merge", pull["revision"])
@@ -7385,6 +7403,8 @@ signal.pause()
             if endpoint.startswith("/rules/"):
                 if defer_rules:
                     defer_rules = False
+                    if rules_limited:
+                        raise GitHubError("Rules rate limit", status=429, headers={"retry-after": "120"})
                     raise GitHubTimeout("Rules temporarily unavailable")
                 if merge_during_poll and pull.get("auto_merge"):
                     land_pull()
@@ -7396,7 +7416,11 @@ signal.pause()
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
             self.assertNotIn("revision", pull)
-            pull["revision"] = git(remote, "rev-parse", task["branch"])
+            pull["head"] = next(arg.removeprefix("head=") for arg in args if arg.startswith("head="))
+            pull["revision"] = git(remote, "rev-parse", pull["head"])
+            if reject_creation:
+                self.assertIn("--include", args)
+                raise GitHubError("PR already exists", status=422)
             if timeout_at == "creation":
                 raise GitHubTimeout("Lost the creation response")
             return "8"
@@ -7409,7 +7433,7 @@ signal.pause()
             self.assertIn("id=PR_fixture", args)
             self.assertIn("method=MERGE", args)
             self.assertIn(f"head={pull['revision']}", args)
-            if rate_limit_status and mutation.call_count == 1:
+            if rate_limit_status in (200, 403) and mutation.call_count == 1:
                 self.assertIn("--include", args)
                 if rate_limit_status == 200:
                     response = subprocess.CompletedProcess(
@@ -7452,11 +7476,23 @@ signal.pause()
                     now = self.store.next_retry_at()
                     claimed = self.store.claim(1)
                     self.assertIsNone(claimed["auto_merge_destination"])
-            if manual:
+            if manual and (timeout_at == "creation" or reject_creation):
+                with self.assertRaises(GitHubError if reject_creation else GitHubTimeout):
+                    self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
+                             task=task["id"], revision=approved)
+                mutation.assert_not_called()
+                if reject_creation:
+                    # The matching PR belongs to a competing creator.
+                    retry()
+                    self.wait(lambda: (self.store.next_retry_at() or 0) > now)
+                    mutation.assert_not_called()
+                    return
+                self.assertNotEqual(pull["head"], task["branch"])
+            elif manual:
                 result = self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
                                   task=task["id"], revision=approved)
                 self.assertEqual(result["number"], 8)
-                if replace_head or squash or rate_limit_status:
+                if replace_head or squash or rate_limit_status or timeout_at:
                     self.assertIn("warning", result)
                     self.assertNotIn("auto_merge", result)
                 else:
@@ -7469,9 +7505,12 @@ signal.pause()
                 self.service.work(claimed, control, self.store.config())
                 self.assertEqual(provider.call_count, reads)
             if rate_limit_status:
-                mutation.assert_called_once()
                 self.assertEqual(self.store.next_retry_at(), now + 120)
-                self.assertIn(f"head={approved}", mutation.call_args.args)
+                if rules_limited:
+                    mutation.assert_not_called()
+                else:
+                    mutation.assert_called_once()
+                    self.assertIn(f"head={approved}", mutation.call_args.args)
             if timeout_at in ("creation", "rules"):
                 mutation.assert_not_called()
             retry_enablement = rate_limit_status and not replace_head
@@ -7488,10 +7527,13 @@ signal.pause()
                 mutation.assert_not_called()
                 return
             expected_mutations = 2 if retry_enablement else 1
+            if rules_limited:
+                expected_mutations -= 1
             self.assertEqual(mutation.call_count, expected_mutations)
             self.assertEqual(pin["revision"], approved)
-            self.assertIn(f"head={approved}", mutation.call_args.args)
-            if manual and not refresh_overview and not rate_limit_status:
+            if expected_mutations:
+                self.assertIn(f"head={approved}", mutation.call_args.args)
+            if manual and not refresh_overview and not rate_limit_status and not timeout_at:
                 return
             if refresh_overview:
                 land_pull()
@@ -7509,7 +7551,7 @@ signal.pause()
                     delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
                     self.assertEqual(delivery["pull_pins"], [pin])
                     self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
-                    mutation.assert_called_once()
+                    self.assertEqual(mutation.call_count, expected_mutations)
                     return
                 self.wait(lambda: (self.store.next_retry_at() or 0) > now)
                 self.assertEqual(self.store.task(task["id"])["state"], "delivered")

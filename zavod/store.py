@@ -1081,6 +1081,10 @@ class Store:
         self.db.execute("UPDATE jobs SET auto_merge_destination=?,retry_at=max(retry_at,?) WHERE id=?",
                         (json.dumps(destination), retry_at, job["id"]))
 
+    def save_auto_merge_destinations(self, jobs, destination, *, retry_at=0):
+        for job in jobs:
+            self.save_auto_merge_destination(job, destination, retry_at=retry_at)
+
     def pin_manual_auto_merge(self, task, destination):
         pinned = []
         jobs = self.rows("""SELECT id,auto_merge_destination FROM jobs
@@ -1095,7 +1099,7 @@ class Store:
                         or current.get("repository_id") != destination["repository_id"]
                         or current["base"] != destination["base"]
                         or current.get("publishing_id", current["repository_id"]) != destination["source_id"]
-                        or current.get("creating_head", destination["head"]) != destination["head"]):
+                        or current.get("creating_head", destination["creating_head"]) != destination["creating_head"]):
                     continue
             self.save_auto_merge_destination(job, destination)
             pinned.append(job)

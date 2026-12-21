@@ -416,13 +416,32 @@ class Service:
                 result, merged = repository.merge_pull(
                     number, base, revision, repository_id=details["id"] if details else None, deliveries=tasks)
             else:
+                destination = None
+                enable_jobs = ()
+
+                def remember_creation(head):
+                    nonlocal destination, enable_jobs
+                    # The POST may succeed without returning a number. Use the actual reserved ref.
+                    with self.changed, self.store.db:
+                        if head is None:
+                            del destination["creating_head"]
+                            self.store.save_auto_merge_destinations(enable_jobs, destination)
+                            return
+                        destination = repository.pull_pin(base, {"number": None, "creating_head": head,
+                                                                "project": repository.project,
+                                                                "source_id": repository.source_details["id"]})
+                        if repository.original_target:
+                            destination["publishing_id"] = destination["source_id"]
+                        enable_jobs = self.store.pin_manual_auto_merge(task, destination)
+
                 expected_pull = None
                 if name == "update-pr":
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
                 result = repository.integrate(name, task, base, expected_pull=expected_pull,
                                               reserve_publication_branch=self.reserve_publication_branch,
-                                              remember_pr_commit=self.remember_pr_commit)
+                                              remember_pr_commit=self.remember_pr_commit,
+                                              remember_creation=remember_creation)
                 if name == "merge-branch":
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
@@ -438,6 +457,10 @@ class Service:
                         pin = repository.pull_pin(base, pull)
                         if name == "create-pr":
                             pin["single_commit"] = True
+                            if destination is not None:
+                                # Pin before preparation so even a failed rules read leaves a retryable request.
+                                destination.update(pin, head=destination.pop("creating_head"), enable_auto_merge=True)
+                                self.store.save_auto_merge_destinations(enable_jobs, destination)
                         self.store.remember_pull(task, pin)
                 if name == "repository-status":
                     if branch_status.next_history_start is None:
@@ -455,21 +478,20 @@ class Service:
                     if pin["revision"] != task["revision"]:
                         result["warning"] = ("GitHub auto-merge was left off because Zavod must recheck "
                                              "the squash against the target.")
+                    elif destination is None:
+                        result["warning"] = ("Check auto-merge on GitHub. The target repository does not report "
+                                             "auto-merge as enabled.")
                     else:
-                        # The publication is already recorded even if the second write fails.
-                        head = result.get("branch", repository.delivery_head(task))
-                        destination = {**pin, "project": repository.project, "head": head,
-                                       "source_id": repository.source_details["id"]}
-                        if repository.original_target:
-                            destination["publishing_id"] = destination["source_id"]
                         publish = partial(self.publish_remote, repository, task["id"], Control(), destination,
-                                          manual_revision=task["revision"])
+                                          manual_revision=task["revision"], enable_jobs=enable_jobs)
                         try:
-                            if not repository.destination_details().get("allow_auto_merge"):
-                                raise Invalid("The target repository does not report auto-merge as enabled.")
-                            repository.enable_pull_auto_merge(pin, head, publish=publish)
+                            repository.enable_pull_auto_merge(pin, destination["head"], publish=publish)
                             result["auto_merge"] = True
                         except Invalid as error:
+                            if enable_jobs and isinstance(error, MergePending) and destination.get("enable_auto_merge"):
+                                retry_at = max(time() + GITHUB_MERGE_RETRY_INTERVAL, error.retry_at or 0)
+                                with self.changed, self.store.db:
+                                    self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at)
                             result["warning"] = f"Check auto-merge on GitHub. {error}"
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
@@ -1028,39 +1050,33 @@ class Service:
                 self.changed.notify_all()
 
     @contextmanager
-    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, enable_job=None):
+    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, enable_jobs=()):
         control.check()
         repository.check_auto_merge_write(destination)
-        retry_jobs = ()
         with self.changed:
             if manual_revision is not None:
                 task = self.store.delivered_task(task_id, str(repository.path), manual_revision)
                 if task_id in self.deleting or not task["auto_merge"]:
                     raise Invalid("The task is no longer awaiting automatic merge.")
-                # GitHub can land this PR before the waiting worker sees it open.
-                with self.store.db:
-                    retry_jobs = self.store.pin_manual_auto_merge(task, destination)
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
-            if enable_job is not None:
+            if enable_jobs:
                 # Retry failed preparation, but reconcile a possibly sent mutation by reading the pinned PR.
-                retry_jobs = (enable_job,)
                 del destination["enable_auto_merge"]
                 with self.store.db:
-                    self.store.save_auto_merge_destination(enable_job, destination)
+                    self.store.save_auto_merge_destinations(enable_jobs, destination)
             self.publishing_remote.add(task_id)
         may_have_changed = True
         try:
             yield
         except GitHubError as error:
             may_have_changed = error.is_ambiguous()
-            if retry_jobs and (retry_at := error.rate_limit_retry_at()) is not None:
+            if enable_jobs and (retry_at := error.rate_limit_retry_at()) is not None:
                 # GitHub explicitly rejected the mutation, so it is safe to retry after the deadline.
                 with self.changed, self.store.db:
-                    destination["enable_auto_merge"] = True
-                    for job in retry_jobs:
-                        self.store.save_auto_merge_destination(job, destination, retry_at=retry_at)
+                    pending = {**destination, "enable_auto_merge": True}
+                    self.store.save_auto_merge_destinations(enable_jobs, pending, retry_at=retry_at)
             raise
         finally:
             path = str(repository.path)
@@ -1158,9 +1174,6 @@ class Service:
                     def remember_creation(head):
                         # The POST can succeed without returning a number. Record the actual ref after
                         # any branch reservation, scoped to this job's approved SHA and destination.
-                        if (pr_revision != revision or not task["auto_merge"]
-                                or not repository.destination_details().get("allow_auto_merge")):
-                            return
                         with self.changed, self.store.db:
                             if head is None:
                                 destination.pop("creating_head", None)
@@ -1192,12 +1205,11 @@ class Service:
                         # Keep it on the path that rechecks the merge tree before each PUT.
                         if pr_revision != revision:
                             destination["revision"] = pr_revision
-                        elif ((not pull or recovered_creation) and task["auto_merge"]
-                              and repository.destination_details().get("allow_auto_merge")):
+                        elif (not pull or recovered_creation) and repository.can_enable_auto_merge(task, pr_revision):
                             destination["enable_auto_merge"] = True
                         self.store.save_auto_merge_destination(job, destination)
                 if destination.get("enable_auto_merge"):
-                    enable = partial(self.publish_remote, repository, task_id, control, destination, enable_job=job)
+                    enable = partial(self.publish_remote, repository, task_id, control, destination, enable_jobs=(job,))
                     repository.enable_pull_auto_merge(pin, head, publish=enable)
                     raise MergePending(f"Waiting for GitHub to auto-merge PR #{number}.")
                 result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,

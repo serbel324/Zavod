@@ -1451,7 +1451,8 @@ class Repository:
                 tasks, base, pulls, fetch_refs, merged_revision=merged_revision,
                 run_git=run_git, automatic=automatic, check=check)
 
-    def integrate(self, command, task, base, *, expected_pull=None, reserve_publication_branch, remember_pr_commit):
+    def integrate(self, command, task, base, *, expected_pull=None, reserve_publication_branch, remember_pr_commit,
+                  remember_creation=None):
         if (command in ("create-pr", "update-pr")) != bool(self.project):
             raise Invalid("The repository destination changed. Refresh before continuing.")
         with ExitStack() as fetch_refs:
@@ -1471,7 +1472,8 @@ class Repository:
                 if pull:
                     raise Invalid("This branch already has an open pull request. Refresh before updating it.")
                 revision = self.pr_revision(task, ready, status.tip, remember_pr_commit)
-                result = self.create_pr(task, base, revision, reserve_publication_branch, fork_tip)
+                result = self.create_pr(task, base, revision, reserve_publication_branch, fork_tip,
+                                        remember_creation=remember_creation)
                 return {**result, "pull_revision": revision}
         return self.merge_branch(task, base)
 
@@ -1672,6 +1674,10 @@ class Repository:
             raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
         return {"revision": tip, "hook_error": hook_error} if hook_error else {"revision": tip}
 
+    def can_enable_auto_merge(self, task, revision):
+        # Synthetic squashes require a fresh merge-tree check whenever the target moves.
+        return task["auto_merge"] and revision == task["revision"] and self.destination_details().get("allow_auto_merge")
+
     def create_pr(self, task, base, revision, reserve_publication_branch, fork_tip, *, publish=nullcontext, automatic=False,
                   remember_creation=None):
         original = self.original_target
@@ -1714,7 +1720,9 @@ class Repository:
         if original:
             pull_head = f"{self.source_details['owner']}:{head}"
             head_repo = ["-f", f"head_repo={self.source_details['name']}"]
-        options = ("--include",) if automatic else ()
+        if remember_creation is not None and not self.can_enable_auto_merge(task, revision):
+            remember_creation = None
+        options = ("--include",) if automatic or remember_creation is not None else ()
         # GitHub resolves both branch names at creation. A target rewind can
         # expose extra commits even when the head still matches the pushed SHA.
         confirmed = (f'select(.head.sha == "{revision}" and .head.ref == {json.dumps(head)} '
