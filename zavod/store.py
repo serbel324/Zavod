@@ -760,11 +760,11 @@ class Store:
         self.message(task_id, "scheduler", message, revision, job_id)
         return job_id
 
-    def new_issue(self, task, opener, body, job=None, *, speaker=None):
+    def new_issue(self, task, opener, body, job=None, *, speaker=None, revision=None):
         body = nonempty(body, "issue")
         issue = self.db.execute("INSERT INTO issues(task,opener,body) VALUES(?,?,?)",
                                 (task, opener, body)).lastrowid
-        self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", job=job)
+        self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", revision, job)
         return issue
 
     def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
@@ -929,10 +929,10 @@ class Store:
                             (task_id, turn_id, turn_id))
         elif cmd == "review-design":
             return self.review_design(task, data)
+        elif cmd == "review-line":
+            return self.review_line(task, data)
         elif cmd == "issue":
-            if task["state"] in ("delivered", "merged"):
-                raise Invalid("Open a new task for findings after delivery")
-            self.new_issue(task_id, "user", data.get("message"))
+            self.open_user_issue(task, data.get("message"))
         elif cmd in ("dismiss", "resolve"):
             reason = data.get("reason")
             nonempty(reason, "reason")
@@ -953,14 +953,45 @@ class Store:
             raise Invalid("Unknown command")
         return self.task(task_id)
 
-    def queue_helper(self, task, data):
+    def open_user_issue(self, task, body, *, revision=None):
+        if task["state"] in ("delivered", "merged"):
+            raise Invalid("Open a new task for findings after delivery")
+        return self.new_issue(task["id"], "user", body, revision=revision)
+
+    def review_line(self, task, data):
+        # Check both ends of the displayed comparison in the same transaction as the write.
+        self.select_repository(task["repository"])
+        if (task["state"] == "draft" or task["base"] == task["revision"]
+                or data.get("base") != task["base"] or data.get("revision") != task["revision"]):
+            raise Invalid("The comparison changed. Reopen the line on the current diff.")
+        side = data.get("side")
+        line = integer(data.get("line"), "line")
+        path = data.get("path")
+        if not isinstance(path, str) or not path:
+            raise Invalid("Choose a file in the diff.")
+        if path != path.strip():
+            path = json.dumps(path, ensure_ascii=False)
+        if side not in ("base", "revision") or line < 1:
+            raise Invalid("Choose a line on the base or revision side of the diff.")
+        message = nonempty(data.get("message"), "message")
+        location = f"{side} {task[side]}"
+        if side == "base":
+            location += f", removed in {task['revision']}"
+        body = f"{path}:{line} ({location})\n{message}"
+        if data.get("action") == "helper":
+            return self.queue_helper(task["id"], {"message": body}, revision=task["revision"])
+        if data.get("action") != "issue":
+            raise Invalid("Choose whether to ask the helper or open an issue.")
+        return {"issue": self.open_user_issue(task, body, revision=task["revision"])}
+
+    def queue_helper(self, task, data, *, revision=None):
         request = nonempty(data.get("message"), "message")
         repository = None
         if task is None:
             selector = data.get("repo")
             repository = self.select_repository(self.config()["repository"] if selector is None else selector)
-        job = self.enqueue(task, "help", request=request, repository=repository)
-        self.message(task, "user", request, job=job)
+        job = self.enqueue(task, "help", revision, request=request, repository=repository)
+        self.message(task, "user", request, revision, job)
         return self.job(job)
 
     def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None):

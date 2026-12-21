@@ -190,7 +190,8 @@ class Service:
         run_git = guarded_local_git()
         checkout = self.workspace.checkout(task["repository"], run_git)
         with tempfile.NamedTemporaryFile() as output:
-            run_git(checkout, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
+            run_git(checkout, "-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/",
+                    "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
                     "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
                     task["base"], task["revision"], "--")
             patch = output.read(TASK_DIFF_LIMIT + 1)

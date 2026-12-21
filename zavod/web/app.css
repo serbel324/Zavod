@@ -326,11 +326,47 @@ label.check { display: flex; align-items: center; gap: 9px }
 .tabs .review-control, .panel-title .review-control { margin-left: auto }
 .order-body { padding: 16px var(--gutter); overflow-wrap: anywhere }
 .order-body .sections { gap: 17px; line-height: 1.53; grid-template-columns: minmax(0, 1fr) }
-.task-diff { margin: 10px 0 0; padding: 10px; white-space: pre-wrap; tab-size: 4;
-  font: .8125rem/1.5 var(--mono); background: var(--base); border: 1px solid var(--line); border-radius: 6px }
+.branch-diff > .mono { color: var(--dim); margin-top: 4px }
+.diff-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 0;
+  position: sticky; top: 0; z-index: 1; background: var(--paper); border-bottom: 1px solid var(--line) }
+.diff-tools select { flex: 1 1 140px; max-width: 32rem; margin-right: auto }
+.diff-stats { white-space: nowrap; font: 600 .8125rem var(--mono) }
+.diff-stats span:first-child { color: var(--green) }
+.diff-stats span:last-child { color: var(--red) }
+.diff-file { margin-top: 12px; border: 1px solid var(--divider); border-radius: 6px; scroll-margin-top: 64px }
+.diff-file summary { display: flex; align-items: center; gap: 10px; padding: 9px 12px; color: var(--ink);
+  background: var(--base); border-radius: 6px; list-style: none }
+.diff-file summary::-webkit-details-marker { display: none }
+.diff-file summary::before { content: ""; flex: none; width: 6px; height: 6px; border: solid var(--dim);
+  border-width: 0 2px 2px 0; transform: rotate(-45deg) }
+.diff-file[open] summary::before { transform: rotate(45deg) }
+.diff-file summary:hover { background: var(--soft) }
+.diff-file summary .mono { font-size: .8125rem; font-weight: 600; white-space: pre-wrap }
+.diff-file .diff-stats { margin-left: auto }
+.task-diff, .review-snippet { font: .8125rem/1.6 var(--mono); tab-size: 4; overflow-wrap: anywhere }
+.review-snippet { white-space: pre-wrap; background: var(--base); padding: 8px; max-height: 10rem; overflow: auto }
+.task-diff { border-top: 1px solid var(--line) }
+.diff-meta, .task-diff .hunk { padding: 1px 12px; color: var(--dim); white-space: pre-wrap }
+.diff-row { display: grid; grid-template-columns: 6ch 6ch 4ch minmax(0, 1fr); padding-right: 8px }
+.diff-row > :last-child { white-space: pre-wrap }
+.gutter { text-align: right; padding-right: 1ch; color: var(--dim); user-select: none;
+  border-right: 1px solid color-mix(in srgb, currentColor 14%, transparent) }
+.line-action { text-align: center; user-select: none }
+.work-order .line-action button { min-height: 0; width: 24px; padding: 0; border: none;
+  font: bold 1rem/1.3 var(--mono); background: transparent; color: var(--brand) }
+@media (hover: hover) {
+  .diff-row:not(:hover) .line-action button:not(:focus-visible) { opacity: 0 }
+}
+.diff-row:hover .line-action button, .line-action button:focus-visible { background: var(--brand); color: var(--on-brand) }
 .task-diff .hunk { color: var(--blue); background: var(--sky) }
-.task-diff .added { color: var(--green); background: var(--sage) }
-.task-diff .removed { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--paper)) }
+.diff-row.added { color: var(--green); background: var(--sage) }
+.diff-row.removed { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--paper)) }
+@media (max-width: 700px) {
+  .diff-tools { position: static; gap: 6px }
+  .diff-tools select { flex-basis: 100%; order: 1; max-width: none }
+  .diff-file { scroll-margin-top: 8px }
+  .diff-row { grid-template-columns: 5ch 5ch 4ch minmax(0, 1fr) }
+}
 .task-facts { padding-top: 7px; border-top: 1px solid var(--line) }
 .task-facts summary { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: .75rem; list-style: none }
 .task-facts summary:hover { color: var(--ink) }
