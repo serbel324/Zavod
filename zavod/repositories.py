@@ -1380,13 +1380,13 @@ class Repository:
                 raise Invalid("The publishing repository changed since automatic merge started.")
         return base, repository_id
 
-    def check_auto_merge_confirmation(self):
-        if self.origin_confirmation is not None:
+    def check_auto_merge_confirmation(self, *, origin_confirmation=None):
+        if self.origin_confirmation is not None and origin_confirmation != self.origin_confirmation:
             raise Invalid("Confirm the verified origin in Repository Overview before merging manually.")
 
-    def check_auto_merge_write(self, destination):
+    def check_auto_merge_write(self, destination, *, origin_confirmation=None):
         with retry_github_reads():
-            self.check_auto_merge_confirmation()
+            self.check_auto_merge_confirmation(origin_confirmation=origin_confirmation)
             base, _ = self.auto_merge_target(destination)
             if self.original_target:
                 source = self.repository_details(project=self.source_project)

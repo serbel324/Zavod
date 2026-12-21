@@ -4964,11 +4964,15 @@ signal.pause()
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_verified_origin_supports_pr_operations_with_an_unavailable_secondary_remote(self):
-        task = self.submit("Publish to the verified origin")
-        self.service.start()
-        self.wait_idle()
+        self.check_confirmed_origin_creation(replace_origin=False)
+
+    def test_confirmed_origin_cannot_be_replaced_before_enabling_auto_merge(self):
+        self.check_confirmed_origin_creation(replace_origin=True)
+
+    def check_confirmed_origin_creation(self, *, replace_origin):
+        draft = self.cmd("draft", title="Publish to the verified origin", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
         self.cmd("config", auto_resolve_conflicts=False)
-        approved = self.store.task(task["id"])["revision"]
         ref = f"refs/heads/{task['branch']}"
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
@@ -4977,6 +4981,7 @@ signal.pause()
         stale = "github.com/team/deleted"
         git(self.repo, "remote", "add", "origin", f"https://{project}.git")
         git(self.repo, "remote", "add", "stale", f"https://{stale}.git")
+        details = dict(id=1, base="stable", owner="team", squash=True, allow_auto_merge=True)
         opened = False
         merged = False
         merge_revision = "2" * 40
@@ -4988,8 +4993,8 @@ signal.pause()
                 raise Invalid("gh: Not Found (HTTP 404)")
             self.assertEqual(project or repository.project, "github.com/team/project")
             if not endpoint:
-                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
-            if "state=closed" in args:
+                return json.dumps(details)
+            if "state=closed" in args or endpoint == "/rules/branches/stable?per_page=100":
                 return ""
             if endpoint == "/pulls" and "POST" in args:
                 self.assertEqual(git(remote, "rev-parse", ref), approved)
@@ -4999,21 +5004,28 @@ signal.pause()
                 self.assertIn(f"sha={git(remote, 'rev-parse', ref)}", args)
                 merged = True
                 return json.dumps(dict(merged=True, sha=merge_revision))
-            pull = dict(number=8, head=task["branch"], base="stable", title=task["title"],
+            pull = dict(number=8, node_id="PR_origin", commits=1, head=task["branch"], base="stable", title=task["title"],
                         source="team/project", source_id=1, base_id=1, state="open", draft=False,
                         mergeable=True, merged=merged, revision=git(remote, "rev-parse", ref) if opened else None)
             if endpoint.startswith("/pulls?"):
                 return json.dumps(pull) if opened and not merged else ""
             self.assertEqual(endpoint, "/pulls/8")
+            if replace_origin:
+                # The same URL resolves to a different repository after the PR read.
+                details["id"] = 2
             return json.dumps(pull)
 
         def transport(checkout, *args, environment=None, **options):
             self.assertEqual(transport_endpoint(environment), f"https://{project}.git")
             return local_transport(checkout, args, remote, environment, **options)
 
-        request = dict(repo="source", project=project, base="stable", task=task["id"], revision=approved)
-        with patch.object(Repository, "github", autospec=True, side_effect=github), \
-                patch("zavod.repositories.network_git", side_effect=transport) as network:
+        with (patch.object(Repository, "github", autospec=True, side_effect=github),
+              patch.object(Repository, "github_api") as mutation,
+              patch("zavod.repositories.network_git", side_effect=transport) as network):
+            self.service.start()
+            self.wait_idle()
+            approved = self.store.task(task["id"])["revision"]
+            request = dict(repo="source", project=project, base="stable", task=task["id"], revision=approved)
             status = self.cmd("repository-status", repo="source")
             self.assertIn("stale", status["discovery_warning"])
             self.assertNotIn("destination_error", status)
@@ -5025,8 +5037,26 @@ signal.pause()
                 with self.assertRaises(Invalid):
                     self.cmd("create-pr", **request, origin_confirmation=confirmation)
             network.assert_not_called()
+            self.assertFalse(opened)
+            mutation.assert_not_called()
             request["origin_confirmation"] = status["origin_confirmation"]
-            self.assertEqual(self.cmd("create-pr", **request), {"number": 8})
+            mutation.return_value = json.dumps(dict(id="PR_origin", baseRefName="stable", headRefOid=approved,
+                                                    autoMergeRequest=dict(mergeMethod="SQUASH")))
+            result = self.cmd("create-pr", **request)
+            if replace_origin:
+                self.assertEqual(result["number"], 8)
+                self.assertIn("warning", result)
+                mutation.assert_not_called()
+                pin, = self.store.delivered_task(task["id"], str(self.repo), approved)["pull_pins"]
+                self.assertEqual((pin["repository_id"], pin["number"], pin["revision"]), (1, 8, approved))
+                return
+            self.assertEqual(result, {"number": 8, "auto_merge": True})
+            mutation.assert_called_once()
+            query = next(arg for arg in mutation.call_args.args if arg.startswith("query="))
+            self.assertIn("enablePullRequestAutoMerge", query)
+            self.assertIn("expectedHeadOid: $head", query)
+            self.assertIn("id=PR_origin", mutation.call_args.args)
+            self.assertIn(f"head={approved}", mutation.call_args.args)
             status = self.cmd("repository-status", repo="source")
             self.assertEqual([pr["number"] for pr in status["pulls"]], [8])
 

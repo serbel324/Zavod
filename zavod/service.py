@@ -392,15 +392,16 @@ class Service:
                     self.invalidate_repository(path, linked=linked)
                     self.notify()
                 return result
+            origin_confirmation = data.get("origin_confirmation")
             if name != "repository-status":
                 repository.configure_destination(upstream_id, fork_identity)
-                repository.check_project(project, source_project, origin_confirmation=data.get("origin_confirmation"))
+                repository.check_project(project, source_project, origin_confirmation=origin_confirmation)
             base = data.get("base")
             merged = []
             if name == "repository-status":
                 result, branch_status = repository.status(
                     tasks, history_start=history_start, upstream_id=upstream_id, fork_identity=fork_identity,
-                    origin_confirmation=data.get("origin_confirmation"))
+                    origin_confirmation=origin_confirmation)
                 merged = [(task["branch"], task["revision"]) for task in branch_status.merged]
             elif name == "resolve-conflicts":
                 target, pull = repository.conflict_target(task, base, fetch_refs)
@@ -483,7 +484,8 @@ class Service:
                                              "auto-merge as enabled.")
                     else:
                         publish = partial(self.publish_remote, repository, task["id"], Control(), destination,
-                                          manual_revision=task["revision"], enable_jobs=enable_jobs)
+                                          manual_revision=task["revision"], origin_confirmation=origin_confirmation,
+                                          enable_jobs=enable_jobs)
                         try:
                             repository.enable_pull_auto_merge(pin, destination["head"], publish=publish)
                             result["auto_merge"] = True
@@ -1050,9 +1052,10 @@ class Service:
                 self.changed.notify_all()
 
     @contextmanager
-    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, enable_jobs=()):
+    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, origin_confirmation=None,
+                       enable_jobs=()):
         control.check()
-        repository.check_auto_merge_write(destination)
+        repository.check_auto_merge_write(destination, origin_confirmation=origin_confirmation)
         with self.changed:
             if manual_revision is not None:
                 task = self.store.delivered_task(task_id, str(repository.path), manual_revision)
