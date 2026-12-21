@@ -4335,6 +4335,72 @@ signal.pause()
             self.assertEqual(confirmation["revision"], resolved["revision"])
             self.assertIn("PR #7", confirmation["body"])
 
+    def test_post_merge_conflict_preserves_manual_and_automatic_publication(self):
+        manual = self.submit("Manual repair")
+        automatic = self.submit("Automatic repair")
+        self.service.start()
+        self.wait_idle()
+        path = str(self.repo)
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        git(self.repo, "push", str(remote), manual["branch"], automatic["branch"])
+        original = git(remote, "rev-parse", manual["branch"])
+        request = dict(repo=path, project="github.com/team/project", base="stable", task=manual["id"])
+
+        def pull(number, task):
+            return dict(number=number, head=task["branch"], base="stable", source_id=1, base_id=1,
+                        state="open", merged=False, revision=git(remote, "rev-parse", task["branch"]))
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, owner="team", base="stable"))
+            if endpoint.startswith("/pulls?"):
+                return "\n".join(map(json.dumps, [pull(7, manual), pull(8, automatic)]))
+            if endpoint in ("/pulls/7", "/pulls/8"):
+                return json.dumps(pull(7, manual) if endpoint == "/pulls/7" else pull(8, automatic))
+            self.assertIn("state=closed", args)
+            return ""
+
+        def advance_target(change):
+            (self.repo / "feature").write_text(change + "\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", change)
+            git(self.repo, "push", str(remote), "main:stable")
+            return git(self.repo, "rev-parse", "HEAD")
+
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            advance_target("First conflict")
+            self.cmd("resolve-conflicts", **request, revision=original)
+            self.wait_idle()
+            self.service.check_pulls(path)
+            self.wait_idle()
+            first = self.store.task(manual["id"])["revision"]
+            self.assertNotEqual(first, original)
+            self.assertNotEqual(self.store.task(automatic["id"])["revision"], git(remote, "rev-parse", automatic["branch"]))
+
+            # Another merge lands before either reviewed repair has been pushed.
+            target = advance_target("Second conflict")
+            with ExitStack() as refs:
+                result = self.service.schedule_post_merge_conflicts(Repository(self.repo), path, "stable", target, refs)
+            self.assertCountEqual(result["conflict_resolution_tasks"], [manual["id"], automatic["id"]])
+            self.wait_idle()
+            self.service.check_pulls(path)
+            for task in (manual, automatic):
+                reviewed = self.cmd("show", task=task["id"])
+                repair, review = reviewed["turns"][-2:]
+                self.assertEqual((repair["merge_target"], review["outcome"]), (target, "approve"))
+                expected = original if task == manual else reviewed["revision"]
+                self.assertEqual(git(remote, "rev-parse", task["branch"]), expected)
+                pin, = self.store.delivered_task(task["id"], path, reviewed["revision"])["pull_pins"]
+                self.assertEqual(pin["revision"], expected)
+                self.assertNotIn("auto_update", pin)
+            final = self.store.task(manual["id"])["revision"]
+            git(self.repo, "merge-base", "--is-ancestor", first, final)
+            self.cmd("update-pr", **request, number=7, revision=final, pull_revision=original)
+            self.assertEqual(git(remote, "rev-parse", manual["branch"]), final)
+
     def test_merge_pull_schedules_conflicts_against_the_fetched_default_branch(self):
         incoming = self.submit("cycle")
         task = self.submit("Published implementation")
@@ -7255,6 +7321,9 @@ signal.pause()
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
+        path = str(self.repo)
+        pull = dict(number=8, head=task["branch"], base="stable", state="open", draft=False,
+                    source_id=1, base_id=1, merged=False)
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -7263,19 +7332,61 @@ signal.pause()
                 return json.dumps(dict(type="merge_queue"))
             if endpoint == "/pulls" and "state=closed" in args:
                 return ""
+            if endpoint == "/pulls" and "POST" in args:
+                pull["revision"] = git(remote, "rev-parse", task["branch"])
+                return "8"
             self.assertIn(endpoint, ("/pulls?state=open&per_page=100", "/pulls/8"))
-            return json.dumps(dict(number=8, head=task["branch"], base="stable", state="open", draft=False,
-                                   source_id=1, base_id=1, revision=git(self.repo, "rev-parse", task["branch"])))
+            if "revision" not in pull:
+                return ""
+            return json.dumps(dict(pull, revision=git(remote, "rev-parse", task["branch"])))
 
         with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
               patch.object(Repository, "github", side_effect=github) as provider):
             self.service.start()
             self.wait_idle()
+            result = self.cmd("show", task=task["id"])
+            turn = result["turns"][-1]
+            self.assertEqual((result["state"], turn["status"], turn["attempts"]), ("delivered", "failed", 1))
+            self.assertIn("Add the pull request to the queue in GitHub", turn["error"])
+
+            (self.repo / "feature").write_text("outside change\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Another PR lands outside Zavod")
+            git(self.repo, "push", str(remote), "main:stable")
+            # The PR disappears between the periodic scan and the new merge turn.
+            with (patch.object(Repository, "query_overview_pulls", return_value=[pull]),
+                  patch.object(Repository, "open_pulls", return_value=[])):
+                self.service.check_pulls(path)
+                self.wait_idle()
+            repaired = self.cmd("show", task=task["id"])
+            repair, review, merge = repaired["turns"][-3:]
+            self.assertEqual((repair["revision"], repair["merge_target"]),
+                             (result["revision"], git(remote, "rev-parse", "stable")))
+            self.assertEqual((review["outcome"], review["revision"]), ("approve", repaired["revision"]))
+            self.assertEqual((merge["stage"], merge["status"]), ("auto_merge", "failed"))
+            self.assertEqual(git(remote, "rev-parse", task["branch"]), result["revision"])
+            pin, = self.store.delivered_task(task["id"], path, repaired["revision"])["pull_pins"]
+            self.assertEqual(pin["revision"], result["revision"])
+            self.assertEqual(sum("POST" in call.args for call in provider.call_args_list), 1)
+
+            # The next check publishes to the original PR without a manual retry.
+            self.service.check_pulls(path)
+            self.assertEqual(git(remote, "rev-parse", task["branch"]), repaired["revision"])
+            pin, = self.store.delivered_task(task["id"], path, repaired["revision"])["pull_pins"]
+            self.assertEqual((pin["number"], pin["revision"]), (8, repaired["revision"]))
             self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
-        result = self.cmd("show", task=task["id"])
-        turn = result["turns"][-1]
-        self.assertEqual((result["state"], turn["status"], turn["attempts"]), ("delivered", "failed", 1))
-        self.assertIn("Add the pull request to the queue in GitHub", turn["error"])
+
+        self.close_store()
+        self.open_store()
+        self.cmd("retry", job=turn["id"])
+        eligible, = self.store.periodic_pull_tasks(path)
+        self.assertEqual(eligible["revision"], repaired["revision"])
+        self.cmd("retry", job=merge["id"])
+        self.assertEqual(self.store.periodic_pull_tasks(path), [])
+        with self.store.db:
+            self.assertEqual(self.store.claim(1)["id"], turn["id"])
+            self.assertEqual(self.store.claim(1)["id"], merge["id"])
+            self.assertEqual(self.store.periodic_pull_tasks(path), [])
 
     def check_github_retry_and_recovery(self, *, lose_put_response, fail_pinned_read=False, method="squash",
                                        check_rebase=False, competing_branch=False, wait_for_checks=True):

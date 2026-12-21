@@ -1216,7 +1216,10 @@ class Repository:
                 result.conflicts.append(entry)
                 if pull:
                     pin = self.pull_pin(base, pull)
-                    pin["auto_update"] = {"head": source, "source_id": pr["source_id"]}
+                    update = {"head": source, "source_id": pr["source_id"]}
+                    # A second conflict must not publish a manual repair still awaiting Update PR.
+                    if pull["revision"] == revision or (pinned and pinned.get("auto_update") == update):
+                        pin["auto_update"] = update
                     result.conflict_pins[task["id"]] = pin
             else:
                 result.ready.append(ReadyBranch(entry, push_destination))
@@ -1366,6 +1369,13 @@ class Repository:
         pulls = [pinned_open] if pinned_open else []
         if self.project and pinned_open is None:
             pulls = self.open_pulls()
+        if automatic and pinned_open is None:
+            # Reapproval starts a fresh merge turn. It must not create a replacement
+            # PR or switch destinations for a repair already bound to an open PR.
+            for pin in task["pull_pins"]:
+                if "auto_update" in pin and not any(
+                        self.matches_pending_update(pin, pull, base, task["revision"]) for pull in pulls):
+                    raise Invalid("The pull request changed since conflict resolution started.")
         result = self.branch_status([task], base, pulls, fetch_refs,
                                     include_published=include_published,
                                     check_history=pinned_open is None, run_git=run_git, automatic=automatic, check=check)
@@ -1378,6 +1388,13 @@ class Repository:
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
+
+    def matches_pending_update(self, pin, pull, base, revision):
+        update = pin["auto_update"]
+        return (pin["host"] == self.host and pin["repository_id"] == self.destination_details()["id"] == pull["base_id"]
+                and pin["base"] == base == pull["base"] and pin["number"] == pull["number"]
+                and pull["head"] == update["head"] and pull["source_id"] == update["source_id"]
+                and pull["revision"] in (pin["revision"], revision))
 
     def periodic_pull_status(self, tasks, fetch_refs, *, run_git, check, history_start):
         self.check_auto_merge_confirmation()
@@ -1394,9 +1411,8 @@ class Repository:
                 pull = by_number.get(pin["number"])
                 if not pull or pin["base"] != base:
                     continue
-                if update := pin.get("auto_update"):
-                    if (pull["head"] != update["head"] or pull["source_id"] != update["source_id"]
-                            or pull["revision"] not in (pin["revision"], task["revision"])):
+                if "auto_update" in pin:
+                    if not self.matches_pending_update(pin, pull, base, task["revision"]):
                         continue
                     pending[task["id"]] = pin
                 elif pull["revision"] != task["revision"]:

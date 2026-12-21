@@ -535,8 +535,7 @@ class Service:
                 fetch_refs.callback(lock.release)
                 self.pull_control = control = Control()
                 preference = self.store.pr_target(path)
-                # Automatic merge turns already own publication and retry for their deliveries.
-                tasks = [task for task in self.store.delivered_tasks(path) if not task["auto_merge"]]
+                tasks = self.store.periodic_pull_tasks(path)
             if not tasks:
                 return
             run_git = guarded_local_git(control)
@@ -1161,7 +1160,7 @@ class Service:
                     self.store.pin_auto_merge_destination(job, destination)
 
             if status.conflicts:
-                pin = repository.pull_pin(base, status.conflicts[0].get("pull"))
+                pin = status.conflict_pins.get(task_id)
                 queued = self.queue_conflict_resolutions(path, base, status.tip, [(task, pin)], automatic=True,
                                                          check=control.check)
                 if queued:

@@ -505,7 +505,7 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,auto_merge,conflict_pull,pull_pins,
+        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,
                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
             # The first message is written by enqueue and records the approved starting SHA.
@@ -530,6 +530,13 @@ class Store:
             tasks = self.rows(f"""SELECT {columns} FROM tasks WHERE repository=? AND state='delivered'
                                  ORDER BY id DESC""", repository)
         return [load_delivery(task) for task in tasks]
+
+    def periodic_pull_tasks(self, repository):
+        # A deferred merge still owns its revision. A failed turn needs an explicit retry.
+        merging = {(job["task"], job["revision"]) for job in self.rows(
+            """SELECT task,revision FROM jobs WHERE repository=? AND stage='auto_merge'
+               AND status IN ('queued','running')""", repository)}
+        return [task for task in self.delivered_tasks(repository) if (task["id"], task["revision"]) not in merging]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
         task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,
