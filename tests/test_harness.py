@@ -4756,7 +4756,7 @@ signal.pause()
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True, allow_auto_merge=True))
             if "state=closed" in args:
                 return json.dumps(pull) if pull.get("merged") else ""
             if endpoint.startswith("/pulls?") or endpoint.startswith("/rules/"):
@@ -4766,8 +4766,8 @@ signal.pause()
             writes.append(endpoint)
             if endpoint == "/pulls":
                 published = git(remote, "rev-parse", task["branch"])
-                pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
-                            commits=1, state="open", merged=False, mergeable=True, draft=False)
+                pull.update(number=8, node_id="PR_fixture", head=task["branch"], revision=published, source_id=1,
+                            base="stable", base_id=1, commits=1, state="open", merged=False, mergeable=True, draft=False)
                 return "8"
             self.assertEqual(endpoint, "/pulls/8/merge")
             self.assertIn(f"sha={pull['revision']}", args)
@@ -4793,9 +4793,11 @@ signal.pause()
         with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.1),
               patch.object(self.runner, "invoke", side_effect=delete_file),
               patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
-              patch.object(Repository, "github", side_effect=github)):
+              patch.object(Repository, "github", side_effect=github),
+              patch.object(Repository, "github_api") as mutation):
             self.service.start()
             self.wait_idle()
+            mutation.assert_not_called()
             if not automatic:
                 approved = self.store.task(task["id"])["revision"]
                 self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
@@ -7285,8 +7287,17 @@ signal.pause()
                 self.assertEqual(detail["turns"][-1]["attempts"], 3)
             self.assertEqual(git(remotes[original], "rev-parse", "stable"), pull["merge_revision"])
 
-    def test_created_pr_waits_for_github_auto_merge_and_reconciles_the_squash(self):
+    def test_created_pr_waits_for_github_auto_merge_and_reconciles_the_merge(self):
         self.check_created_pr_auto_merge(manual=False)
+
+    def test_created_pr_retries_github_auto_merge_after_a_rules_timeout(self):
+        self.check_created_pr_auto_merge(manual=False, timeout_at="rules")
+
+    def test_created_pr_does_not_repeat_an_unconfirmed_auto_merge_mutation(self):
+        self.check_created_pr_auto_merge(manual=False, timeout_at="mutation")
+
+    def test_manual_squash_keeps_target_validation_in_zavod(self):
+        self.check_created_pr_auto_merge(manual=True, squash=True)
 
     def test_manual_pr_requests_github_auto_merge_for_the_published_head(self):
         self.check_created_pr_auto_merge(manual=True)
@@ -7297,8 +7308,8 @@ signal.pause()
     def test_auto_merge_does_not_retry_against_a_replaced_head(self):
         self.check_created_pr_auto_merge(manual=False, replace_head=True)
 
-    def check_created_pr_auto_merge(self, *, manual, replace_head=False):
-        draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
+    def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False):
+        draft = self.cmd("draft", title="cycle" if squash else "Publish feature", auto_merge=True, experiments=False)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
@@ -7308,9 +7319,10 @@ signal.pause()
                     draft=False, state="open", mergeable=None, commits=1, source_id=1, base_id=1, merged=False)
         now = time()
         defer_listing = manual
+        defer_rules = timeout_at == "rules"
 
         def github(endpoint="", *args, timeout=None):
-            nonlocal defer_listing
+            nonlocal defer_listing, defer_rules
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team", id=1, allow_auto_merge=True, squash=True, merge=True))
             if endpoint.startswith("/pulls?"):
@@ -7321,6 +7333,9 @@ signal.pause()
             if "state=closed" in args:
                 return ""
             if endpoint.startswith("/rules/"):
+                if defer_rules:
+                    defer_rules = False
+                    raise GitHubTimeout("Rules temporarily unavailable")
                 return json.dumps(dict(type="pull_request", parameters=dict(allowed_merge_methods=["merge"])))
             if endpoint == "/pulls/8":
                 return json.dumps(pull)
@@ -7338,6 +7353,8 @@ signal.pause()
             self.assertIn("id=PR_fixture", args)
             self.assertIn("method=MERGE", args)
             self.assertIn(f"head={pull['revision']}", args)
+            if timeout_at == "mutation":
+                raise GitHubTimeout("Lost the mutation response")
             if replace_head:
                 git(remote, "update-ref", f"refs/heads/{task['branch']}", task["base"], pull["revision"])
                 pull["revision"] = task["base"]
@@ -7346,8 +7363,11 @@ signal.pause()
             return json.dumps(dict(id=pull["node_id"], baseRefName="stable", headRefOid=pull["revision"],
                                    autoMergeRequest=dict(mergeMethod="MERGE")))
 
-        def deferred():
-            return self.store.rows("SELECT retry_at FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+        def retry():
+            nonlocal now
+            with self.service.changed:
+                now = self.store.next_retry_at()
+                self.service.notify()
 
         with (patch("zavod.service.time", side_effect=lambda: now),
               patch("zavod.store.time", side_effect=lambda: now),
@@ -7355,29 +7375,36 @@ signal.pause()
               patch.object(Repository, "github", side_effect=github) as provider,
               patch.object(Repository, "github_api", side_effect=graphql) as mutation):
             self.service.start()
-            self.wait(deferred)
+            self.wait(self.store.next_retry_at)
             approved = self.store.task(task["id"])["revision"]
+            if timeout_at == "rules":
+                mutation.assert_not_called()
+                self.assertEqual(pull["revision"], approved)
+                retry()
+                self.wait(lambda: (self.store.next_retry_at() or 0) > now)
             if manual:
                 result = self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
                                   task=task["id"], revision=approved)
                 self.assertEqual(result["number"], 8)
-                if replace_head:
+                if replace_head or squash:
                     self.assertIn("warning", result)
                     self.assertNotIn("auto_merge", result)
                 else:
                     self.assertTrue(result["auto_merge"])
-            mutation.assert_called_once()
             delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
             pin, = delivery["pull_pins"]
             self.assertEqual(pin["number"], 8)
-            self.assertIn(f"head={pin['revision']}", mutation.call_args.args)
             self.assertEqual(delivery["pr_commits"][pin["revision"]], approved)
-            self.assertNotEqual(pin["revision"], approved)
+            if squash:
+                self.assertNotEqual(pin["revision"], approved)
+                mutation.assert_not_called()
+                return
+            mutation.assert_called_once()
+            self.assertEqual(pin["revision"], approved)
+            self.assertIn(f"head={approved}", mutation.call_args.args)
             if manual:
                 return
-            with self.service.changed:
-                now = deferred()[0]["retry_at"]
-                self.service.notify()
+            retry()
             if replace_head:
                 self.wait_idle()
                 detail = self.cmd("show", task=task["id"])
@@ -7385,14 +7412,13 @@ signal.pause()
                 self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
                 mutation.assert_called_once()
                 return
-            self.wait(lambda: deferred() and deferred()[0]["retry_at"] > now)
+            self.wait(lambda: (self.store.next_retry_at() or 0) > now)
+            self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
             self.assertEqual(self.store.task(task["id"])["state"], "delivered")
             git(self.repo, "merge", "--no-ff", "-m", "GitHub auto-merge", pull["revision"])
             git(self.repo, "push", str(remote), "main:stable")
             pull.update(merged=True, state="closed", merge_revision=git(self.repo, "rev-parse", "HEAD"))
-            with self.service.changed:
-                now = deferred()[0]["retry_at"]
-                self.service.notify()
+            retry()
             self.wait_idle()
             mutation.assert_called_once()
             self.assertEqual(self.store.task(task["id"])["state"], "merged")

@@ -1457,7 +1457,7 @@ class Repository:
                     raise Invalid("This branch already has an open pull request. Refresh before updating it.")
                 revision = self.pr_revision(task, ready, status.tip, remember_pr_commit)
                 result = self.create_pr(task, base, revision, reserve_publication_branch, fork_tip)
-                return {**result, "pull_revision": revision, "verified_tip": status.tip}
+                return {**result, "pull_revision": revision}
         return self.merge_branch(task, base)
 
     def ensure_pr_commit(self, branch, revision, source, run_git):
@@ -1896,15 +1896,11 @@ class Repository:
                 raise MergePending(f"GitHub cannot rebase PR #{number}, and {base} allows no other enabled merge method.")
         return pull, methods[0], merged
 
-    def enable_pull_auto_merge(self, task, pin, head, tip, *, publish):
+    def enable_pull_auto_merge(self, pin, head, *, publish):
         number, base, revision = pin["number"], pin["base"], pin["revision"]
         pull, method, _ = self.prepare_pull_merge(
             number, base, revision, expected_branch=head, repository_id=pin["repository_id"],
-            source_id=self.source_details["id"], automatic=True, single_commit=True,
-            verified_tip=tip if revision != task["revision"] else None, enable_only=True)
-        if pull.get("auto_merge"):
-            return
-        # Use the verified PR's global ID and the actual published SHA, which may be a squash.
+            source_id=self.source_details["id"], automatic=True, single_commit=True, enable_only=True)
         query = """mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
             enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: $method}) {
                 pullRequest { id baseRefName headRefOid autoMergeRequest { mergeMethod } }
@@ -1912,6 +1908,8 @@ class Repository:
         }"""
         try:
             with publish():
+                if pull.get("auto_merge"):
+                    return
                 result = json.loads(self.github_api(
                     "graphql", "--include", "-f", f"query={query}", "-f", f"id={pull['node_id']}",
                     "-f", f"head={revision}", "-f", f"method={method.upper()}",

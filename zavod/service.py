@@ -451,9 +451,11 @@ class Service:
             if name == "repository-status":
                 return result
             try:
-                if name == "create-pr":
-                    tip = result.pop("verified_tip")
-                    if task["auto_merge"]:
+                if name == "create-pr" and task["auto_merge"]:
+                    if pin["revision"] != task["revision"]:
+                        result["warning"] = ("GitHub auto-merge was left off because Zavod must recheck "
+                                             "the squash against the target.")
+                    else:
                         # The publication is already recorded even if the second write fails.
                         destination = {**pin, "project": repository.project}
                         publish = partial(self.publish_remote, repository, task["id"], Control(), destination,
@@ -462,7 +464,7 @@ class Service:
                         try:
                             if not repository.destination_details().get("allow_auto_merge"):
                                 raise Invalid("The target repository does not report auto-merge as enabled.")
-                            repository.enable_pull_auto_merge(task, pin, head, tip, publish=publish)
+                            repository.enable_pull_auto_merge(pin, head, publish=publish)
                             result["auto_merge"] = True
                         except Invalid as error:
                             result["warning"] = f"Check auto-merge on GitHub. {error}"
@@ -1023,7 +1025,7 @@ class Service:
                 self.changed.notify_all()
 
     @contextmanager
-    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None):
+    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None, enable_job=None):
         control.check()
         repository.check_auto_merge_write(destination)
         with self.changed:
@@ -1034,6 +1036,11 @@ class Service:
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
+            if enable_job is not None:
+                # Retry failed preparation, but reconcile a possibly sent mutation by reading the pinned PR.
+                del destination["enable_auto_merge"]
+                with self.store.db:
+                    self.store.pin_auto_merge_destination(enable_job, destination)
             self.publishing_remote.add(task_id)
         may_have_changed = True
         try:
@@ -1146,11 +1153,17 @@ class Service:
                         destination = {**destination, "number": number, "head": head, "source_id": source_id}
                         if pin.get("single_commit"):
                             destination["single_commit"] = True
+                        # A squash can diverge from the reviewed merge as the target moves.
+                        # Keep it on the path that rechecks the merge tree before each PUT.
                         if pr_revision != revision:
                             destination["revision"] = pr_revision
+                        elif (not pull and task["auto_merge"]
+                              and repository.destination_details().get("allow_auto_merge")):
+                            destination["enable_auto_merge"] = True
                         self.store.pin_auto_merge_destination(job, destination)
-                if not pull and task["auto_merge"] and repository.destination_details().get("allow_auto_merge"):
-                    repository.enable_pull_auto_merge(task, pin, head, status.tip, publish=publish)
+                if destination.get("enable_auto_merge"):
+                    enable = partial(self.publish_remote, repository, task_id, control, destination, enable_job=job)
+                    repository.enable_pull_auto_merge(pin, head, publish=enable)
                     raise MergePending(f"Waiting for GitHub to auto-merge PR #{number}.")
                 result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
