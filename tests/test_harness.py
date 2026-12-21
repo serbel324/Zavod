@@ -7369,6 +7369,22 @@ signal.pause()
             self.assertEqual(pin["revision"], result["revision"])
             self.assertEqual(sum("POST" in call.args for call in provider.call_args_list), 1)
 
+            # The initial listing still matches, but the PR changes during the target fetch.
+            def change_during_fetch(checkout, *args, **options):
+                if "fetch" in args:
+                    pull.update(change)
+                return git_with_bare_remote(remote, checkout, *args, **options)
+
+            for change in (dict(base="release"), dict(state="closed")):
+                with (self.subTest(change=change), patch.dict(pull),
+                      patch("zavod.repositories.network_git", side_effect=change_during_fetch)):
+                    self.cmd("retry", job=merge["id"])
+                    self.wait_idle()
+                    self.assertEqual(self.store.job(merge["id"])["status"], "failed")
+                    self.assertEqual(git(remote, "rev-parse", task["branch"]), result["revision"])
+                    delivery = self.store.delivered_task(task["id"], path, repaired["revision"])
+                    self.assertEqual(delivery["pull_pins"], [pin])
+
             # The next check publishes to the original PR without a manual retry.
             self.service.check_pulls(path)
             self.assertEqual(git(remote, "rev-parse", task["branch"]), repaired["revision"])

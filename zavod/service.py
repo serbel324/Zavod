@@ -574,10 +574,7 @@ class Service:
 
         @contextmanager
         def publish():
-            with self.publish_remote(repository, task_id, control, destination):
-                pull = repository.pinned_pull(task, destination, pin["repository_id"], expected_revision=pin["revision"])
-                if pull["merged"]:
-                    raise Invalid(f"PR #{number} was already merged.")
+            with self.publish_pull_update(repository, task, control, destination, pin["revision"]):
                 with self.changed:
                     control.check()
                     self.store.select_repository(path)
@@ -1112,6 +1109,17 @@ class Service:
                 if may_have_changed:
                     self.invalidate_repository(path, linked=linked)
 
+    @contextmanager
+    def publish_pull_update(self, repository, task, control, destination, expected_revision):
+        with self.publish_remote(repository, task["id"], control, destination):
+            # The Git lease cannot detect a PR closed or retargeted during readiness checks.
+            pull = repository.pinned_pull(task, destination, destination["repository_id"],
+                                          expected_revision=expected_revision)
+            if pull["merged"]:
+                raise Invalid(f"PR #{destination['number']} was already merged.")
+            control.check()
+            yield
+
     def auto_merge(self, job, control):
         path, task_id, revision = job["repository"], job["task"], job["revision"]
         destination = json.loads(job["auto_merge_destination"] or "null")
@@ -1188,19 +1196,22 @@ class Service:
                 if pull:
                     number = pull["number"]
                     head = ready.entry["branch"]
-                    if pull["revision"] != revision:
-                        repository.update_pull(task, ready, status.tip, publish=publish, automatic=True)
                 else:
                     reserve = partial(self.reserve_publication_branch, control=control, run_git=run_git)
                     fork_tip = status.tip if not repository.original_target else None
                     created = repository.create_pr(task, base, reserve, fork_tip, publish=publish, automatic=True)
                     number = created["number"]
                     head = created.get("branch", repository.delivery_head(task))
+                if pinned_number is None:
+                    destination = {**destination, "number": number, "head": head, "source_id": source_id}
+                if pull and pull["revision"] != revision:
+                    publish_update = partial(self.publish_pull_update, repository, task, control, destination,
+                                             pull["revision"])
+                    repository.update_pull(task, ready, status.tip, publish=publish_update, automatic=True)
                 with self.changed, self.store.db:
                     control.check()
                     self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": revision}))
                     if pinned_number is None:
-                        destination = {**destination, "number": number, "head": head, "source_id": source_id}
                         self.store.pin_auto_merge_destination(job, destination)
                 result, _ = repository.merge_pull(number, base, revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
