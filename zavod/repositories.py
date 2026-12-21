@@ -397,8 +397,9 @@ class Fork:
 @dataclass(frozen=True)
 class ReadyBranch:
     entry: dict
-    merge_base: str
+    merge_bases: tuple[str, ...]
     push_destination: HostedRemote | None = None
+    recovered_creation: bool = False
 
 
 @dataclass
@@ -941,7 +942,7 @@ class Repository:
                 raise Invalid("The original repository changed. Refresh the repository and retry.")
         return repository["base"]
 
-    def pinned_pull(self, task, destination, repository_id):
+    def pinned_pull(self, task, destination, repository_id, *, timeout=GITHUB_TIMEOUT):
         base, number = destination["base"], destination["number"]
         head = destination.get("head")
         if head is None:
@@ -949,8 +950,9 @@ class Repository:
             head = task["legacy_publication_branch"] if self.original_target else self.delivery_head(task)
         source_id = destination.get("source_id", repository_id)
         pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
-                                     "{number,state,merged,merge_revision:.merge_commit_sha,base:.base.ref,"
-                                     "head:.head.ref,revision:.head.sha,source_id:.head.repo.id,base_id:.base.repo.id}"))
+                                     "{number,state,merged,commits,merge_revision:.merge_commit_sha,base:.base.ref,"
+                                     "head:.head.ref,revision:.head.sha,source_id:.head.repo.id,base_id:.base.repo.id}",
+                                     timeout=timeout))
         if (pull["number"] != number or pull["base"] != base or pull["head"] != head
                 or pull["revision"] != destination.get("revision", task["revision"]) or pull["source_id"] != source_id
                 or pull["base_id"] != repository_id):
@@ -1097,7 +1099,7 @@ class Repository:
             approved_head = heads.get(BRANCH_REF_PREFIX + branch) == revision
             common = None
             if approved_head or run_git(self.path, "rev-parse", "--verify", "--quiet", revision + "^{commit}", absent_status=1):
-                common = run_git(self.path, "merge-base", tip, revision, absent_status=1)
+                common = run_git(self.path, "merge-base", "--all", tip, revision, absent_status=1)
             # A direct Git merge can land the PR commit without a GitHub history entry.
             # Unmerged publication objects may have been pruned from the local checkout.
             if common == revision or any(
@@ -1110,7 +1112,12 @@ class Repository:
             # Only conflicting branches need GitHub history for post-merge scheduling.
             if conflicts_only and (not can_integrate or not has_conflicts(revision, common)):
                 continue
+            source = self.delivery_head(task) if self.project else branch
+            candidates = published.get(source, ())
+            matching = [candidate for candidate in candidates if candidate["revision"] in approved_heads]
+            pr = next((candidate for candidate in matching if candidate["base"] == base), None)
             pinned = None
+            recovered_creation = False
             if self.project and check_history:
                 now = monotonic()
                 first_request = history_deadline is None
@@ -1154,6 +1161,14 @@ class Repository:
                                    and pr["head"] == legacy_head and pr["base"] == base for pr in closed_pulls):
                                 result.merged.append(task)
                                 continue
+                        if can_integrate and not pinned and pr and pr["revision"] in task["pr_commits"]:
+                            # The POST response may have been lost. The open list omits
+                            # the count, and a target rewind can expose extra commits.
+                            remaining = history_time_remaining(history_deadline, monotonic())
+                            opened = self.pinned_pull(task, pr, repository_id, timeout=remaining)
+                            if opened["merged"] or opened.get("commits") != 1:
+                                raise Invalid(f"Could not confirm exactly one commit on open PR #{pr['number']}.")
+                            recovered_creation = True
                 except MergePending:
                     raise
                 except Invalid as error:
@@ -1166,8 +1181,6 @@ class Repository:
                     continue
             if not can_integrate:
                 continue
-            source = self.delivery_head(task) if self.project else branch
-            candidates = published.get(source, ())
             push_destination = None
             if pinned:
                 pr = open_pulls[pinned["number"]]
@@ -1184,8 +1197,6 @@ class Repository:
                     if run_git(self.path, "merge-base", "--is-ancestor", previous, revision, absent_status=1) is None:
                         continue
             else:
-                matching = [candidate for candidate in candidates if candidate["revision"] in approved_heads]
-                pr = next((candidate for candidate in matching if candidate["base"] == base), None)
                 if pr is None and legacy_head:
                     pr = next((legacy_original_pulls[legacy_head, sha] for sha in approved_heads
                                if (legacy_head, sha) in legacy_original_pulls), None)
@@ -1226,7 +1237,7 @@ class Repository:
             if conflicted:
                 result.conflicts.append(entry)
             else:
-                result.ready.append(ReadyBranch(entry, common, push_destination))
+                result.ready.append(ReadyBranch(entry, tuple(common.splitlines()), push_destination, recovered_creation))
         if start_index:
             result.ready.sort(key=lambda ready: ready.entry["id"], reverse=True)
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
@@ -1429,12 +1440,13 @@ class Repository:
     def pr_revision(self, task, ready, tip, remember_pr_commit, *, run_git=git):
         revision = task["revision"]
         pull = ready.entry.get("pull")
-        parents = ["-p", ready.merge_base]
+        parents = []
         if pull:
             previous = pull["revision"]
-            if previous not in task["pr_commits"]:
+            reviewed = task["pr_commits"].get(previous, previous)
+            if reviewed == previous:
                 return revision
-            if task["pr_commits"][previous] == revision:
+            if reviewed == revision:
                 return previous
             # Keep updates fast-forward even though the original PR commit is
             # outside the reviewed history. Include the resolved target as well.
@@ -1444,17 +1456,33 @@ class Repository:
                 with self.fetch_tip(remote, url, ready.entry["branch"]) as fetched:
                     if fetched != previous:
                         raise Invalid("The pull request changed. Refresh before updating it.")
-            parents = ["-p", previous, *parents]
+            parents.extend(("-p", previous))
         elif run_git(self.path, "rev-list", "--max-count=2", f"{tip}..{revision}") == revision:
+            # Remember unsquashed creation attempts too, so recovery verifies
+            # their count without imposing it on pre-existing PRs or updates.
+            remember_pr_commit(task, revision)
             return revision
 
-        # The merge base preserves the reviewed diff when the target advanced.
+        if len(ready.merge_bases) == 1:
+            # The merge base preserves the reviewed diff when the target advanced.
+            parents.extend(("-p", ready.merge_bases[0]))
+            tree = revision + "^{tree}"
+        else:
+            # In a criss-cross history Git combines the best bases. Picking any
+            # one can lose deletions, so publish the clean merge on the fetched tip.
+            # A local driver can resolve files differently from GitHub. Its
+            # output must not become part of the published tree without review.
+            if self.has_merge_driver(self.path, run_git):
+                raise Invalid("Cannot squash multiple merge bases with custom merge drivers configured.")
+            tree = run_git(self.path, "merge-tree", "--write-tree", "--no-messages", tip, revision)
+            parents.extend(("-p", tip))
+
         # Reuse the reviewed metadata so retries produce the same object ID.
         metadata = run_git(self.path, "show", "-s", "--no-show-signature",
                            "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI", revision).split("\0")
         env = dict(zip(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
                         "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE"), metadata, strict=True))
-        commit = run_git(self.path, "commit-tree", revision + "^{tree}", *parents, "-m", task["title"], env=env)
+        commit = run_git(self.path, "commit-tree", tree, *parents, "-m", task["title"], env=env)
         # A push or PR creation can succeed without returning a response.
         remember_pr_commit(task, commit)
         return commit
@@ -1570,10 +1598,11 @@ class Repository:
             pull_head = f"{self.source_details['owner']}:{head}"
             head_repo = ["-f", f"head_repo={self.source_details['name']}"]
         options = ("--include",) if automatic else ()
-        # GitHub opens by branch name. Only pin a PR that actually opened on the pushed SHA.
+        # GitHub resolves both branch names at creation. A target rewind can
+        # expose extra commits even when the head still matches the pushed SHA.
         confirmed = (f'select(.head.sha == "{revision}" and .head.ref == {json.dumps(head)} '
                      f'and .head.repo.id == {self.source_details["id"]} and .base.ref == {json.dumps(base)} '
-                     f'and .base.repo.id == {self.destination_details()["id"]}) | .number')
+                     f'and .base.repo.id == {self.destination_details()["id"]} and .commits == 1) | .number')
         try:
             with publish():
                 number = self.github("/pulls", "--method", "POST", *options, "-f", f"base={base}", "-f", f"head={pull_head}",
@@ -1590,7 +1619,7 @@ class Repository:
                 raise MergePending(f"Could not confirm pull request publication. {error}") from error
             raise
         if result is None:
-            raise Invalid("The created pull request has a different head or target. Refresh before continuing.")
+            raise Invalid("The created pull request has a different head, target or commit count. Refresh before continuing.")
         if head != prefix + task["branch"]:
             result["branch"] = head
         return result
@@ -1690,7 +1719,7 @@ class Repository:
         return result["canBeRebased"]
 
     def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
-                   publish=nullcontext, automatic=False):
+                   publish=nullcontext, automatic=False, single_commit=False):
         if not self.project:
             raise Invalid("Choose a GitHub repository before merging a pull request.")
         endpoint = f"/pulls/{number}"
@@ -1712,7 +1741,7 @@ class Repository:
                     raise Invalid(f"No repository-enabled merge method is allowed by the GitHub rules for {base}.")
             pull = json.loads(self.github(endpoint, *options, "--jq",
                                          "{node_id,state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
-                                         "base_id:.base.repo.id,revision:.head.sha,mergeable}"))
+                                         "base_id:.base.repo.id,revision:.head.sha,mergeable,commits}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
@@ -1723,6 +1752,8 @@ class Repository:
                 raise Invalid("The pull request does not match the approved task branch.")
         if repository_id is not None and pull["base_id"] != repository_id:
             raise Invalid("The pull request belongs to a different GitHub repository.")
+        if single_commit and pull.get("commits") != 1:
+            raise Invalid(f"PR #{number} must contain exactly one commit before automatic merge.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
         if automatic and pull["mergeable"] is None:

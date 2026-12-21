@@ -1114,11 +1114,14 @@ class Service:
                     self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": pr_revision}))
                     if pinned_number is None:
                         destination = {**destination, "number": number, "head": head, "source_id": source_id}
+                        if not pull or ready.recovered_creation:
+                            destination["single_commit"] = True
                         if pr_revision != revision:
                             destination["revision"] = pr_revision
                         self.store.pin_auto_merge_destination(job, destination)
                 result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
+                                                  single_commit=destination.get("single_commit", False),
                                                   repository_id=destination["repository_id"])
                 merged_revision = result["revision"]
                 message = f"Automatically merged pull request #{number} into {base}."

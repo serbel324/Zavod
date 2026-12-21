@@ -4314,6 +4314,132 @@ signal.pause()
         self.assertEqual(git(remote, "show", "-s", "--format=%P", head), git(self.repo, "merge-base", base, approved))
         return head
 
+    def test_create_pr_preserves_both_deletions_across_multiple_merge_bases(self):
+        root = git(self.repo, "rev-parse", "HEAD")
+        for branch, name in (("main", "a"), ("stable", "b")):
+            if branch == "stable":
+                git(self.repo, "switch", "-qc", branch, root)
+            (self.repo / name).write_text(name)
+            git(self.repo, "add", name)
+            git(self.repo, "commit", "-qm", f"Add {name}")
+        second = git(self.repo, "rev-parse", "stable")
+        git(self.repo, "merge", "-qm", "Remote merge", "main")
+        (self.repo / "remote-only").write_text("keep")
+        git(self.repo, "add", "remote-only")
+        git(self.repo, "commit", "-qm", "Advance target")
+        git(self.repo, "switch", "main")
+        git(self.repo, "merge", "-qm", "Local merge", second)
+        task = self.submit("Delete both files")
+        invoke = self.runner.invoke
+
+        def delete_files(path, temp, context, *args, **kwargs):
+            if context["turn"]["stage"] == "implement":
+                git(path, "rm", "a", "b")
+            return invoke(path, temp, context, *args, **kwargs)
+
+        with patch.object(self.runner, "invoke", side_effect=delete_files):
+            self.service.start()
+            self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        self.assertEqual(len(git(self.repo, "merge-base", "--all", "stable", approved).splitlines()), 2)
+        expected = git(self.repo, "merge-tree", "--write-tree", "stable", approved)
+        self.assertEqual(git(self.repo, "ls-tree", "--name-only", expected).splitlines(), ["feature", "remote-only"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team"))
+            return "8" if "POST" in args else ""
+
+        request = dict(repo="source", project="github.com/team/project", base="stable", task=task["id"], revision=approved)
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            git(self.repo, "config", "merge.custom.driver", "true")
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+            git(self.repo, "config", "--unset", "merge.custom.driver")
+            self.cmd("create-pr", **request)
+        published = git(remote, "rev-parse", task["branch"])
+        self.assertEqual(git(remote, "rev-list", f"stable..{published}"), published)
+        self.assertEqual(git(remote, "merge-tree", "--write-tree", "stable", published), expected)
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), approved)
+
+    @unittest.skipUnless(shutil.which("jq"), "Exercise the GitHub CLI response filter with jq")
+    def test_auto_merge_rejects_a_target_rewind_during_pr_creation(self):
+        self.check_target_rewind_during_creation(lose_response=False)
+
+    def test_auto_merge_rejects_a_target_rewind_after_lost_creation_response(self):
+        self.check_target_rewind_during_creation(lose_response=True)
+
+    def test_auto_merge_checks_unsquashed_pr_after_lost_creation_response(self):
+        self.check_target_rewind_during_creation(lose_response=True, squash=False)
+
+    def check_target_rewind_during_creation(self, *, lose_response, squash=True):
+        root = git(self.repo, "rev-parse", "main")
+        (self.repo / "removed").write_text("must not return")
+        git(self.repo, "add", "removed")
+        git(self.repo, "commit", "-qm", "Commit removed during publication")
+        draft = self.cmd("draft", title="cycle" if squash else "One change", auto_merge=True, experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        pull = {}
+        writes = []
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?"):
+                return json.dumps(pull) if pull else ""
+            if "state=closed" in args or endpoint.startswith("/rules/"):
+                return ""
+            if endpoint == "/pulls/8":
+                return json.dumps(pull)
+            writes.append(endpoint)
+            self.assertEqual(endpoint, "/pulls")
+            approved = git(self.repo, "rev-parse", task["branch"])
+            if squash:
+                published = self.assert_squashed_pr(remote, task["branch"], task["base"], approved)
+            else:
+                published = git(remote, "rev-parse", task["branch"])
+                self.assertEqual(published, approved)
+            git(remote, "update-ref", "refs/heads/stable", root, task["base"])
+            count = int(git(remote, "rev-list", "--count", f"stable..{published}"))
+            pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
+                        commits=count, state="open", merged=False, mergeable=True, draft=False)
+            if lose_response:
+                raise GitHubTimeout("Connection closed after creation")
+
+            def filter_response(commits):
+                response = dict(number=8, commits=commits, head=dict(ref=task["branch"], sha=published, repo=dict(id=1)),
+                                base=dict(ref="stable", sha=root, repo=dict(id=1)))
+                return subprocess.check_output(["jq", "-r", args[args.index("--jq") + 1]],
+                                               input=json.dumps(response), text=True).strip()
+
+            self.assertEqual(filter_response(1), "8")
+            return filter_response(count)
+
+        with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.1),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait_idle()
+            self.cmd("repository-status", repo="source")
+        self.assertEqual(writes, ["/pulls"])
+        self.assertEqual(pull["commits"], 2)
+        self.assertEqual(git(remote, "rev-parse", "stable"), root)
+        job, = self.store.rows("SELECT * FROM jobs WHERE stage='auto_merge'")
+        self.assertEqual((job["status"], job["attempts"]), ("failed", 2 if lose_response else 1))
+        self.assertIsNone(json.loads(job["auto_merge_destination"])["number"])
+        delivery = self.store.delivered_task(task["id"], str(self.repo), job["revision"])
+        self.assertEqual(delivery["pull_pins"], [])
+
     def test_create_pr_does_not_pin_a_squashed_head_replaced_before_opening(self):
         draft = self.cmd("draft", title="cycle", experiments=False)
         task = self.cmd("submit", task=draft["id"])
@@ -6579,7 +6705,7 @@ signal.pause()
         git(self.repo, "remote", "add", "secondary", f"https://{secondary}.git")
         details = dict(id=1, name="project", owner="team", base="stable", squash=True)
         pull = dict(number=8, state="open", base="stable", head=task["branch"], source_id=1, base_id=1,
-                    draft=False, mergeable=True, merged=False)
+                    draft=False, mergeable=True, commits=1, merged=False)
         writes = []
         retry_reads = []
         secondary_unavailable = False
@@ -6630,7 +6756,7 @@ signal.pause()
             first, = deferred()
             self.assertEqual(json.loads(first["auto_merge_destination"]),
                              dict(project=project, repository_id=1, base="stable", number=8, head=task["branch"],
-                                  source_id=1))
+                                  source_id=1, single_commit=True))
             self.assertEqual(writes, ["create", "merge"])
             transport.reset_mock()
             with self.service.changed:
@@ -6697,7 +6823,7 @@ signal.pause()
                 self.assertIn(f"head=alice:{head}", args)
                 revision = git(remotes[fork], "rev-parse", head)
                 pull.update(number=8, state="open", base="stable", head=head, revision=revision,
-                            source_id=30, base_id=31, draft=False, mergeable=True, merged=False)
+                            source_id=30, base_id=31, draft=False, mergeable=True, commits=1, merged=False)
                 return "8"
             if endpoint == "/pulls/8":
                 return json.dumps(pull)
@@ -6732,7 +6858,7 @@ signal.pause()
                 first, = deferred()
                 self.assertEqual(json.loads(first["auto_merge_destination"]),
                                  dict(project=original, repository_id=31, publishing_id=30, base="stable",
-                                      number=8, head=head, source_id=30))
+                                      number=8, head=head, source_id=30, single_commit=True))
                 git_transport.reset_mock()
                 with self.service.changed:
                     discovery_limited = True
@@ -6790,7 +6916,7 @@ signal.pause()
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=8, head=task["branch"], base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+                    state="open", mergeable=True, commits=1, merged=False, source_id=1, base_id=1)
         requests = []
         transport_calls = []
         now = int(time())
@@ -7041,7 +7167,7 @@ signal.pause()
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=8, head=task["branch"], base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+                    state="open", mergeable=True, commits=1, source_id=1, base_id=1)
         merged_revision = None
         writes = []
         now = time()
@@ -7116,7 +7242,7 @@ signal.pause()
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "push", str(remote), f"{conflicting['base']}:refs/heads/{conflicting['branch']}")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
+        pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True, commits=1,
                     source_id=1, base_id=1, merged=False, merge_revision=None)
         competing_pull = dict(number=9, head=conflicting["branch"], base="stable", draft=False, state="open",
                               source_id=1, base_id=1, revision=conflicting["base"])
@@ -7246,7 +7372,7 @@ signal.pause()
             competing.append(dict(number=7, head=branch, base="stable", revision=task["base"], source_id=1, base_id=1))
             branch += "-2"
         pull = dict(number=8, node_id="PR_fixture", head=branch, base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+                    state="open", mergeable=True, commits=1, source_id=1, base_id=1)
         posts = []
         merges = []
         request_in_flight = threading.Event()
@@ -7432,12 +7558,14 @@ signal.pause()
         settings = {"base": "stable", "squash": True}
         pull = dict(state="open", draft=False, base="release", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
-        with patch.object(repository, "github", side_effect=[json.dumps(settings), "", json.dumps(pull)]) as github:
-            with self.assertRaises(Invalid):
-                repository.merge_pull(8, "stable", pull["revision"],
-                                      expected_branch=pull["head"], automatic=True)
-            self.assertEqual([call.args[0] for call in github.call_args_list],
-                             ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
+        for observed in (dict(pull, commits=1), dict(pull, base="stable", commits=2)):
+            responses = [json.dumps(settings), "", json.dumps(observed)]
+            with self.subTest(observed=observed), patch.object(repository, "github", side_effect=responses) as github:
+                with self.assertRaises(Invalid):
+                    repository.merge_pull(8, "stable", pull["revision"], expected_branch=pull["head"],
+                                          automatic=True, single_commit=True)
+                self.assertEqual([call.args[0] for call in github.call_args_list],
+                                 ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
 
         destination = {"project": repository.project, "repository_id": 1, "base": "stable", "number": 8}
         pinned = dict(pull, number=8, merged=False, base="stable")
