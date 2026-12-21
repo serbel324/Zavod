@@ -451,6 +451,21 @@ class Service:
             if name == "repository-status":
                 return result
             try:
+                if name == "create-pr":
+                    tip = result.pop("verified_tip")
+                    if task["auto_merge"]:
+                        # The publication is already recorded even if the second write fails.
+                        destination = {**pin, "project": repository.project}
+                        publish = partial(self.publish_remote, repository, task["id"], Control(), destination,
+                                          manual_revision=task["revision"])
+                        head = result.get("branch", repository.delivery_head(task))
+                        try:
+                            if not repository.destination_details().get("allow_auto_merge"):
+                                raise Invalid("The target repository does not report auto-merge as enabled.")
+                            repository.enable_pull_auto_merge(task, pin, head, tip, publish=publish)
+                            result["auto_merge"] = True
+                        except Invalid as error:
+                            result["warning"] = f"Check auto-merge on GitHub. {error}"
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
                     result.update(self.schedule_post_merge_conflicts(repository, path, base, result["revision"], fetch_refs))
@@ -1008,10 +1023,14 @@ class Service:
                 self.changed.notify_all()
 
     @contextmanager
-    def publish_remote(self, repository, task_id, control, destination):
+    def publish_remote(self, repository, task_id, control, destination, *, manual_revision=None):
         control.check()
         repository.check_auto_merge_write(destination)
         with self.changed:
+            if manual_revision is not None:
+                task = self.store.delivered_task(task_id, str(repository.path), manual_revision)
+                if task_id in self.deleting or not task["auto_merge"]:
+                    raise Invalid("The task is no longer awaiting automatic merge.")
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
@@ -1130,6 +1149,9 @@ class Service:
                         if pr_revision != revision:
                             destination["revision"] = pr_revision
                         self.store.pin_auto_merge_destination(job, destination)
+                if not pull and task["auto_merge"] and repository.destination_details().get("allow_auto_merge"):
+                    repository.enable_pull_auto_merge(task, pin, head, status.tip, publish=publish)
+                    raise MergePending(f"Waiting for GitHub to auto-merge PR #{number}.")
                 result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
                                                   single_commit=destination.get("single_commit", False),

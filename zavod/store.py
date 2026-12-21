@@ -544,7 +544,7 @@ class Store:
         return [load_delivery(task) for task in tasks]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,conflict_pull,pull_pins,pr_commits,
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,conflict_pull,pull_pins,pr_commits,
                                   publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)

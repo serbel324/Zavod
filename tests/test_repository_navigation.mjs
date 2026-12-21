@@ -1942,7 +1942,7 @@ test("fork controls change the PR target and sync the fork independently", async
     }
     actions.push({command, request});
     if (command === "set-pr-target") project = request.project;
-    if (command === "create-pr") return {number: 8};
+    if (command === "create-pr") return {number: 8, auto_merge: true};
     if (command === "sync-fork") return {base: "fork-main", updated: true};
     return {project};
   };
@@ -1964,6 +1964,7 @@ test("fork controls change the PR target and sync the fork independently", async
   assert.match(element("#fields").innerHTML, /<code>stable<\/code>/);
   await submit();
   await renderView();
+  assert.match(content.innerHTML, /Created PR #8\. GitHub auto-merge enabled\./);
   await clickButton({action: "sync-fork"});
   assert.equal(element("#dialog-title").textContent, "Sync fork?");
   await submit();
@@ -2042,6 +2043,7 @@ test("an unverified secondary remote keeps origin PRs visible and confirms origi
         discovery_warning: "Could not verify these GitHub remotes (stale).", branches: [branch], pulls: [pull]};
     }
     actions.push({command, request});
+    if (command === "create-pr") return {number: 8, warning: "Check auto-merge on GitHub."};
     return {number: 8};
   };
   const {element, clickButton, renderView} = mockWorkspace([repo], [], {repositoryApi});
@@ -2056,6 +2058,7 @@ test("an unverified secondary remote keeps origin PRs visible and confirms origi
   assert.equal(actions.length, 0);
   await submit();
   await renderView();
+  assert.match(element("#content").innerHTML, /Created PR #8\. Check auto-merge on GitHub\./);
   await clickButton({mergePr: "7"});
   assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
   assert.equal(actions.length, 1);

@@ -445,7 +445,7 @@ class Repository:
 
     def repository_details(self, **options):
         return json.loads(self.github(
-            "", "--include", "--jq", "{id,node_id,name,owner:.owner.login,base:.default_branch,"
+            "", "--include", "--jq", "{id,node_id,name,allow_auto_merge,owner:.owner.login,base:.default_branch,"
             "source:(if .fork then {id:.source.id,name:.source.full_name} else null end)}", **options))
 
     def hosted_remotes(self, *, run_git=git):
@@ -1457,7 +1457,7 @@ class Repository:
                     raise Invalid("This branch already has an open pull request. Refresh before updating it.")
                 revision = self.pr_revision(task, ready, status.tip, remember_pr_commit)
                 result = self.create_pr(task, base, revision, reserve_publication_branch, fork_tip)
-                return {**result, "pull_revision": revision}
+                return {**result, "pull_revision": revision, "verified_tip": status.tip}
         return self.merge_branch(task, base)
 
     def ensure_pr_commit(self, branch, revision, source, run_git):
@@ -1840,8 +1840,8 @@ class Repository:
             deliveries.append((task["branch"], task["revision"]))
         return deliveries
 
-    def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
-                   publish=nullcontext, automatic=False, single_commit=False, verified_tip=None, deliveries=()):
+    def prepare_pull_merge(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
+                           automatic=False, single_commit=False, verified_tip=None, deliveries=(), enable_only=False):
         if not self.project:
             raise Invalid("Choose a GitHub repository before merging a pull request.")
         endpoint = f"/pulls/{number}"
@@ -1864,7 +1864,7 @@ class Repository:
             pull = json.loads(self.github(endpoint, *options, "--jq",
                                          "{node_id,state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
                                          "base_id:.base.repo.id,base_revision:.base.sha,revision:.head.sha,"
-                                         "mergeable,commits}"))
+                                         "mergeable,commits,auto_merge}"))
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
@@ -1882,8 +1882,11 @@ class Repository:
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
         merged = self.pull_deliveries(pull, deliveries) if deliveries and base == settings["base"] else []
-        if automatic and pull["mergeable"] is None:
-            raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
+        if automatic and not enable_only:
+            if pull.get("auto_merge"):
+                raise MergePending(f"Waiting for GitHub to auto-merge PR #{number}.")
+            if pull["mergeable"] is None:
+                raise MergePending(f"GitHub is still calculating mergeability for PR #{number}.")
         if automatic and methods[0] == "rebase":
             # A clean final tree does not imply every intermediate commit can be replayed.
             with retry_github_reads():
@@ -1891,7 +1894,43 @@ class Repository:
                     methods.remove("rebase")
             if not methods:
                 raise MergePending(f"GitHub cannot rebase PR #{number}, and {base} allows no other enabled merge method.")
-        method = methods[0]
+        return pull, methods[0], merged
+
+    def enable_pull_auto_merge(self, task, pin, head, tip, *, publish):
+        number, base, revision = pin["number"], pin["base"], pin["revision"]
+        pull, method, _ = self.prepare_pull_merge(
+            number, base, revision, expected_branch=head, repository_id=pin["repository_id"],
+            source_id=self.source_details["id"], automatic=True, single_commit=True,
+            verified_tip=tip if revision != task["revision"] else None, enable_only=True)
+        if pull.get("auto_merge"):
+            return
+        # Use the verified PR's global ID and the actual published SHA, which may be a squash.
+        query = """mutation($id: ID!, $head: GitObjectID!, $method: PullRequestMergeMethod!) {
+            enablePullRequestAutoMerge(input: {pullRequestId: $id, expectedHeadOid: $head, mergeMethod: $method}) {
+                pullRequest { id baseRefName headRefOid autoMergeRequest { mergeMethod } }
+            }
+        }"""
+        try:
+            with publish():
+                result = json.loads(self.github_api(
+                    "graphql", "--include", "-f", f"query={query}", "-f", f"id={pull['node_id']}",
+                    "-f", f"head={revision}", "-f", f"method={method.upper()}",
+                    "--jq", ".data.enablePullRequestAutoMerge.pullRequest"))
+        except (GitHubError, GitHubTimeout, json.JSONDecodeError) as error:
+            # Re-read the pinned PR before falling back to the existing merge flow.
+            retry_at = error.rate_limit_retry_at() if isinstance(error, GitHubError) else None
+            raise MergePending(f"GitHub did not confirm auto-merge for PR #{number}. {error}", retry_at=retry_at) from error
+        if (not isinstance(result, dict) or result.get("id") != pull["node_id"] or result.get("baseRefName") != base
+                or result.get("headRefOid") != revision or not result.get("autoMergeRequest")):
+            raise MergePending(f"GitHub did not confirm auto-merge for the approved head and target of PR #{number}.")
+
+    def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
+                   publish=nullcontext, automatic=False, single_commit=False, verified_tip=None, deliveries=()):
+        _, method, merged = self.prepare_pull_merge(
+            number, base, revision, expected_branch=expected_branch, repository_id=repository_id, source_id=source_id,
+            automatic=automatic, single_commit=single_commit, verified_tip=verified_tip, deliveries=deliveries)
+        endpoint = f"/pulls/{number}"
+        options = ("--include",) if automatic else ()
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
         try:

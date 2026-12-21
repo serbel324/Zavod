@@ -1106,7 +1106,9 @@ function integrateBranch(id) {
     repositoryAction(path, command, request, outcome => {
       if (branch.pull) return `Updated PR #${outcome.number}.`;
       if (project) {
-        return outcome.branch ? `Created PR #${outcome.number} from ${outcome.branch}.` : `Created PR #${outcome.number}.`;
+        const created = outcome.branch ? `Created PR #${outcome.number} from ${outcome.branch}.` : `Created PR #${outcome.number}.`;
+        if (outcome.warning) return `${created} ${outcome.warning}`;
+        return outcome.auto_merge ? `${created} GitHub auto-merge enabled.` : created;
       }
       return `Merged ${branch.branch} into local ${base}.`;
     }));
