@@ -569,21 +569,12 @@ class Store:
             self.message(task_id, "user", request, task["revision"], job_id)
         return self.job(job_id)
 
-    def mark_merged(self, repository, branch, revision, *, publication_target=None):
-        branch_field = "branch"
-        if publication_target == "legacy":
-            branch_field = "legacy_publication_branch"
-        elif publication_target is not None:
-            branch_field = f"coalesce({PUBLICATION_COLUMNS[publication_target]}, branch)"
-        # A PR's publication branch can differ from the branch in the task worktree.
-        tasks = self.rows(f"""SELECT id,repository,branch,revision,pr_commits FROM tasks
-                              WHERE repository=? AND {branch_field}=? AND state='delivered'""",
-                          repository, branch)
+    def mark_merged(self, repository, branch, revision):
+        tasks = self.rows("""SELECT id,repository,branch,revision FROM tasks
+                             WHERE repository=? AND branch=? AND revision=? AND state='delivered'""",
+                          repository, branch, revision)
         merged = []
         for task in tasks:
-            commits = json.loads(task.pop("pr_commits") or "{}")
-            if revision != task["revision"] and (publication_target is None or commits.get(revision) != task["revision"]):
-                continue
             if self.mark_task_merged(task["id"], task["revision"]):
                 merged.append(task)
         return merged
