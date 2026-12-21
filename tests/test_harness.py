@@ -4372,14 +4372,25 @@ signal.pause()
             self.assertIn("PR #7", confirmation["body"])
 
     def test_periodic_pull_check_recovers_a_squashed_pr_update(self):
-        task = self.submit("cycle")
+        self.check_periodic_squashed_pr_update(target_in_review=False)
+
+    def test_periodic_pull_check_repairs_a_conflict_only_in_the_squashed_head(self):
+        self.check_periodic_squashed_pr_update(target_in_review=True)
+
+    def check_periodic_squashed_pr_update(self, *, target_in_review):
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "main", str(remote))
+        git(self.repo, "push", str(remote), "main")
+        if target_in_review:
+            (self.repo / "feature").write_text("initial version\n")
+            git(self.repo, "add", "feature")
+            git(self.repo, "commit", "-qm", "Add feature on local main")
+        draft = self.cmd("draft", title="cycle", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
         self.service.start()
         self.wait_idle()
         path = str(self.repo)
         approved = self.store.task(task["id"])["revision"]
-        remote = self.root / "remote.git"
-        git(self.repo, "init", "--bare", "-q", "-b", "main", str(remote))
-        git(self.repo, "push", str(remote), "main")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=7, head=task["branch"], base="main", source_id=1, base_id=1,
                     state="open", merged=False)
@@ -4401,15 +4412,26 @@ signal.pause()
               patch.object(Repository, "github", side_effect=github)):
             self.cmd("create-pr", repo=path, project="github.com/team/project", base="main",
                      task=task["id"], revision=approved)
-            original = self.assert_squashed_pr(remote, task["branch"], "main", approved)
-            (self.repo / "feature").write_text("outside change\n")
-            git(self.repo, "add", "feature")
-            git(self.repo, "commit", "-qm", "Another PR lands")
+            original = self.assert_squashed_pr(remote, task["branch"], git(remote, "rev-parse", "main"), approved)
+            if not target_in_review:
+                (self.repo / "feature").write_text("outside change\n")
+                git(self.repo, "add", "feature")
+                git(self.repo, "commit", "-qm", "Another PR lands")
             git(self.repo, "push", str(remote), "main")
+            self.assertIsNone(git(remote, "merge-tree", "--write-tree", "main", original, absent_status=1))
             self.service.check_pulls(path)
             self.wait_idle()
-            reviewed = self.store.task(task["id"])["revision"]
-            self.assertNotEqual(reviewed, approved)
+            detail = self.cmd("show", task=task["id"])
+            reviewed = detail["revision"]
+            repair, review = detail["turns"][-2:]
+            self.assertEqual(repair["merge_target"], git(remote, "rev-parse", "main"))
+            self.assertEqual((review["outcome"], review["revision"]), ("approve", reviewed))
+            self.assertEqual(git(remote, "rev-parse", task["branch"]), original)
+            if target_in_review:
+                self.assertEqual(reviewed, approved)
+                self.cmd("repository-status", repo=path)
+            else:
+                self.assertNotEqual(reviewed, approved)
             with (patch.object(self.store, "remember_pull", side_effect=sqlite3.OperationalError),
                   self.assertRaises(sqlite3.OperationalError)):
                 self.service.check_pulls(path)
@@ -4417,6 +4439,9 @@ signal.pause()
             self.assertEqual(git(remote, "rev-parse", published + "^1"), original)
             self.assertEqual(git(remote, "rev-parse", published + "^{tree}"),
                              git(self.repo, "rev-parse", reviewed + "^{tree}"))
+            self.assertEqual(git(remote, "merge-tree", "--write-tree", "main", published),
+                             git(self.repo, "rev-parse", reviewed + "^{tree}"))
+            self.assertEqual(git(self.repo, "rev-parse", task["branch"]), reviewed)
             delivery = self.store.delivered_task(task["id"], path, reviewed)
             self.assertEqual(delivery["pr_commits"][published], reviewed)
             self.assertEqual(delivery["pull_pins"][0]["revision"], original)

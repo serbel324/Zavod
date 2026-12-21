@@ -400,6 +400,7 @@ class ReadyBranch:
     merge_bases: tuple[str, ...]
     push_destination: HostedRemote | None = None
     single_commit: bool = False
+    repair_squash: bool = False
 
 
 @dataclass
@@ -1021,7 +1022,7 @@ class Repository:
             use_merge_command = False
             scratch_git = None
 
-            def has_conflicts(revision, common):
+            def has_conflicts(revision, common=None):
                 nonlocal checkout, attribute_options, isolate, use_merge_command, scratch_git
                 if common == tip:
                     return False
@@ -1231,14 +1232,33 @@ class Repository:
             if push_destination is not None:
                 source = pr["head"]
             pull = {"number": pr["number"], "revision": pr["revision"]} if pr else None
+            conflicted = conflicts_only or has_conflicts(revision, common)
+            repair_squash = False
             if pull and pull["revision"] in approved_heads:
+                pending = (pinned is not None and "auto_update" in pinned and pinned["revision"] == pull["revision"]
+                           and self.matches_pending_update(pinned, pr, base, approved_heads))
+                if include_published and not conflicted and pull["revision"] != revision:
+                    # The squash can have an older merge base than the reviewed revision.
+                    try:
+                        self.ensure_pr_commit(source, pull["revision"], push_destination, run_git)
+                        conflicted = has_conflicts(pull["revision"])
+                    except MergePending:
+                        raise
+                    except Invalid as error:
+                        if result.check_error is None:
+                            result.check_error = error
+                        continue
+                    if conflicted and pending and common == tip:
+                        # Reapproval kept the same tree. Only the PR needs a merge commit.
+                        repair_squash = True
+                        conflicted = False
                 # Git can publish a head before Zavod commits the corresponding pin.
+                # An unchanged head is not confirmation of a pending squash repair.
                 pin = self.pull_pin(base, pull)
                 if single_commit:
                     pin["single_commit"] = True
-                if pin not in task["pull_pins"]:
+                if not pending and pin not in task["pull_pins"]:
                     result.published_heads.append((task, pin))
-            conflicted = conflicts_only or has_conflicts(revision, common)
             if conflicted and candidates and pull is None:
                 # Confirm that the open PR actually points to a competing ref before
                 # resolving without a PR. The PR listing can lag behind the Git ref.
@@ -1270,7 +1290,8 @@ class Repository:
                         pin["auto_update"] = update
                     result.conflict_pins[task["id"]] = pin
             else:
-                result.ready.append(ReadyBranch(entry, tuple(common.splitlines()), push_destination, single_commit))
+                result.ready.append(ReadyBranch(entry, tuple(common.splitlines()), push_destination, single_commit,
+                                                repair_squash))
         if start_index:
             result.ready.sort(key=lambda ready: ready.entry["id"], reverse=True)
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
@@ -1537,7 +1558,7 @@ class Repository:
             if reviewed == previous:
                 return revision
             self.ensure_pr_commit(ready.entry["branch"], previous, ready.push_destination, run_git)
-            if reviewed == revision:
+            if reviewed == revision and not ready.repair_squash:
                 self.check_pr_merge_tree(tip, previous, revision, run_git, merge_bases=ready.merge_bases)
                 return previous
             # Keep updates fast-forward even though the original PR commit is

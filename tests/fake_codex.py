@@ -232,8 +232,13 @@ def main():
         answered = any(msg["speaker"] == "user" and msg["body"] == "use blue" for msg in context["thread"])
         if job["merge_target"]:
             result["resolved_conflicts"] = []
-            target = subprocess.check_output(["git", "rev-parse", "MERGE_HEAD"], text=True).strip()
-            assert target == job["merge_target"]
+            target = job["merge_target"]
+            pending = subprocess.run(["git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+                                     text=True, stdout=subprocess.PIPE)
+            if pending.returncode == 1:
+                subprocess.check_call(["git", "merge-base", "--is-ancestor", target, "HEAD"])
+            else:
+                assert pending.returncode == 0 and pending.stdout.strip() == target
             unmerged = subprocess.check_output(["git", "ls-files", "--unmerged"])
             keep_both = any(msg["speaker"] == "user" and msg["body"] == "keep both" for msg in context["thread"])
             if not unmerged:
