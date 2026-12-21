@@ -4342,6 +4342,485 @@ signal.pause()
                              {"number": 8})
             self.assertEqual(git(remote, "rev-parse", f"refs/heads/{task['branch']}"), resolved["revision"])
 
+    def assert_squashed_pr(self, remote, branch, base, approved):
+        head = git(remote, "rev-parse", f"refs/heads/{branch}")
+        self.assertNotEqual(head, approved)
+        self.assertEqual(git(remote, "rev-list", f"{base}..{head}"), head)
+        self.assertEqual(git(remote, "rev-parse", head + "^{tree}"), git(self.repo, "rev-parse", approved + "^{tree}"))
+        self.assertEqual(git(remote, "show", "-s", "--format=%P", head), git(self.repo, "merge-base", base, approved))
+        return head
+
+    def make_multiple_merge_bases(self):
+        root = git(self.repo, "rev-parse", "HEAD")
+        for branch, name in (("main", "a"), ("stable", "b")):
+            if branch == "stable":
+                git(self.repo, "switch", "-qc", branch, root)
+            (self.repo / name).write_text(name)
+            git(self.repo, "add", name)
+            git(self.repo, "commit", "-qm", f"Add {name}")
+        second = git(self.repo, "rev-parse", "stable")
+        git(self.repo, "merge", "-qm", "Remote merge", "main")
+        (self.repo / "remote-only").write_text("keep")
+        git(self.repo, "add", "remote-only")
+        git(self.repo, "commit", "-qm", "Advance target")
+        git(self.repo, "switch", "main")
+        git(self.repo, "merge", "-qm", "Local merge", second)
+
+    @contextmanager
+    def multiple_base_pr(self, task, approved):
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team"))
+            return "8" if "POST" in args else ""
+
+        request = dict(repo="source", project="github.com/team/project", base="stable", task=task["id"], revision=approved)
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            yield remote, request
+
+    def test_create_pr_uses_only_target_attributes_for_multiple_merge_bases(self):
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Common feature")
+        self.make_multiple_merge_bases()
+        git(self.repo, "switch", "stable")
+        (self.repo / "feature").write_text("target\n")
+        git(self.repo, "commit", "-qam", "Edit feature on target")
+        git(self.repo, "switch", "main")
+        task = self.submit("Edit feature on task")
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        self.assertEqual(len(git(self.repo, "merge-base", "--all", "stable", approved).splitlines()), 2)
+        attributes = self.repo / ".git/info/attributes"
+        attributes.write_text("feature merge=union\n")
+        local = git(self.repo, "merge-tree", "--write-tree", "stable", approved)
+        self.assertEqual(git(self.repo, "show", local + ":feature"), "target\nimplemented")
+        with self.multiple_base_pr(task, approved) as (remote, request):
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+            status = self.cmd("repository-status", repo="source")
+            self.assertEqual([entry["revision"] for entry in status["conflicts"]], [approved])
+            self.assertEqual(self.store.delivered_task(task["id"], str(self.repo), approved)["pr_commits"], {})
+
+            # Now the target explicitly requests union, while the checkout forbids it.
+            git(self.repo, "switch", "stable")
+            (self.repo / ".gitattributes").write_text("feature merge=union\n")
+            git(self.repo, "add", ".gitattributes")
+            git(self.repo, "commit", "-qm", "Use union on the target")
+            git(self.repo, "push", str(remote), "stable")
+            git(self.repo, "switch", "main")
+            attributes.write_text("feature -merge\n")
+            with patch("zavod.repositories.supports_tree_attributes", return_value=False):
+                status = self.cmd("repository-status", repo="source")
+                self.assertEqual([entry["revision"] for entry in status["branches"]], [approved])
+            self.cmd("create-pr", **request)
+        published = git(remote, "rev-parse", task["branch"])
+        self.assertEqual(git(remote, "rev-list", f"stable..{published}"), published)
+        self.assertEqual(git(remote, "show", published + ":feature"), "target\nimplemented")
+        delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
+        self.assertEqual(delivery["pr_commits"], {published: approved})
+
+    def test_create_pr_preserves_both_deletions_across_multiple_merge_bases(self):
+        self.make_multiple_merge_bases()
+        task = self.submit("Delete both files")
+        invoke = self.runner.invoke
+
+        def delete_files(path, temp, context, *args, **kwargs):
+            if context["turn"]["stage"] == "implement":
+                git(path, "rm", "a", "b")
+            return invoke(path, temp, context, *args, **kwargs)
+
+        with patch.object(self.runner, "invoke", side_effect=delete_files):
+            self.service.start()
+            self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        self.assertEqual(len(git(self.repo, "merge-base", "--all", "stable", approved).splitlines()), 2)
+        expected = git(self.repo, "merge-tree", "--write-tree", "stable", approved)
+        self.assertEqual(git(self.repo, "ls-tree", "--name-only", expected).splitlines(), ["feature", "remote-only"])
+        with self.multiple_base_pr(task, approved) as (remote, request):
+            git(self.repo, "config", "merge.custom.driver", "true")
+            with self.assertRaises(Invalid):
+                self.cmd("create-pr", **request)
+            self.assertEqual(git(remote, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
+            git(self.repo, "config", "--unset", "merge.custom.driver")
+            self.cmd("create-pr", **request)
+        published = git(remote, "rev-parse", task["branch"])
+        self.assertEqual(git(remote, "rev-list", f"stable..{published}"), published)
+        self.assertEqual(git(remote, "merge-tree", "--write-tree", "stable", published), expected)
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), approved)
+
+    @unittest.skipUnless(shutil.which("jq"), "Exercise the GitHub CLI response filter with jq")
+    def test_auto_merge_rejects_a_target_rewind_during_pr_creation(self):
+        self.check_target_rewind_during_creation(lose_response=False)
+
+    def test_auto_merge_rejects_a_target_rewind_after_lost_creation_response(self):
+        self.check_target_rewind_during_creation(lose_response=True)
+
+    def test_auto_merge_checks_unsquashed_pr_after_lost_creation_response(self):
+        self.check_target_rewind_during_creation(lose_response=True, squash=False)
+
+    def test_auto_merge_rejects_rewind_after_overview_recovers_creation(self):
+        self.check_target_rewind_during_creation(lose_response=True, refresh=True)
+
+    def test_auto_merge_rejects_rewind_after_manual_creation(self):
+        self.check_target_rewind_during_creation(lose_response=False, manual=True)
+
+    def check_target_rewind_during_creation(self, *, lose_response, squash=True, refresh=False, manual=False):
+        root = git(self.repo, "rev-parse", "main")
+        (self.repo / "removed").write_text("must not return")
+        git(self.repo, "add", "removed")
+        git(self.repo, "commit", "-qm", "Commit removed during publication")
+        draft = self.cmd("draft", title="cycle" if squash else "One change", auto_merge=True, experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        pull = {}
+        writes = []
+        now = time()
+        defer_listing = manual
+
+        def rewind():
+            git(remote, "update-ref", "refs/heads/stable", root, task["base"])
+            pull["base_revision"] = root
+            pull["commits"] = int(git(remote, "rev-list", "--count", f"stable..{pull['revision']}"))
+
+        def github(endpoint="", *args, timeout=None):
+            nonlocal defer_listing
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?"):
+                if defer_listing:
+                    defer_listing = False
+                    raise GitHubTimeout("Listing temporarily unavailable")
+                return json.dumps(pull) if pull else ""
+            if "state=closed" in args or endpoint.startswith("/rules/"):
+                return ""
+            if endpoint == "/pulls/8":
+                return json.dumps(pull)
+            writes.append(endpoint)
+            self.assertEqual(endpoint, "/pulls")
+            approved = git(self.repo, "rev-parse", task["branch"])
+            if squash:
+                published = self.assert_squashed_pr(remote, task["branch"], task["base"], approved)
+            else:
+                published = git(remote, "rev-parse", task["branch"])
+                self.assertEqual(published, approved)
+            pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
+                        base_revision=task["base"], commits=1, state="open", merged=False, mergeable=True, draft=False)
+            if manual:
+                return "8"
+            if not refresh:
+                rewind()
+            if lose_response:
+                raise GitHubTimeout("Connection closed after creation")
+
+            def filter_response(commits):
+                response = dict(number=8, commits=commits, head=dict(ref=task["branch"], sha=published, repo=dict(id=1)),
+                                base=dict(ref="stable", sha=root, repo=dict(id=1)))
+                return subprocess.check_output(["jq", "-r", args[args.index("--jq") + 1]],
+                                               input=json.dumps(response), text=True).strip()
+
+            self.assertEqual(filter_response(1), "8")
+            return filter_response(pull["commits"])
+
+        def deferred():
+            return self.store.rows("SELECT retry_at FROM jobs WHERE stage='auto_merge' AND status='queued' AND retry_at>0")
+
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            if lose_response or manual:
+                self.wait(deferred)
+                if refresh or manual:
+                    approved = self.store.task(task["id"])["revision"]
+                    if manual:
+                        self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
+                                 task=task["id"], revision=approved)
+                    self.cmd("repository-status", repo="source")
+                    delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
+                    pin, = delivery["pull_pins"]
+                    self.assertEqual((pin["number"], pin["revision"]), (8, pull["revision"]))
+                    rewind()
+                with self.service.changed:
+                    now = deferred()[0]["retry_at"]
+                    self.service.notify()
+            self.wait_idle()
+            self.cmd("repository-status", repo="source")
+        self.assertEqual(writes, ["/pulls"])
+        self.assertEqual(pull["commits"], 2)
+        self.assertEqual(git(remote, "rev-parse", "stable"), root)
+        job, = self.store.rows("SELECT * FROM jobs WHERE stage='auto_merge'")
+        self.assertEqual((job["status"], job["attempts"]), ("failed", 2 if lose_response or manual else 1))
+        if manual:
+            self.assertIsNone(job["auto_merge_destination"])
+        else:
+            self.assertIsNone(json.loads(job["auto_merge_destination"])["number"])
+        delivery = self.store.delivered_task(task["id"], str(self.repo), job["revision"])
+        self.assertEqual(delivery["pull_pins"], [pin] if refresh or manual else [])
+
+    def test_auto_merge_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash("automatic")
+
+    def test_manual_merge_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash("manual")
+
+    def test_refresh_confirms_a_divergent_squash_with_an_unused_driver(self):
+        self.check_divergent_squash("refresh")
+
+    def test_manual_merge_ignores_a_checkout_local_binary_override(self):
+        self.check_divergent_squash("manual", binary_override=True)
+
+    def test_refresh_ignores_a_checkout_local_binary_override(self):
+        self.check_divergent_squash("refresh", binary_override=True)
+
+    def check_divergent_squash(self, mode, *, binary_override=False):
+        if binary_override:
+            (self.repo / "shared").write_text("first\nmiddle\nlast\n")
+            git(self.repo, "add", "shared")
+            git(self.repo, "commit", "-qm", "Common text")
+            git(self.repo, "branch", "stable")
+            (self.repo / "shared").write_text("reviewed\nmiddle\nlast\n")
+            git(self.repo, "commit", "-qam", "Edit first line")
+        draft = self.cmd("draft", title="cycle", auto_merge=mode == "automatic", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        if binary_override:
+            git(self.repo, "switch", "stable")
+            (self.repo / "shared").write_text("first\nmiddle\ntarget\n")
+        else:
+            git(self.repo, "switch", "-qc", "stable")
+            (self.repo / "target-only").write_text("keep")
+            git(self.repo, "add", "target-only")
+            git(self.repo, "config", "merge.unused.driver", "true")
+        git(self.repo, "commit", "-qam", "Advance the remote target")
+        target = git(self.repo, "rev-parse", "stable")
+        git(self.repo, "switch", "main")
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "stable^:refs/heads/stable" if binary_override else "stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        pull = {}
+
+        def land():
+            tree = git(remote, "merge-tree", "--write-tree", target, pull["revision"])
+            if binary_override:
+                self.assertEqual(git(remote, "show", tree + ":shared"), "reviewed\nmiddle\ntarget")
+            else:
+                self.assertEqual(git(remote, "ls-tree", "--name-only", tree), "feature\ntarget-only")
+            landed = git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                         "commit-tree", tree, "-p", target, "-m", "Squash on divergent target")
+            git(remote, "update-ref", "refs/heads/stable", landed, target)
+            pull.update(merged=True, state="closed", merge_revision=landed)
+            return landed
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+            if endpoint.startswith("/pulls?") or endpoint.startswith("/rules/"):
+                return ""
+            if "state=closed" in args:
+                return json.dumps(pull) if pull.get("merged") else ""
+            if endpoint == "/pulls":
+                approved = git(self.repo, "rev-parse", task["branch"])
+                if binary_override:
+                    git(self.repo, "push", str(remote), "stable")
+                    (self.repo / ".git/info/attributes").write_text("shared -merge\n")
+                    self.assertIsNone(git(self.repo, "merge-tree", "--write-tree", target, approved, absent_status=1))
+                published = self.assert_squashed_pr(remote, task["branch"], target, approved)
+                pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
+                            base_revision=target, commits=1, state="open", merged=False, mergeable=True, draft=False)
+                return "8"
+            if endpoint == "/pulls/8":
+                return json.dumps(pull)
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            self.assertIn(f"sha={pull['revision']}", args)
+            return json.dumps(dict(merged=True, sha=land()))
+
+        request = dict(repo="source", project="github.com/team/project", base="stable")
+        schedule = self.service.schedule_post_merge_conflicts
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github),
+              patch.object(self.service, "schedule_post_merge_conflicts", wraps=schedule) as scan):
+            self.service.start()
+            self.wait_idle()
+            if mode != "automatic":
+                approved = self.store.task(task["id"])["revision"]
+                self.cmd("create-pr", **request, task=task["id"], revision=approved)
+                if mode == "manual":
+                    result = self.cmd("merge-pr", **request, number=8, revision=pull["revision"])
+                    self.assertEqual(result["revision"], pull["merge_revision"])
+                else:
+                    land()
+                    self.assertNotIn("branch_error", self.cmd("repository-status", repo="source"))
+            detail = self.cmd("show", task=task["id"])
+            self.assertEqual(detail["state"], "merged", detail["turns"][-1])
+            self.assertEqual(detail["revision"], git(self.repo, "rev-parse", task["branch"]))
+            self.assertFalse(self.ws.task_worktree(task).exists())
+            if mode != "refresh":
+                scan.assert_called_once()
+                self.assertEqual(scan.call_args.args[3], pull["merge_revision"])
+
+    def test_landed_merge_cannot_use_a_local_driver_to_discard_a_reviewed_change(self):
+        (self.repo / ".gitattributes").write_text("feature merge=local\n")
+        (self.repo / "feature").write_text("original\n")
+        git(self.repo, "add", ".gitattributes", "feature")
+        git(self.repo, "commit", "-qm", "Common feature")
+        git(self.repo, "switch", "-qc", "review")
+        (self.repo / "feature").write_text("reviewed\n")
+        git(self.repo, "commit", "-qam", "Edit feature on task")
+        reviewed = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "switch", "main")
+        (self.repo / "feature").write_text("target\n")
+        git(self.repo, "commit", "-qam", "Edit feature on target")
+        git(self.repo, "config", "merge.local.driver", "true")
+        # The local driver silently keeps the target's version of the file.
+        tree = git(self.repo, "merge-tree", "--write-tree", "main", reviewed)
+        self.assertEqual(tree, git(self.repo, "rev-parse", "main^{tree}"))
+        landed = git(self.repo, "commit-tree", tree, "-p", "main", "-m", "Drop the task change")
+        with self.assertRaises(Invalid):
+            Repository(self.repo).check_landed_merge(landed, landed, reviewed, git)
+
+    def test_auto_merge_stops_when_a_target_advance_changes_the_squashed_deletion(self):
+        self.check_squashed_deletion(automatic=True)
+
+    def test_manual_merge_does_not_credit_a_target_advance_during_the_merge(self):
+        self.check_squashed_deletion(automatic=False)
+
+    def check_squashed_deletion(self, *, automatic):
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        (self.repo / "obsolete").write_text("remove me")
+        git(self.repo, "add", "obsolete")
+        git(self.repo, "commit", "-qm", "Add obsolete file on local main")
+        draft = self.cmd("draft", title="Remove obsolete file", auto_merge=automatic, experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        invoke = self.runner.invoke
+        pull = {}
+        writes = []
+
+        def delete_file(path, temp, context, *args, **kwargs):
+            if context["turn"]["stage"] == "implement":
+                git(path, "rm", "obsolete")
+            return invoke(path, temp, context, *args, **kwargs)
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team", squash=True))
+            if "state=closed" in args:
+                return json.dumps(pull) if pull.get("merged") else ""
+            if endpoint.startswith("/pulls?") or endpoint.startswith("/rules/"):
+                return ""
+            if endpoint == "/pulls/8":
+                return json.dumps(dict(pull, base_revision=git(remote, "rev-parse", "stable")))
+            writes.append(endpoint)
+            if endpoint == "/pulls":
+                published = git(remote, "rev-parse", task["branch"])
+                pull.update(number=8, head=task["branch"], revision=published, source_id=1, base="stable", base_id=1,
+                            commits=1, state="open", merged=False, mergeable=True, draft=False)
+                return "8"
+            self.assertEqual(endpoint, "/pulls/8/merge")
+            self.assertIn(f"sha={pull['revision']}", args)
+            self.assertEqual(len(writes), 2)
+            git(self.repo, "push", str(remote), "main:stable")
+            if automatic:
+                raise GitHubError("Required checks are pending", status=405)
+            # GitHub can accept the checked head against a new target during the PUT.
+            tree = git(remote, "merge-tree", "--write-tree", "stable", pull["revision"])
+            landed = git(remote, "commit-tree", tree, "-p", "stable", "-m", "Squash on advanced target")
+            git(remote, "update-ref", "refs/heads/stable", landed)
+            pull.update(merged=True, state="closed", merge_revision=landed)
+            return json.dumps(dict(merged=True, sha=landed))
+
+        def merge_manually():
+            with self.assertRaises(Invalid):
+                self.cmd("merge-pr", repo="source", project="github.com/team/project", number=8, base="stable",
+                         revision=pull["revision"])
+            self.assertEqual(writes, ["/pulls", "/pulls/8/merge"])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.assertTrue(self.ws.task_worktree(task).is_dir())
+
+        with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.1),
+              patch.object(self.runner, "invoke", side_effect=delete_file),
+              patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            self.service.start()
+            self.wait_idle()
+            if not automatic:
+                approved = self.store.task(task["id"])["revision"]
+                self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
+                         task=task["id"], revision=approved)
+                merge_manually()
+                self.assertEqual(git(remote, "rev-parse", "stable"), pull["merge_revision"])
+                self.cmd("repository-status", repo="source")
+                self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+                self.assertTrue(self.ws.task_worktree(task).is_dir())
+                return
+
+        detail = self.cmd("show", task=task["id"])
+        job = detail["turns"][-1]
+        self.assertEqual((detail["state"], job["status"], job["attempts"]), ("delivered", "failed", 2))
+        self.assertEqual(git(remote, "rev-parse", "stable"), task["base"])
+        self.assertEqual(git(remote, "rev-list", "stable.." + pull["revision"]), pull["revision"])
+        reviewed = git(self.repo, "merge-tree", "--write-tree", task["base"], detail["revision"])
+        published = git(remote, "merge-tree", "--write-tree", "stable", pull["revision"])
+        self.assertEqual(git(self.repo, "ls-tree", "--name-only", reviewed), "feature")
+        self.assertEqual(git(remote, "ls-tree", "--name-only", published), "feature\nobsolete")
+        self.assertEqual(writes, ["/pulls", "/pulls/8/merge"])
+
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github)):
+            merge_manually()
+            # A direct Git merge can be visible through ancestry alone.
+            landed = git(remote, "commit-tree", published, "-p", task["base"], "-p", pull["revision"], "-m", "Merge")
+            git(remote, "update-ref", "refs/heads/stable", landed)
+            self.cmd("repository-status", repo="source")
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.assertTrue(self.ws.task_worktree(task).is_dir())
+
+    def test_create_pr_does_not_pin_a_squashed_head_replaced_before_opening(self):
+        draft = self.cmd("draft", title="cycle", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        branch = task["branch"]
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team"))
+            if "POST" not in args:
+                return ""
+            published = self.assert_squashed_pr(remote, branch, task["base"], approved)
+            git(remote, "update-ref", f"refs/heads/{branch}", task["base"], published)
+            # The create response now carries a different SHA, so the jq filter returns no number.
+            self.assertIn(f'select(.head.sha == "{published}"', args[-1])
+            return ""
+
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github),
+              self.assertRaisesRegex(Invalid, "different head")):
+            self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
+                     task=task["id"], revision=approved)
+        self.assertEqual(git(remote, "rev-parse", branch), task["base"])
+        self.assertEqual(git(self.repo, "rev-parse", branch), approved)
+        self.assertEqual(self.store.delivered_task(task["id"], str(self.repo), approved)["pull_pins"], [])
+
     def test_create_pr_pushes_pinned_branch_and_recovers_after_api_failure(self):
         task = self.submit("publish change")
         self.service.start()
@@ -4839,10 +5318,14 @@ signal.pause()
             if endpoint == "/pulls/2":
                 pull, = pulls[original]
                 return json.dumps({**pull, "state": "open", "draft": False, "mergeable": True, "merged": merged,
+                                   "base_revision": git(remotes["canonical"], "rev-parse", "stable"),
                                    "revision": git(remotes["origin"], "rev-parse", pull["head"])})
             if endpoint == "/pulls/2/merge":
+                git(self.repo, "merge", "--squash", new_head)
+                git(self.repo, "commit", "-qm", "Merge updated PR")
+                git(self.repo, "push", str(remotes["canonical"]), "main:stable")
                 merged = True
-                return json.dumps({"merged": True, "sha": "2" * 40})
+                return json.dumps({"merged": True, "sha": git(self.repo, "rev-parse", "main")})
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
             head = branch if project == fork else original_head
@@ -4884,7 +5367,7 @@ signal.pause()
             self.assertEqual(pulls[fork], [fork_pull])
             self.assertEqual(posts, [fork])
             self.assertEqual(git(remotes["origin"], "rev-parse", branch), approved)
-            self.assertEqual(git(remotes["origin"], "rev-parse", original_head), resolved["revision"])
+            published = self.assert_squashed_pr(remotes["origin"], original_head, resolved["base"], resolved["revision"])
             fail_create = False
             self.assertEqual(self.cmd("create-pr", **original_request), {"number": 2})
 
@@ -4897,7 +5380,7 @@ signal.pause()
             self.assertEqual(updated["state"], "delivered")
             self.assertEqual(git(self.repo, "rev-parse", updated["revision"] + "^1"), resolved["revision"])
             update = {**original_request, "revision": updated["revision"], "number": 2,
-                      "pull_revision": resolved["revision"]}
+                      "pull_revision": published}
 
             transferred = "github.com/new/project"
             details[fork]["source"]["name"] = "new/project"
@@ -4906,7 +5389,7 @@ signal.pause()
             git(self.repo, "remote", "set-url", "canonical", f"https://{transferred}.git")
             # Existing slug-based pins still work while the old URL redirects to the same repository.
             delivery = self.store.delivered_task(task["id"], str(self.repo), updated["revision"])
-            legacy_pin = dict(project=original, base="stable", number=2, revision=resolved["revision"])
+            legacy_pin = dict(project=original, base="stable", number=2, revision=published)
             with self.store.db:
                 self.store.db.execute("UPDATE tasks SET conflict_pull=?,pull_pins=NULL WHERE id=?",
                                       (json.dumps(legacy_pin), task["id"]))
@@ -4921,12 +5404,15 @@ signal.pause()
             self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
             update["project"] = transferred
             self.assertEqual(self.cmd("update-pr", **update), {"number": 2})
-            self.assertEqual(git(remotes["origin"], "rev-parse", original_head), updated["revision"])
+            new_head = git(remotes["origin"], "rev-parse", original_head)
+            self.assertEqual(git(remotes["origin"], "rev-parse", new_head + "^1"), published)
+            self.assertEqual(git(remotes["origin"], "rev-parse", new_head + "^{tree}"),
+                             git(self.repo, "rev-parse", updated["revision"] + "^{tree}"))
             self.assertEqual(git(remotes["origin"], "rev-parse", branch), approved)
             self.assertEqual(posts, [fork, original])
             self.cmd("config", auto_resolve_conflicts=False)
             self.cmd("merge-pr", repo="source", project=transferred, source_project=fork, base="stable",
-                     number=2, revision=updated["revision"])
+                     number=2, revision=new_head)
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
     def test_original_target_updates_a_pinned_pr_opened_directly_before_upgrade(self):
@@ -5180,6 +5666,7 @@ signal.pause()
             if schema_version is None:
                 created = self.cmd("create-pr", repo="source", project=fork, source_project=fork,
                                    base="fork-main", task=task["id"], revision=approved)
+                fork_pin["single_commit"] = True
                 self.assertEqual(created["number"], 12)
                 replacement = created["branch"]
             else:
@@ -5276,8 +5763,8 @@ signal.pause()
             self.assertIn("base=stable", args)
             replacement, = (arg.removeprefix("head=") for arg in args if arg.startswith("head="))
             self.assertNotEqual(replacement, head)
-            self.assertEqual(git(remotes["origin"], "rev-parse", replacement), reworked)
-            pulls.append(dict(release, number=10, head=replacement, base="stable", revision=reworked))
+            published = self.assert_squashed_pr(remotes["origin"], replacement, task["base"], reworked)
+            pulls.append(dict(release, number=10, head=replacement, base="stable", revision=published))
             return "10"
 
         with patch.object(Repository, "github", autospec=True, side_effect=github):
@@ -5288,14 +5775,15 @@ signal.pause()
             git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
             self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             status = self.cmd("repository-status", repo="source")
-            self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]], [(8, approved), (10, reworked)])
+            published = pulls[-1]["revision"]
+            self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]], [(8, approved), (10, published)])
 
         saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
         self.assertIsNone(saved["legacy_publication_branch"])
         self.assertEqual(saved["retired_publications"], [dict(host="github.com", repository_id=1, source_id=1,
                                                              head=head, revision=approved)])
         self.assertEqual(saved["pull_pins"], [dict(host="github.com", repository_id=1, number=10,
-                                                  base="stable", revision=reworked)])
+                                                  base="stable", revision=published, single_commit=True)])
 
     def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork,
                                                           create_failed=False, schema_version=0, direct_original=False,
@@ -5539,7 +6027,7 @@ signal.pause()
                                    revision=ready["revision"])
                 self.assertEqual(created, {"number": 10, "branch": original_pulls[0]["head"]})
                 self.assertEqual(git(remotes["origin"], "rev-parse", original_head), approved)
-                self.assertEqual(git(remotes["origin"], "rev-parse", created["branch"]), reworked)
+                published = self.assert_squashed_pr(remotes["origin"], created["branch"], task["base"], reworked)
                 self.close_store()
                 self.open_store()
                 pulls = self.cmd("repository-status", repo="source")["pulls"]
@@ -5547,8 +6035,9 @@ signal.pause()
                 release, new_pull = pulls
                 self.assertEqual(release, before)
                 self.assertEqual((new_pull["number"], new_pull["base"], new_pull["head"], new_pull["revision"]),
-                                 (10, "stable", created["branch"], reworked))
-                original_pin = dict(number=10, base="stable", revision=reworked, host="github.com", repository_id=1)
+                                 (10, "stable", created["branch"], published))
+                original_pin = dict(number=10, base="stable", revision=published, host="github.com", repository_id=1,
+                                    single_commit=True)
                 saved = self.store.delivered_task(task["id"], str(self.repo), reworked)
                 self.assertEqual(saved["pull_pins"], [dict(fork_pin, revision=reworked), original_pin])
                 expected_after_advance = [new_pull]
@@ -5763,7 +6252,8 @@ signal.pause()
                 self.assertEqual(fork_posts, [publication["branch"]])
                 self.assertEqual(git(fork_remote, "rev-parse", publication["branch"]), approved)
                 self.assertEqual(git(fork_remote, "rev-parse", legacy_head), task["base"])
-                fork_pins.append(dict(number=8, revision=approved, base="fork-main", host="github.com", repository_id=2))
+                fork_pins.append(dict(number=8, revision=approved, base="fork-main", host="github.com", repository_id=2,
+                                      single_commit=True))
                 self.close_store()
                 self.open_store()
             fork_refs = git(fork_remote, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads")
@@ -5994,7 +6484,8 @@ signal.pause()
             result = self.cmd("create-pr", repo="source", project=project, base="main", task=task["id"], revision=revision)
             self.assertEqual(result, {"number": 1})
             self.assertEqual(git(checkout, "rev-parse", "refs/remotes/library/main"), latest)
-        self.assertEqual(git(upstream, "rev-parse", task["branch"]), revision)
+        published = self.assert_squashed_pr(upstream, task["branch"], git(upstream, "rev-parse", "main"), revision)
+        self.assertEqual(git(upstream, "rev-parse", f"{published}:dependency"), reviewed)
         self.assertEqual(git(checkout, "rev-parse", "HEAD"), module_base)
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
@@ -6570,7 +7061,7 @@ signal.pause()
         git(self.repo, "remote", "add", "secondary", f"https://{secondary}.git")
         details = dict(id=1, name="project", owner="team", base="stable", squash=True)
         pull = dict(number=8, state="open", base="stable", head=task["branch"], source_id=1, base_id=1,
-                    draft=False, mergeable=True, merged=False)
+                    draft=False, mergeable=True, commits=1, merged=False)
         writes = []
         retry_reads = []
         secondary_unavailable = False
@@ -6621,7 +7112,7 @@ signal.pause()
             first, = deferred()
             self.assertEqual(json.loads(first["auto_merge_destination"]),
                              dict(project=project, repository_id=1, base="stable", number=8, head=task["branch"],
-                                  source_id=1))
+                                  source_id=1, single_commit=True))
             self.assertEqual(writes, ["create", "merge"])
             transport.reset_mock()
             with self.service.changed:
@@ -6688,7 +7179,7 @@ signal.pause()
                 self.assertIn(f"head=alice:{head}", args)
                 revision = git(remotes[fork], "rev-parse", head)
                 pull.update(number=8, state="open", base="stable", head=head, revision=revision,
-                            source_id=30, base_id=31, draft=False, mergeable=True, merged=False)
+                            source_id=30, base_id=31, draft=False, mergeable=True, commits=1, merged=False)
                 return "8"
             if endpoint == "/pulls/8":
                 return json.dumps(pull)
@@ -6723,7 +7214,7 @@ signal.pause()
                 first, = deferred()
                 self.assertEqual(json.loads(first["auto_merge_destination"]),
                                  dict(project=original, repository_id=31, publishing_id=30, base="stable",
-                                      number=8, head=head, source_id=30))
+                                      number=8, head=head, source_id=30, single_commit=True))
                 git_transport.reset_mock()
                 with self.service.changed:
                     discovery_limited = True
@@ -6761,9 +7252,8 @@ signal.pause()
     def test_auto_merge_uses_the_method_allowed_by_the_target_rules(self):
         self.check_github_retry_and_recovery(lose_put_response=False, method="merge", wait_for_checks=False)
 
-    def test_auto_merge_uses_a_merge_commit_when_intermediate_commits_prevent_rebase(self):
-        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True,
-                                             wait_for_checks=False)
+    def test_auto_merge_retries_the_squashed_head_when_github_disallows_rebase(self):
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True)
 
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
@@ -6775,14 +7265,14 @@ signal.pause()
         self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
 
     def test_auto_merge_recovers_push_timeout_and_rate_limited_pr_creation(self):
-        draft = self.cmd("draft", title="Publish and merge after a rate limit", auto_merge=True)
+        draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+        pull = dict(number=8, head=task["branch"], base="stable", base_revision=task["base"], draft=False,
+                    state="open", mergeable=True, commits=1, merged=False, source_id=1, base_id=1)
         requests = []
         transport_calls = []
         now = int(time())
@@ -6860,7 +7350,8 @@ signal.pause()
         self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"))
         self.assertEqual(requests, ["list", "list", "post", "list", "post", "list", "put"])
         self.assertEqual(transport_calls, ["read", "push", "read", "read"])
-        self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
+        head = self.assert_squashed_pr(remote, task["branch"], task["base"], landed["revision"])
+        self.assertEqual(git(remote, "rev-parse", "stable"), head)
 
     def test_auto_merge_push_uses_the_verified_url_when_origin_changes(self):
         self.check_auto_merge_verified_push(reject=False)
@@ -7031,8 +7522,8 @@ signal.pause()
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        pull = dict(number=8, head=task["branch"], base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+        pull = dict(number=8, head=task["branch"], base="stable", base_revision=task["base"], draft=False,
+                    state="open", mergeable=True, commits=1, source_id=1, base_id=1)
         merged_revision = None
         writes = []
         now = time()
@@ -7050,7 +7541,7 @@ signal.pause()
                 return ""
             if endpoint == "/pulls" and "state=closed" in args:
                 if merged_revision and f"head=team:{task['branch']}" in args:
-                    return json.dumps(pull)
+                    return json.dumps(dict(pull, merge_revision=merged_revision))
                 return ""
             if endpoint == "/pulls" and "POST" in args:
                 pull["revision"] = git(remote, "rev-parse", task["branch"])
@@ -7107,8 +7598,8 @@ signal.pause()
         git(self.repo, "push", str(remote), "main:stable")
         git(self.repo, "push", str(remote), f"{conflicting['base']}:refs/heads/{conflicting['branch']}")
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
-        pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
-                    source_id=1, base_id=1, merged=False, merge_revision=None)
+        pull = dict(number=8, head=task["branch"], base="stable", base_revision=task["base"], draft=False,
+                    state="open", mergeable=True, commits=1, source_id=1, base_id=1, merged=False, merge_revision=None)
         competing_pull = dict(number=9, head=conflicting["branch"], base="stable", draft=False, state="open",
                               source_id=1, base_id=1, revision=conflicting["base"])
         writes = []
@@ -7237,7 +7728,8 @@ signal.pause()
             competing.append(dict(number=7, head=branch, base="stable", revision=task["base"], source_id=1, base_id=1))
             branch += "-2"
         pull = dict(number=8, node_id="PR_fixture", head=branch, base="stable", draft=False,
-                    state="open", mergeable=True, source_id=1, base_id=1)
+                    base_revision=git(remote, "rev-parse", "stable"), state="open", mergeable=True, commits=1,
+                    source_id=1, base_id=1)
         posts = []
         merges = []
         request_in_flight = threading.Event()
@@ -7261,8 +7753,9 @@ signal.pause()
             self.assertIn("--include", args)
             self.assertIn(f"id={pull['node_id']}", args)
             self.assertTrue(any("canBeRebased" in arg for arg in args))
-            self.assertIsNone(git(remote, "merge-tree", "--write-tree", "stable", pull["revision"] + "^^",
-                                  absent_status=1))
+            approved = git(self.repo, "rev-parse", task["branch"])
+            self.assertIsNone(git(self.repo, "merge-tree", "--write-tree", "stable", approved + "^^", absent_status=1))
+            self.assertEqual(self.assert_squashed_pr(remote, branch, "stable", approved), pull["revision"])
             git(remote, "merge-tree", "--write-tree", "stable", pull["revision"])
             return json.dumps(dict(baseRefName="stable", headRefOid=pull["revision"], canBeRebased=False))
 
@@ -7364,10 +7857,13 @@ signal.pause()
                 self.assertEqual(merge["attempts"], 1)
                 expected_writes = 1
             self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
-            self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
+            self.assertEqual(git(self.repo, "rev-parse", task["branch"]), landed["revision"])
+            if not check_rebase:
+                self.assertEqual(pull["revision"], landed["revision"])
+            self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={pull['revision']}",
                                       "-f", f"merge_method={method}")] * expected_writes)
             if method == "merge":
-                self.assertEqual(git(remote, "rev-parse", "stable^2"), landed["revision"])
+                self.assertEqual(git(remote, "rev-parse", "stable^2"), pull["revision"])
             else:
                 self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
 
@@ -7419,12 +7915,21 @@ signal.pause()
         settings = {"base": "stable", "squash": True}
         pull = dict(state="open", draft=False, base="release", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
-        with patch.object(repository, "github", side_effect=[json.dumps(settings), "", json.dumps(pull)]) as github:
-            with self.assertRaises(Invalid):
-                repository.merge_pull(8, "stable", pull["revision"],
-                                      expected_branch=pull["head"], automatic=True)
-            self.assertEqual([call.args[0] for call in github.call_args_list],
-                             ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
+        for observed in (dict(pull, commits=1), dict(pull, base="stable", commits=2)):
+            responses = [json.dumps(settings), "", json.dumps(observed)]
+            with self.subTest(observed=observed), patch.object(repository, "github", side_effect=responses) as github:
+                with self.assertRaises(Invalid):
+                    repository.merge_pull(8, "stable", pull["revision"], expected_branch=pull["head"],
+                                          automatic=True, single_commit=True)
+                self.assertEqual([call.args[0] for call in github.call_args_list],
+                                 ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
+
+        moved = dict(pull, base="stable", base_revision="2" * 40, commits=1)
+        with patch.object(repository, "github", side_effect=[json.dumps(settings), "", json.dumps(moved)]) as github:
+            with self.assertRaises(MergePending):
+                repository.merge_pull(8, "stable", pull["revision"], expected_branch=pull["head"],
+                                      automatic=True, single_commit=True, verified_tip="3" * 40)
+            self.assertFalse(any("PUT" in call.args for call in github.call_args_list))
 
         destination = {"project": repository.project, "repository_id": 1, "base": "stable", "number": 8}
         pinned = dict(pull, number=8, merged=False, base="stable")
@@ -7675,7 +8180,7 @@ signal.pause()
                                                       revision=resolved["revision"])])
             self.assertEqual(self.cmd("create-pr", **{**request, "revision": resolved["revision"]}),
                              {"number": 9, "branch": alias})
-            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{alias}"), resolved["revision"])
+            self.assert_squashed_pr(remote, alias, target, resolved["revision"])
             self.assertEqual(git(remote, "rev-parse", ref), competing)
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
@@ -8013,12 +8518,17 @@ signal.pause()
             if publication != branch:
                 expected["branch"] = publication
             self.assertEqual(self.cmd("create-pr", **request), expected)
-            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{publication}"), task["revision"])
+            published = self.assert_squashed_pr(remote, publication, git(remote, "rev-parse", "stable"), task["revision"])
             if publication != branch:
                 self.assertEqual(git(remote, "rev-parse", ref), competing)
             saved_pin, = self.store.delivered_task(task["id"], str(self.repo), task["revision"])["pull_pins"]
-            self.assertEqual((saved_pin["number"], saved_pin["revision"]), (9, task["revision"]))
+            self.assertEqual((saved_pin["number"], saved_pin["revision"]), (9, published))
             self.assertEqual(status()["branches"], [])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            # A direct fast-forward may be visible before the provider updates its PR history.
+            git(remote, "update-ref", "refs/heads/stable", published)
+            self.assertEqual(status()["branches"], [])
+            self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")
