@@ -56,6 +56,7 @@ function mockWorkspace(repositories, tasks = [], {
   const edits = [];
   const submissions = [];
   const diffs = [];
+  const lineReviews = [];
   const replies = [];
   const designDecisions = [];
   const retries = [];
@@ -159,6 +160,13 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/task-diff") {
         return new Promise(resolve => diffs.push({request: JSON.parse(body),
           finish: result => resolve(response(result)), reject: error => resolve(failure(error))}));
+      }
+      if (path === "/api/review-line") {
+        const request = JSON.parse(body);
+        lineReviews.push(request);
+        const task = tasks.find(candidate => candidate.id === request.task);
+        return Promise.resolve(task.base === request.base && task.revision === request.revision
+          ? response({}) : failure("Comparison changed"));
       }
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
       if (path === "/api/model-catalog") {
@@ -294,7 +302,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
-    clusterWrites, hostWrites, overviews, repositoryStatuses, timers,
+    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -1250,6 +1258,89 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.match(main(), /No committed changes/);
   await clickButton({tab: "overview"});
   assert.match(main(), /<aside class="discussion-panel"/);
+});
+
+test("Code review keeps collapsed files across live polls and opens a jump target", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  await renderView();
+  diffs[0].finish({diff: "diff --git a/x b/x\nold mode 100644\nnew mode 100755\ndiff --git a/y b/y\nnew file mode 100644\n"});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /old mode 100644.*new mode 100755.*new file mode 100644/s);
+  const files = [...content.innerHTML.matchAll(/<details class="diff-file" id="([^"]+)" open>/g)]
+    .map(([, id]) => element(`#${id}`));
+  assert.equal(files.length, 2);
+  document.querySelectorAll = selector => selector === ".diff-file" ? files : [];
+  content.querySelector = selector => [".diff-tools", ".tabs", ".detail-head"].includes(selector) ? element(selector) : null;
+  await clickButton({action: "collapse-files"});
+  assert.deepEqual(files.map(file => file.open), [false, false]);
+  task.title = "Updated";
+  await renderView();
+  assert.match(element(".detail-head").innerHTML, /Updated/);
+  assert.equal(diffs.length, 1);
+  let scrolled = false;
+  files[1].querySelector = () => ({focus() {}});
+  files[1].scrollIntoView = () => { scrolled = true; };
+  const target = {id: "diff-jump", value: "1"};
+  await content.listeners.get("change")({target});
+  assert.equal(target.value, "");
+  assert.ok(scrolled);
+  assert.deepEqual(files.map(file => file.open), [false, true]);
+  await clickButton({action: "expand-files"});
+  assert.deepEqual(files.map(file => file.open), [true, true]);
+});
+
+test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {
+  const repository = "/source";
+  const task = {id: 4, title: "Changes", repository, state: "active", base: "aaa", revision: "bbb", turns: [], issues: []};
+  const {renderView, clickButton, submitForm, diffs, element, lineReviews} =
+    mockWorkspace([repository], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  await renderView();
+  const diff = [
+    "diff --git a/old file b/<new>", "rename from old file", "rename to <new>",
+    "--- a/old file\t", "+++ b/<new>", "@@ -8,2 +10,3 @@", " context", "--- old", "+++ new", "+<script>",
+    "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
+    "diff --git a/image b/image", "Binary files a/image and b/image differ",
+  ].join("\n");
+  diffs[0].finish({diff});
+  await setImmediate();
+  const html = element("#content").innerHTML;
+  assert.match(html, /2 files.*\+3<.*−2</s);
+  assert.match(html, /old file → &lt;new&gt; \(\+3 −2\)/);
+  assert.match(html, /image \(\+0 −0\).*Binary files a\/image and b\/image differ/s);
+  assert.equal((html.match(/data-review-line=/g) ?? []).length, 6);
+  assert.match(html, /class="gutter">8<.*class="gutter">10</s);
+  assert.doesNotMatch(html, /<script>|<new>/);
+  await clickButton({reviewLine: "1"});
+  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*--- old.*Open issue/s);
+  task.revision = "ccc";
+  await renderView();
+  diffs[1].finish({diff});
+  await setImmediate();
+  await submitForm({action: "issue", message: "Keep it"});
+  assert.deepEqual(lineReviews[0], {task: 4, base: "aaa", revision: "bbb", path: "old file",
+    side: "base", line: 9, action: "issue", message: "Keep it"});
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#form-error").textContent, "Comparison changed");
+  await clickButton({action: "close"});
+  await clickButton({reviewLine: "3"});
+  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*\+&lt;script&gt;/s);
+  await submitForm({action: "issue", message: "Escape this"});
+  await renderView();
+  assert.ok(isTaskTabSelected(element("#content").innerHTML, "issues"));
+  task.state = "delivered";
+  await clickButton({tab: "code_review"});
+  diffs[2].finish({diff});
+  await setImmediate();
+  await clickButton({reviewLine: "5"});
+  assert.doesNotMatch(element("#fields").innerHTML, /Open issue/);
+  await submitForm({message: "Explain"});
+  assert.deepEqual(lineReviews[2], {task: 4, base: "aaa", revision: "ccc", path: "<new>",
+    side: "revision", line: 52, action: "helper", message: "Explain"});
+  await renderView();
+  assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
 });
 
 test("Code review bookmarks handle drafts, unchanged revisions and removed checkouts without Git requests", async () => {

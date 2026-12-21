@@ -421,34 +421,124 @@ function discussion(messages, turns) {
   }).join("");
 }
 
-function diffMarkup({diff, truncated}) {
+function diffPath(header) {
+  // Git appends a tab to unquoted paths containing spaces. Keep C-quoted names quoted.
+  return header.slice(4).replace(/\t$/, "").replace(/^("?)[ab]\//, "$1");
+}
+
+function diffFile(lines, locations) {
+  const header = lines[0];
+  const file = {added: 0, removed: 0};
+  const headers = [];
+  let before;
+  let after;
+  let oldLine;
+  let newLine;
+  const rows = [];
+  for (const line of lines) {
+    const text = escapeHTML(line);
+    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (hunk) {
+      oldLine = Number(hunk[1]);
+      newLine = Number(hunk[2]);
+      rows.push(`<div class="hunk">${text}</div>`);
+      continue;
+    }
+    if (oldLine === undefined) {
+      if (line.startsWith("--- ")) before = diffPath(line);
+      else if (line.startsWith("+++ ")) after = diffPath(line);
+      else if (line.startsWith("rename from ")) before = line.slice(12);
+      else if (line.startsWith("rename to ")) after = line.slice(10);
+      if (/^(diff --git |index |--- |\+\+\+ )/.test(line)) {
+        headers.push(line);
+        continue;
+      }
+    } else if (line === "" || ["+", "-", " "].includes(line[0])) {
+      // Git can omit the leading space on empty context lines (diff.suppressBlankEmpty).
+      const added = line[0] === "+";
+      const removed = line[0] === "-";
+      if (added) file.added++;
+      if (removed) file.removed++;
+      const left = added ? "" : oldLine++;
+      const right = removed ? "" : newLine++;
+      const side = removed ? "base" : "revision";
+      const number = removed ? left : right;
+      const path = removed ? before : after;
+      let control = "";
+      if (path && path !== "/dev/null") {
+        const index = locations.push({path, side, line: number, text: line}) - 1;
+        control = `<button type="button" data-review-line="${index}" aria-label="Review ${side} line ${number}"
+          title="Review this line">+</button>`;
+      }
+      let kind = "context";
+      if (added) kind = "added";
+      if (removed) kind = "removed";
+      rows.push(`<div class="diff-row ${kind}"><span class="gutter">${left}</span><span class="gutter">${right}</span>
+        <span class="line-action">${control}</span><span class="${kind}">${text}</span></div>`);
+      continue;
+    }
+    rows.push(`<div class="diff-meta">${text}</div>`);
+  }
+  const fallback = header.replace(/^diff --git a\/(.*) b\/\1$/, "$1");
+  file.name = after && after !== "/dev/null" ? after : before || fallback;
+  if (before && after && before !== after && before !== "/dev/null" && after !== "/dev/null") {
+    file.name = `${before} → ${after}`;
+  }
+  file.rows = rows.join("");
+  file.headers = headers.join("\n");
+  return file;
+}
+
+function diffStats({added, removed}) {
+  return `<span class="diff-stats"><span>+${added}</span> <span>−${removed}</span></span>`;
+}
+
+function diffMarkup({diff, truncated}, locations) {
   if (!diff) return '<p class="hint">No committed changes.</p>';
   // Bound the number of highlighted rows even for patches full of short lines.
   const lineLimit = 10000;
   const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
-  const warning = truncated || lines.length > lineLimit
-    ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : "";
-  const rows = lines.slice(0, lineLimit).map(line => {
-    const text = escapeHTML(line);
-    if (line.startsWith("diff --git ")) return `<strong>${text}</strong>`;
-    if (line.startsWith("@@")) return `<span class="hunk">${text}</span>`;
-    if (line.startsWith("+")) return `<span class="added">${text}</span>`;
-    if (line.startsWith("-")) return `<span class="removed">${text}</span>`;
-    return text;
+  const partial = truncated || lines.length > lineLimit;
+  const groups = [];
+  for (const line of lines.slice(0, lineLimit)) {
+    if (!groups.length || line.startsWith("diff --git ")) groups.push([]);
+    groups.at(-1).push(line);
+  }
+  const files = groups.map(group => diffFile(group, locations));
+  const totals = {added: 0, removed: 0};
+  const sections = files.map((file, index) => {
+    totals.added += file.added;
+    totals.removed += file.removed;
+    return `<details class="diff-file" id="diff-file-${index}" open>
+      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}</summary>
+      <div class="task-diff">${file.rows}</div></details>`;
   });
-  return `${warning}<pre class="task-diff">${rows.join("\n")}</pre>`;
+  const options = files.map((file, index) =>
+    `<option value="${index}">${escapeHTML(file.name)} (+${file.added} −${file.removed})</option>`);
+  return `${partial ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : ""}
+    <div class="diff-tools">
+      <strong>${files.length} ${files.length === 1 ? "file" : "files"}${partial ? " shown" : ""}</strong>${diffStats(totals)}
+      <select id="diff-jump" aria-label="Jump to file"><option value="">Jump to file…</option>${options.join("")}</select>
+      ${action("collapse-files", "Collapse all")}${action("expand-files", "Expand all")}
+    </div>
+    ${locations.length ? '<p class="hint">Select + beside a line to ask the helper. On active tasks you can also open a blocking issue.</p>' : ""}
+    ${sections.join("")}`;
+}
+
+function comparisonKey({id, repository, base, revision}) {
+  return JSON.stringify([view.version.split("-")[0], id, repository, base, revision]);
 }
 
 function committedChanges(task) {
   const {id, repository, base, revision} = task;
   if (!base || !revision || base === revision) return '<p class="hint">No committed changes yet.</p>';
   if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
-  const key = JSON.stringify([view.version.split("-")[0], id, repository, base, revision]);
+  const key = comparisonKey(task);
   if (taskDiff?.key !== key) {
-    const panel = {key, html: '<p class="meta" role="status">Loading changes…</p>'};
+    const panel = {key, locations: [], html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision})
-      .then(result => { panel.html = diffMarkup(result); })
+      .then(result => { panel.html = diffMarkup(result, panel.locations); })
       .catch(error => {
         panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
       })
@@ -616,6 +706,15 @@ async function retrySelectedTurns() {
   }
 }
 
+function taskTabs(task) {
+  const tab = taskRoute.tab;
+  const counts = {discussion: view.thread.length, issues: task.issues?.length, turns: task.turns.length};
+  const names = detailTabs.map(key =>
+    `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}${counts[key] ? ` <span class="count">${counts[key]}</span>` : ""}</button>`).join("");
+  const toggle = tab !== "code_review" && !showDiscussionPanel() ? discussionToggle() : "";
+  return names + toggle;
+}
+
 function detail(task) {
   if (!task && taskRoute) {
     if (taskRoute.id === null) return '<section class="blank"><h2>Invalid task link</h2><p class="hint">A task link needs a positive numeric ID.</p></section>';
@@ -630,9 +729,6 @@ function detail(task) {
   if (!task) return `<section class="blank"><h2>Create a task</h2>
     <p class="hint">Describe the change and how the reviewer can tell it’s complete.</p></section>`;
   const tab = taskRoute.tab;
-  const counts = {discussion: view.thread.length, issues: task.issues?.length, turns: task.turns.length};
-  const names = detailTabs.map(key =>
-    `<button data-tab="${key}" aria-current="${tab === key}">${label(key)}${counts[key] ? ` <span class="count">${counts[key]}</span>` : ""}</button>`).join("");
   let body;
   if (tab === "overview") body = overview(task);
   if (tab === "code_review") body = codeReview(task);
@@ -645,8 +741,7 @@ function detail(task) {
       action("reply", "Add message") + (view.repositories.includes(task.repository) ? action("task-helper", "Ask helper") : ""));
     body = `<div data-discussion-task="${task.id}">${list}</div>`;
   }
-  const toggle = tab !== "code_review" && !showDiscussionPanel() ? discussionToggle() : "";
-  return `<nav class="tabs" aria-label="Task details">${names}${toggle}</nav>
+  return `<nav class="tabs" aria-label="Task details">${taskTabs(task)}</nav>
     <div class="order-body">${body}</div>`;
 }
 
@@ -799,6 +894,12 @@ function taskToolbar(task) {
 function taskBoard(content) {
   const task = view.detail;
   const toolbar = taskToolbar(task);
+  if (taskDiff && taskDiff.key === comparisonKey(task) && content.querySelector(".diff-tools")) {
+    // Keep file disclosures, focus and text selection intact during unrelated live updates.
+    content.querySelector(".detail-head").innerHTML = toolbar;
+    content.querySelector(".tabs").innerHTML = taskTabs(task);
+    return;
+  }
   const main = detail(task);
   const panel = showDiscussionPanel();
   const current = panel && content.querySelector(`.discussion-panel[data-discussion-task="${task.id}"]`);
@@ -1533,6 +1634,23 @@ function hostForm(kind, host) {
   });
 }
 
+function reviewLine(index) {
+  const {id, base, revision} = view.detail;
+  const {path, side, line, text} = taskDiff.locations[index];
+  const repository = selectedRepository;
+  const choice = hasApprovedRevision(view.detail) ? "" :
+    `<label>Action<select name="action"><option value="helper">Ask helper</option>
+      <option value="issue">Open issue (blocks approval)</option></select></label>`;
+  const fields = `<p class="mono prose">${escapeHTML(path)}:${line} · ${side} ${escapeHTML(view.detail[side].slice(0, 12))}</p>
+    <pre class="review-snippet">${escapeHTML(text)}</pre>
+    ${field("message", "Comment", "", "textarea", true)}${choice}`;
+  modal("Review line", fields, choice ? "Send" : "Ask helper", async (form, submitter, isCurrent) => {
+    const action = form.get("action") || "helper";
+    await api("review-line", {task: id, base, revision, path, side, line, action, message: form.get("message")});
+    if (isCurrent()) selectTasks(repository, id, action === "issue" ? "issues" : "discussion");
+  });
+}
+
 function messageForm(kind, task) {
   const names = {issue: ["Open issue", "Finding", "Open issue"], helper: ["Ask helper", "Request", "Send request"],
     reply: ["Message the task thread", "Message", "Send message"]};
@@ -1737,6 +1855,10 @@ function schedulerForm() {
 
 function handleAction(id) {
   const task = view.detail?.id;
+  if (id === "collapse-files" || id === "expand-files") {
+    for (const file of document.querySelectorAll(".diff-file")) file.open = id === "expand-files";
+    return;
+  }
   if (id === "retry-diff") {
     taskDiff = null;
     return paint();
@@ -1950,6 +2072,7 @@ document.addEventListener("click", async event => {
       if (await submitTask(task.id, task)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
+    else if (data.reviewLine !== undefined) reviewLine(Number(data.reviewLine));
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
     else if (data.reviewDesign) await reviewDesign(control);
@@ -2035,6 +2158,14 @@ $("#content").addEventListener("submit", async event => {
 
 $("#content").addEventListener("change", async event => {
   const {target} = event;
+  if (target.id === "diff-jump" && target.value) {
+    const file = $(`#diff-file-${Number(target.value)}`);
+    target.value = "";
+    file.open = true;
+    file.querySelector("summary").focus({preventScroll: true});
+    file.scrollIntoView({block: "start"});
+    return;
+  }
   if (target.dataset?.selectTurn) {
     if (page !== "turns" || $("#content").inert || turnRetries.pending) return;
     const id = Number(target.dataset.selectTurn);

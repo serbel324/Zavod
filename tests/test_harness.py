@@ -378,6 +378,7 @@ class Harness(unittest.TestCase):
         git(self.repo, "commit", "-qam", "Branch moved")
         feature.write_text("unsaved work\n")
         git(self.repo, "config", "diff.external", "false")
+        git(self.repo, "config", "diff.noprefix", "true")
         request = dict(task=task["id"], base=task["base"], revision=revision)
         version = self.service.version("tasks")
         result = self.cmd("task-diff", **request)
@@ -395,6 +396,44 @@ class Harness(unittest.TestCase):
         self.cmd("remove-repo", repo=str(self.repo))
         with self.assertRaises(Invalid):
             self.cmd("task-diff", **request)
+
+    def test_review_line_records_the_selected_side_and_rejects_an_outdated_comparison(self):
+        task = self.submit("Review a line")
+        task_id = task["id"]
+        revision = "b" * 40
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+            review = self.store.claim(1)
+        request = dict(task=task_id, base=task["base"], revision=revision, path="old file", line=9,
+                       side="base", action="issue", message="Preserve the fallback")
+        result = self.cmd("review-line", **request)
+        issue, = self.store.issues(task_id)
+        self.assertEqual((issue["id"], issue["opener"], issue["state"]), (result["issue"], "user", "open"))
+        self.assertIn(f"old file:9 (base {task['base']}", issue["body"])
+        self.assertIn("Preserve the fallback", issue["body"])
+        self.assertEqual(self.store.chat(task_id)[-1]["revision"], revision)
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Reviewed"), revision)
+            author = self.store.claim(1)
+        helper = self.cmd("review-line", **{**request, "action": "helper", "side": "revision",
+                                           "path": "new file", "message": "Why?"})
+        self.assertEqual(helper["revision"], revision)
+        self.assertEqual(helper["request"], f"new file:9 (revision {revision})\nWhy?")
+        self.assertEqual(self.store.chat(task_id)[-1]["body"], helper["request"])
+        with self.store.db:
+            self.store.finish(author, dict(action="submit", message="Updated"), "c" * 40)
+        before = self.cmd("show", task=task_id), self.store.chat(task_id)
+        for action in ("issue", "helper"):
+            for changes in ({}, {"revision": "c" * 40, "base": "d" * 40}):
+                with self.assertRaises(Invalid):
+                    self.cmd("review-line", **{**request, **changes, "action": action})
+        self.assertEqual((self.cmd("show", task=task_id), self.store.chat(task_id)), before)
+        with self.store.db:
+            queued = self.store.claim(1)
+            self.assertEqual(queued["id"], helper["id"])
+            self.store.finish(queued, dict(action="reply", message="Explained"), queued["revision"])
+        self.assertEqual(self.store.chat(task_id)[-1]["revision"], revision)
+        self.assertEqual(self.store.task(task_id)["revision"], "c" * 40)
 
     def test_draft_title_is_generated_and_used_for_submission(self):
         description = "\n  Handle   empty input\nReturn an empty result."
