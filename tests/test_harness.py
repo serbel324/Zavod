@@ -7290,6 +7290,12 @@ signal.pause()
     def test_created_pr_waits_for_github_auto_merge_and_reconciles_the_merge(self):
         self.check_created_pr_auto_merge(manual=False)
 
+    def test_created_pr_enables_github_auto_merge_after_a_lost_creation_response(self):
+        self.check_created_pr_auto_merge(manual=False, timeout_at="creation")
+
+    def test_github_auto_merge_between_poll_reads_schedules_conflicts(self):
+        self.check_created_pr_auto_merge(manual=False, merge_during_poll=True)
+
     def test_created_pr_retries_github_auto_merge_after_a_rules_timeout(self):
         self.check_created_pr_auto_merge(manual=False, timeout_at="rules")
 
@@ -7308,7 +7314,11 @@ signal.pause()
     def test_auto_merge_does_not_retry_against_a_replaced_head(self):
         self.check_created_pr_auto_merge(manual=False, replace_head=True)
 
-    def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False):
+    def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False,
+                                    merge_during_poll=False):
+        if merge_during_poll:
+            other = self.cmd("draft", title="cycle", experiments=False)
+            self.cmd("submit", task=other["id"])
         draft = self.cmd("draft", title="cycle" if squash else "Publish feature", auto_merge=True, experiments=False)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
@@ -7321,6 +7331,11 @@ signal.pause()
         defer_listing = manual
         defer_rules = timeout_at == "rules"
 
+        def land_pull():
+            git(self.repo, "merge", "--no-ff", "-m", "GitHub auto-merge", pull["revision"])
+            git(self.repo, "push", str(remote), "main:stable")
+            pull.update(merged=True, state="closed", merge_revision=git(self.repo, "rev-parse", "HEAD"))
+
         def github(endpoint="", *args, timeout=None):
             nonlocal defer_listing, defer_rules
             if not endpoint:
@@ -7329,20 +7344,26 @@ signal.pause()
                 if defer_listing:
                     defer_listing = False
                     raise GitHubTimeout("Let the manual creation run first")
-                return ""
+                return json.dumps(pull) if "revision" in pull and not pull["merged"] else ""
             if "state=closed" in args:
                 return ""
             if endpoint.startswith("/rules/"):
                 if defer_rules:
                     defer_rules = False
                     raise GitHubTimeout("Rules temporarily unavailable")
+                if merge_during_poll and pull.get("auto_merge"):
+                    land_pull()
                 return json.dumps(dict(type="pull_request", parameters=dict(allowed_merge_methods=["merge"])))
             if endpoint == "/pulls/8":
+                if pull["merged"]:
+                    self.assertIn("merged", args[args.index("--jq") + 1])
                 return json.dumps(pull)
             self.assertEqual(endpoint, "/pulls")
             self.assertIn("POST", args)
             self.assertNotIn("revision", pull)
             pull["revision"] = git(remote, "rev-parse", task["branch"])
+            if timeout_at == "creation":
+                raise GitHubTimeout("Lost the creation response")
             return "8"
 
         def graphql(resource, *args):
@@ -7376,8 +7397,10 @@ signal.pause()
               patch.object(Repository, "github_api", side_effect=graphql) as mutation):
             self.service.start()
             self.wait(self.store.next_retry_at)
+            if merge_during_poll:
+                self.wait(lambda: self.store.task(other["id"])["state"] == "delivered")
             approved = self.store.task(task["id"])["revision"]
-            if timeout_at == "rules":
+            if timeout_at in ("creation", "rules"):
                 mutation.assert_not_called()
                 self.assertEqual(pull["revision"], approved)
                 retry()
@@ -7415,13 +7438,16 @@ signal.pause()
             self.wait(lambda: (self.store.next_retry_at() or 0) > now)
             self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
             self.assertEqual(self.store.task(task["id"])["state"], "delivered")
-            git(self.repo, "merge", "--no-ff", "-m", "GitHub auto-merge", pull["revision"])
-            git(self.repo, "push", str(remote), "main:stable")
-            pull.update(merged=True, state="closed", merge_revision=git(self.repo, "rev-parse", "HEAD"))
+            if not merge_during_poll:
+                land_pull()
             retry()
             self.wait_idle()
             mutation.assert_called_once()
-            self.assertEqual(self.store.task(task["id"])["state"], "merged")
+            landed = self.cmd("show", task=task["id"])
+            self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"))
+            if merge_during_poll:
+                resolution, = [turn for turn in self.cmd("show", task=other["id"])["turns"] if turn["merge_target"]]
+                self.assertEqual(resolution["merge_target"], pull["merge_revision"])
 
     def test_auto_merge_waits_for_required_checks_and_recovers_an_unconfirmed_squash(self):
         self.check_github_retry_and_recovery(lose_put_response=False)
@@ -7468,7 +7494,7 @@ signal.pause()
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", id=1, squash=True))
+                return json.dumps(dict(base="stable", owner="team", id=1, squash=True, allow_auto_merge=True))
             if endpoint == "/rules/branches/stable?per_page=100":
                 return ""
             if endpoint.startswith("/pulls?"):
@@ -7651,7 +7677,7 @@ signal.pause()
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", id=1))
+                return json.dumps(dict(base="stable", owner="team", id=1, allow_auto_merge=True))
             if endpoint.startswith("/pulls?") or "state=closed" in args:
                 return ""
             self.assertEqual(endpoint, "/pulls")
@@ -8092,12 +8118,14 @@ signal.pause()
         settings = {"base": "stable", "squash": True}
         pull = dict(state="open", draft=False, base="release", head="task-branch", source_id=1, base_id=1,
                     revision="1" * 40, mergeable=True)
-        for observed in (dict(pull, commits=1), dict(pull, base="stable", commits=2)):
+        for observed in (dict(pull, commits=1), dict(pull, base="stable", commits=2),
+                         dict(pull, base="stable", commits=1, state="closed", merged=False)):
             responses = [json.dumps(settings), "", json.dumps(observed)]
             with self.subTest(observed=observed), patch.object(repository, "github", side_effect=responses) as github:
-                with self.assertRaises(Invalid):
+                with self.assertRaises(Invalid) as rejected:
                     repository.merge_pull(8, "stable", pull["revision"], expected_branch=pull["head"],
                                           automatic=True, single_commit=True)
+                self.assertNotIsInstance(rejected.exception, MergePending)
                 self.assertEqual([call.args[0] for call in github.call_args_list],
                                  ["", "/rules/branches/stable?per_page=100", "/pulls/8"])
 

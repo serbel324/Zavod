@@ -1077,8 +1077,11 @@ class Store:
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
         return merged
 
-    def pin_auto_merge_destination(self, job, destination):
+    def save_auto_merge_destination(self, job, destination):
         self.db.execute("UPDATE jobs SET auto_merge_destination=? WHERE id=?", (json.dumps(destination), job["id"]))
+
+    def pin_auto_merge_destination(self, job, destination):
+        self.save_auto_merge_destination(job, destination)
         if destination["project"] and destination["number"] is None:
             base = destination["base"]
             self.message(job["task"], "scheduler", f"Automatic merge targets {base}. GitHub enforces the approved head SHA. "

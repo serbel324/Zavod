@@ -1040,7 +1040,7 @@ class Service:
                 # Retry failed preparation, but reconcile a possibly sent mutation by reading the pinned PR.
                 del destination["enable_auto_merge"]
                 with self.store.db:
-                    self.store.pin_auto_merge_destination(enable_job, destination)
+                    self.store.save_auto_merge_destination(enable_job, destination)
             self.publishing_remote.add(task_id)
         may_have_changed = True
         try:
@@ -1137,10 +1137,23 @@ class Service:
                     if pull["revision"] != pr_revision:
                         repository.update_pull(pr_revision, ready, status.tip, publish=publish, automatic=True)
                 else:
+                    def remember_creation(head):
+                        # The POST can succeed without returning a number. Record the actual ref after
+                        # any branch reservation, scoped to this job's approved SHA and destination.
+                        if (pr_revision != revision or not task["auto_merge"]
+                                or not repository.destination_details().get("allow_auto_merge")):
+                            return
+                        with self.changed, self.store.db:
+                            if head is None:
+                                destination.pop("creating_head", None)
+                            else:
+                                destination["creating_head"] = head
+                            self.store.save_auto_merge_destination(job, destination)
+
                     reserve = partial(self.reserve_publication_branch, control=control, run_git=run_git)
                     fork_tip = status.tip if not repository.original_target else None
                     created = repository.create_pr(task, base, pr_revision, reserve, fork_tip, publish=publish,
-                                                   automatic=True)
+                                                   automatic=True, remember_creation=remember_creation)
                     number = created["number"]
                     head = created.get("branch", repository.delivery_head(task))
                 with self.changed, self.store.db:
@@ -1150,6 +1163,10 @@ class Service:
                         pin["single_commit"] = True
                     self.store.remember_pull(task, pin)
                     if pinned_number is None:
+                        creating_head = destination.pop("creating_head", None)
+                        publishing_id = destination.get("publishing_id", destination["repository_id"])
+                        recovered_creation = (pull and ready.single_commit and pull["revision"] == revision
+                                              and head == creating_head and source_id == publishing_id)
                         destination = {**destination, "number": number, "head": head, "source_id": source_id}
                         if pin.get("single_commit"):
                             destination["single_commit"] = True
@@ -1157,10 +1174,10 @@ class Service:
                         # Keep it on the path that rechecks the merge tree before each PUT.
                         if pr_revision != revision:
                             destination["revision"] = pr_revision
-                        elif (not pull and task["auto_merge"]
+                        elif ((not pull or recovered_creation) and task["auto_merge"]
                               and repository.destination_details().get("allow_auto_merge")):
                             destination["enable_auto_merge"] = True
-                        self.store.pin_auto_merge_destination(job, destination)
+                        self.store.save_auto_merge_destination(job, destination)
                 if destination.get("enable_auto_merge"):
                     enable = partial(self.publish_remote, repository, task_id, control, destination, enable_job=job)
                     repository.enable_pull_auto_merge(pin, head, publish=enable)

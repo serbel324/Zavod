@@ -1657,7 +1657,8 @@ class Repository:
             raise Invalid(f"Git completed the merge. The approved revision is missing from local {base}. Refresh the repository.")
         return {"revision": tip, "hook_error": hook_error} if hook_error else {"revision": tip}
 
-    def create_pr(self, task, base, revision, reserve_publication_branch, fork_tip, *, publish=nullcontext, automatic=False):
+    def create_pr(self, task, base, revision, reserve_publication_branch, fork_tip, *, publish=nullcontext, automatic=False,
+                  remember_creation=None):
         original = self.original_target
         prefix = self.upstream_head_prefix() if original else ""
         head = self.delivery_head(task)
@@ -1706,11 +1707,15 @@ class Repository:
                      f'and .base.repo.id == {self.destination_details()["id"]} and .commits == 1) | .number')
         try:
             with publish():
+                if remember_creation is not None:
+                    remember_creation(head)
                 number = self.github("/pulls", "--method", "POST", *options, "-f", f"base={base}", "-f", f"head={pull_head}",
                                      *head_repo, "-f", f"title={task['title']}", "-f", f"body={task['description']}",
                                      "--jq", confirmed)
             result = {"number": int(number)} if number else None
         except GitHubError as error:
+            if remember_creation is not None and not error.is_ambiguous():
+                remember_creation(None)
             retry_at = error.rate_limit_retry_at()
             if automatic and (retry_at is not None or error.is_ambiguous()):
                 raise MergePending(f"GitHub did not confirm pull request creation. {error}", retry_at=retry_at) from error
@@ -1864,7 +1869,10 @@ class Repository:
             pull = json.loads(self.github(endpoint, *options, "--jq",
                                          "{node_id,state,draft,base:.base.ref,head:.head.ref,source_id:.head.repo.id,"
                                          "base_id:.base.repo.id,base_revision:.base.sha,revision:.head.sha,"
-                                         "mergeable,commits,auto_merge}"))
+                                         "mergeable,commits,auto_merge,merged}"))
+        if automatic and pull.get("merged") is True:
+            # The next pinned read verifies the publication and obtains the landed commit for the conflict scan.
+            raise MergePending(f"Confirming GitHub's merge of PR #{number}.")
         if pull["state"] != "open" or pull["draft"]:
             raise Invalid("Choose an open pull request that is ready for review.")
         if not revision or pull["revision"] != revision or pull["base"] != base:
