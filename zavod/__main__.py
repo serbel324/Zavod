@@ -97,7 +97,7 @@ def parser():
     config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
-                        help="Automatically schedule conflict resolution after merges")
+                        help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")
     config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
                         help="Control local experiment scheduling and build instructions for new author and helper turns")
     for role in AGENT_ROLES:

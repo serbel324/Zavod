@@ -1861,7 +1861,7 @@ function schedulerForm() {
   const supportsAutoResolution = typeof auto_resolve_conflicts === "boolean";
   const conflictSetting = supportsAutoResolution ? `<label class="check">
     <input type="checkbox" name="auto_resolve_conflicts" ${auto_resolve_conflicts ? "checked" : ""}>
-    Automatically schedule conflict resolution after merges</label>` : "";
+    Automatically resolve conflicts after merges, check open PRs and push reviewed fixes</label>` : "";
   const modelSettings = models ? `<fieldset class="agent-models"><legend>Agent models</legend>
     <p class="hint">These settings apply across repositories when a turn starts. Defaults shown here come from Codex on the server. Each checkout can have different defaults.</p>
     <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
