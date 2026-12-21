@@ -4306,6 +4306,46 @@ signal.pause()
                              {"number": 8})
             self.assertEqual(git(remote, "rev-parse", f"refs/heads/{task['branch']}"), resolved["revision"])
 
+    def assert_squashed_pr(self, remote, branch, base, approved):
+        head = git(remote, "rev-parse", f"refs/heads/{branch}")
+        self.assertNotEqual(head, approved)
+        self.assertEqual(git(remote, "rev-list", f"{base}..{head}"), head)
+        self.assertEqual(git(remote, "rev-parse", head + "^{tree}"), git(self.repo, "rev-parse", approved + "^{tree}"))
+        self.assertEqual(git(remote, "show", "-s", "--format=%P", head), git(self.repo, "merge-base", base, approved))
+        return head
+
+    def test_create_pr_does_not_pin_a_squashed_head_replaced_before_opening(self):
+        draft = self.cmd("draft", title="cycle", experiments=False)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        approved = self.store.task(task["id"])["revision"]
+        remote = self.root / "remote.git"
+        git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
+        git(self.repo, "push", str(remote), "main:stable")
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        branch = task["branch"]
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(id=1, base="stable", owner="team"))
+            if "POST" not in args:
+                return ""
+            published = self.assert_squashed_pr(remote, branch, task["base"], approved)
+            git(remote, "update-ref", f"refs/heads/{branch}", task["base"], published)
+            # The create response now carries a different SHA, so the jq filter returns no number.
+            self.assertIn(f'select(.head.sha == "{published}"', args[-1])
+            return ""
+
+        with (patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
+              patch.object(Repository, "github", side_effect=github),
+              self.assertRaisesRegex(Invalid, "different head")):
+            self.cmd("create-pr", repo="source", project="github.com/team/project", base="stable",
+                     task=task["id"], revision=approved)
+        self.assertEqual(git(remote, "rev-parse", branch), task["base"])
+        self.assertEqual(git(self.repo, "rev-parse", branch), approved)
+        self.assertEqual(self.store.delivered_task(task["id"], str(self.repo), approved)["pull_pins"], [])
+
     def test_create_pr_pushes_pinned_branch_and_recovers_after_api_failure(self):
         task = self.submit("publish change")
         self.service.start()
@@ -4848,7 +4888,7 @@ signal.pause()
             self.assertEqual(pulls[fork], [fork_pull])
             self.assertEqual(posts, [fork])
             self.assertEqual(git(remotes["origin"], "rev-parse", branch), approved)
-            self.assertEqual(git(remotes["origin"], "rev-parse", original_head), resolved["revision"])
+            published = self.assert_squashed_pr(remotes["origin"], original_head, resolved["base"], resolved["revision"])
             fail_create = False
             self.assertEqual(self.cmd("create-pr", **original_request), {"number": 2})
 
@@ -4861,7 +4901,7 @@ signal.pause()
             self.assertEqual(updated["state"], "delivered")
             self.assertEqual(git(self.repo, "rev-parse", updated["revision"] + "^1"), resolved["revision"])
             update = {**original_request, "revision": updated["revision"], "number": 2,
-                      "pull_revision": resolved["revision"]}
+                      "pull_revision": published}
 
             transferred = "github.com/new/project"
             details[fork]["source"]["name"] = "new/project"
@@ -4870,7 +4910,7 @@ signal.pause()
             git(self.repo, "remote", "set-url", "canonical", f"https://{transferred}.git")
             # Existing slug-based pins still work while the old URL redirects to the same repository.
             delivery = self.store.delivered_task(task["id"], str(self.repo), updated["revision"])
-            legacy_pin = dict(project=original, base="stable", number=2, revision=resolved["revision"])
+            legacy_pin = dict(project=original, base="stable", number=2, revision=published)
             with self.store.db:
                 self.store.db.execute("UPDATE tasks SET conflict_pull=?,pull_pins=NULL WHERE id=?",
                                       (json.dumps(legacy_pin), task["id"]))
@@ -4885,12 +4925,15 @@ signal.pause()
             self.assertEqual([entry["id"] for entry in status["branches"]], [task["id"]])
             update["project"] = transferred
             self.assertEqual(self.cmd("update-pr", **update), {"number": 2})
-            self.assertEqual(git(remotes["origin"], "rev-parse", original_head), updated["revision"])
+            new_head = git(remotes["origin"], "rev-parse", original_head)
+            self.assertEqual(git(remotes["origin"], "rev-parse", new_head + "^1"), published)
+            self.assertEqual(git(remotes["origin"], "rev-parse", new_head + "^{tree}"),
+                             git(self.repo, "rev-parse", updated["revision"] + "^{tree}"))
             self.assertEqual(git(remotes["origin"], "rev-parse", branch), approved)
             self.assertEqual(posts, [fork, original])
             self.cmd("config", auto_resolve_conflicts=False)
             self.cmd("merge-pr", repo="source", project=transferred, source_project=fork, base="stable",
-                     number=2, revision=updated["revision"])
+                     number=2, revision=new_head)
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
     def test_original_target_updates_a_pinned_pr_opened_directly_before_upgrade(self):
@@ -5240,8 +5283,8 @@ signal.pause()
             self.assertIn("base=stable", args)
             replacement, = (arg.removeprefix("head=") for arg in args if arg.startswith("head="))
             self.assertNotEqual(replacement, head)
-            self.assertEqual(git(remotes["origin"], "rev-parse", replacement), reworked)
-            pulls.append(dict(release, number=10, head=replacement, base="stable", revision=reworked))
+            published = self.assert_squashed_pr(remotes["origin"], replacement, task["base"], reworked)
+            pulls.append(dict(release, number=10, head=replacement, base="stable", revision=published))
             return "10"
 
         with patch.object(Repository, "github", autospec=True, side_effect=github):
@@ -5252,14 +5295,15 @@ signal.pause()
             git(self.repo, "remote", "add", "workfork", f"https://{fork}.git")
             self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             status = self.cmd("repository-status", repo="source")
-            self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]], [(8, approved), (10, reworked)])
+            published = pulls[-1]["revision"]
+            self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]], [(8, approved), (10, published)])
 
         saved, = self.store.delivered_tasks(str(self.repo), include_publications=True)
         self.assertIsNone(saved["legacy_publication_branch"])
         self.assertEqual(saved["retired_publications"], [dict(host="github.com", repository_id=1, source_id=1,
                                                              head=head, revision=approved)])
         self.assertEqual(saved["pull_pins"], [dict(host="github.com", repository_id=1, number=10,
-                                                  base="stable", revision=reworked)])
+                                                  base="stable", revision=published)])
 
     def check_overview_recovers_release_pull_after_upgrade(self, *, original_target, saved_fork,
                                                           create_failed=False, schema_version=0, direct_original=False,
@@ -5503,7 +5547,7 @@ signal.pause()
                                    revision=ready["revision"])
                 self.assertEqual(created, {"number": 10, "branch": original_pulls[0]["head"]})
                 self.assertEqual(git(remotes["origin"], "rev-parse", original_head), approved)
-                self.assertEqual(git(remotes["origin"], "rev-parse", created["branch"]), reworked)
+                published = self.assert_squashed_pr(remotes["origin"], created["branch"], task["base"], reworked)
                 self.close_store()
                 self.open_store()
                 pulls = self.cmd("repository-status", repo="source")["pulls"]
@@ -5511,8 +5555,8 @@ signal.pause()
                 release, new_pull = pulls
                 self.assertEqual(release, before)
                 self.assertEqual((new_pull["number"], new_pull["base"], new_pull["head"], new_pull["revision"]),
-                                 (10, "stable", created["branch"], reworked))
-                original_pin = dict(number=10, base="stable", revision=reworked, host="github.com", repository_id=1)
+                                 (10, "stable", created["branch"], published))
+                original_pin = dict(number=10, base="stable", revision=published, host="github.com", repository_id=1)
                 saved = self.store.delivered_task(task["id"], str(self.repo), reworked)
                 self.assertEqual(saved["pull_pins"], [dict(fork_pin, revision=reworked), original_pin])
                 expected_after_advance = [new_pull]
@@ -5958,7 +6002,8 @@ signal.pause()
             result = self.cmd("create-pr", repo="source", project=project, base="main", task=task["id"], revision=revision)
             self.assertEqual(result, {"number": 1})
             self.assertEqual(git(checkout, "rev-parse", "refs/remotes/library/main"), latest)
-        self.assertEqual(git(upstream, "rev-parse", task["branch"]), revision)
+        published = self.assert_squashed_pr(upstream, task["branch"], git(upstream, "rev-parse", "main"), revision)
+        self.assertEqual(git(upstream, "rev-parse", f"{published}:dependency"), reviewed)
         self.assertEqual(git(checkout, "rev-parse", "HEAD"), module_base)
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/fetch"), "")
 
@@ -6725,9 +6770,8 @@ signal.pause()
     def test_auto_merge_uses_the_method_allowed_by_the_target_rules(self):
         self.check_github_retry_and_recovery(lose_put_response=False, method="merge", wait_for_checks=False)
 
-    def test_auto_merge_uses_a_merge_commit_when_intermediate_commits_prevent_rebase(self):
-        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True,
-                                             wait_for_checks=False)
+    def test_auto_merge_retries_the_squashed_head_when_github_disallows_rebase(self):
+        self.check_github_retry_and_recovery(lose_put_response=False, method="merge", check_rebase=True)
 
     def test_auto_merge_recovers_a_lost_github_put_response_without_another_write(self):
         self.check_github_retry_and_recovery(lose_put_response=True)
@@ -6739,7 +6783,7 @@ signal.pause()
         self.check_github_retry_and_recovery(lose_put_response=True, fail_pinned_read=True)
 
     def test_auto_merge_recovers_push_timeout_and_rate_limited_pr_creation(self):
-        draft = self.cmd("draft", title="Publish and merge after a rate limit", auto_merge=True)
+        draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
         task = self.cmd("submit", task=draft["id"])
         remote = self.root / "remote.git"
         git(self.repo, "init", "--bare", "-q", "-b", "stable", str(remote))
@@ -6824,7 +6868,8 @@ signal.pause()
         self.assertEqual((landed["state"], landed["turns"][-1]["outcome"]), ("merged", "merged"))
         self.assertEqual(requests, ["list", "list", "post", "list", "post", "list", "put"])
         self.assertEqual(transport_calls, ["read", "push", "read", "read"])
-        self.assertEqual(git(remote, "rev-parse", "stable"), landed["revision"])
+        head = self.assert_squashed_pr(remote, task["branch"], task["base"], landed["revision"])
+        self.assertEqual(git(remote, "rev-parse", "stable"), head)
 
     def test_auto_merge_push_uses_the_verified_url_when_origin_changes(self):
         self.check_auto_merge_verified_push(reject=False)
@@ -7225,8 +7270,9 @@ signal.pause()
             self.assertIn("--include", args)
             self.assertIn(f"id={pull['node_id']}", args)
             self.assertTrue(any("canBeRebased" in arg for arg in args))
-            self.assertIsNone(git(remote, "merge-tree", "--write-tree", "stable", pull["revision"] + "^^",
-                                  absent_status=1))
+            approved = git(self.repo, "rev-parse", task["branch"])
+            self.assertIsNone(git(self.repo, "merge-tree", "--write-tree", "stable", approved + "^^", absent_status=1))
+            self.assertEqual(self.assert_squashed_pr(remote, branch, "stable", approved), pull["revision"])
             git(remote, "merge-tree", "--write-tree", "stable", pull["revision"])
             return json.dumps(dict(baseRefName="stable", headRefOid=pull["revision"], canBeRebased=False))
 
@@ -7328,10 +7374,13 @@ signal.pause()
                 self.assertEqual(merge["attempts"], 1)
                 expected_writes = 1
             self.assertEqual(read_failures, ["/pulls/8"] if fail_pinned_read else [])
-            self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={landed['revision']}",
+            self.assertEqual(git(self.repo, "rev-parse", task["branch"]), landed["revision"])
+            if not check_rebase:
+                self.assertEqual(pull["revision"], landed["revision"])
+            self.assertEqual(merges, [("--method", "PUT", "--include", "-f", f"sha={pull['revision']}",
                                       "-f", f"merge_method={method}")] * expected_writes)
             if method == "merge":
-                self.assertEqual(git(remote, "rev-parse", "stable^2"), landed["revision"])
+                self.assertEqual(git(remote, "rev-parse", "stable^2"), pull["revision"])
             else:
                 self.assertIsNone(git(remote, "merge-base", "--is-ancestor", landed["revision"], "stable", absent_status=1))
 
@@ -7639,7 +7688,7 @@ signal.pause()
                                                       revision=resolved["revision"])])
             self.assertEqual(self.cmd("create-pr", **{**request, "revision": resolved["revision"]}),
                              {"number": 9, "branch": alias})
-            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{alias}"), resolved["revision"])
+            self.assert_squashed_pr(remote, alias, target, resolved["revision"])
             self.assertEqual(git(remote, "rev-parse", ref), competing)
 
     def test_refresh_detects_squash_merge_after_repository_transfer(self):
@@ -7977,12 +8026,17 @@ signal.pause()
             if publication != branch:
                 expected["branch"] = publication
             self.assertEqual(self.cmd("create-pr", **request), expected)
-            self.assertEqual(git(remote, "rev-parse", f"refs/heads/{publication}"), task["revision"])
+            published = self.assert_squashed_pr(remote, publication, git(remote, "rev-parse", "stable"), task["revision"])
             if publication != branch:
                 self.assertEqual(git(remote, "rev-parse", ref), competing)
             saved_pin, = self.store.delivered_task(task["id"], str(self.repo), task["revision"])["pull_pins"]
-            self.assertEqual((saved_pin["number"], saved_pin["revision"]), (9, task["revision"]))
+            self.assertEqual((saved_pin["number"], saved_pin["revision"]), (9, published))
             self.assertEqual(status()["branches"], [])
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            # A direct fast-forward may be visible before the provider updates its PR history.
+            git(remote, "update-ref", "refs/heads/stable", published)
+            self.assertEqual(status()["branches"], [])
+            self.assertEqual(self.store.task(task["id"])["state"], "merged")
 
     def test_repository_selection_handles_ambiguous_names_and_path_aliases(self):
         other = self.make_repo("vendor/source")

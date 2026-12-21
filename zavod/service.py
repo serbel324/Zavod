@@ -350,6 +350,10 @@ class Service:
             self.notify()
         return branch
 
+    def remember_pr_commit(self, task, revision):
+        with self.changed, self.store.db:
+            self.store.remember_pr_commit(task, revision)
+
     def repository_command(self, name, data):
         with self.changed:
             path = self.store.select_repository(nonempty(data.get("repo"), "repo"))
@@ -421,7 +425,8 @@ class Service:
                     expected_pull = {"number": integer(data.get("number"), "number"),
                                      "revision": data.get("pull_revision")}
                 result = repository.integrate(name, task, base, expected_pull=expected_pull,
-                                              reserve_publication_branch=self.reserve_publication_branch)
+                                              reserve_publication_branch=self.reserve_publication_branch,
+                                              remember_pr_commit=self.remember_pr_commit)
                 if name == "merge-branch":
                     merged.append((task["branch"], task["revision"]))
             with self.changed:
@@ -434,7 +439,8 @@ class Service:
                         merged_tasks.extend(self.store.mark_merged(
                             path, branch, revision, publication_target=publication_target))
                     if name in ("create-pr", "update-pr"):
-                        pin = repository.pull_pin(base, {"number": result["number"], "revision": task["revision"]})
+                        pull = {"number": result["number"], "revision": result.pop("pull_revision")}
+                        pin = repository.pull_pin(base, pull)
                         self.store.remember_pull(task, pin)
                 if name == "repository-status":
                     if branch_status.next_history_start is None:
@@ -1089,24 +1095,29 @@ class Service:
                     raise Invalid("The pull request changed since automatic merge started.")
                 source = ready.push_destination
                 source_id = source.details["id"] if source else repository.source_details["id"]
+                with retry_github_reads():
+                    pr_revision = repository.pr_revision(task, ready, status.tip, self.remember_pr_commit, run_git=run_git)
                 if pull:
                     number = pull["number"]
                     head = ready.entry["branch"]
-                    if pull["revision"] != revision:
-                        repository.update_pull(task, ready, status.tip, publish=publish, automatic=True)
+                    if pull["revision"] != pr_revision:
+                        repository.update_pull(pr_revision, ready, status.tip, publish=publish, automatic=True)
                 else:
                     reserve = partial(self.reserve_publication_branch, control=control, run_git=run_git)
                     fork_tip = status.tip if not repository.original_target else None
-                    created = repository.create_pr(task, base, reserve, fork_tip, publish=publish, automatic=True)
+                    created = repository.create_pr(task, base, pr_revision, reserve, fork_tip, publish=publish,
+                                                   automatic=True)
                     number = created["number"]
                     head = created.get("branch", repository.delivery_head(task))
                 with self.changed, self.store.db:
                     control.check()
-                    self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": revision}))
+                    self.store.remember_pull(task, repository.pull_pin(base, {"number": number, "revision": pr_revision}))
                     if pinned_number is None:
                         destination = {**destination, "number": number, "head": head, "source_id": source_id}
+                        if pr_revision != revision:
+                            destination["revision"] = pr_revision
                         self.store.pin_auto_merge_destination(job, destination)
-                result, _ = repository.merge_pull(number, base, revision, expected_branch=head, source_id=source_id,
+                result, _ = repository.merge_pull(number, base, pr_revision, expected_branch=head, source_id=source_id,
                                                   publish=publish, automatic=True,
                                                   repository_id=destination["repository_id"])
                 merged_revision = result["revision"]
