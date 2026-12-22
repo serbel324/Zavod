@@ -418,12 +418,14 @@ class ReadyBranch:
     merge_bases: tuple[str, ...]
     push_destination: HostedRemote | None = None
     single_commit: bool = False
+    repair_squash: bool = False
 
 
 @dataclass
 class BranchStatus:
     ready: list[ReadyBranch] = field(default_factory=list)
     conflicts: list[dict] = field(default_factory=list)
+    conflict_pins: dict[int, dict] = field(default_factory=dict)
     merged: list[dict] = field(default_factory=list)
     published_heads: list[tuple[dict, dict]] = field(default_factory=list)
     tip: str | None = None
@@ -805,7 +807,7 @@ class Repository:
             # The paired destination can supply an approved SHA, but its PR number belongs to that repository.
             revisions = {saved["revision"] for saved in task["pull_pins"]
                          if saved["host"] == self.host and saved["repository_id"] == paired_repository_id}
-            revisions.update(task["rework_revisions"])
+            revisions.update(task.get("rework_revisions", ()))
             revisions.update(task["pr_commits"])
             if pin:
                 pinned_numbers.add(pin["number"])
@@ -824,7 +826,7 @@ class Repository:
                 direct_head = task["publication_branches"]["fork"] or task["branch"]
                 if direct_head != legacy_head:
                     additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
-            for publication in task["retired_publications"]:
+            for publication in task.get("retired_publications", ()):
                 recorded_host = publication["host"]
                 if recorded_host is not None and recorded_host != self.host:
                     continue
@@ -1035,7 +1037,7 @@ class Repository:
             use_merge_command = False
             scratch_git = None
 
-            def has_conflicts(revision, common):
+            def has_conflicts(revision, common=None):
                 nonlocal checkout, attribute_options, isolate, use_merge_command, scratch_git
                 if common == tip:
                     return False
@@ -1093,6 +1095,13 @@ class Repository:
                                retry_scan_reads=automatic and conflicts_only)
         return result
 
+    def approved_heads(self, task):
+        revision = task["revision"]
+        heads = {revision}
+        if self.project:
+            heads.update(sha for sha, reviewed in task["pr_commits"].items() if reviewed == revision)
+        return heads
+
     def scan_branches(self, result, tasks, heads, base, published, open_pulls, legacy_original_pulls, has_conflicts,
                       conflicts_only, history_start, include_published, check_history, run_git, *, retry_scan_reads):
         tip = result.tip
@@ -1107,9 +1116,7 @@ class Repository:
         remote_heads = None
         for task in tasks:
             branch, revision = task["branch"], task["revision"]
-            approved_heads = {revision}
-            if self.project:
-                approved_heads.update(sha for sha, reviewed in task["pr_commits"].items() if reviewed == revision)
+            approved_heads = self.approved_heads(task)
             legacy_head = task["legacy_publication_branch"] if self.original_target else None
             approved_head = heads.get(BRANCH_REF_PREFIX + branch) == revision
             common = None
@@ -1240,14 +1247,33 @@ class Repository:
             if push_destination is not None:
                 source = pr["head"]
             pull = {"number": pr["number"], "revision": pr["revision"]} if pr else None
+            conflicted = conflicts_only or has_conflicts(revision, common)
+            repair_squash = False
             if pull and pull["revision"] in approved_heads:
+                pending = (pinned is not None and "auto_update" in pinned and pinned["revision"] == pull["revision"]
+                           and self.matches_pending_update(pinned, pr, base, approved_heads))
+                if include_published and not conflicted and pull["revision"] != revision:
+                    # The squash can have an older merge base than the reviewed revision.
+                    try:
+                        self.ensure_pr_commit(source, pull["revision"], push_destination, run_git)
+                        conflicted = has_conflicts(pull["revision"])
+                    except MergePending:
+                        raise
+                    except Invalid as error:
+                        if result.check_error is None:
+                            result.check_error = error
+                        continue
+                    if conflicted and pending and common == tip:
+                        # Reapproval kept the same tree. Only the PR needs a merge commit.
+                        repair_squash = True
+                        conflicted = False
                 # Git can publish a head before Zavod commits the corresponding pin.
+                # An unchanged head is not confirmation of a pending squash repair.
                 pin = self.pull_pin(base, pull)
                 if single_commit:
                     pin["single_commit"] = True
-                if pin not in task["pull_pins"]:
+                if not pending and pin not in task["pull_pins"]:
                     result.published_heads.append((task, pin))
-            conflicted = conflicts_only or has_conflicts(revision, common)
             if conflicted and candidates and pull is None:
                 # Confirm that the open PR actually points to a competing ref before
                 # resolving without a PR. The PR listing can lag behind the Git ref.
@@ -1271,8 +1297,16 @@ class Repository:
                 entry["pull"] = pull
             if conflicted:
                 result.conflicts.append(entry)
+                if pull:
+                    pin = self.pull_pin(base, pull)
+                    update = {"head": source, "source_id": pr["source_id"]}
+                    # A second conflict must not publish a manual repair still awaiting Update PR.
+                    if pull["revision"] in approved_heads or (pinned and pinned.get("auto_update") == update):
+                        pin["auto_update"] = update
+                    result.conflict_pins[task["id"]] = pin
             else:
-                result.ready.append(ReadyBranch(entry, tuple(common.splitlines()), push_destination, single_commit))
+                result.ready.append(ReadyBranch(entry, tuple(common.splitlines()), push_destination, single_commit,
+                                                repair_squash))
         if start_index:
             result.ready.sort(key=lambda ready: ready.entry["id"], reverse=True)
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
@@ -1422,6 +1456,14 @@ class Repository:
         pulls = [pinned_open] if pinned_open else []
         if self.project and pinned_open is None:
             pulls = self.open_pulls()
+        if automatic and pinned_open is None:
+            # Reapproval starts a fresh merge turn. It must not create a replacement
+            # PR or switch destinations for a repair already bound to an open PR.
+            approved_heads = self.approved_heads(task)
+            for pin in task["pull_pins"]:
+                if "auto_update" in pin and not any(
+                        self.matches_pending_update(pin, pull, base, approved_heads) for pull in pulls):
+                    raise Invalid("The pull request changed since conflict resolution started.")
         result = self.branch_status([task], base, pulls, fetch_refs,
                                     include_published=include_published,
                                     check_history=pinned_open is None, run_git=run_git, automatic=automatic, check=check)
@@ -1434,6 +1476,44 @@ class Repository:
         if not result.conflicts:
             raise Invalid("This approved branch no longer has merge conflicts. Refresh to see the current branches and PRs.")
         return result.tip, result.conflicts[0].get("pull")
+
+    def matches_pending_update(self, pin, pull, base, approved_heads):
+        update = pin["auto_update"]
+        return (pin["host"] == self.host and pin["repository_id"] == self.destination_details()["id"] == pull["base_id"]
+                and pin["base"] == base == pull["base"] and pin["number"] == pull["number"]
+                and pull["head"] == update["head"] and pull["source_id"] == update["source_id"]
+                and (pull["revision"] == pin["revision"] or pull["revision"] in approved_heads))
+
+    def periodic_pull_status(self, tasks, fetch_refs, *, run_git, check, history_start):
+        self.check_auto_merge_confirmation()
+        base, repository_id = self.auto_merge_target(None)
+        pulls, _ = self.overview_pulls(tasks)
+        by_number = {pull["number"]: pull for pull in pulls if pull["base"] == base}
+        heads = {(pull["head"], pull["revision"]) for pull in by_number.values()}
+        candidates = []
+        pending = {}
+        for task in tasks:
+            approved_heads = self.approved_heads(task)
+            pin = next((pin for pin in task["pull_pins"]
+                        if pin["host"] == self.host and pin["repository_id"] == repository_id), None)
+            if pin:
+                pull = by_number.get(pin["number"])
+                if not pull or pin["base"] != base:
+                    continue
+                if "auto_update" in pin:
+                    if not self.matches_pending_update(pin, pull, base, approved_heads):
+                        continue
+                    pending[task["id"]] = pin
+                elif pull["revision"] not in approved_heads:
+                    # A manually resolved branch still needs a manual update.
+                    continue
+            elif not any((head, sha) in heads for head in (self.delivery_head(task), task["legacy_publication_branch"])
+                         for sha in approved_heads):
+                continue
+            candidates.append(task)
+        status = self.branch_status(candidates, base, pulls, fetch_refs, history_start=history_start,
+                                    include_published=True, run_git=run_git, automatic=True, check=check)
+        return base, status, pending
 
     def conflicts_after_merge(self, tasks, base, merged_revision, fetch_refs, *, run_git=git, automatic=False, check=None,
                               destination=None):
@@ -1495,7 +1575,7 @@ class Repository:
             if reviewed == previous:
                 return revision
             self.ensure_pr_commit(ready.entry["branch"], previous, ready.push_destination, run_git)
-            if reviewed == revision:
+            if reviewed == revision and not ready.repair_squash:
                 self.check_pr_merge_tree(tip, previous, revision, run_git, merge_bases=ready.merge_bases)
                 return previous
             # Keep updates fast-forward even though the original PR commit is
