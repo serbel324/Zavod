@@ -583,7 +583,9 @@ class Repository:
                 raise DestinationUnavailable(str(next(iter(failures.values()))), failures.values())
             if failures and upstream_id is None and not fork_identity and primary not in original_ids:
                 if primary is None:
-                    raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
+                    raise DestinationUnavailable(
+                        "Unable to determine the pull request destination. Review the configured remotes and refresh.",
+                        failures.values())
                 # An unavailable remote could be a fork. Keep the verified origin visible and
                 # require explicit confirmation before directing an operation there.
                 self.origin_confirmation = primary
@@ -2063,10 +2065,12 @@ class Repository:
             raise error_type(result.get("message") or "GitHub did not merge the pull request.")
 
         try:
-            landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,base_id:.base.repo.id,revision:.head.sha}"))
+            landed = json.loads(self.github(endpoint, *options, "--jq",
+                                            "{merged,base:.base.ref,base_id:.base.repo.id,revision:.head.sha}"))
         except (Invalid, json.JSONDecodeError) as error:
             if automatic:
-                raise MergePending(unverified) from error
+                retry_at = error.rate_limit_retry_at() if isinstance(error, GitHubError) else None
+                raise MergePending(unverified, retry_at=retry_at) from error
             raise Invalid(unverified) from error
         if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
             raise Invalid(unverified)

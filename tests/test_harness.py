@@ -7372,6 +7372,25 @@ signal.pause()
         self.service.start()
         self.assertEqual(temporary_refs(), {unrelated})
 
+    def test_auto_merge_defers_discovery_timeouts_with_and_without_a_saved_fork(self):
+        git(self.repo, "remote", "add", "origin", "https://github.com/alice/project.git")
+        git(self.repo, "remote", "add", "upstream", "https://github.com/team/project.git")
+        for upstream, fork in ((None, None), (None, "github.com/30"), (31, "github.com/30")):
+            with self.subTest(upstream=upstream, fork=fork):
+                repository = Repository(self.repo)
+                failures = [GitHubTimeout("Origin timed out"), GitHubTimeout("Upstream timed out")]
+                with (patch.object(repository, "github", side_effect=failures),
+                      self.assertRaises(MergePending) as pending, retry_github_reads()):
+                    repository.configure_destination(upstream, fork)
+                self.assertEqual(pending.exception.__cause__.read_errors, tuple(failures))
+                self.assertIsNone(pending.exception.retry_at)
+
+        repository = Repository(self.repo)
+        with (patch.object(repository, "github", side_effect=GitHubError("Not found", status=404)),
+              self.assertRaises(Invalid) as rejected, retry_github_reads()):
+            repository.configure_destination(None, None)
+        self.assertNotIsInstance(rejected.exception, MergePending)
+
     def test_auto_merge_original_recovers_after_a_lost_merge_response(self):
         self.check_auto_merge_original(change_destination=False)
 
@@ -8119,6 +8138,91 @@ signal.pause()
         self.assertEqual(git(replacement, "for-each-ref", "--format=%(refname)"), "refs/heads/stable")
         self.assertEqual(git(replacement, "rev-parse", "stable"), task["base"])
 
+    def test_auto_merge_waits_for_throttled_confirmation_across_restart(self):
+        self.check_throttled_merge_confirmation(retarget=False)
+
+    def test_auto_merge_rejects_a_retargeted_pr_after_throttled_confirmation(self):
+        self.check_throttled_merge_confirmation(retarget=True)
+
+    def check_throttled_merge_confirmation(self, *, retarget):
+        draft = self.cmd("draft", title="Confirm the approved PR", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        git(self.repo, "remote", "add", "origin", "https://github.com/team/project.git")
+        pull = dict(number=8, head=task["branch"], base="stable", draft=False, state="open", mergeable=True,
+                    source_id=1, base_id=1, merged=False)
+        writes = []
+        confirmations = []
+        now = 1000
+        run = subprocess.run
+
+        def run_gh(command, **options):
+            if command[0] != "gh":
+                return run(command, **options)
+            endpoint = command[4]
+            if endpoint == "repos/team/project":
+                output = json.dumps(dict(id=1, owner="team", base="stable", squash=True))
+            elif endpoint == "repos/team/project/pulls?state=open&per_page=100":
+                self.assertFalse(pull["merged"], "Recovery should read the pinned PR directly")
+                pull["revision"] = git(self.repo, "rev-parse", task["branch"])
+                output = json.dumps(pull)
+            elif endpoint == "repos/team/project/pulls/8/merge":
+                writes.append(command)
+                self.assertIn("PUT", command)
+                self.assertIn(f"sha={pull['revision']}", command)
+                if retarget:
+                    # The PUT guards the approved SHA, but GitHub can merge it into a different base.
+                    pull["base"] = "release"
+                pull.update(merged=True, state="closed", merge_revision="2" * 40)
+                output = json.dumps(dict(merged=True, sha=pull["merge_revision"]))
+            elif endpoint == "repos/team/project/pulls/8":
+                if pull["merged"]:
+                    confirmations.append(now)
+                    if len(confirmations) == 1:
+                        limited = "HTTP/2 429 Too Many Requests\r\nRetry-After: 3600\r\n\r\n{}"
+                        return subprocess.CompletedProcess(command, 1, stdout=limited, stderr="Rate limit")
+                output = json.dumps(pull)
+            else:
+                self.assertIn(endpoint, ("repos/team/project/pulls",
+                                         "repos/team/project/rules/branches/stable?per_page=100"))
+                self.assertNotIn("POST", command)
+                output = ""
+            return subprocess.CompletedProcess(command, 0, stdout=output)
+
+        with (patch("zavod.service.time", side_effect=lambda: now),
+              patch("zavod.store.time", side_effect=lambda: now),
+              patch("zavod.repositories.time", side_effect=lambda: now),
+              patch.object(Repository, "branch_tip", return_value=nullcontext(task["base"])),
+              patch("zavod.repositories.subprocess.run", side_effect=run_gh)):
+            self.service.start()
+            self.wait(self.store.next_retry_at)
+            self.assertEqual(self.store.next_retry_at(), now + 3600)
+            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.close_store()
+            self.open_store()
+            pending = self.store.turns(task=task["id"])[-1]
+            self.assertEqual(pending["revision"], pull["revision"])
+            self.assertEqual(json.loads(pending["auto_merge_destination"]),
+                             dict(project="github.com/team/project", repository_id=1, base="stable", number=8,
+                                  head=task["branch"], source_id=1))
+            now += 3599
+            with self.store.db:
+                self.assertIsNone(self.store.claim(1))
+            now += 1
+            self.service.start()
+            self.wait_idle()
+
+        detail = self.cmd("show", task=task["id"])
+        turn = detail["turns"][-1]
+        self.assertEqual((turn["id"], turn["attempts"]), (pending["id"], 2))
+        self.assertEqual(confirmations, [1000, 4600])
+        self.assertEqual(len(writes), 1)
+        if retarget:
+            self.assertEqual((detail["state"], turn["status"]), ("delivered", "failed"))
+            self.assertIsNone(turn["result_revision"])
+        else:
+            self.assertEqual((detail["state"], turn["outcome"]), ("merged", "merged"))
+            self.assertEqual(turn["result_revision"], pull["revision"])
+
     def test_auto_merge_reconciles_and_schedules_conflicts_after_overview_marks_it_merged(self):
         conflicting = self.submit("Other delivery")
         draft = self.cmd("draft", title="cycle", auto_merge=True, experiments=False)
@@ -8404,6 +8508,7 @@ signal.pause()
         if not wait_for_checks:
             checks_passed.set()
         merged_revision = None
+        pending_confirmation = False
         read_failures = []
         invoke = self.runner.invoke
 
@@ -8428,7 +8533,7 @@ signal.pause()
         transport = partial(git_with_bare_remote, remote)
 
         def github(endpoint="", *args, timeout=None):
-            nonlocal merged_revision
+            nonlocal merged_revision, pending_confirmation
             if not endpoint:
                 return json.dumps(dict(base="stable", owner="team", id=1, squash=not check_rebase, merge=True, rebase=True))
             if endpoint == "/rules/branches/stable?per_page=100":
@@ -8454,7 +8559,8 @@ signal.pause()
                 posts.append(args)
                 return str(pull["number"])
             if endpoint == "/pulls/8":
-                if wait_for_checks and merged_revision and "--include" not in args:
+                if pending_confirmation:
+                    pending_confirmation = False
                     raise Invalid("Connection was lost before confirmation")
                 if merged_revision and fail_pinned_read and not read_failures:
                     read_failures.append(endpoint)
@@ -8479,6 +8585,7 @@ signal.pause()
             git(self.repo, "push", str(remote), f"{github_base}:stable")
             if lose_put_response:
                 raise GitHubError("Connection closed without HTTP headers")
+            pending_confirmation = wait_for_checks
             return json.dumps(dict(merged=True, sha=merged_revision))
 
         with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.3),
