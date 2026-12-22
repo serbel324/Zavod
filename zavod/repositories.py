@@ -2838,7 +2838,38 @@ def discard_tracked_files(checkout, revision, run_git):
     shutil.rmtree(staging)
 
 
-def remove_isolated_worktree(repo, checkout, branch, revision, run_git, owner):
+def remove_isolated_worktree(checkout, branch, revision, run_git, owner):
+    with owner.lock_checkout(checkout) as worktree_lock:
+        remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_lock)
+        try:
+            deregister_worktree(checkout, owner, worktree_lock)
+        except (OSError, ValueError) as error:
+            raise Invalid(f"Could not deregister the removed worktree at {checkout}: {error}") from error
+
+
+def deregister_worktree(checkout, owner, worktree_lock):
+    # Never pass the vacated checkout path to Git: worktree remove would
+    # recursively delete a new occupant, including its ignored files.
+    registration = Path(owner.registration)
+    owner.check_registration(checkout, registration, worktree_lock)
+    if checkout.exists() or checkout.is_symlink():
+        raise Invalid(f"The isolated worktree path {checkout} is occupied again.")
+    retired = owner.retired_registration()
+    if retired.exists() or retired.is_symlink():
+        raise Invalid(f"The worktree metadata destination {retired} is occupied.")
+    original = registration.lstat()
+    registration.rename(retired)
+    try:
+        if (not os.path.samestat(original, retired.lstat())
+                or not os.path.samestat((retired / "locked").lstat(), os.fstat(worktree_lock.fileno()))):
+            raise Invalid("The worktree registration was replaced during cleanup.")
+    except Exception:
+        retired.rename(registration)
+        raise
+    shutil.rmtree(retired)
+
+
+def remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_lock):
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
     # Finish recovery or deregistration even if the merge was cancelled.
@@ -2848,7 +2879,7 @@ def remove_isolated_worktree(repo, checkout, branch, revision, run_git, owner):
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
 
         def check_registration():
-            owner.check_checkout(checkout, index.parent)
+            owner.check_checkout(checkout, index.parent, worktree_lock)
             if gitfile.is_symlink() or gitfile.read_bytes() != link:
                 raise Invalid("The worktree registration changed during cleanup.")
 
@@ -2883,14 +2914,6 @@ def remove_isolated_worktree(repo, checkout, branch, revision, run_git, owner):
         except Exception:
             cleanup_git(checkout, "checkout-index", "--all", "--quiet")
             raise
-    # Never ask Git to remove a checkout recreated after rmdir().
-    owner.check_registration(checkout, index.parent)
-    if checkout.exists() or checkout.is_symlink():
-        raise Invalid(f"The isolated worktree path {checkout} is occupied again.")
-    try:
-        cleanup_git(repo, "worktree", "remove", "--", str(checkout))
-    except (OSError, ValueError) as error:
-        raise Invalid(f"Could not deregister the removed worktree at {checkout}: {error}") from error
 
 
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):

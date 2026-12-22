@@ -575,23 +575,24 @@ class Service:
 
         check_checkout(path)
         owner = self.workspace.worktree_owner(task, path, run_git)
+        common = Path(run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if Path(owner.registration).parent != common / "worktrees":
+            raise Invalid("The task is not a linked worktree of the registered repository.")
         # Git removes ignored files even without --force. Separate the checkout
         # from saves to its original path before checking it one last time.
         isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
         try:
-            run_git(repo, "worktree", "move", "--", str(path), str(isolated))
+            owner.move_checkout(path, isolated)
             check_checkout(isolated)
-            repositories.remove_isolated_worktree(repo, isolated, task["branch"], task["revision"], run_git, owner)
+            repositories.remove_isolated_worktree(isolated, task["branch"], task["revision"], run_git, owner)
             return "removed"
         finally:
             try:
                 if isolated.exists():
-                    if path.exists() or path.is_symlink():
-                        raise Invalid("The original path is occupied.")
                     # The automatic merge's control may already be cancelled.
                     restore_git = guarded_local_git()
                     owner.check_checkout(isolated, Path(restore_git(isolated, "rev-parse", "--absolute-git-dir")))
-                    restore_git(repo, "worktree", "move", "--", str(isolated), str(path))
+                    owner.move_checkout(isolated, path)
             except (OSError, ValueError) as error:
                 raise Invalid(f"Could not restore {path} from {isolated}: {error}") from error
 

@@ -29,7 +29,7 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
 from zavod.runner import Control, Runner, prompt, reported_model_settings
 from zavod.service import Service
 from zavod.store import Store
-from zavod.workspace import Workspace, alternate_task_branch, git
+from zavod.workspace import Workspace, alternate_task_branch, git, registered_worktree
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
@@ -1276,6 +1276,66 @@ class Harness(unittest.TestCase):
         self.assertIn("Cannot verify", result["reason"])
         self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
 
+    def test_cleanup_preserves_a_replacement_at_the_isolation_move(self):
+        self.check_cleanup_replacement(deregister=False)
+
+    def test_cleanup_preserves_a_replacement_at_deregistration(self):
+        self.check_cleanup_replacement(deregister=True)
+
+    def check_cleanup_replacement(self, *, deregister):
+        task = self.submit("Replace a checkout during cleanup")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        git(self.repo, "worktree", "lock", str(worktree))
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        git(self.repo, "worktree", "unlock", str(worktree))
+        merged = self.cmd("show", task=task["id"])
+        saved = self.root / "saved"
+        rename = Path.rename
+        replacement = None
+        registrations = None
+
+        def replace_before_rename(source, destination):
+            nonlocal replacement, registrations
+            if replacement is None and source == (registration if deregister else worktree):
+                replacement = registered_worktree(registration)
+                # Simulate a competing mover already past Git's lock check.
+                git(self.repo, "worktree", "unlock", str(replacement))
+                if deregister:
+                    self.assertFalse(replacement.exists())
+                    git(self.repo, "worktree", "remove", str(replacement))
+                    # Reuse even the original administrative directory name.
+                    temporary = self.root / registration.name
+                    git(self.repo, "worktree", "add", str(temporary), task["branch"])
+                    git(self.repo, "worktree", "move", str(temporary), str(replacement))
+                    self.assertEqual(Path(git(replacement, "rev-parse", "--absolute-git-dir")), registration)
+                else:
+                    git(self.repo, "worktree", "move", str(worktree), str(saved))
+                    git(saved, "switch", "--detach")
+                    git(self.repo, "worktree", "add", str(worktree), task["branch"])
+                (replacement / "settings.local").write_text("private")
+                registrations = git(self.repo, "worktree", "list", "--porcelain")
+            return rename(source, destination)
+
+        with (patch.object(Path, "rename", replace_before_rename),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(replacement)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual((replacement / "settings.local").read_text(), "private")
+        self.assertEqual((replacement / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(replacement, "rev-parse", "HEAD"), merged["revision"])
+        if not deregister:
+            self.assertEqual((saved / "feature").read_text(), "implemented\n")
+            self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
     def test_cleanup_rechecks_ownership_after_isolation(self):
         task = self.submit("Replace the checkout during cleanup")
         self.service.start()
@@ -1341,17 +1401,14 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         worktree = self.ws.task_worktree(task)
         git(self.repo, "merge", "--no-edit", task["branch"])
-        run_git = repositories.guarded_local_git()
         isolated = None
 
-        def fail_remove(checkout, *args, **kwargs):
+        def fail_remove(checkout, owner, worktree_lock):
             nonlocal isolated
-            if args[:2] == ("worktree", "remove"):
-                isolated = Path(args[-1])
-                raise Invalid("Simulated deregistration failure")
-            return run_git(checkout, *args, **kwargs)
+            isolated = checkout
+            raise Invalid("Simulated deregistration failure")
 
-        with (patch("zavod.repositories.guarded_local_git", return_value=fail_remove),
+        with (patch("zavod.repositories.deregister_worktree", fail_remove),
               self.assertLogs("zavod.service", level="WARNING")):
             self.cmd("repository-status", repo="source")
         self.assertIsNotNone(isolated)

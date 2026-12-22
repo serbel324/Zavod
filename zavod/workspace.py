@@ -1,4 +1,5 @@
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -118,6 +119,20 @@ def registered_worktree(registration):
     return gitfile.parent.resolve()
 
 
+@contextmanager
+def worktree_lock_file(path, contents):
+    with path.open("xb") as stream:
+        try:
+            stream.write(contents)
+            stream.flush()
+            yield stream
+        finally:
+            # Publication consumes the file. A later lock may already be
+            # present, including in a replacement registration.
+            if path.exists() and os.path.samestat(path.lstat(), os.fstat(stream.fileno())):
+                path.unlink()
+
+
 @dataclass(frozen=True)
 class WorktreeOwner:
     registration: str
@@ -125,22 +140,66 @@ class WorktreeOwner:
     inode: int
     token: str
 
+    def retired_registration(self):
+        return Path(self.registration).parent.parent / f"zavod-removed-{self.token}"
+
     def matches(self, registration):
         marker = registration / "zavod-owner"
         return (str(registration) == self.registration and not marker.is_symlink()
                 and marker.is_file() and marker.read_text() == self.token)
 
-    def check_registration(self, checkout, registration):
+    def check_registration(self, checkout, registration, lock=None):
         if not self.matches(registration) or registered_worktree(registration) != checkout:
             raise Invalid(f"The worktree at {checkout} does not have its original Zavod registration.")
-        if (registration / "locked").exists():
+        locked = registration / "locked"
+        if lock is not None:
+            if not os.path.samestat(locked.lstat(), os.fstat(lock.fileno())):
+                raise Invalid(f"The worktree lock at {checkout} was replaced.")
+        elif locked.exists():
             raise Invalid(f"The worktree at {checkout} is locked.")
 
-    def check_checkout(self, checkout, registration):
-        self.check_registration(checkout, registration)
+    def check_directory(self, checkout):
         info = checkout.lstat()
         if (info.st_dev, info.st_ino) != (self.device, self.inode):
             raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
+
+    def check_checkout(self, checkout, registration, lock=None):
+        self.check_registration(checkout, registration, lock)
+        self.check_directory(checkout)
+
+    @contextmanager
+    def lock_checkout(self, checkout):
+        # Git's worktree lock excludes move, remove and prune. Claim it on
+        # the recorded registration, then recheck both ends under the lock.
+        registration = Path(self.registration)
+        self.check_checkout(checkout, registration)
+        with worktree_lock_file(registration / "locked", b"Zavod merged worktree cleanup\n") as lock:
+            self.check_checkout(checkout, registration, lock)
+            if (registration / "modules").exists():
+                raise Invalid(f"The worktree at {checkout} has submodule data.")
+            yield lock
+
+    def move_checkout(self, source, destination):
+        # Both names are siblings, so even a relative .git link stays valid.
+        # Publish the backlink only after capturing the expected directory.
+        registration = Path(self.registration)
+        with self.lock_checkout(source) as lock:
+            backlink = registration / "gitdir"
+            target = destination / ".git"
+            if not os.path.isabs(backlink.read_bytes()):
+                target = os.path.relpath(target, registration)
+            pending = registration / "gitdir.lock"
+            with worktree_lock_file(pending, os.fsencode(target) + b"\n"):
+                if destination.exists() or destination.is_symlink():
+                    raise Invalid(f"The worktree destination {destination} is occupied.")
+                source.rename(destination)
+                try:
+                    self.check_directory(destination)
+                    self.check_registration(source, registration, lock)
+                    pending.replace(backlink)
+                except Exception:
+                    destination.rename(source)
+                    raise
 
 
 def local_branches(repository, run_git=git):
@@ -284,6 +343,8 @@ class Workspace:
             return candidate.parent == path.parent and re.fullmatch(rf"\.{task['id']}-[0-9a-f]{{32}}", candidate.name)
 
         owner = self.read_worktree_owner(task)
+        if owner and owner.retired_registration().exists():
+            raise Invalid(f"Worktree metadata remains at {owner.retired_registration()}. Inspect it before retrying.")
         common = Path(run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
         registrations = common / "worktrees"
         if registrations.exists():
