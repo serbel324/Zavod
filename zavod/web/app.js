@@ -31,6 +31,7 @@ const replyDrafts = new Map();
 let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
+const pendingRepositoryStatuses = new Map();
 let taskDiff = null;
 let hostsMarkup = null;
 let quotaRequest = null;
@@ -57,7 +58,10 @@ function readTaskRoute(search) {
 
 function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
-  if (handoffToken) token = handoffToken;
+  if (handoffToken && handoffToken !== token) {
+    pendingRepositoryStatuses.clear();
+    token = handoffToken;
+  }
   if ($("#dialog").open) $("#dialog").close();
   const linkedTask = readTaskRoute(location.search);
   const saved = history.state;
@@ -119,6 +123,7 @@ function disconnect(message = "") {
   discussionHidden = false;
   selectedRepository = "";
   repositoryPanel = null;
+  pendingRepositoryStatuses.clear();
   hostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
@@ -969,13 +974,21 @@ function repositoriesPage(path) {
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
-    const panel = {key, path, focusedTaskLink};
-    repositoryPanel = panel;
-    api("repository-status", {repo: path}).then(result => { panel.result = result; })
-      .catch(error => { panel.error = error.message; })
-      .finally(() => { if (view && page === "repositories" && repositoryPanel === panel) paint(); });
+    repositoryPanel = {key, path, focusedTaskLink};
   }
   const {result, error} = repositoryPanel;
+  if (result === undefined && error === undefined && !pendingRepositoryStatuses.has(path)) {
+    // Refreshes replace the panel. Only the latest panel still needs a request when this one settles.
+    const panel = repositoryPanel;
+    pendingRepositoryStatuses.set(path, panel);
+    api("repository-status", {repo: path}).then(result => { panel.result = result; })
+      .catch(error => { panel.error = error.message; })
+      .finally(() => {
+        if (pendingRepositoryStatuses.get(path) !== panel) return;
+        pendingRepositoryStatuses.delete(path);
+        if (page === "repositories" && repositoryPanel?.path === path) paint();
+      });
+  }
   const message = repositoryMessages.get(path);
   const head = `<section class="panel repository-summary"><div class="panel-head">
     <span class="meta mono">${escapeHTML(path)}</span><div class="actions">
