@@ -1330,6 +1330,46 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
 });
 
+test("Overview shows only checks reported by the author for the exact revision", async () => {
+  const repository = "/checkouts/source";
+  const revision = "a".repeat(40);
+  const task = {id: 4, title: "Verify changes", repository, revision, state: "delivered", experiments: true,
+    turns: [{id: 7, stage: "implement", status: "done", outcome: "submit", result_revision: revision},
+      {id: 9, stage: "experiment", status: "done", outcome: "pass", revision}]};
+  const messages = [{id: 1, job: 7, speaker: "author", body: "[submit] Tests passed", created: "2026-12-10"},
+    {id: 2, job: 9, speaker: "experimenter", body: "[pass] Experiment result", created: "2026-12-10"}];
+  const {renderView, element, clickButton} = mockWorkspace([repository], [task], {threads: new Map([[4, messages]])});
+  const overview = () => element("#content").innerHTML.split('<aside class="discussion-panel"')[0];
+  await renderView();
+  assert.match(overview(), /No author report for this revision/);
+  assert.doesNotMatch(overview(), /Author-reported checks|Tests passed|Experiment result/);
+
+  const blocked = {check: "Build <test>", outcome: "blocked", detail: "Missing <lib> & headers"};
+  task.author_report = {turn: 7, revision, checks: [{check: "Unit tests", outcome: "passed", detail: ""}, blocked,
+    {check: "Full suite", outcome: "omitted", detail: "No build"}, {check: "Lint", outcome: "failed", detail: "2 errors"}]};
+  await renderView();
+  assert.match(overview(), /Author-reported checks.*Turn #7.*aaaaaaaaaaaa.*Passed.*Unit tests/s);
+  assert.match(overview(), /Blocked.*Build &lt;test&gt; — Missing &lt;lib&gt; &amp; headers/s);
+  assert.match(overview(), /Omitted.*Full suite — No build.*Failed.*Lint — 2 errors/s);
+  assert.doesNotMatch(overview(), /<test>|<lib>|Experiment result/);
+  task.author_report.checks = [blocked];
+  await renderView();
+  assert.match(overview(), /Blocked.*Missing/s);
+  assert.doesNotMatch(overview(), /Passed|Unit tests/);
+  task.author_report.checks = [{check: "No outcome", detail: "Pass mentioned in prose"}];
+  await renderView();
+  assert.match(overview(), /Unknown.*No outcome/s);
+  assert.doesNotMatch(overview(), /Passed/);
+
+  task.author_report.checks = [blocked];
+  task.revision = revision.slice(0, -1) + "b";
+  await renderView();
+  assert.match(overview(), /No author report for this revision/);
+  assert.doesNotMatch(overview(), /Blocked|Missing|Author-reported checks/);
+  await clickButton({tab: "discussion"});
+  assert.match(element("#content").innerHTML, /Experiment result.*Tests passed/s);
+});
+
 test("Code review dedicates the tab to the branch diff and follows the displayed commits", async () => {
   const repository = "/checkouts/source";
   const task = {id: 4, title: "Review changes", repository, state: "active", branch: "topic/<fix>", base: "a".repeat(40),

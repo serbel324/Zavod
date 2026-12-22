@@ -33,6 +33,8 @@ def load_model_info(record):
 
 
 def load_turn(record):
+    # Task detail exposes just the matching report, not a copy of every prior check.
+    record.pop("author_checks", None)
     for key in ("cluster", "assignment"):
         if value := record.pop(key, None):
             record[key] = json.loads(value)
@@ -107,7 +109,7 @@ class Store:
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT, author_checks TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
                 retry_at REAL NOT NULL DEFAULT 0, input_request TEXT, model_info TEXT, review_batch TEXT,
                 request_message INTEGER REFERENCES messages(id) ON DELETE SET NULL,
@@ -158,7 +160,7 @@ class Store:
             if "human_design_review" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
-            for column in ("cluster", "assignment"):
+            for column in ("cluster", "assignment", "author_checks"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
@@ -664,6 +666,21 @@ class Store:
     def job(self, job_id):
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
+    def latest_author_report(self, task_id):
+        # A submission can create a commit (including a merge) after the agent replies.
+        row = self.db.execute("""SELECT id,result_revision,author_checks FROM jobs
+                                 WHERE task=? AND stage='implement' AND status='done' AND outcome='submit'
+                                 ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+        if not row or not row["author_checks"] or not row["result_revision"]:
+            return None
+        return {"turn": row["id"], "revision": row["result_revision"], "checks": json.loads(row["author_checks"])}
+
+    def author_report(self, task_id, revision):
+        report = self.latest_author_report(task_id)
+        if report and report["revision"] == revision:
+            return report
+        return None
+
     def turns(self, *, task=None, repository=None):
         turns = self.rows(f"""SELECT j.*, m.body AS proposal, ({SKIPPABLE_EXPERIMENT}) AS can_skip
                              FROM jobs j LEFT JOIN messages m
@@ -925,7 +942,8 @@ class Store:
         if cmd == "skip-experiment":
             return self.skip_experiment(task_id, data)
         if cmd == "show":
-            return {**task, "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
+            return {**task, "author_report": self.author_report(task_id, task["revision"]),
+                    "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
         if cmd == "edit":
@@ -1094,8 +1112,13 @@ class Store:
         if job["stage"] == "experiment" and job["request_message"] is not None:
             # A blocking experiment's scenario is already in its requesting turn's message.
             job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}
-        return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
-                "thread": history, "issues": self.issues(task_id)}
+        context = {"task": self.task(task_id) if task_id is not None else None, "turn": job,
+                   "thread": history, "issues": self.issues(task_id)}
+        if job["stage"] == "implement":
+            context["previous_author_report"] = self.latest_author_report(task_id)
+        elif job["stage"] == "code_review":
+            context["author_report"] = self.author_report(task_id, job["revision"])
+        return context
 
     def finish_auto_merge(self, job, outcome, message=None):
         updated = self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,
@@ -1207,8 +1230,9 @@ class Store:
             request = json.dumps({"question": message, "options": options})
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
         message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
-        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
-                        (action, revision, turn))
+        checks = result.get("author_checks") if stage == "implement" and action == "submit" else None
+        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=? WHERE id=?",
+                        (action, revision, json.dumps(checks) if checks else None, turn))
         if stage == "help":
             return
         if stage == "experiment":

@@ -13,6 +13,10 @@ ROLES = {
     "experiment": "experimenter", "help": "helper",
 }
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
+CHECK_OUTCOMES = ("passed", "failed", "blocked", "omitted")
+MAX_CHECKS = 6
+MAX_CHECK_NAME = 120
+MAX_CHECK_DETAIL = 240
 MODEL_FIELDS = {"models": "model", "reasoning_efforts": "reasoning_effort", "fast_modes": "fast_mode"}
 ACTIONS = {
     "design": ["submit", "input", "experiment"],
@@ -111,6 +115,13 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
     }
     if "input" in actions:
         fields["input_options"] = {"type": "array", "items": {"type": "string"}}
+    if stage == "implement":
+        fields["author_checks"] = {"type": "array", "items": {
+            "type": "object", "properties": {
+                "check": {"type": "string"},
+                "outcome": {"type": "string", "enum": list(CHECK_OUTCOMES)},
+                "detail": {"type": "string"}},
+            "required": ["check", "outcome", "detail"], "additionalProperties": False}}
     if "experiment" in actions:
         fields["pass_condition"] = {"type": "string"}
         if clusters:
@@ -158,6 +169,25 @@ def integer(value, name):
     return value
 
 
+def validate_author_checks(checks, action):
+    if not isinstance(checks, list) or len(checks) > MAX_CHECKS:
+        raise Invalid(f"Provide an array of at most {MAX_CHECKS} author checks")
+    if bool(checks) != (action == "submit"):
+        raise Invalid("Report checks or verification gaps on implementation submission only")
+    for entry in checks:
+        if not isinstance(entry, dict) or set(entry) != {"check", "outcome", "detail"}:
+            raise Invalid("Invalid author check fields")
+        nonempty(entry["check"], "check")
+        if entry["outcome"] not in CHECK_OUTCOMES:
+            raise Invalid("Invalid author check outcome")
+        if not isinstance(entry["detail"], str):
+            raise Invalid("Check detail must be text")
+        if len(entry["check"]) > MAX_CHECK_NAME or len(entry["detail"]) > MAX_CHECK_DETAIL:
+            raise Invalid("Author check or detail is too long")
+        if entry["outcome"] in ("blocked", "omitted"):
+            nonempty(entry["detail"], "reason for the verification gap")
+
+
 def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False,
                     issues=(), candidates=(), clusters=False):
     schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
@@ -167,6 +197,8 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
     if result["action"] not in schema["properties"]["action"]["enum"]:
         raise Invalid("Invalid action for this role")
     nonempty(result["message"], "message")
+    if stage == "implement":
+        validate_author_checks(result["author_checks"], result["action"])
     if "input_options" in result:
         options = result["input_options"]
         if not isinstance(options, list):

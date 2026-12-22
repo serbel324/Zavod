@@ -12,7 +12,8 @@ import threading
 from .codex_rpc import query_codex
 from .guard import guarded_command
 from .models import active_profile, printable_choice, read_config, valid_model_id
-from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
+from .protocol import (ACTIONS, MAX_CHECK_DETAIL, MAX_CHECK_NAME, MAX_CHECKS, ROLES, Invalid, result_schema,
+                       validate_result)
 from .workspace import git
 
 
@@ -24,9 +25,18 @@ DIRECTIONS = {
     ),
     "implement": (
         "Implement the smallest change that satisfies the acceptance criteria and preserves supported behavior. "
-        "Limit review-driven rework to the task's currently open issues. Run relevant checks. "
+        "Limit review-driven rework to the task's currently open issues. Run relevant checks where permitted. "
         "If the work warrants a design review first, choose propose_design with the proposal "
         "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
+        "On rework, consult the previous author report and thread. Before repeating an expensive build blocked "
+        "by the environment, cheaply check whether the missing prerequisite changed. If unchanged, skip the repeat, "
+        "use feasible targeted checks within the build settings and disclose what remains unverified. "
+        "A prior check is not evidence that a different revision passed.\n\n"
+        f"On submit, give 1–{MAX_CHECKS} concise author_checks for the final worktree. Name each check "
+        f"(up to {MAX_CHECK_NAME} characters). Use passed or failed only for checks you actually ran on this version. "
+        "Use blocked for an unmet prerequisite and omitted for a skipped check. Put the reason in the detail field "
+        f"(up to {MAX_CHECK_DETAIL} characters, empty allowed for completed checks). If nothing ran, report why. "
+        "Keep scheduled experiment results separate. For other actions leave author_checks empty.\n\n"
         "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
         "the user acted on through to the write and its recorded result. Before handoff, walk through "
         "one plausible intervening change. Check that the write respects the user's intent and the "
@@ -345,8 +355,9 @@ def prompt(context):
         instructions += (
             " This author turn was requested to reconcile the task with a merge target. See turn.request for the target. "
             "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
-            "Inspect the merge result, reconcile any remaining conflicts, and run relevant checks. List every path still "
-            "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "
+            "Inspect the merge result, reconcile any remaining conflicts, and check the final result where permitted. "
+            "List every path still marked unmerged by Git in resolved_conflicts once you have chosen its final "
+            "contents or deletion. "
             "Use exact paths relative to the worktree root, including paths whose current contents you chose "
             "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
             "resolved_conflicts array and ask for the decision you need."
