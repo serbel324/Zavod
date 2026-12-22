@@ -9,6 +9,7 @@ import sys
 
 
 LEGACY_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh"}
+PARSER_REGRESSION = "parse() now raises on empty input, which previously returned an empty list."
 
 
 def app_server():
@@ -207,8 +208,8 @@ def main():
         result["verdicts"] = []
         for number, candidate in enumerate(job["review_batch"]["candidates"], 1):
             decision, reason = "filter", "The requested behavior is independent of this cleanup."
-            if candidate == "Boundary case":
-                decision, reason = "keep", "The changed parser rejects the required empty input."
+            if candidate == PARSER_REGRESSION:
+                decision, reason = "keep", "On empty input parse() now reads tokens[0] and raises instead of returning []."
             result["verdicts"].append({"candidate": number, "decision": decision, "reason": reason})
     elif stage == "experiment":
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -280,8 +281,8 @@ def main():
     else:
         result.update(open_issues=[], blocking_issues=[], resolve_issues=[], dismiss_issues=[])
         if stage == "code_review" and title == "cycle" and not context["issues"]:
-            action, message = "changes", "Please cover the boundary case."
-            result["open_issues"] = ["Rename the parser module", "Boundary case"]
+            action, message = "changes", "Empty input regressed. A module rename could also clarify the API."
+            result["open_issues"] = ["Rename the parser module", PARSER_REGRESSION]
         elif "experiment" in fields["action"]["enum"] and stage == "code_review" and title == "cycle" and not any(
             msg["speaker"] == "experimenter" for msg in context["thread"]
         ):
