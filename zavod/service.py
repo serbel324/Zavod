@@ -21,7 +21,7 @@ from .ssh_hosts import HostMonitor
 from .workspace import alternate_task_branch, git, local_branches
 
 
-GITHUB_MERGE_RETRY_INTERVAL = 30
+AUTO_MERGE_RETRY_INTERVAL = 30
 PULL_CHECK_INTERVAL = 5 * 60
 SUBMISSION_TIMEOUT = 25
 SUBMISSION_REMOTE_TIMEOUT = 8
@@ -498,7 +498,7 @@ class Service:
                             result["auto_merge"] = True
                         except Invalid as error:
                             if enable_jobs and isinstance(error, MergePending) and destination.get("enable_auto_merge"):
-                                retry_at = max(time() + GITHUB_MERGE_RETRY_INTERVAL, error.retry_at or 0)
+                                retry_at = max(time() + AUTO_MERGE_RETRY_INTERVAL, error.retry_at or 0)
                                 with self.changed, self.store.db:
                                     self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at)
                             result["warning"] = f"Check auto-merge on GitHub. {error}"
@@ -1049,7 +1049,7 @@ class Service:
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
                 elif isinstance(error, MergePending):
-                    retry_at = time() + GITHUB_MERGE_RETRY_INTERVAL
+                    retry_at = time() + AUTO_MERGE_RETRY_INTERVAL
                     if error.retry_at is not None:
                         retry_at = max(retry_at, error.retry_at)
                     self.store.defer_auto_merge(job, retry_at, str(error))
@@ -1336,8 +1336,13 @@ class Service:
                 message = f"Automatically merged pull request #{number} into {base}."
             else:
                 publish = partial(self.publish_local, path, task_id, control)
-                result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
-                                                 control=control)
+                try:
+                    result = repository.merge_branch(task, base, run_git=run_git, publish=publish, automatic=True,
+                                                     control=control)
+                except repositories.DirtyMergeCheckout as error:
+                    # The final check also precedes read-tree and only escapes after the ref transaction aborts.
+                    raise MergePending(f"Waiting for a clean local {base} checkout. "
+                                       f"{error.checkout} has uncommitted changes.") from error
                 merged_revision = result["revision"]
                 message = f"Automatically merged the approved revision into local {base}."
                 if "hook_error" in result:
