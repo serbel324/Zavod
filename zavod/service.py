@@ -9,7 +9,7 @@ import threading
 from time import time
 import uuid
 
-from . import build_hosts, cluster_hosts, clusters, repositories, ydb_deploy
+from . import build_hosts, cluster_hosts, clusters, prorab, repositories, ydb_deploy
 from .models import ModelCatalog, validate_model_choices
 from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
@@ -74,6 +74,7 @@ class Service:
         self.cluster_hosts_serial = 0
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
         self.pull_control = Control()
+        self.head_monitor = threading.Thread(target=self.monitor_heads, name="prorab-heads")
         self.pull_monitor = threading.Thread(target=self.monitor_pulls, name="pull-monitor")
         self.excluded_machines = store.excluded_machines()
         self.build_hosts = HostMonitor(self.build_hosts_changed, self.notify_build_hosts,
@@ -104,6 +105,7 @@ class Service:
                 logging.getLogger(__name__).warning("Could not recover the temporary Git checkouts for %s: %s", path, error)
         self.scheduler.start()
         self.pull_monitor.start()
+        self.head_monitor.start()
         self.build_hosts.start()
         self.cluster_hosts.start()
 
@@ -175,6 +177,10 @@ class Service:
                         control.cancel()
                 if name == "halt" or (name == "config" and not result["auto_resolve_conflicts"]):
                     self.pull_control.cancel()
+                if name == "prorab":
+                    if data.get("action", "show") != "show":
+                        self.notify()
+                    return self.describe_prorab(result)
                 if name not in ("repos", "list", "show", "chat", "jobs") and (name != "config" or data):
                     self.notify()
         if deleted_jobs:
@@ -227,11 +233,12 @@ class Service:
             self.deleting.remove(task_id)
             self.notify()
 
-    def submit(self, data):
+    def submit(self, data, *, managed=None, control=None):
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
             task = self.store.draft_for_submission(data)
+            prorab.check_submission(self.store, task, managed)
             path, task_id = task["repository"], task["id"]
             if "human_design_review" in data:
                 expected = draft_values({"human_design_review": data["human_design_review"]})["human_design_review"]
@@ -244,6 +251,8 @@ class Service:
                 if expected != bool(task["auto_merge"]):
                     raise Invalid("The automatic merge setting has changed. Refresh and review the draft before retrying.")
             if path in self.submissions:
+                if managed:
+                    raise Interrupted()
                 raise Invalid("Another submission is in progress in this checkout. Retry shortly.")
             options = draft_values({
                 "priority": data.get("priority", task["priority"]),
@@ -253,7 +262,7 @@ class Service:
             })
             saved = self.store.branch_reservation(task_id)
             upstream_id, fork_identity = self.store.pr_target(path)
-            control = Control()
+            control = control or Control()
             self.submissions[path] = (task_id, control)
 
         timer = threading.Timer(SUBMISSION_TIMEOUT, control.cancel)
@@ -278,7 +287,7 @@ class Service:
             # Revalidate the editable draft after checking the remote.
             with self.changed:
                 control.check()
-                self.check_submission(data, task)
+                self.check_submission(data, task, managed)
                 reserved = self.store.reserved_branches(path)
             requested = options["branch"]
             request = [requested, None if requested else task["title"], options["revision"]]
@@ -299,7 +308,7 @@ class Service:
                 # database transaction is held while a ref hook runs.
                 with self.changed, self.store.db:
                     control.check()
-                    self.check_submission(data, task)
+                    self.check_submission(data, task, managed)
                     self.store.save_branch_reservation(
                         task_id, dict(branch=branch, revision=revision, request=request, marker=marker))
                 self.workspace.create_task_branch(checkout, branch, revision, marker, run_git)
@@ -307,9 +316,13 @@ class Service:
                 raise Invalid(f"Could not verify the reservation for {branch!r}. Check the branch and retry.")
             with self.changed, self.store.db:
                 control.check()
-                self.check_submission(data, task)
+                self.check_submission(data, task, managed)
                 result = self.store.queue_submission(task, options["priority"], branch, revision,
                                                      auto_merge=options["auto_merge"])
+                if managed:
+                    self.store.db.execute("UPDATE jobs SET status='done',outcome='submitted',result_revision=? WHERE id=?",
+                                          (revision, managed["id"]))
+                    prorab.task_event(self.store, task_id, "submitted", revision, managed["id"])
                 if warning:
                     self.store.message(task_id, "scheduler", warning, revision)
                     result["warning"] = warning
@@ -328,7 +341,8 @@ class Service:
                 del self.submissions[path]
                 self.changed.notify_all()
 
-    def check_submission(self, data, task):
+    def check_submission(self, data, task, managed=None):
+        prorab.check_submission(self.store, task, managed)
         if self.store.draft_for_submission(data) != task:
             raise Invalid("The draft changed during submission. Submit the updated draft.")
 
@@ -483,7 +497,9 @@ class Service:
                 return result
             try:
                 if name == "create-pr" and task["auto_merge"]:
-                    if pin["revision"] != task["revision"]:
+                    if task["autonomous"]:
+                        result["warning"] = "Automatic merge is handled by the scheduled Prorab merge turn."
+                    elif pin["revision"] != task["revision"]:
                         result["warning"] = ("GitHub auto-merge was left off because Zavod must recheck "
                                              "the squash against the target.")
                     elif destination is None:
@@ -555,6 +571,23 @@ class Service:
             except (OSError, ValueError) as error:
                 logger.warning("Could not restore %s from %s: %s", path, isolated, error)
 
+    def monitor_heads(self):
+        while True:
+            with self.changed:
+                if self.changed.wait_for(lambda: self.closing, timeout=30):
+                    return
+                paths = [] if self.store.config()["halted"] else prorab.enabled(self.store)
+            for path in paths:
+                try:
+                    revision = self.workspace.resolve_revision(path, None, merge_ref_git)
+                except (Invalid, OSError):
+                    continue
+                with self.changed, self.store.db:
+                    if self.closing:
+                        return
+                    if prorab.observe_head(self.store, path, revision):
+                        self.notify()
+
     def monitor_pulls(self):
         while True:
             with self.changed:
@@ -569,7 +602,7 @@ class Service:
                 except Exception:
                     logging.getLogger(__name__).exception("Could not check pull requests in %s", path)
 
-    def check_pulls(self, path):
+    def check_pulls(self, path, *, update=None, worker=None):
         with ExitStack() as fetch_refs:
             with self.changed:
                 config = self.store.config()
@@ -577,12 +610,20 @@ class Service:
                     return
                 # Never wait for the checkout lock while holding the scheduler lock.
                 lock = self.repository_locks[path]
-                if path not in self.store.repositories() or not lock.acquire(blocking=False):
+                if path not in self.store.repositories():
+                    return
+                if not lock.acquire(blocking=False):
+                    if update:
+                        raise MergePending("Waiting for checkout publication to finish")
                     return
                 fetch_refs.callback(lock.release)
-                self.pull_control = control = Control()
+                control = worker or Control()
+                if worker is None:
+                    self.pull_control = control
                 preference = self.store.pr_target(path)
                 tasks = self.store.periodic_pull_tasks(path)
+                if update:
+                    tasks = [task for task in tasks if task["id"] == update["task"] and task["revision"] == update["revision"]]
             if not tasks:
                 return
             run_git = guarded_local_git(control)
@@ -602,10 +643,25 @@ class Service:
             for ready in status.ready:
                 task_id = ready.entry["id"]
                 if task_id in pending:
+                    if by_id[task_id]["autonomous"] and not update:
+                        with self.changed, self.store.db:
+                            if not self.store.rows("SELECT 1 FROM jobs WHERE task=? AND stage='update_pull' AND status!='done'",
+                                                   task_id):
+                                revision = by_id[task_id]["revision"]
+                                self.store.delivered_task(task_id, path, revision)
+                                turn = self.store.enqueue(task_id, "update_pull", revision)
+                                self.store.save_auto_merge_destination({"id": turn}, pending[task_id])
+                                self.notify()
+                        continue
+                    if update and pending[task_id] != json.loads(update["auto_merge_destination"]):
+                        # A newer resolution or a manually changed PR owns a different lease.
+                        continue
                     try:
                         self.update_resolved_pull(repository, by_id[task_id], pending[task_id], ready, status.tip,
                                                   control, run_git)
                     except (Invalid, OSError) as error:
+                        if update:
+                            raise
                         logging.getLogger(__name__).warning("Could not update PR for task %s: %s", task_id, error)
 
     def update_resolved_pull(self, repository, task, pin, ready, tip, control, run_git):
@@ -629,6 +685,8 @@ class Service:
                     control.check()
                     self.store.select_repository(path)
                     self.store.delivered_task(task_id, path, revision)
+                    if task["autonomous"] and not self.store.config()["auto_resolve_conflicts"]:
+                        raise Invalid("Automatic conflict resolution was disabled")
                 yield
                 record_update()
 
@@ -907,6 +965,38 @@ class Service:
         return {"clusters": inventory, "cluster_hosts": list(hosts.values()),
                 "active_distributed": active, "queued_distributed": queued}
 
+    def describe_prorab(self, snapshot):
+        self.describe_clusters(snapshot["turns"])
+        config = self.store.config()
+        policy = snapshot["policy"]
+        active = sum(job.get("autonomous", 0) for job, _ in self.active.values())
+        snapshot["active"] = active
+        reasons = [(not policy["enabled"], "Disabled"), (policy["paused"], "Paused"),
+                   (config["halted"], "Scheduler halted"), (active >= config["prorab_limit"], "Prorab limit reached"),
+                   (len(self.active) >= config["parallelism"], "Waiting for agent capacity"),
+                   (snapshot["available"] > time(), "Cooling down")]
+        snapshot["waiting"] = next((reason for blocked, reason in reasons if blocked), "")
+        running = [f"{job['stage']} #{job['id']}" for job, _ in self.active.values()
+                   if job["repository"] == snapshot["repository"] and job.get("autonomous")]
+        if running:
+            snapshot["waiting"] = "Running " + ", ".join(running)
+        for turn in snapshot["turns"]:
+            if turn["status"] != "queued":
+                continue
+            if turn["stage"] == "experiment" and not turn.get("cluster"):
+                turn["waiting"] = "Waiting for local build capacity"
+            if turn["autonomous"]:
+                try:
+                    prorab.check_permissions(policy, turn["stage"], turn.get("cluster"))
+                    if turn["stage"] == "prorab_submit" and self.store.task(turn["task"])["auto_merge"]:
+                        prorab.check_permissions(policy, "auto_merge")
+                    if turn.get("cluster") and self.store.rows(
+                            "SELECT 1 FROM jobs WHERE repository=? AND uncertain=1", snapshot["repository"]):
+                        turn["waiting"] = "Reconcile the uncertain run in Clusters"
+                except Invalid as error:
+                    turn["waiting"] = str(error)
+        return snapshot
+
     def view(self, data):
         """One consistent browser view, optionally held until something changes."""
         page = data.get("page", "tasks")
@@ -956,6 +1046,8 @@ class Service:
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
                     detail = self.store.command("show", {"task": task_id}, self.workspace)
+            if page == "prorab" and repository:
+                host_info["prorab"] = self.describe_prorab(prorab.snapshot(self.store, repository))
             jobs = self.store.command("jobs", scope, self.workspace) if page == "turns" else []
             self.describe_clusters(jobs)
             if detail:
@@ -981,11 +1073,12 @@ class Service:
                 timeout = None
                 if not config["halted"] and len(self.active) < config["parallelism"]:
                     # A turn can be requeued before its worker releases its control and slots.
+                    checked_at = time()
                     active_stages = [job["stage"] for job, _ in self.active.values() if not job.get("cluster")]
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
                                                deleting=self.deleting, active_ids=self.active, config=config,
-                                               cluster_hosts=self.cluster_snapshot())
+                                               cluster_hosts=self.cluster_snapshot(), submitting=self.submissions)
                     if job:
                         control = Control()
                         self.active[job["id"]] = (job, control)
@@ -993,10 +1086,53 @@ class Service:
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
-                    retry_at = self.store.next_retry_at(deleting=self.deleting, active_ids=self.active)
-                    if retry_at is not None:
-                        timeout = min(threading.TIMEOUT_MAX, max(0, retry_at - time()))
+                    retry_at = self.store.next_retry_at(deleting=self.deleting, active_ids=self.active, after=checked_at)
+                    deadlines = [due for due in (retry_at, prorab.next_wake(self.store, checked_at)) if due is not None]
+                    if deadlines:
+                        timeout = min(threading.TIMEOUT_MAX, max(0.05, min(deadlines) - time()))
                 self.changed.wait(timeout)
+
+    def plan(self, job, control, record_settings):
+        repo = job["repository"]
+        run_git = partial(git, run=partial(control.run, "git", timeout=10))
+        checkout = self.workspace.checkout(repo, run_git)
+        revision = self.workspace.resolve_revision(checkout, job["revision"], run_git)
+        with self.changed, self.store.db:
+            control.check()
+            current = prorab.state(self.store, repo)
+            item = prorab.investigation(self.store, repo, job["investigation"])
+            if current["version"] != job["policy_version"] or item["version"] != job["investigation_version"]:
+                raise Interrupted()
+            if not job["revision"] and not current["head"]:
+                prorab.observe_head(self.store, repo, revision)
+            job["revision"] = revision
+            self.store.db.execute("UPDATE jobs SET revision=? WHERE id=?", (revision, job["id"]))
+            self.store.db.execute("UPDATE investigations SET revision=? WHERE id=?", (revision, item["id"]))
+            context = self.store.context(job)
+            context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.cluster_snapshot()))
+            context["build_slots"] = self.effective_build_slots(self.store.config())
+            self.notify()
+        result, _ = self.runner.run(context, control, record_settings)
+        evidence = None
+        unavailable = False
+        retry_at = None
+        with self.changed:
+            control.check()
+            authorized = prorab.allowed(self.store, job, context)
+        if authorized and "discussion" not in context and result["action"] in ("inspect", "issues"):
+            try:
+                evidence = prorab.read_evidence(job, result, context["policy"], control)
+            except (OSError, Invalid, subprocess.TimeoutExpired) as error:
+                evidence = f"Source unavailable: {error}"
+                unavailable = True
+                if isinstance(error, GitHubError):
+                    retry_at = error.rate_limit_retry_at()
+        with self.changed, self.store.db:
+            control.check()
+            prorab.finish_plan(self.store, job, context, result, evidence, unavailable)
+            if retry_at:
+                self.store.db.execute("UPDATE investigations SET due=max(?,due) WHERE id=? AND status='idle'",
+                                      (retry_at, job["investigation"]))
 
     def work(self, job, control, config):
         turn = job["id"]
@@ -1008,14 +1144,34 @@ class Service:
                 self.notify()
 
         try:
+            if job["stage"] == "prorab":
+                self.plan(job, control, record_model_settings)
+                return
+            if job["stage"] == "prorab_submit":
+                self.submit({"task": job["task"]}, managed=job, control=control)
+                return
+            if job["stage"] == "update_pull":
+                self.check_pulls(job["repository"], update=job, worker=control)
+                with self.changed, self.store.db:
+                    control.check()
+                    self.store.db.execute("UPDATE jobs SET status='done',outcome='checked' WHERE id=?", (turn,))
+                return
             if job["stage"] == "auto_merge":
                 self.auto_merge(job, control)
                 return
             with self.changed:
                 control.check()
+                if job["autonomous"] and job["stage"] == "experiment":
+                    self.store.select_repository(job["repository"])
+                    prorab.check_permissions(prorab.state(self.store, job["repository"])["policy"], "experiment", job.get("cluster"))
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
+                if job["autonomous"] and context["task"] and context["task"]["experiments"]:
+                    policy = prorab.state(self.store, job["repository"])["policy"]
+                    permissions = [kind for kind in ("local", "cluster") if policy["code"] and policy[kind + "_experiments"]]
+                    context["experiment_permissions"] = permissions
+                    context["task"]["experiments"] = bool(permissions)
                 context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.cluster_snapshot()))
             if job.get("cluster"):
                 result, recovery_required = self.run_ydb_experiment(job, context, control, record_model_settings)
@@ -1038,7 +1194,15 @@ class Service:
             with self.changed, self.store.db:
                 if job["task"] in self.deleting:
                     return
+                if job["autonomous"] and job.get("cluster"):
+                    if self.store.rows("SELECT 1 FROM jobs WHERE id=? AND status='running'", turn):
+                        self.store.interrupt_ydb(job)
+                    return
                 if isinstance(error, Interrupted) or control.stopped:
+                    if job["stage"] == "prorab":
+                        self.store.db.execute("UPDATE jobs SET status='done',outcome='interrupted' WHERE id=?", (turn,))
+                        self.store.message(None, "scheduler", "Planning interrupted", job["revision"], turn)
+                        return
                     if job.get("cluster"):
                         if self.store.rows("SELECT 1 FROM jobs WHERE id=? AND status='running'", turn):
                             self.store.interrupt_ydb(job)
@@ -1046,6 +1210,10 @@ class Service:
                     updated = self.store.db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'",
                                                     (turn,))
                     if updated.rowcount:
+                        if job.get("investigation"):
+                            prorab.cancel_obsolete_experiments(self.store)
+                            if self.store.job(turn)["status"] == "done":
+                                return
                         self.store.message(job["task"], "scheduler", f"Interrupted turn #{turn}; queued for resume.",
                                            job["revision"], turn)
                 elif isinstance(error, MergePending):
@@ -1059,6 +1227,10 @@ class Service:
                     if updated.rowcount:
                         # The thread is fed back to agents. Keep Codex's own diagnostic on the turn.
                         reason = error.summary if isinstance(error, AgentExit) else str(error)
+                        if job["investigation"] is not None:
+                            prorab.fail(self.store, job, reason)
+                        elif job["task"]:
+                            prorab.task_event(self.store, job["task"], f"turn #{turn} failed: {reason}", job["revision"], turn)
                         self.store.message(job["task"], "scheduler", f"Turn #{turn} failed: {reason}",
                                            job["revision"], turn)
         finally:
@@ -1131,12 +1303,19 @@ class Service:
             if queued is not None:
                 cleanup.pop_all()  # The queued turn now owns the ref.
 
+    def check_publication(self, task_id):
+        task = self.store.task(task_id)
+        if task["autonomous"]:
+            self.store.select_repository(task["repository"])
+            prorab.check_permissions(prorab.state(self.store, task["repository"])["policy"], "auto_merge")
+
     @contextmanager
     def publish_local(self, path, task_id, control):
         with self.changed:
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
+            self.check_publication(task_id)
             self.publishing_local.add(task_id)
         try:
             yield control.check
@@ -1160,6 +1339,7 @@ class Service:
             if task_id in self.deleting:
                 raise Interrupted()
             control.check()
+            self.check_publication(task_id)
             if enable_jobs:
                 # Retry failed preparation, but reconcile a possibly sent mutation by reading the pinned PR.
                 del destination["enable_auto_merge"]
@@ -1192,6 +1372,8 @@ class Service:
             pull = repository.pinned_pull(task, destination, destination["repository_id"])
             if pull["merged"]:
                 raise Invalid(f"PR #{destination['number']} was already merged.")
+            with self.changed:
+                self.check_publication(task["id"])
             control.check()
             yield
 
@@ -1384,6 +1566,8 @@ class Service:
         with self.changed, self.store.db:
             control.check()
             if evidence.get("recovery_required"):
+                if job["autonomous"]:
+                    self.store.db.execute("UPDATE jobs SET uncertain=1 WHERE id=?", (job["id"],))
                 self.store.db.execute("UPDATE reservations SET error=? WHERE run=?", (evidence["failure"], run))
             self.store.message(job["task"], "scheduler", f"{title} · YDB results\n"
                                + json.dumps(evidence, ensure_ascii=False, indent=2), job["revision"], job["id"])
@@ -1391,6 +1575,15 @@ class Service:
         if not evidence["ok"]:
             result = {"action": "inconclusive", "message": evidence["failure"]}
         else:
+            # Evaluation checks out source again. Deployment may have outlived the grant.
+            if job["autonomous"]:
+                with self.changed:
+                    try:
+                        self.store.select_repository(job["repository"])
+                        policy = prorab.state(self.store, job["repository"])["policy"]
+                        prorab.check_permissions(policy, "experiment", job["cluster"])
+                    except Invalid as error:
+                        return {"action": "inconclusive", "message": f"{title} · Evaluation skipped. {error}"}, False
             context["distributed_evidence"] = evidence
             try:
                 result, _ = self.runner.run(context, control, record_model_settings)
@@ -1410,5 +1603,6 @@ class Service:
             self.changed.wait_for(lambda: not self.active and not self.submissions)
         self.scheduler.join()
         self.pull_monitor.join()
+        self.head_monitor.join()
         self.build_hosts.join()
         self.cluster_hosts.join()

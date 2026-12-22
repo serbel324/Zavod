@@ -67,6 +67,9 @@ def configure(store, command, data, hosts):
         cluster = integer(data.get("cluster"), "cluster")
         if command == "confirm-cluster-cleanup":
             run = nonempty(data.get("run"), "Run ID")
+            store.db.execute("""UPDATE jobs SET uncertain=0 WHERE id IN
+                                (SELECT job FROM reservations WHERE cluster=? AND run=? AND manual_cleanup=1)""",
+                             (cluster, run))
             deleted = store.db.execute("DELETE FROM reservations WHERE cluster=? AND run=? AND manual_cleanup=1",
                                        (cluster, run))
             if not deleted.rowcount:

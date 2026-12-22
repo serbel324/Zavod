@@ -5,7 +5,7 @@ import uuid
 from pathlib import Path
 from time import time
 
-from . import clusters
+from . import clusters, prorab
 from .models import role_overrides
 from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, cluster_request, draft_values, integer, nonempty
 from .ssh_hosts import host_key, host_values
@@ -129,7 +129,7 @@ class Store:
                 decision_message INTEGER REFERENCES messages(id)
             );
         """)
-        self.db.executescript(clusters.SCHEMA)
+        self.db.executescript(clusters.SCHEMA + prorab.SCHEMA)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
@@ -141,6 +141,9 @@ class Store:
             for name in ("auto_resolve_conflicts", "allow_local_builds"):
                 if name not in setting_columns:
                     self.db.execute(f"ALTER TABLE settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
+            if "prorab_limit" not in setting_columns:
+                self.db.execute("ALTER TABLE settings ADD COLUMN prorab_limit INTEGER NOT NULL DEFAULT 1")
+                self.db.execute("ALTER TABLE settings ADD COLUMN prorab_cursor TEXT NOT NULL DEFAULT ''")
             repository_columns = {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}
             if "registered" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
@@ -153,6 +156,9 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
                                WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "finding" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN finding INTEGER REFERENCES findings")
+                self.db.execute("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in task_columns:
@@ -160,6 +166,10 @@ class Store:
             if "human_design_review" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
+            if "investigation" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN investigation INTEGER REFERENCES investigations")
+                self.db.execute("ALTER TABLE jobs ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE jobs ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0")
             for column in ("cluster", "assignment", "author_checks"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
@@ -241,9 +251,14 @@ class Store:
                                 job["revision"])
                 elif job["status"] == "running":
                     self.interrupt_ydb(job)
+            # Planning has no external writes. Reconsider the still-ready investigation.
+            self.db.execute("UPDATE jobs SET status='done',outcome='interrupted' WHERE stage='prorab' AND status='running'")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+            prorab.cancel_obsolete_experiments(self)
 
     def interrupt_ydb(self, job):
+        if job["autonomous"]:
+            self.db.execute("UPDATE jobs SET uncertain=1 WHERE id=?", (job["id"],))
         self.finish(job, {"action": "inconclusive", "message":
                     "YDB run interrupted. Verify the installation and query outcome before scheduling another run."},
                     job["revision"])
@@ -404,7 +419,7 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,allow_local_builds,
+        config = self.one("""SELECT id,instance,parallelism,prorab_limit,halted,auto_resolve_conflicts,allow_local_builds,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
         settings = {row["role"]: row for row in self.rows("SELECT * FROM agent_settings")}
@@ -489,7 +504,7 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments,auto_merge,human_design_review
+                                  experiments,auto_merge,human_design_review,finding,autonomous
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def list_tasks(self, selector, include_merged):
@@ -522,7 +537,7 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,pr_commits,
+        columns = """id,title,state,branch,revision,autonomous,conflict_pull,pull_pins,pr_commits,
                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
             # The first message is written by enqueue and records the approved starting SHA.
@@ -556,7 +571,7 @@ class Store:
         return [task for task in self.delivered_tasks(repository) if (task["id"], task["revision"]) not in merging]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,conflict_pull,pull_pins,pr_commits,
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,autonomous,conflict_pull,pull_pins,pr_commits,
                                   publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)
@@ -610,8 +625,11 @@ class Store:
         return merged
 
     def mark_task_merged(self, task_id, revision):
-        return self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
-                               (task_id, revision)).rowcount == 1
+        merged = self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
+                                 (task_id, revision)).rowcount == 1
+        if merged:
+            prorab.task_event(self, task_id, "merged", revision)
+        return merged
 
     def reserved_branches(self, repository):
         branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
@@ -655,6 +673,8 @@ class Store:
                      task["revision"])
 
     def update_draft(self, task, values):
+        if task.get("finding") is not None:
+            raise Invalid("Managed drafts cannot be edited")
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
         values = draft_values(values)
@@ -681,11 +701,16 @@ class Store:
             return report
         return None
 
-    def turns(self, *, task=None, repository=None):
+    def turns(self, *, task=None, repository=None, generated=False):
+        scope = ""
+        order = "j.id"
+        if generated:
+            scope = "AND (j.investigation IS NOT NULL OR j.task IN (SELECT id FROM tasks WHERE finding IS NOT NULL))"
+            order = "(j.status='done'),j.id DESC LIMIT 100"
         turns = self.rows(f"""SELECT j.*, m.body AS proposal, ({SKIPPABLE_EXPERIMENT}) AS can_skip
                              FROM jobs j LEFT JOIN messages m
                                ON m.id=j.request_message AND j.stage='human_design_review' AND j.status='waiting_input'
-                             WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) ORDER BY j.id""",
+                             WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) {scope} ORDER BY {order}""",
                           task, task, repository, repository)
         for turn in turns:
             load_turn(turn)
@@ -728,6 +753,8 @@ class Store:
             return "not_found"
         if repository is not None and job["repository"] != repository:
             return "outside_repository"
+        if job["investigation"] is not None or job["uncertain"]:
+            return "managed_turn"
         if job["status"] != "failed":
             return "not_failed"
         # A retry keeps its turn ID. Only retry the failure observed at selection.
@@ -776,6 +803,10 @@ class Store:
         return [load_model_info(row) for row in rows] if include_model_info else rows
 
     def message(self, task_id, speaker, body, revision=None, job=None):
+        if task_id is None and job is not None:
+            owner = self.one("SELECT investigation FROM jobs WHERE id=?", job)["investigation"]
+            if owner is not None:
+                return prorab.event(self, owner, speaker, body, revision, job)
         # A resumed job can run with new settings. Keep the selection that produced each agent message.
         agent_job = job if speaker in AGENT_ROLES else None
         return self.db.execute("""INSERT INTO messages(task,job,speaker,body,revision,model_info)
@@ -787,9 +818,14 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None, cluster=None):
+                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None, cluster=None,
+                investigation=None, manual=False):
+        autonomous = investigation is not None
         if task_id is not None:
             task = self.task(task_id)
+            autonomous = task["autonomous"] and stage != "help" and not manual
+            if stage == "experiment" and autonomous:
+                prorab.check_permissions(prorab.state(self, task["repository"])["policy"], stage, cluster)
             if stage == "experiment" and not task["experiments"]:
                 raise Invalid("Experiments are disabled for this task")
             repository = task["repository"]
@@ -801,6 +837,8 @@ class Store:
                                             merge_target,request_message,review_batch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
                          request_message, json.dumps(review_batch) if review_batch is not None else None, status))
+        if autonomous:
+            self.db.execute("UPDATE jobs SET investigation=?,autonomous=1 WHERE id=?", (investigation, job_id))
         if cluster is not None:
             self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
         if human_review:
@@ -862,6 +900,8 @@ class Store:
         return self.job(turn["id"])
 
     def delete_task(self, task_id):
+        prorab.task_event(self, task_id, "deleted")
+        self.db.execute("UPDATE findings SET status='deleted' WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
@@ -869,6 +909,8 @@ class Store:
         return {"id": task_id}
 
     def command(self, cmd, data, workspace):
+        if cmd == "prorab":
+            return prorab.command(self, data)
         if cmd == "repos":
             return self.repositories()
         if cmd == "add-repo":
@@ -878,9 +920,17 @@ class Store:
             return self.register(workspace.repository_path(path))
         if cmd == "remove-repo":
             repository = self.select_repository(nonempty(data.get("repo"), "repo"))
+            current = prorab.state(self, repository)
+            if current["policy"]["enabled"]:
+                prorab.configure(self, current, {"enabled": False})
             self.db.execute("UPDATE repositories SET registered=0 WHERE path=?", (repository,))
             return {"repository": repository}
         if cmd == "config":
+            if "prorab_limit" in data:
+                limit = integer(data["prorab_limit"], "Prorab limit")
+                if limit < 0:
+                    raise Invalid("Prorab limit must be nonnegative")
+                self.db.execute("UPDATE settings SET prorab_limit=?", (limit,))
             if "limit" in data:
                 limit = integer(data["limit"], "limit")
                 if limit < 1:
@@ -952,6 +1002,8 @@ class Store:
         if cmd in ("helper", "experiment", "cluster-experiment"):
             self.select_repository(task["repository"])
         if cmd == "helper":
+            if task["finding"] is not None and task["state"] == "draft":
+                raise Invalid("Managed drafts cannot be edited")
             return self.queue_helper(task_id, data)
         elif cmd == "priority":
             if task["state"] != "active":
@@ -1001,7 +1053,7 @@ class Store:
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),
-                         nonempty(data.get("pass_condition"), "pass condition"), cluster=requirements)
+                         nonempty(data.get("pass_condition"), "pass condition"), cluster=requirements, manual=True)
         else:
             raise Invalid("Unknown command")
         return self.task(task_id)
@@ -1047,7 +1099,10 @@ class Store:
         self.message(task, "user", request, revision, job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None,
+              submitting=()):
+        if config is None:
+            config = self.config()
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows(
                 "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
@@ -1056,7 +1111,7 @@ class Store:
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
                  active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
-            SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
+            SELECT j.*,coalesce(t.priority,0) priority,t.auto_merge merge_requested FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
@@ -1071,7 +1126,7 @@ class Store:
         """, (*deleting, *active_ids, time(), "help" not in active_stages,
               active_stages.count("experiment") < build_slots))
         inventory = None
-        for row in candidates:
+        for row in prorab.candidates(self, (dict(item) for item in candidates), active_ids, config, submitting):
             if row["cluster"] is None:
                 break
             if inventory is None:
@@ -1083,29 +1138,36 @@ class Store:
         else:
             return None
         model_info = None
-        if row["stage"] != "auto_merge":
-            if config is None:
-                config = self.config()
+        if row["autonomous"]:
+            self.db.execute("UPDATE settings SET prorab_cursor=?", (row["repository"],))
+        if row["stage"] not in ("auto_merge", "prorab_submit", "update_pull"):
             role = ROLES[row["stage"]]
             model_info = json.dumps({name: config[field][role] for field, name in MODEL_FIELDS.items()})
         self.db.execute("""UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL,
                            model_info=? WHERE id=?""", (model_info, row["id"]))
-        return self.job(row["id"])
+        job = self.job(row["id"])
+        if job["autonomous"]:
+            job["policy_version"] = prorab.state(self, job["repository"])["version"]
+        if job["stage"] == "prorab":
+            job["investigation_version"] = prorab.investigation(self, job["repository"], job["investigation"])["version"]
+        return job
 
     def record_launch_settings(self, job, settings):
         info = {**job["model_info"], **settings}
         self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
                         (json.dumps(info), job["id"], job["attempts"]))
 
-    def next_retry_at(self, *, deleting=(), active_ids=()):
+    def next_retry_at(self, *, deleting=(), active_ids=(), after=0):
         return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
                                  active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
                             SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
-                            WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0
+                            WHERE j.status='queued' AND r.registered=1 AND j.retry_at>?
                               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
-                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids)["retry_at"]
+                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids, after)["retry_at"]
 
     def context(self, job):
+        if job.get("investigation") is not None:
+            return prorab.context(self, job)
         task_id = job["task"]
         history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None,
                             include_model_info=False)
@@ -1196,6 +1258,8 @@ class Store:
     def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None,
                reconciliation_job_id=None):
         """Record the result and return the queued job ID for delivery reconciliation."""
+        if job.get("investigation") is not None:
+            return prorab.finish_experiment(self, job, result)
         task = job["task"]
         turn = job["id"]
         stage = job["stage"]
@@ -1289,6 +1353,7 @@ class Store:
                                     merge_target=delivery_conflict_target, job_id=reconciliation_job_id)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
+                prorab.task_event(self, task, "delivered", revision, turn)
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)
                 if self.task(task)["auto_merge"]:
                     self.enqueue(task, "auto_merge", revision)

@@ -1,0 +1,540 @@
+from contextlib import ExitStack
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from zavod import prorab
+from zavod.__main__ import main
+from zavod.protocol import Invalid, validate_result
+from zavod.repositories import Repository
+from zavod.runner import Control, Runner
+from zavod.server import Handler
+from zavod.service import Service
+from zavod.store import Store
+from zavod.workspace import Workspace, git
+
+
+FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
+YDB = dict(deployment="ydb", min_hosts=1, labels=[])
+FINDING = dict(title="Empty input", description="Handle empty lists", criteria="Return an empty list",
+               impact="Avoid a crash", evidence="See failing case", **prorab.WORKFLOW)
+
+
+def answer(action, argument="", **values):
+    return dict(action=action, argument=argument, message="Next step", memory=None, cluster=None,
+                finding=None, pass_condition="") | values
+
+
+class ProrabTest(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = Workspace(self.root)
+        self.repo = str(self.root / "source")
+        Path(self.repo).mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "config", "user.name", "Test")
+        git(self.repo, "config", "user.email", "test@example.invalid")
+        self.file = Path(self.repo) / "sample"
+        self.file.write_text("committed")
+        git(self.repo, "add", "sample")
+        git(self.repo, "commit", "-qm", "base")
+        self.revision = git(self.repo, "rev-parse", "HEAD")
+        self.now = 1000
+        stack.enter_context(patch("zavod.prorab.time", side_effect=lambda: self.now))
+        self.start()
+        self.addCleanup(self.close)
+        self.store.register(self.repo)
+        self.store.db.commit()
+
+    def start(self):
+        self.store = Store(self.root / "state.db")
+        self.service = Service(self.store, Runner(self.workspace, FAKE), self.workspace, 1)
+
+    def close(self):
+        if self.service.scheduler.is_alive():
+            self.service.close()
+        self.store.db.close()
+
+    def command(self, action="show", **data):
+        return self.service.command("prorab", dict(repo=self.repo, action=action) | data)
+
+    def enable(self, **settings):
+        return self.command("config", settings=dict(enabled=True, instructions="Find defects", cooldown=0) | settings)
+
+    def claim(self, slots=1, **options):
+        with self.store.db:
+            return self.store.claim(slots, **options)
+
+    def run_job(self, job):
+        control = Control()
+        self.service.active[job["id"]] = (job, control)
+        self.service.work(job, control, self.store.config())
+        return self.store.job(job["id"])
+
+    def plan(self, result, callback=None):
+        def agent(context, control, report):
+            if callback:
+                callback(context)
+            return result, context["turn"]["revision"]
+        with patch.object(self.service.runner, "run", agent):
+            job = self.claim()
+            self.assertEqual(job["stage"], "prorab")
+            return self.run_job(job)
+
+    def test_cli_gui_persist_disabled_defaults_and_settings(self):
+        self.assertFalse(self.command()["policy"]["enabled"])
+        self.assertIsNone(self.claim())
+        with self.assertRaises(Invalid):
+            self.command("enable")
+
+        def send(request, timeout):
+            # Exercise the actual authenticated HTTP command handler without a listening socket.
+            handler = Handler.__new__(Handler)
+            handler.server = SimpleNamespace(service=self.service, token="test")
+            handler.headers = dict(request.header_items())
+            handler.headers["Content-Length"] = str(len(request.data))
+            handler.path = request.selector
+            handler.request_version = "HTTP/1.1"
+            handler.rfile = BytesIO(request.data)
+            handler.wfile = BytesIO()
+            handler.log_request = lambda *args: None
+            handler.do_POST()
+            headers, body = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+            self.assertIn(b"200 OK", headers, body)
+            return BytesIO(body)
+
+        with (patch("urllib.request.urlopen", side_effect=send), patch.dict("os.environ", ZAVOD_TOKEN="test"),
+              patch("sys.stdout", new_callable=StringIO)):
+            self.assertEqual(main(["config", "--prorab-limit", "0", "--prorab-model", "listed-fast",
+                                   "--prorab-fast-mode", "on", "--prorab-reasoning-effort", "high"]), 0)
+            self.assertEqual(main(["prorab", "config", "--repo", self.repo, "--enabled", "--instructions", "Look",
+                                   "--code", "--external", "--sources", "org/project", "--max-findings", "3"]), 0)
+        self.close()
+        self.start()
+        view = self.service.view(dict(page="prorab", repo=self.repo))
+        self.assertEqual(view["config"]["models"]["prorab"], "listed-fast")
+        self.assertEqual(view["config"]["reasoning_efforts"]["prorab"], "high")
+        self.assertTrue(view["config"]["fast_modes"]["prorab"])
+        self.assertEqual(view["config"]["prorab_limit"], 0)
+        self.assertEqual(view["prorab"]["policy"]["sources"], ["org/project"])
+        self.assertEqual(view["prorab"]["policy"]["max_findings"], 3)
+        self.assertIsNone(self.claim())
+        with self.assertRaises(Invalid):
+            self.service.command("config", {"prorab_limit": -1})
+
+    def test_single_slot_experiment_and_human_approval_at_zero(self):
+        self.enable(code=True, local_experiments=True)
+        for action in ("open", "experiment", "pass", "propose"):
+            completed = self.run_job(self.claim())
+            self.assertEqual(completed["outcome"], action, completed)
+            self.assertEqual(completed["revision"], self.revision)
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.assertFalse(self.store.chat(None))
+        snapshot = self.command()
+        finding, = snapshot["findings"]
+        self.assertTrue(any(event["speaker"] == "experimenter" and event["investigation"] == finding["investigation"]
+                            for event in snapshot["events"]))
+        self.service.command("config", {"prorab_limit": 0})
+        decision = dict(finding=finding["id"], version=finding["version"])
+        updated = self.command("approve", **decision, changes={"title": "Handle empty input"})["findings"][0]
+        self.assertFalse(self.store.list_tasks(None, True))
+        with self.assertRaises(Invalid):
+            self.command("schedule", **decision)
+        decision.update(version=updated["version"])
+        task = self.command("schedule", **decision)["findings"][0]["task"]
+        self.assertEqual(task, self.command("schedule", **decision)["findings"][0]["task"])
+        with self.assertRaises(Invalid):
+            self.service.command("submit", {"task": task})
+        with self.assertRaises(Invalid):
+            self.service.command("edit", {"task": task, "title": "stale"})
+        self.file.write_text("new main")
+        git(self.repo, "commit", "-qam", "advance")
+        self.close()
+        self.start()
+        for stage in ("prorab_submit", "implement", "code_review"):
+            job = self.claim()
+            self.assertEqual(job["stage"], stage)
+            self.assertFalse(job["autonomous"])
+            self.assertEqual(self.run_job(job)["status"], "done")
+        delivered = self.store.task(task)
+        self.assertEqual(delivered["base"], self.revision)
+        self.assertEqual(delivered["state"], "delivered")
+        self.assertEqual(delivered["title"], "Handle empty input")
+        self.assertIsNone(self.claim())
+        self.service.command("delete", {"task": task})
+        self.assertEqual(self.command("schedule", **decision)["findings"][0]["status"], "deleted")
+        self.assertFalse(self.store.list_tasks(None, True))
+
+    def test_autonomous_policy_uses_normal_review_and_merge_chain(self):
+        self.enable(code=True, submit=True, auto_merge=True)
+        for stage in ("prorab", "prorab_submit", "implement", "code_review", "auto_merge"):
+            job = self.claim()
+            self.assertEqual(job["stage"], stage)
+            self.assertTrue(job["autonomous"])
+            self.service.command("config", {"prorab_limit": 0})
+            self.assertIsNone(self.claim())
+            result = self.run_job(job)
+            self.assertEqual(result["status"], "done", result)
+            self.assertIsNone(self.claim())
+            self.service.command("config", {"prorab_limit": 1})
+        self.assertEqual(self.store.task(1)["state"], "merged")
+        self.assertTrue(any("merged" in entry["body"] for entry in self.command()["events"]))
+
+    def test_memory_conflict_and_policy_change_during_turn(self):
+        self.enable(submit=True)
+        def edit(context):
+            self.command("memory", memory="human", version=context["memory_version"])
+        self.plan(answer("continue", memory="model"), edit)
+        self.assertEqual(self.command()["memory"], "human")
+        self.assertTrue(self.command(search="Unapplied")["events"])
+        with self.assertRaises(Invalid):
+            self.command("memory", memory="lost update", version=0)
+        with self.assertRaises(Invalid):
+            self.command("memory", memory="é" * 17000, version=1)
+        result = self.plan(answer("submit", finding=FINDING), lambda context: self.command("pause"))
+        self.assertEqual(result["outcome"], "stale")
+        self.assertFalse(self.command()["findings"])
+        self.command("resume")
+        result = self.plan(answer("ask"), lambda context: self.command("message", message="Change focus"))
+        self.assertEqual(result["outcome"], "stale")
+        self.assertEqual(self.command()["investigations"][0]["status"], "ready")
+
+    def test_revoke_submission_between_remote_probe_and_reservation(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING))
+        def revoke(*args, **kwargs):
+            self.command("config", settings={"submit": False})
+            return {}
+        with patch.object(Repository, "submission_heads", side_effect=revoke):
+            job = self.run_job(self.claim())
+        self.assertEqual(job["status"], "failed")
+        self.assertIsNone(self.store.branch_reservation(1))
+        self.assertEqual(self.store.task(1)["state"], "draft")
+        self.service.command("retry", {"job": job["id"]})
+        self.assertNotEqual(self.claim()["stage"], "prorab_submit")
+        self.command("config", settings={"submit": True})
+        self.service.command("config", {"prorab_limit": 2})
+        self.assertEqual(self.run_job(self.claim())["outcome"], "submitted")
+        self.assertEqual(len(self.store.list_tasks(None, True)), 1)
+
+    def test_denied_code_blocks_both_experiment_paths_and_direct_inspection(self):
+        self.enable(local_experiments=True, cluster_experiments=True)
+        for cluster in (YDB, None):
+            result = self.plan(answer("experiment", message="SELECT 1", pass_condition="one", cluster=cluster))
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(self.command()["usage"]["experiments"], 0)
+            self.command("run")
+        with patch("zavod.prorab.subprocess.Popen") as popen:
+            with self.assertRaises(Invalid):
+                prorab.read_evidence(result, answer("inspect", "file sample"), self.command()["policy"], Control())
+            popen.assert_not_called()
+        with self.assertRaises(Invalid):
+            validate_result("prorab", answer("done", enabled=True), clusters=True)
+
+    def test_tree_reads_and_external_evidence_are_scoped(self):
+        self.enable(code=True, external=True, sources=["owner/repo"])
+        self.file.write_text("uncommitted")
+        self.plan(answer("inspect", "file sample"))
+        self.assertIn("committed", self.command()["events"][1]["body"])
+        self.assertFalse(self.command(search="uncommitted")["events"])
+        with patch.object(Repository, "github", return_value="Issue 42") as github:
+            self.plan(answer("issues", "owner/repo 42/comments"))
+            github.assert_called_once_with("/issues/42/comments?per_page=20", "--include",
+                                           project="github.com/owner/repo", timeout=10)
+            self.plan(answer("issues", "other/repo"))
+            self.assertEqual(github.call_count, 1)
+        self.assertTrue(self.command(search="Source unavailable")["events"])
+        self.assertIsNone(self.claim())
+        other = self.repo + "-other"
+        self.store.register(other)
+        self.assertFalse(self.command(repo=other)["events"])
+        with self.assertRaises(Invalid):
+            self.command("message", repo=other, investigation=1, message="wrong checkout")
+
+    def test_sleep_cooldown_commit_and_backoff_survive_restart(self):
+        self.enable(cooldown=10)
+        self.plan(answer("wait", "1100"))
+        self.service.command("config", {"limit": 4})
+        self.assertEqual(prorab.next_wake(self.store), 1100)
+        self.close()
+        self.start()
+        self.now = 1099
+        self.assertIsNone(self.claim())
+        self.now = 1100
+        self.plan(answer("wait", "commit"))
+        with self.store.db:
+            self.assertTrue(prorab.observe_head(self.store, self.repo, "new"))
+            self.assertFalse(prorab.observe_head(self.store, self.repo, "new"))
+        self.command("run")
+        self.assertIsNone(self.claim())
+        self.now += 10
+        self.plan(answer("done"))
+        self.assertEqual(prorab.next_wake(self.store), self.now + 900)
+        self.service.command("remove-repo", {"repo": self.repo})
+        self.service.command("add-repo", {"path": self.repo})
+        self.assertFalse(self.command()["policy"]["enabled"])
+
+    def test_human_priority_fair_rotation_live_slots_and_blocked_experiment(self):
+        self.enable(code=True, local_experiments=True)
+        other = self.repo + "-other"
+        self.store.register(other)
+        self.command("config", repo=other, settings=dict(enabled=True, instructions="Other", cooldown=0))
+        self.service.command("helper", dict(repo=self.repo, message="Human request"))
+        self.assertEqual(self.claim()["stage"], "help")
+        first = self.claim()
+        self.assertEqual(first["repository"], self.repo)
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status='done' WHERE id=?", (first["id"],))
+        self.assertIsNone(self.claim(active_ids=[first["id"]]))
+        second = self.claim()
+        self.assertEqual(second["repository"], other)
+        self.command("pause", repo=other)
+        self.service.command("config", {"prorab_limit": 2})
+        self.plan(answer("experiment", pass_condition="yes"))
+        self.command("open", message="Independent")
+        ready = self.claim(0)
+        self.assertEqual(ready["stage"], "prorab")
+        self.assertEqual(self.store.context(ready)["investigation"]["subject"], "Independent")
+        self.service.command("config", {"prorab_limit": 4})
+        self.assertIsNone(self.claim(0))
+        self.assertEqual(self.claim(1)["stage"], "experiment")
+
+    def test_halt_restart_and_interrupted_ydb_never_replay(self):
+        self.enable(code=True, cluster_experiments=True)
+        self.service.command("halt", {})
+        self.assertIsNone(self.claim())
+        self.service.command("resume", {})
+        self.plan(answer("experiment", cluster=YDB, message="SELECT 42", pass_condition="42"))
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status='running' WHERE stage='experiment'")
+        self.close()
+        self.start()
+        job = self.store.job(2)
+        self.assertEqual(job["outcome"], "inconclusive")
+        self.assertTrue(job["uncertain"])
+        with self.assertRaises(Invalid):
+            self.service.command("retry", {"job": job["id"]})
+        self.assertEqual(self.plan(answer("experiment", cluster=YDB, message="SELECT 42", pass_condition="42"))["status"],
+                         "failed")
+        self.assertFalse(self.store.chat(None))
+
+    def test_research_revises_the_same_finding_and_keeps_rejection(self):
+        self.enable(submit=True)
+        self.plan(answer("propose", finding=FINDING))
+        self.command("investigate", finding=1, version=1, message="Measure it")
+        self.plan(answer("submit", finding=FINDING | {"impact": "Measured"}))
+        finding, = self.command()["findings"]
+        self.assertEqual(finding["status"], "pending")
+        self.command("reject", finding=1, version=finding["version"], message="Too rare")
+        self.assertTrue(self.command(search="Too rare")["events"])
+        self.assertFalse(self.store.list_tasks(None, True))
+
+    def test_rejection_during_research_keeps_late_evidence_without_reopening(self):
+        self.enable(code=True, local_experiments=True)
+        self.plan(answer("propose", finding=FINDING))
+        self.command("investigate", finding=1, version=1, message="Measure it")
+        self.plan(answer("experiment", pass_condition="yes"))
+        job = self.claim()
+        self.assertEqual(job["stage"], "experiment")
+        self.command("reject", finding=1, version=2, message="Already fixed")
+        with self.store.db:
+            self.store.finish(job, dict(action="pass", message="Late measurement"), self.revision)
+        snapshot = self.command(search="Late measurement")
+        self.assertEqual(snapshot["events"][0]["job"], job["id"])
+        self.assertEqual(snapshot["findings"][0]["status"], "rejected")
+        self.assertEqual(prorab.investigation(self.store, self.repo, job["investigation"])["status"], "done")
+
+    def test_rejection_cancels_queued_research(self):
+        self.enable(code=True, local_experiments=True)
+        self.plan(answer("propose", finding=FINDING))
+        self.command("investigate", finding=1, version=1, message="Measure it")
+        self.plan(answer("experiment", pass_condition="yes"))
+        self.command("reject", finding=1, version=2, message="Already fixed")
+        self.assertEqual(self.command()["usage"]["experiments"], 0)
+        self.assertEqual(self.store.job(3)["outcome"], "cancelled")
+
+    def test_manual_pr_creation_defers_implicit_merge_to_authorized_worker(self):
+        self.enable(submit=True, auto_merge=True)
+        for stage in ("prorab", "prorab_submit", "implement", "code_review"):
+            result = self.run_job(self.claim())
+            self.assertEqual(result["stage"], stage)
+        task = self.store.task(1)
+        revision = task["revision"]
+
+        def destination(repository, *args):
+            repository.host = "github.com"
+            repository.project = "github.com/owner/project"
+            repository.source_project = repository.project
+            repository.source_details = {"id": 9}
+
+        def create(name, record, base, **options):
+            options["remember_creation"](record["branch"])
+            return dict(number=12, pull_revision=revision)
+
+        with (patch.object(Repository, "configure_destination", destination),
+              patch.object(Repository, "integrate", side_effect=create),
+              patch.object(Repository, "enable_pull_auto_merge") as enable):
+            for limit, permitted in ((0, True), (1, False)):
+                self.service.command("config", {"prorab_limit": limit})
+                self.command("config", settings={"auto_merge": permitted})
+                result = self.service.command("create-pr", dict(task=1, revision=revision, repo=self.repo,
+                                                                base="main", project="github.com/owner/project"))
+                self.assertEqual(result["number"], 12)
+                enable.assert_not_called()
+                if not limit:
+                    self.assertIsNone(self.claim())
+                else:
+                    other = self.claim()
+                    self.assertEqual(other["stage"], "prorab")
+                    self.run_job(other)
+                self.assertEqual(self.store.job(5)["status"], "queued")
+            self.command("config", settings={"auto_merge": True})
+            merge = self.claim()
+            self.assertEqual(merge["stage"], "auto_merge")
+            self.assertEqual(json.loads(merge["auto_merge_destination"])["number"], 12)
+            self.command("config", settings={"auto_merge": False})
+            with self.assertRaises(Invalid), self.service.publish_local(self.repo, 1, Control()):
+                self.fail("revoked while merge preparation was in progress")
+
+    def test_dispatch_progress_with_one_worker_and_zero_local_capacity(self):
+        self.service.build_slots = 0
+        self.enable(code=True, local_experiments=True)
+        self.service.start()
+        with self.service.changed:
+            self.assertTrue(self.service.changed.wait_for(lambda: prorab.usage(self.store, self.repo)["experiments"], 10))
+            self.command("open", message="Second subject")
+            self.assertTrue(self.service.changed.wait_for(
+                lambda: self.store.rows("SELECT id FROM investigations WHERE subject='Second subject' AND last_turn>0"), 10))
+            self.service.command("halt", {})
+            self.assertTrue(self.service.changed.wait_for(lambda: not self.service.active, 10))
+            self.service.build_slots = 1
+            self.service.command("resume", {})
+            self.assertTrue(self.service.changed.wait_for(
+                lambda: self.store.rows("SELECT id FROM jobs WHERE stage='experiment' AND outcome='pass'"), 10))
+
+    def test_discussion_cannot_submit_or_mutate_a_pending_finding(self):
+        self.enable(submit=True)
+        self.plan(answer("propose", finding=FINDING))
+        self.command("message", investigation=2, message="What would this cost?")
+        result = self.plan(answer("submit", finding=FINDING), lambda context: self.assertEqual(context["discussion"], FINDING))
+        self.assertEqual(result["outcome"], "reply")
+        self.assertEqual(self.command()["findings"][0]["version"], 1)
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.command("message", investigation=2, message="More details")
+        rejected = self.plan(answer("done"), lambda context: self.command(
+            "reject", finding=1, version=1, message="Too expensive"))
+        self.assertEqual(rejected["outcome"], "stale")
+        self.assertEqual(self.command()["findings"][0]["status"], "rejected")
+
+    def test_exploration_retains_read_pin_and_approval_reuses_interrupted_branch(self):
+        self.enable(code=True)
+        self.plan(answer("inspect", "file sample"))
+        self.file.write_text("changed")
+        git(self.repo, "commit", "-qam", "advance main")
+        result = self.plan(answer("propose", finding=FINDING))
+        self.assertEqual(result["revision"], self.revision)
+        self.command("schedule", finding=1, version=1)
+        with self.assertRaises(Invalid):
+            self.command("schedule", finding=1, version=1, changes={"title": "different"})
+        submit = self.claim()
+        original = self.workspace.create_task_branch
+        def crash(*args):
+            original(*args)
+            raise RuntimeError("interrupted after reservation")
+        with patch.object(self.workspace, "create_task_branch", side_effect=crash), self.assertRaises(RuntimeError):
+            self.service.submit({"task": 1}, managed=submit)
+        self.close()
+        self.start()
+        self.assertEqual(self.run_job(self.claim())["outcome"], "submitted")
+        branches = git(self.repo, "branch", "--format=%(refname:short)").splitlines()
+        self.assertCountEqual(branches, ["main", self.store.task(1)["branch"]])
+        self.assertEqual(self.store.task(1)["base"], self.revision)
+
+    def test_zero_bounds_reject_new_work_and_preserve_pending_finding(self):
+        self.enable(max_findings=0, max_tasks=0, max_experiments=0, local_experiments=True, code=True)
+        self.assertEqual(self.plan(answer("propose", finding=FINDING))["status"], "failed")
+        self.command("run")
+        self.assertEqual(self.plan(answer("experiment", pass_condition="yes"))["status"], "failed")
+        self.command("config", settings={"max_findings": 1})
+        self.command("run")
+        self.plan(answer("propose", finding=FINDING))
+        with self.assertRaises(Invalid):
+            self.command("schedule", finding=1, version=1)
+        self.assertEqual(self.command()["findings"][0]["status"], "pending")
+        self.assertFalse(self.store.list_tasks(None, True))
+
+    def test_commit_arriving_during_turn_does_not_get_lost_at_wait_handoff(self):
+        self.enable()
+        def advance(context):
+            git(self.repo, "commit", "--allow-empty", "-qm", "advance")
+            with self.store.db:
+                prorab.observe_head(self.store, self.repo, git(self.repo, "rev-parse", "HEAD"))
+        self.plan(answer("wait", "commit"), advance)
+        result = self.plan(answer("wait", "commit"))
+        self.assertNotEqual(result["revision"], self.revision)
+        self.assertIsNone(self.claim())
+
+    def test_automatic_pr_update_keeps_the_selected_pull_and_uses_an_autonomous_slot(self):
+        self.enable(submit=True, auto_merge=True)
+        self.plan(answer("submit", finding=FINDING))
+        for stage in ("prorab_submit", "implement", "code_review"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        ready = SimpleNamespace(entry={"id": 1})
+        status = SimpleNamespace(ready=[ready], check_error=None, conflict_pins={}, next_history_start=None, tip="tip")
+        pending = {1: dict(number=7, revision=self.revision, base="main", auto_update={"head": "feature"})}
+        def destination(repository, *args):
+            repository.project = "github.com/owner/project"
+        with (patch.object(Repository, "configure_destination", destination),
+              patch.object(Repository, "periodic_pull_status", return_value=("main", status, pending)),
+              patch.object(self.service, "update_resolved_pull") as publish):
+            self.service.command("config", {"prorab_limit": 0})
+            self.service.check_pulls(self.repo)
+            self.service.check_pulls(self.repo)
+            self.assertIsNone(self.claim())
+            publish.assert_not_called()
+            self.service.command("config", {"prorab_limit": 1})
+            update = self.claim()
+            self.assertTrue(update["autonomous"])
+            self.assertEqual(update["stage"], "update_pull")
+            self.assertEqual(json.loads(update["auto_merge_destination"]), pending[1])
+            pending[1]["number"] = 8
+            self.run_job(update)
+            publish.assert_not_called()
+            self.service.check_pulls(self.repo)
+            self.run_job(self.claim())
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[2]["number"], 8)
+
+    def test_agent_experiment_and_retry_keep_task_origin_and_current_permissions(self):
+        self.enable(submit=True, code=True, local_experiments=True)
+        self.plan(answer("submit", finding=FINDING | {"experiments": True}))
+        self.run_job(self.claim())
+        author = self.claim()
+        with self.store.db:
+            self.store.finish(author, dict(action="experiment", message="Measure", pass_condition="passes"), self.revision)
+        self.command("config", settings={"code": False})
+        self.assertIsNone(self.claim())
+        self.command("config", settings={"code": True})
+        experiment = self.claim()
+        self.assertEqual(experiment["stage"], "experiment")
+        self.assertTrue(experiment["autonomous"])
+        with self.store.db:
+            self.store.db.execute("UPDATE jobs SET status='failed' WHERE id=?", (experiment["id"],))
+        self.service.command("retry", {"job": experiment["id"]})
+        self.command("pause")
+        self.assertIsNone(self.claim())
+        self.command("resume")
+        self.service.command("config", {"prorab_limit": 0})
+        self.assertIsNone(self.claim())
+        self.service.command("config", {"prorab_limit": 1})
+        retry = self.claim()
+        self.assertEqual(retry["id"], experiment["id"])
+        self.assertTrue(retry["autonomous"])
+        self.assertEqual(self.run_job(retry)["outcome"], "pass")
+        self.assertTrue(self.claim()["autonomous"])

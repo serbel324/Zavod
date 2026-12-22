@@ -189,7 +189,30 @@ def main():
         result["cluster"] = None
     if "input_options" in fields:
         result["input_options"] = []
-    if stage == "help":
+    if stage == "prorab":
+        assert sys.argv[sys.argv.index("--sandbox") + 1] == "read-only"
+        assert "--ignore-user-config" in sys.argv and "--strict-config" in sys.argv
+        assert {"shell_tool", "view_image", "plugins", "multi_agent"}.issubset(sys.argv)
+        assert not list(Path.cwd().iterdir())
+        assert job["revision"] and not task
+        result.update(argument="", memory=None, finding=None)
+        policy = context["policy"]
+        if context["findings"]:
+            action, message = "wait", "Watch for new commits"
+            result["argument"] = "commit"
+        elif not context["investigation"]["exploration"] and policy["local_experiments"] and not any(
+                entry["speaker"] == "experimenter" for entry in context["thread"]):
+            action, message = "experiment", "Exercise the empty input case"
+            result["pass_condition"] = "Returns an empty list"
+        elif context["investigation"]["exploration"] and policy["local_experiments"]:
+            action, message = "open", "Investigate the empty input case"
+            result["argument"] = "Empty input"
+        else:
+            action, message = ("submit" if policy["submit"] else "propose"), "Handle empty input"
+            result["finding"] = dict(title="Empty input", description="Handle an empty list", criteria="Return an empty list",
+                                     evidence="Empty input case", impact="Avoid a crash", design=False,
+                                     human_design_review=False, priority=0, experiments=False, auto_merge=policy["auto_merge"])
+    elif stage == "help":
         assert Path.cwd() == Path(job["repository"])
         action, message = "reply", f"Suggested criteria for {title or 'the instance'}"
         if "draft_changes" in fields:

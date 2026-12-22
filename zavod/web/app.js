@@ -6,7 +6,7 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
   design_review: "Design review", experiment: "Experiment", help: "Helper", auto_merge: "Automatic merge",
-  human_design_review: "Human design review",
+  human_design_review: "Human design review", prorab_submit: "Finding submission", update_pull: "Update pull request",
   waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
@@ -167,7 +167,7 @@ async function watch({deferHistory = false, focusTaskTab = false} = {}) {
   while (!controller.signal.aborted) {
     try {
       let repo = null;
-      if (page === "tasks") repo = selectedRepository || null;
+      if (page === "tasks" || page === "prorab") repo = selectedRepository || null;
       if (page === "turns") repo = turnsRepository || null;
       const requestedTask = page === "tasks" ? taskRoute : null;
       const next = await api("view", {task: requestedTask?.id ?? null, exact_task: requestedTask !== null, repo, page, after,
@@ -328,7 +328,7 @@ function overview(task) {
       <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}${draft ? "" : autoMerge}</dl>
     </details>`;
   if (view.repositories.includes(task.repository)) {
-    if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
+    if (draft && !task.finding) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
     if (hasApprovedRevision(task) && task.experiments) html += `<div>${action("experiment", "Schedule experiment")}</div>`;
   }
   return html + "</div>";
@@ -666,10 +666,13 @@ function turnList(turns, {retries, compact = false} = {}) {
       .filter(Boolean).map(escapeHTML));
     let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
     const selectedAttempt = retries?.selected.get(turn.id);
-    if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
+    if (retries && !turn.investigation && (turn.status === "failed" || selectedAttempt !== undefined)) {
       title = retryCheckbox(turn.id, title, retries);
     }
-    let html = `<article class="entry"><div class="turn-heading">${badge(status)}
+    if (turn.investigation && page !== "prorab") {
+      refs.push(`<button data-prorab-repo="${escapeHTML(turn.repository)}">Investigation #${turn.investigation}</button>`);
+    }
+    let html = `<article class="entry" id="turn-${turn.id}"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
@@ -706,13 +709,13 @@ function turnList(turns, {retries, compact = false} = {}) {
     }
     if (turn.status === "queued" && !view.repositories.includes(turn.repository))
       html += '<p class="hint">Paused until the repository is added again.</p>';
-    else if (turn.cluster && turn.status === "queued") {
+    else if ((turn.waiting || turn.cluster) && turn.status === "queued") {
       html += `<p class="hint">${escapeHTML(turn.waiting || "Waiting for a cluster")}</p>`;
     } else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
-    if (turn.status === "failed") {
+    if (turn.status === "failed" && !turn.investigation) {
       const disabled = retries?.pending ? " disabled" : "";
       html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
     } else if (turn.can_skip) {
@@ -882,7 +885,7 @@ function taskHeading(task) {
   const registered = view.repositories.includes(task.repository);
   const submission = taskSubmissions.get(task.id);
   let submit = "";
-  if (draft && registered) {
+  if (draft && registered && !task.finding) {
     submit = submission?.pending ? '<button type="button" class="primary" disabled>Submitting…</button>' :
       action("submit", "Submit task", true);
   }
@@ -890,11 +893,12 @@ function taskHeading(task) {
       <span class="order-id">#${task.id}</span><h2>${escapeHTML(task.title)}</h2>${badge(task.state)}
       ${selectedRepository === task.repository ? "" : `<span class="mono">${escapeHTML(repoName(task.repository))}</span>`}
     </div>
-    ${draft ? `<div class="draft-actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
+    ${task.finding && registered ? `<button data-prorab-repo="${escapeHTML(task.repository)}">Finding #${task.finding}</button>` : ""}
+    ${draft && !task.finding ? `<div class="draft-actions">${action("edit", "Edit draft")}${submit}</div>` : ""}
     <details class="task-options" data-popup><summary aria-label="Task actions" title="Task actions">${reviewIcon("more")}</summary>
       <div>${action("open-discussion", "Full discussion")}${action("reply", "Add message")}
         ${task.state === "active" && !task.auto_merge ? action("enable-auto-merge", "Enable auto-merge") : ""}
-        ${registered ? action("task-helper", "Ask helper") : ""}${action("delete", "Delete task")}</div>
+        ${registered && !(draft && task.finding) ? action("task-helper", "Ask helper") : ""}${action("delete", "Delete task")}</div>
     </details>`;
 }
 
@@ -1450,7 +1454,7 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   if (page === "repositories" && !view.repositories.includes(selectedRepository)) {
     selectRepository(view.repositories[0] || "");
   }
-  const activeRepository = page === "repositories" || page === "tasks" ? selectedRepository : "";
+  const activeRepository = ["repositories", "tasks", "prorab"].includes(page) ? selectedRepository : "";
   const allTasks = page === "tasks" && !activeRepository;
   let title = label(page);
   if (activeRepository) title = repoName(activeRepository);
@@ -1525,6 +1529,7 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
       repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
     }
   }
+  if (page === "prorab") content.innerHTML = prorabPage();
   if (page === "turns") content.innerHTML = turnsPage();
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
@@ -1787,8 +1792,14 @@ function messageForm(kind, task) {
   });
 }
 
+function displayedTurns() {
+  if (page === "turns") return view.jobs;
+  if (page === "prorab") return view.prorab?.turns;
+  return view.detail?.turns;
+}
+
 function skipExperiment(id) {
-  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turns = displayedTurns();
   const turn = turns?.find(item => item.id === id && item.can_skip);
   if (!turn) return;
   const {task, revision, request} = turn;
@@ -1801,7 +1812,7 @@ function skipExperiment(id) {
 
 async function answerTurn(button) {
   const {answer, choice} = button.dataset;
-  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turns = displayedTurns();
   const turn = turns?.find(item => item.id === Number(answer) && item.status === "waiting_input");
   if (!turn) return;
   const send = message => api("reply", {task: turn.task, job: turn.id, attempt: turn.attempts, message});
@@ -1822,7 +1833,7 @@ async function answerTurn(button) {
 
 async function reviewDesign(button) {
   const {reviewDesign: job, designDecision: decision} = button.dataset;
-  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turns = displayedTurns();
   const turn = turns?.find(item => item.id === Number(job) && item.stage === "human_design_review"
     && item.status === "waiting_input");
   if (!turn) return;
@@ -1938,6 +1949,173 @@ async function loadAgentModels(container, config) {
   });
 }
 
+const prorabPermissions = {
+  code: "Inspect committed code", external: "Read configured GitHub issues",
+  local_experiments: "Local experiments", cluster_experiments: "Dedicated YDB experiments",
+  submit: "Submit without human approval", auto_merge: "Automatic merge after code review",
+};
+const prorabBounds = {
+  cooldown: "Minimum seconds between planning turns", exploration_cooldown: "Exploration cooldown in seconds",
+  max_tasks: "Outstanding tasks", max_findings: "Unresolved findings", max_experiments: "Investigation experiments",
+};
+const findingFields = {title: "Title", description: "Description", criteria: "Acceptance criteria",
+  impact: "Impact", evidence: "Evidence", priority: "Priority", design: "Design review",
+  human_design_review: "Human design review", experiments: "Task experiments", auto_merge: "Auto-merge"};
+
+function prorabButton(command, text, id = "", primary = false) {
+  return `<button type="button" data-prorab="${command}" data-id="${id}" class="${primary ? "primary" : ""}">${escapeHTML(text)}</button>`;
+}
+
+function prorabFields(labels, values) {
+  return Object.entries(labels).map(([key, title]) => {
+    const value = values[key];
+    if (typeof value === "boolean") {
+      return `<label class="check"><input type="checkbox" name="${key}" ${value ? "checked" : ""}>${title}</label>`;
+    }
+    const type = typeof value === "number" ? "number" : key === "title" ? "text" : "textarea";
+    return field(key, title, value, type, true);
+  }).join("");
+}
+
+function prorabValues(form, labels, values) {
+  return Object.fromEntries(Object.keys(labels).map(key => {
+    if (typeof values[key] === "boolean") return [key, form.has(key)];
+    return [key, typeof values[key] === "number" ? Number(form.get(key)) : form.get(key)];
+  }));
+}
+
+function findingCard(item) {
+  const {id, proposal, status, task, task_state} = item;
+  const decision = (name, title) => prorabButton(name, title, id, name === "schedule");
+  let controls = status === "researching" ? decision("reject", "Reject") : "";
+  if (["approved", "pending"].includes(status)) controls =
+    decision("investigate", "Investigate further") + decision("reject", "Reject") + decision("edit", "Edit") +
+    (status === "pending" ? decision("approve", "Edit and approve") : "") +
+    decision("schedule", status === "approved" ? "Schedule" : "Approve and schedule");
+  const workflow = Object.entries(findingFields).filter(([key]) => proposal[key] === true).map(([, title]) => title);
+  const related = task && task_state ? `<a data-task-link="finding-${id}" href="${escapeHTML(taskUrl(task, "overview"))}">Task #${task} · ${escapeHTML(task_state)}</a>` : "";
+  return `<article class="entry" id="finding-${id}"><div class="item-head">
+    <h3>#${id} · ${escapeHTML(proposal.title)}</h3>${badge(status)}</div>
+    <p class="meta">Investigation #${item.investigation} · ${escapeHTML(item.revision.slice(0, 12))} · Priority ${proposal.priority}
+    ${workflow.join(" · ")}</p>
+    ${["impact", "evidence", "description", "criteria"].map(key =>
+      `<p><strong>${findingFields[key]}</strong> · ${escapeHTML(proposal[key])}</p>`).join("")}
+    <div class="actions">${related}${prorabButton("message", "Discuss", item.investigation)}${controls}</div></article>`;
+}
+
+function prorabPage() {
+  const current = view.prorab;
+  if (!current) return '<p class="hint">Select a registered checkout to use Prorab.</p>';
+  const {policy, investigations, findings, usage, turns, events} = current;
+  const status = !policy.enabled ? "Disabled" : policy.paused ? "Paused" : "Enabled";
+  const limits = Object.entries(usage).map(([key, count]) => `${count}/${policy["max_" + key]} ${key}`).join(" · ");
+  const controls = policy.enabled ? (policy.paused ? prorabButton("resume", "Resume") : prorabButton("pause", "Pause")) +
+    prorabButton("disable", "Disable") + prorabButton("run", "Run now") : prorabButton("enable", "Enable");
+  const permissions = Object.keys(prorabPermissions).filter(key => policy[key]).map(key => prorabPermissions[key]);
+  const cards = investigations.map(item => {
+    const running = turns.find(turn => turn.investigation === item.id && turn.status === "running");
+    const next = item.next_wake > Date.now() / 1000 ? " · Next wake " + new Date(item.next_wake * 1000).toLocaleString() : "";
+    const related = findings.filter(row => row.investigation === item.id).map(row =>
+      prorabButton("finding", "Finding #" + row.id, row.id)).join("");
+    return `<article class="entry"><div class="item-head"><h3>#${item.id} · ${escapeHTML(item.subject)}</h3>
+      ${badge(running ? "running" : item.status)}</div>
+      <p class="meta">${item.revision ? escapeHTML(item.revision.slice(0, 12)) : "Local main"}${escapeHTML(next)}</p>
+      <p>${escapeHTML(item.next_action)}</p><div class="actions">
+      ${prorabButton("message", "Reply", item.id)}${prorabButton("history", "History", item.id)}
+      ${prorabButton("run", "Run now", item.id)}
+      ${item.revision ? prorabButton("advance", "Use current main", item.id) : ""}
+      ${related}${item.last_turn ? prorabButton("turn", "Turn #" + item.last_turn, item.last_turn) : ""}</div></article>`;
+  });
+  const panel = (title, buttons, body) => `<section class="panel"><div class="panel-head"><h2>${title}</h2>
+    <div class="actions">${buttons}</div></div><div class="panel-pad">${body}</div></section>`;
+  const summary = `<p>${escapeHTML(current.waiting || "Monitoring investigations")} · ${current.active}/${view.config.prorab_limit} autonomous workers globally</p>
+    <p class="meta">${limits}</p><p class="prose">${escapeHTML(policy.instructions || "Add standing instructions before enabling Prorab.")}</p>
+    <p class="hint">${escapeHTML(permissions.join(" · ") || "No permissions granted")}</p>`;
+  return `<div class="prorab">
+    ${panel("Prorab · " + status, controls + prorabButton("config", "Configure", "", true), summary)}
+    ${panel("Working memory", prorabButton("memory", "Edit memory"), `<p class="prose">${escapeHTML(current.memory || "No notes yet.")}</p>`)}
+    <div class="prorab-columns"><div>
+    ${panel("Investigations", prorabButton("open", "New investigation"), cards.join("") || "No investigations yet.")}
+    ${panel("Findings", "", findings.map(findingCard).join("") || "No findings yet.")}</div><div>
+    ${panel("Conversation & evidence", prorabButton("history", "Search history") + prorabButton("message", "Add direction"),
+      events.map(entry => `<div class="prorab-event"><span class="meta">Investigation #${entry.investigation}</span>
+        ${entry.job ? prorabButton("turn", "Turn #" + entry.job, entry.job) : ""}${thread([entry])}</div>`).join("") || "No messages yet.")}
+    </div></div>
+    ${panel("Related turns", "", turnList(turns))}</div>`;
+}
+
+async function prorabAction(command, id) {
+  const current = view.prorab;
+  const {repository: repo, policy} = current;
+  const send = data => api("prorab", {repo, action: command, ...data});
+  if (command === "turn" || command === "finding") {
+    const target = document.getElementById(command + "-" + id);
+    if (target) target.scrollIntoView({block: "center"});
+    else if (command === "turn") {
+      turnsRepository = repo;
+      page = "turns";
+      watch();
+    }
+    return;
+  }
+  if (command === "config") {
+    const fields = {...prorabPermissions, ...prorabBounds};
+    modal("Configure Prorab", field("instructions", "Standing instructions", policy.instructions, "textarea", policy.enabled) +
+      field("sources", "GitHub issue sources · owner/repo, one per line", policy.sources.join("\n"), "textarea") +
+      '<p class="hint">Both experiment types require committed code access. Zero prevents new work of that kind.</p>' +
+      prorabFields(fields, policy), "Save settings", form => send({version: current.version,
+        settings: {...prorabValues(form, fields, policy), instructions: form.get("instructions"),
+          sources: form.get("sources").trim().split(/\s+/).filter(Boolean)}}));
+    return;
+  }
+  if (command === "memory") {
+    modal("Working memory", field("memory", "Shared Markdown · up to 32 KiB", current.memory, "textarea"),
+      "Save memory", form => send({version: current.memory_version, memory: form.get("memory")}));
+    return;
+  }
+  if (command === "history") {
+    const search = async before => {
+      const dialog = $("#history-results");
+      const result = await send({action: "show", investigation: id, before, search: $("#history-query").value});
+      if (dialog !== $("#history-results")) return;
+      dialog.innerHTML = thread(result.events);
+      if (result.events.length === 100) {
+        const older = document.createElement("button");
+        older.type = "button";
+        older.textContent = "Older results";
+        older.onclick = () => search(result.events.at(-1).id).catch(error => notice(error.message));
+        dialog.append(older);
+      }
+    };
+    modal(id ? "Investigation #" + id : "History", '<label>Search events<input id="history-query"></label>' +
+      '<button type="button" id="history-search">Search</button><div id="history-results"></div>', "Close", () => {});
+    $("#history-search").onclick = () => search().catch(error => notice(error.message));
+    await search();
+    return;
+  }
+  if (["message", "open"].includes(command)) {
+    const title = command === "open" ? "New investigation" : id ? "Reply to investigation #" + id : "Add direction";
+    modal(title, field("message", command === "open" ? "Subject" : "Message", "", "textarea", true),
+      "Send", form => send({investigation: id, message: form.get("message")}));
+    return;
+  }
+  if (["edit", "approve", "schedule", "reject", "investigate"].includes(command)) {
+    const item = current.findings.find(row => row.id === id);
+    const decision = {finding: id, version: item.version};
+    if (command === "reject" || command === "investigate") {
+      modal("Finding #" + id, field("message", "Feedback", "", "textarea", true),
+        command === "reject" ? "Reject" : "Investigate further", form => send({...decision, message: form.get("message")}));
+    } else {
+      const submit = {edit: "Save edits", approve: "Approve without scheduling", schedule: "Approve and schedule"};
+      modal("Finding #" + id, prorabFields(findingFields, item.proposal), submit[command],
+        form => send({...decision, changes: prorabValues(form, findingFields, item.proposal)}));
+    }
+    return;
+  }
+  await send({version: current.version, investigation: id});
+  refreshView();
+}
+
 function schedulerForm() {
   const config = view.config;
   const {halted, parallelism, models, auto_resolve_conflicts} = config;
@@ -1950,6 +2128,7 @@ function schedulerForm() {
     <div id="role-models"><p class="hint" role="status">Loading available models…</p></div></fieldset>`
     : '<p class="hint">Restart the server to enable agent model settings.</p>';
   modal("Scheduler", '<div id="server-identity"></div>' + field("limit", "Parallel agent limit", parallelism, "number", true) +
+    (config.prorab_limit == null ? "" : field("prorab_limit", "Prorab limit · zero pauses autonomous starts", config.prorab_limit, "number", true)) +
     `<p class="hint">${view.active} active · ${view.build_slots} configured build slots</p>
     ${conflictSetting}
     ${modelSettings}
@@ -1960,6 +2139,9 @@ function schedulerForm() {
       const settings = {};
       const limit = Number(form.get("limit"));
       if (limit !== parallelism) settings.limit = limit;
+      if (form.has("prorab_limit") && Number(form.get("prorab_limit")) !== config.prorab_limit) {
+        settings.prorab_limit = Number(form.get("prorab_limit"));
+      }
       if (supportsAutoResolution && form.has("auto_resolve_conflicts") !== auto_resolve_conflicts) {
         settings.auto_resolve_conflicts = form.has("auto_resolve_conflicts");
       }
@@ -1983,6 +2165,7 @@ function schedulerForm() {
     });
   paintServerIdentity(view.config);
   $('#fields input[name="limit"]').min = "1";
+  if (config.prorab_limit != null) $('#fields input[name="prorab_limit"]').min = "0";
   if (models) loadAgentModels($("#role-models"), config);
 }
 
@@ -2112,7 +2295,14 @@ document.addEventListener("click", async event => {
   if (!control || !view) return;
   const data = control.dataset;
   try {
-    if (data.taskLink !== undefined) {
+    if (data.prorabRepo) {
+      selectedRepository = data.prorabRepo;
+      taskRoute = null;
+      page = "prorab";
+      watch();
+    } else if (data.prorab) {
+      await prorabAction(data.prorab, Number(data.id) || undefined);
+    } else if (data.taskLink !== undefined) {
       const modified = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
       if (event.defaultPrevented || event.button !== 0 || modified) return;
       event.preventDefault();

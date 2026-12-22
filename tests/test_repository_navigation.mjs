@@ -62,6 +62,7 @@ function mockWorkspace(repositories, tasks = [], {
   const retries = [];
   const skips = [];
   const configWrites = [];
+  const prorabWrites = [];
   const clusterWrites = [];
   const hostWrites = [];
   const scheduleChanges = [];
@@ -184,6 +185,10 @@ function mockWorkspace(repositories, tasks = [], {
       }
       if (["add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup", "experiment", "cluster-experiment"].includes(path.slice(5))) {
         clusterWrites.push([path, JSON.parse(body)]);
+        return Promise.resolve(response({}));
+      }
+      if (path === "/api/prorab") {
+        prorabWrites.push(JSON.parse(body));
         return Promise.resolve(response({}));
       }
       if (path === "/api/config") {
@@ -312,7 +317,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
+  return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
     lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
@@ -3107,4 +3112,68 @@ test("closing a pending submission lets the user inspect and retry the saved dra
   await renderView();
   assert.deepEqual(submissions.map(request => request.task), [draft.id, draft.id]);
   assert.match(content.innerHTML, /class="badge active"/);
+});
+
+test("Prorab configuration, direction, evidence and approvals keep their checkout and displayed versions", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 5, repository, title: "Handle an empty list", state: "active", turns: [], issues: []};
+  const workspace = mockWorkspace([repository], [task], {modelCatalog: {defaults: {}, models: []}});
+  const {renderView, clickButton, submitForm, element, prorabWrites} = workspace;
+  const config = {parallelism: 2, prorab_limit: 1, models: {prorab: null}, reasoning_efforts: {prorab: null},
+    fast_modes: {prorab: null}};
+  const policy = {enabled: true, paused: false, instructions: "Investigate", sources: [], code: true, external: false,
+    local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false,
+    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1};
+  const proposal = {title: "Empty list", description: "Handle it", criteria: "No crash", evidence: "Experiment #4",
+    impact: "Avoid crash", priority: 1, design: false, human_design_review: false, experiments: false, auto_merge: false};
+  const finding = {id: 8, investigation: 2, version: 3, revision: "a".repeat(40), proposal, status: "pending"};
+  const prorab = {repository, policy, usage: {tasks: 0}, active: 0, version: 1, memory: "old", memory_version: 2,
+    investigations: [{id: 2, subject: "Parser", status: "finding", next_action: "Await decision"}],
+    findings: [finding], turns: [{id: 4, stage: "experiment", repository, investigation: 2, status: "done", outcome: "fail"}],
+    events: [{id: 1, speaker: "experimenter", investigation: 2, job: 4, body: "Observed <error>", created: "2026-01-01 01:00:00"}]};
+  const refresh = (changes = {}) => renderView(undefined, [repository], {config, prorab: {...prorab, ...changes}});
+  await refresh();
+  await clickButton({action: "config"});
+  await setImmediate();
+  assert.match(element("#role-models").innerHTML, /model-prorab/);
+  await submitForm({limit: "2", prorab_limit: "0", "model-prorab": "alpha", "fast-prorab": "on", "effort-prorab": "high"});
+  assert.deepEqual(workspace.configWrites, [{prorab_limit: 0, models: {prorab: "alpha"},
+    reasoning_efforts: {prorab: "high"}, fast_modes: {prorab: true}}]);
+  await refresh();
+  await clickButton({repository});
+  await refresh();
+  await clickButton({repositoryPage: "prorab"});
+  assert.equal(workspace.views.at(-1).request.repo, repository);
+  await refresh();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Observed &lt;error&gt;/);
+  assert.match(content.innerHTML, /Await decision/);
+  await clickButton({prorab: "config"});
+  await submitForm({instructions: "Measure latency", sources: "owner/repo", external: "on", code: "on",
+    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "1", max_experiments: "0"});
+  assert.deepEqual(prorabWrites[0], {action: "config", repo: repository, version: 1,
+    settings: {instructions: "Measure latency", sources: ["owner/repo"], code: true, external: true,
+      local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false, cooldown: 5,
+      exploration_cooldown: 300, max_tasks: 2, max_findings: 1, max_experiments: 0}});
+  await refresh();
+  await clickButton({prorab: "memory"});
+  await refresh({memory_version: 3, memory: "newer"});
+  assert.match(element("#fields").innerHTML, /old/);
+  await submitForm({memory: "human"});
+  assert.deepEqual(prorabWrites[1], {repo: repository, action: "memory", version: 2, memory: "human"});
+  await refresh();
+  await clickButton({prorab: "message", id: "2"});
+  await submitForm({message: "Measure again"});
+  assert.deepEqual(prorabWrites[2], {repo: repository, action: "message", investigation: 2, message: "Measure again"});
+  await refresh();
+  await clickButton({prorab: "schedule", id: "8"});
+  await refresh({findings: [{...finding, version: 4}]});
+  await submitForm({title: task.title, description: proposal.description, criteria: proposal.criteria,
+    evidence: proposal.evidence, impact: proposal.impact, priority: "1"});
+  assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
+    changes: {...proposal, title: task.title}});
+  await refresh({findings: [{...finding, task: 5, task_state: "active", status: "scheduled"}]});
+  await clickLink(workspace, taskLink(workspace, task.id));
+  await refresh();
+  assertTaskDetail(workspace, task.title, "overview");
 });

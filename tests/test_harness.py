@@ -9922,7 +9922,7 @@ signal.pause()
             self.assertIs(store.config()["auto_resolve_conflicts"], True)
             self.assertIs(store.config()["allow_local_builds"], True)
             self.assertEqual(store.config()["models"],
-                             dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper")))
+                             dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper", "prorab")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             self.assertTrue(store.task(9)["experiments"])
@@ -10720,7 +10720,7 @@ signal.pause()
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
         configured = self.cmd("config")
         self.assertEqual(configured["models"], {"author": "provider/author:v2", "reviewer": "review-test",
-                                                "sceptic": None, "experimenter": None, "helper": None})
+                                                "sceptic": None, "experimenter": None, "helper": None, "prorab": None})
         for invalid in (None, [], {"implement": "wrong-key"}, {"helper": 3}, {"helper": "two words"},
                         {"reviewer": "bad\0id"}, {"reviewer": "bad\ud800id"},
                         {"author": "changed", "reviewer": True}):

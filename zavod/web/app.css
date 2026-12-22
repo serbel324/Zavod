@@ -458,3 +458,14 @@ label.check { display: flex; align-items: center; gap: 9px }
   .review-control, .task-options > summary, .detail-head > [data-action="new"], .quick-reply button { min-width: 44px }
   .quick-reply textarea { font-size: 1rem }
 }
+
+.prorab, .prorab-columns, .prorab-columns > div { display: grid; align-content: start; gap: 16px; min-width: 0 }
+.prorab-columns { grid-template-columns: repeat(2, minmax(0, 1fr)) }
+.prorab .panel-head { flex-wrap: wrap }
+.prorab .panel-pad > p + p { margin-top: 8px }
+.prorab .panel-pad { max-height: 65vh; overflow: auto }
+.prorab-event + .prorab-event { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line) }
+.prorab-event button { border: 0; color: var(--brand) }
+@media (max-width: 790px) {
+  .prorab-columns { grid-template-columns: minmax(0, 1fr) }
+}

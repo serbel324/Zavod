@@ -540,6 +540,38 @@ class ClusterTest(unittest.TestCase):
             self.close()
         self.open()
 
+    def test_prorab_collects_pinned_distributed_evidence_before_a_task_exists(self):
+        self.create(1, 2)
+        task = self.task()
+        repo = self.store.task(task)["repository"]
+        revision = self.store.task(task)["revision"]
+        self.service.command("delete", {"task": task})
+        self.stage(revision)
+        self.service.command("prorab", dict(repo=repo, action="config", settings=dict(
+            enabled=True, instructions="Measure query latency", code=True, cluster_experiments=True, cooldown=0)))
+        self.service.command("prorab", dict(repo=repo, action="open", message="Measure query latency"))
+        planner = self.claim()
+        request = dict(action="experiment", message="SELECT 42 AS answer;", pass_condition="42",
+                       argument="", memory=None, cluster=REQUEST, finding=None)
+        with patch.object(self.runner, "run", return_value=(request, revision)):
+            self.service.plan(planner, Control(), None)
+        job = self.claim()
+        self.assertIsNone(job["task"])
+        self.assertEqual(job["investigation"], planner["investigation"])
+        self.assertEqual(job["assignment"]["revision"], revision)
+        self.assertIsNone(self.claim())
+        control = Control()
+        self.service.active[job["id"]] = (job, control)
+        self.service.work(job, control, self.store.config())
+        self.assertEqual(self.store.job(job["id"])["outcome"], "pass")
+        self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+        self.assertFalse(self.store.chat(None))
+        resumed = self.store.context(self.claim())
+        self.assertEqual(resumed["investigation"]["id"], planner["investigation"])
+        self.assertTrue(any("sha256" in entry["body"] for entry in resumed["thread"]))
+        self.assertTrue(any(entry["speaker"] == "experimenter" for entry in resumed["thread"]))
+        self.assertFalse(self.store.list_tasks(None, True))
+
     def test_pinned_dynamic_update_barriers_evaluation_and_release(self):
         self.create(1, 2)
         task = self.task()

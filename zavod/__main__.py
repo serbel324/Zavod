@@ -99,6 +99,27 @@ def parser():
     command("model-catalog", "List Codex models, reasoning levels and fast mode support")
     config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
+    config.add_argument("--prorab-limit", type=int, help="Global autonomous worker limit (zero pauses new starts)")
+    prorab = command("prorab", "Inspect or direct a checkout's background investigations")
+    prorab.add_argument("action", nargs="?", default="show",
+                         choices=("show", "config", "enable", "disable", "pause", "resume", "run", "message", "open",
+                                  "advance", "memory", "investigate", "reject", "edit", "approve", "schedule"))
+    prorab.add_argument("--repo", required=True, help=repo_help)
+    prorab.add_argument("--version", type=int, help="Expected finding, memory or settings version from show")
+    prorab.add_argument("--investigation", type=int)
+    prorab.add_argument("--finding", type=int)
+    prorab.add_argument("--search", help="Filter event history")
+    prorab.add_argument("--before", type=int, help="Older events than this ID")
+    prorab.add_argument("--message", help="Direction, investigation subject or feedback")
+    prorab.add_argument("--memory", help="Replace shared Markdown at --version")
+    settings = prorab.add_argument_group("config")
+    settings.add_argument("--instructions")
+    settings.add_argument("--sources", nargs="*", help="GitHub owner/repo names. Pass an empty list to clear.")
+    for key in ("enabled", "paused", "code", "external", "local-experiments", "cluster-experiments", "submit", "auto-merge"):
+        settings.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
+    for key in ("cooldown", "exploration-cooldown", "max-tasks", "max-findings", "max-experiments"):
+        settings.add_argument("--" + key, type=int)
+    prorab.add_argument("--changes", type=json.loads, help="Finding edits as a JSON object for edit, approve or schedule")
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")
     config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
@@ -198,6 +219,8 @@ def display(command, result, *, needs_attention=False):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
+            if "prorab_limit" in result:
+                print(f"Prorab limit {result['prorab_limit']}")
             if "server_started_at" in result:
                 print(f"Server started: {result['server_started_at']}")
                 print(f"Server revision: {result.get('server_revision') or 'Unavailable'}")
@@ -256,6 +279,13 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "prorab":
+            settings = {key: body.pop(key) for key in list(body) if key not in
+                        ("action", "repo", "version", "investigation", "finding", "search", "before", "message", "memory", "changes")}
+            if settings:
+                if body["action"] != "config":
+                    raise ValueError("Use prorab config to change settings")
+                body["settings"] = settings
         if command == "experiment" and {"min_hosts", "label", "deployment", "slice"} & body.keys():
             if "deployment" not in body:
                 raise ValueError("--slice, --min-hosts and --label require --deployment ydb and a YQL scenario")
@@ -289,6 +319,8 @@ def main(argv=None):
                 if edits:
                     body[field] = edits
                     config_fields[field] = "agent model settings"
+            if "prorab_limit" in body:
+                config_fields["prorab_limit"] = "Prorab concurrency"
             if "auto_resolve_conflicts" in body:
                 config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
             if "allow_local_builds" in body:
