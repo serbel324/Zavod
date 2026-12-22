@@ -1376,14 +1376,29 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   assert.deepEqual(await show(mode + image("bbb")), [unread, unread]);
   await toggle(0, true);
   await toggle(1, true);
+  task.revision = "pending";
+  await renderView();
+  const pending = diffs.at(-1);
   task.revision = "c";
   await renderView();
   assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
   await toggle(1, false);
   await toggle(0, true);
+  pending.finish({diff: image("bbb") + mode});
+  await setImmediate();
   await clickButton({tab: "overview"});
   await clickButton({tab: "code_review"});
   assert.deepEqual(await show(image("ccc") + mode), [read, unread]);
+  await toggle(1, true);
+  task.revision = "reverted";
+  await renderView();
+  assert.deepEqual(await show(image("bbb") + mode), [unread, read]);
+
+  // Even an unchecked intermediate version invalidates the previous mark.
+  task.revision = "restored";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
+  await toggle(0, true);
 
   const text = "diff --git a/x b/x\nindex aaa..ddd 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new";
   task.revision = "d";

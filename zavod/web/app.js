@@ -428,7 +428,7 @@ function diffPath(header) {
 
 function diffFile(lines, locations) {
   const header = lines[0];
-  const file = {added: 0, removed: 0};
+  const file = {header, added: 0, removed: 0};
   const headers = [];
   const metadata = [];
   let before;
@@ -499,7 +499,7 @@ function diffStats({added, removed}) {
 
 function diffMarkup({diff, truncated}, panel) {
   if (!diff) return '<p class="hint">No committed changes.</p>';
-  const {locations, viewKeys} = panel;
+  const {locations, viewFiles} = panel;
   // Bound the number of highlighted rows even for patches full of short lines.
   const lineLimit = 10000;
   const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
@@ -516,11 +516,15 @@ function diffMarkup({diff, truncated}, panel) {
     totals.removed += file.removed;
     // A clipped file may show more lines in the next comparison, even if its blob is unchanged.
     const clipped = partial && index === files.length - 1;
-    const key = panel.viewPrefix + file.version + (clipped ? "\npartial " + panel.revision : "");
-    viewKeys.push(key);
+    const key = panel.viewPrefix + file.header;
+    const version = file.version + (clipped ? "\npartial " + panel.revision : "");
+    viewFiles.push({key, version});
     let viewed = false;
     try {
-      viewed = localStorage.getItem(key) === "1";
+      const saved = localStorage.getItem(key);
+      viewed = saved === version;
+      // Forget superseded marks even if the user never checks the replacement before a revert.
+      if (saved && !viewed) localStorage.removeItem(key);
     } catch { /* The diff remains usable when browser storage is blocked. */ }
     return `<details class="diff-file" id="diff-file-${index}"${viewed ? "" : " open"}>
       <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
@@ -551,11 +555,13 @@ function committedChanges(task) {
   const key = comparisonKey(task);
   if (taskDiff?.key !== key) {
     const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
-    const panel = {key, revision, locations: [], viewPrefix, viewKeys: [],
+    const panel = {key, revision, locations: [], viewPrefix, viewFiles: [],
       html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision})
-      .then(result => { panel.html = diffMarkup(result, panel); })
+      .then(result => {
+        if (taskDiff === panel) panel.html = diffMarkup(result, panel);
+      })
       .catch(error => {
         panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
       })
@@ -2212,11 +2218,11 @@ $("#content").addEventListener("submit", async event => {
 $("#content").addEventListener("change", async event => {
   const {target} = event;
   if (target.dataset?.viewed !== undefined) {
-    const key = taskDiff.viewKeys[Number(target.dataset.viewed)];
+    const {key, version} = taskDiff.viewFiles[Number(target.dataset.viewed)];
     target.closest(".diff-file").open = !target.checked;
     try {
-      if (target.checked) localStorage.setItem(key, "1");
-      else localStorage.removeItem(key);
+      if (target.checked) localStorage.setItem(key, version);
+      else if (localStorage.getItem(key) === version) localStorage.removeItem(key);
     } catch {
       notice("Could not save viewed files in this browser.");
     }
