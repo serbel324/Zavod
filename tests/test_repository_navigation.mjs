@@ -76,7 +76,6 @@ function mockWorkspace(repositories, tasks = [], {
   });
   const browser = browserHistory(url);
   const storage = new Map([["zavod.token", storedToken]]);
-  const local = new Map();
   let click;
   const element = selector => {
     if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
@@ -150,8 +149,11 @@ function mockWorkspace(repositories, tasks = [], {
     document,
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
-    localStorage: {getItem: key => local.get(key), setItem: (key, value) => local.set(key, value),
-      removeItem: key => local.delete(key)},
+    localStorage: {
+      getItem(key) { return this[key] ?? null; },
+      setItem(key, value) { this[key] = value; },
+      removeItem(key) { delete this[key]; },
+    },
     window: browser, ...browser,
     AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
@@ -1408,6 +1410,44 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   task.revision = "e";
   await renderView();
   assert.deepEqual(await show(text), [unread]);
+});
+
+test("Viewed marks expire when a complete comparison omits a file", async t => {
+  const added = "diff --git a/new b/new\nnew file mode 100644\nindex 000..abc\n";
+  const other = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  for (const [name, result, keep] of [
+    ["another file remains", {diff: other}, false],
+    ["empty diff", {diff: ""}, false],
+    ["back at base", null, false],
+    ["server truncation", {diff: other, truncated: true}, true],
+    ["line limit", {diff: other + "metadata\n".repeat(10000) + added}, true],
+  ]) {
+    await t.test(name, async () => {
+      const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+      const {renderView, diffs, element} =
+        mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+      const content = element("#content");
+      await renderView();
+      diffs.at(-1).finish({diff: other + added});
+      await setImmediate();
+      const [, viewed] = content.innerHTML.match(/data-viewed="(\d+)" aria-label="Viewed new"/);
+      await content.listeners.get("change")({target: {dataset: {viewed}, checked: true, closest: () => ({})}});
+
+      task.revision = result ? "c" : task.base;
+      await renderView();
+      if (result) {
+        diffs.at(-1).finish(result);
+        await setImmediate();
+      }
+      task.revision = "b";
+      await renderView();
+      diffs.at(-1).finish({diff: other + added});
+      await setImmediate();
+      const html = content.innerHTML;
+      assert.equal(html.includes('aria-label="Viewed new" checked'), keep);
+      assert.equal(html.includes('id="diff-file-1" open'), !keep);
+    });
+  }
 });
 
 test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {

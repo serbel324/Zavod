@@ -497,12 +497,20 @@ function diffStats({added, removed}) {
   return `<span class="diff-stats"><span>+${added}</span> <span>−${removed}</span></span>`;
 }
 
+function forgetAbsentViewedFiles(prefix, viewFiles) {
+  const present = new Set(viewFiles.map(file => file.key));
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(prefix) && !present.has(key)) localStorage.removeItem(key);
+    }
+  } catch { /* The diff remains usable when browser storage is blocked. */ }
+}
+
 function diffMarkup({diff, truncated}, panel) {
-  if (!diff) return '<p class="hint">No committed changes.</p>';
   const {locations, viewFiles} = panel;
   // Bound the number of highlighted rows even for patches full of short lines.
   const lineLimit = 10000;
-  const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
+  const lines = diff ? diff.replace(/\n$/, "").split("\n", lineLimit + 1) : [];
   const partial = truncated || lines.length > lineLimit;
   const groups = [];
   for (const line of lines.slice(0, lineLimit)) {
@@ -532,6 +540,9 @@ function diffMarkup({diff, truncated}, panel) {
       </summary>
       <div class="task-diff">${file.rows}</div></details>`;
   });
+  // Only a complete comparison proves that an omitted file is no longer changed.
+  if (!partial) forgetAbsentViewedFiles(panel.viewPrefix, viewFiles);
+  if (!diff) return '<p class="hint">No committed changes.</p>';
   const options = files.map((file, index) =>
     `<option value="${index}">${escapeHTML(file.name)} (+${file.added} −${file.removed})</option>`);
   return `${partial ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : ""}
@@ -550,11 +561,15 @@ function comparisonKey({id, repository, base, revision}) {
 
 function committedChanges(task) {
   const {id, repository, base, revision} = task;
-  if (!base || !revision || base === revision) return '<p class="hint">No committed changes yet.</p>';
+  const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
+  if (!base || !revision || base === revision) {
+    taskDiff = null;
+    if (base && base === revision) forgetAbsentViewedFiles(viewPrefix, []);
+    return '<p class="hint">No committed changes yet.</p>';
+  }
   if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
   const key = comparisonKey(task);
   if (taskDiff?.key !== key) {
-    const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
     const panel = {key, revision, locations: [], viewPrefix, viewFiles: [],
       html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
