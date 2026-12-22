@@ -1154,6 +1154,9 @@ class Harness(unittest.TestCase):
         self.service.start()
         self.wait_idle()
         worktree = self.ws.task_worktree(task)
+        # Simulate a checkout from before Zavod recorded ownership.
+        self.ws.worktree_record(task).unlink()
+        (Path(git(worktree, "rev-parse", "--absolute-git-dir")) / "zavod-owner").unlink()
         subprocess.run([sys.executable, "-E", "-c", "import task_module"], cwd=worktree, check=True)
         cache, = (worktree / "__pycache__").glob("task_module.*.pyc")
         contents = cache.read_bytes()
@@ -1235,6 +1238,137 @@ class Harness(unittest.TestCase):
             self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "kept")
         self.assertEqual(git(worktree, "branch", "--show-current"), "local")
         self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+
+    def test_cleanup_retry_preserves_a_replacement_on_the_same_branch_after_restart(self):
+        task = self.submit("Keep a replacement linked checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        (worktree / "notes").write_text("private")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        merged = self.cmd("show", task=task["id"])
+        self.close_store()
+        self.open_store()
+
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(worktree), str(saved))
+        git(saved, "switch", "--detach")
+        git(self.repo, "worktree", "add", str(worktree), task["branch"])
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn("original", result["reason"])
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), merged["revision"])
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual((saved / "notes").read_text(), "private")
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
+        # A legacy task has no token. The replacement's private HEAD log
+        # must not be mistaken for the original task's shared branch log.
+        self.ws.worktree_record(task).unlink()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn("Cannot verify", result["reason"])
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+
+    def test_cleanup_rechecks_ownership_after_isolation(self):
+        task = self.submit("Replace the checkout during cleanup")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        saved = self.root / "saved"
+        isolated = None
+
+        def replace_after_check(checkout, base, **kwargs):
+            nonlocal isolated
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if base == task["branch"] and checkout != worktree:
+                isolated = checkout
+                git(self.repo, "worktree", "move", str(checkout), str(saved))
+                git(saved, "switch", "--detach")
+                git(self.repo, "worktree", "add", str(checkout), task["branch"])
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=replace_after_check),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        self.assertIsNotNone(isolated)
+        self.assertFalse(worktree.exists())
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        for checkout in (saved, isolated):
+            self.assertIn(f"worktree {checkout}\n", registrations)
+            self.assertEqual((checkout / "feature").read_text(), "implemented\n")
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_cleanup_retry_reports_failed_restoration(self):
+        task = self.submit("Lock the isolated checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+
+        def lock_after_move(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if base == task["branch"] and checkout != worktree:
+                git(self.repo, "worktree", "lock", str(checkout))
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=lock_after_move),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        isolated, = worktree.parent.iterdir()
+        self.assertFalse(worktree.exists())
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn(str(isolated), result["reason"])
+        self.assertIn("locked", result["reason"])
+        self.assertEqual((isolated / "feature").read_text(), "implemented\n")
+        self.assertIn("locked", git(self.repo, "worktree", "list", "--porcelain"))
+        git(self.repo, "worktree", "unlock", str(isolated))
+        git(self.repo, "worktree", "move", str(isolated), str(worktree))
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "removed")
+
+    def test_cleanup_retry_reports_failed_deregistration(self):
+        task = self.submit("Leave only a Git registration")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        run_git = repositories.guarded_local_git()
+        isolated = None
+
+        def fail_remove(checkout, *args, **kwargs):
+            nonlocal isolated
+            if args[:2] == ("worktree", "remove"):
+                isolated = Path(args[-1])
+                raise Invalid("Simulated deregistration failure")
+            return run_git(checkout, *args, **kwargs)
+
+        with (patch("zavod.repositories.guarded_local_git", return_value=fail_remove),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        self.assertIsNotNone(isolated)
+        self.assertFalse(worktree.exists())
+        self.assertFalse(isolated.exists())
+        self.close_store()
+        self.open_store()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn(str(isolated), result["reason"])
+        self.assertIn("registration", result["reason"])
+        self.assertIn(f"worktree {isolated}\n", git(self.repo, "worktree", "list", "--porcelain"))
+        git(self.repo, "worktree", "remove", "--", str(isolated))
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "absent")
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), result["revision"])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
 
     def test_merge_preserves_a_task_worktree_advanced_during_integration(self):
         task = self.submit("Follow-up during merge")

@@ -158,6 +158,8 @@ Tasks become **Merged** when Zavod confirms their approved revision was integrat
 
 Run `python3 -m zavod cleanup-worktree TASK_ID` to retry cleanup for one merged task. The command reports `removed` or `absent` on success. If it reports `kept`, it gives the reason and exits with status 1. Zavod sets `PYTHONDONTWRITEBYTECODE=1` for turns, but existing Python caches still block removal. Inspect any extra files, move them somewhere safe and retry.
 
+Zavod keeps replacements and older checkouts whose Git reflogs cannot confirm the original task commit. If interrupted cleanup left an isolated checkout or Git registration, the command reports its path. Inspect it with `git worktree list --porcelain` in the source repository and resolve the reported blocker before retrying.
+
 With `--build-slots N`, the server host provides N experiment slots when local builds are allowed, also subject to the global parallel-agent limit. Each local experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps local experiments queued until the server is started with capacity.
 
 In **Turns**, choose **Skip** to retire one queued local follow-up that has never started. The request stays in the task history as skipped. From the CLI, use `python3 -m zavod skip-experiment TASK_ID TURN_ID --revision FULL_COMMIT_ID` with the turn’s pinned revision from `python3 -m zavod jobs`. Earlier revisions remain queued until run or explicitly skipped.

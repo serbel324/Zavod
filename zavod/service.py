@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 import json
 import logging
+from pathlib import Path
 import subprocess
 import tempfile
 import threading
@@ -538,7 +539,7 @@ class Service:
                     raise Invalid("The task is no longer eligible for worktree cleanup.")
                 self.publishing_local.add(task_id)
             try:
-                result["outcome"] = self.clean_task_checkout(task, path, control)
+                result["outcome"] = self.clean_task_checkout(current, path, control)
             finally:
                 with self.changed:
                     self.publishing_local.remove(task_id)
@@ -551,10 +552,11 @@ class Service:
     def clean_task_checkout(self, task, path, control):
         if path.is_symlink() or (path / ".git").is_symlink():
             raise Invalid("The managed worktree path is a symbolic link.")
-        if not path.exists():
-            return "absent"
         run_git = guarded_local_git(control)
         repo = self.workspace.checkout(task["repository"], run_git)
+        if not path.exists():
+            self.workspace.check_worktree_absent(task, repo, path, run_git)
+            return "absent"
 
         def check_checkout(checkout):
             self.workspace.validate_worktree(repo, checkout, run_git)
@@ -572,13 +574,14 @@ class Service:
                 raise Invalid("The worktree index may hide local edits.")
 
         check_checkout(path)
+        owner = self.workspace.worktree_owner(task, path, run_git)
         # Git removes ignored files even without --force. Separate the checkout
         # from saves to its original path before checking it one last time.
         isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
         try:
             run_git(repo, "worktree", "move", "--", str(path), str(isolated))
             check_checkout(isolated)
-            repositories.remove_isolated_worktree(repo, isolated, task["branch"], task["revision"], run_git)
+            repositories.remove_isolated_worktree(repo, isolated, task["branch"], task["revision"], run_git, owner)
             return "removed"
         finally:
             try:
@@ -587,6 +590,7 @@ class Service:
                         raise Invalid("The original path is occupied.")
                     # The automatic merge's control may already be cancelled.
                     restore_git = guarded_local_git()
+                    owner.check_checkout(isolated, Path(restore_git(isolated, "rev-parse", "--absolute-git-dir")))
                     restore_git(repo, "worktree", "move", "--", str(isolated), str(path))
             except (OSError, ValueError) as error:
                 raise Invalid(f"Could not restore {path} from {isolated}: {error}") from error

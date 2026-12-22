@@ -2838,7 +2838,7 @@ def discard_tracked_files(checkout, revision, run_git):
     shutil.rmtree(staging)
 
 
-def remove_isolated_worktree(repo, checkout, branch, revision, run_git):
+def remove_isolated_worktree(repo, checkout, branch, revision, run_git, owner):
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
     # Finish recovery or deregistration even if the merge was cancelled.
@@ -2848,13 +2848,11 @@ def remove_isolated_worktree(repo, checkout, branch, revision, run_git):
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
 
         def check_registration():
-            if (index.parent / "locked").exists():
-                raise Invalid("The worktree was locked during cleanup.")
-            # Git can store the backlink relative to the worktree's admin directory.
-            target = os.fsdecode((index.parent / "gitdir").read_bytes().removesuffix(b"\n"))
-            if (index.parent / target).resolve() != gitfile or gitfile.read_bytes() != link:
+            owner.check_checkout(checkout, index.parent)
+            if gitfile.is_symlink() or gitfile.read_bytes() != link:
                 raise Invalid("The worktree registration changed during cleanup.")
 
+        check_registration()
         lock = index_lock_path(index)
         handle = cleanup.enter_context(lock.open("xb"))
         cleanup.callback(lock.unlink)
@@ -2885,8 +2883,14 @@ def remove_isolated_worktree(repo, checkout, branch, revision, run_git):
         except Exception:
             cleanup_git(checkout, "checkout-index", "--all", "--quiet")
             raise
-    # The directory is gone. Only its registration remains to be removed.
-    cleanup_git(repo, "worktree", "remove", "--", str(checkout))
+    # Never ask Git to remove a checkout recreated after rmdir().
+    owner.check_registration(checkout, index.parent)
+    if checkout.exists() or checkout.is_symlink():
+        raise Invalid(f"The isolated worktree path {checkout} is occupied again.")
+    try:
+        cleanup_git(repo, "worktree", "remove", "--", str(checkout))
+    except (OSError, ValueError) as error:
+        raise Invalid(f"Could not deregister the removed worktree at {checkout}: {error}") from error
 
 
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
