@@ -120,6 +120,16 @@ def registered_worktree(registration):
 
 
 @contextmanager
+def pinned_directory(path):
+    # Keep the inode alive even if Git removes the directory and reuses its name.
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+@contextmanager
 def worktree_lock_file(path, contents):
     with path.open("xb") as stream:
         try:
@@ -302,37 +312,50 @@ class Workspace:
         except TypeError as error:
             raise Invalid("Invalid Zavod worktree ownership record.") from error
 
-    def record_worktree(self, task, path, registration):
-        # Git can reuse both the checkout path and the registration name.
-        # A fresh registration won't carry this token, even after a restart.
-        record = self.worktree_record(task)
-        record.parent.mkdir(exist_ok=True)
-        info = path.lstat()
+    def record_worktree(self, task, path, registration, checkout_fd, registration_fd):
+        info = os.fstat(checkout_fd)
         owner = WorktreeOwner(str(registration), info.st_dev, info.st_ino, uuid4().hex)
-        with (registration / "zavod-owner").open("x") as marker:
-            marker.write(owner.token)
-        temporary = record.with_suffix(".tmp")
-        temporary.write_text(json.dumps(asdict(owner)))
-        temporary.replace(record)
+
+        def check_identity():
+            owner.check_directory(path)
+            if (not os.path.samestat(os.fstat(registration_fd), registration.lstat())
+                    or registered_worktree(registration) != path):
+                raise Invalid(f"The original Git registration at {path} was replaced.")
+
+        check_identity()
+        with worktree_lock_file(registration / "locked", b"Zavod recording worktree ownership\n") as lock:
+            check_identity()
+            record = self.worktree_record(task)
+            record.parent.mkdir(exist_ok=True)
+            # Never follow a reused registration name when publishing the token.
+            marker_fd = os.open("zavod-owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=registration_fd)
+            with os.fdopen(marker_fd, "w") as marker:
+                marker.write(owner.token)
+            owner.check_checkout(path, registration, lock)
+            temporary = record.with_suffix(".tmp")
+            temporary.write_text(json.dumps(asdict(owner)))
+            temporary.replace(record)
         return owner
+
+    def check_legacy_worktree(self, task, path, registration, run_git):
+        # Before ownership records, checkpoint() left matching entries in
+        # the private HEAD and shared branch reflogs. A new checkout at the
+        # approved commit only has a checkout/reset entry in its HEAD log.
+        log = ("--git-dir", str(registration), "reflog", "show", "--no-show-signature", "--format=%H%x00%gs")
+        head = run_git(path, *log, "HEAD", "--", preserve_output=True).splitlines()
+        branch = run_git(path, *log, "-1", BRANCH_REF_PREFIX + task["branch"], "--", preserve_output=True)
+        checkpoint = f"{task['revision']}\0commit: Task {task['id']}: {task['title']}"
+        if (not head or head[0] != checkpoint or branch != checkpoint + "\n"
+                or head[-1].partition("\0")[0] != task["base"]):
+            raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
 
     def worktree_owner(self, task, path, run_git):
         registration = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
         owner = self.read_worktree_owner(task)
         if owner is None:
-            # Before ownership records, checkpoint() left matching entries in
-            # the private HEAD and shared branch reflogs. A new checkout at the
-            # approved commit only has a checkout/reset entry in its HEAD log.
-            info = path.lstat()
-            log = ("reflog", "show", "--no-show-signature", "--format=%H%x00%gs")
-            head = run_git(path, *log, "HEAD", "--", preserve_output=True).splitlines()
-            branch = run_git(path, *log, "-1", BRANCH_REF_PREFIX + task["branch"], "--", preserve_output=True)
-            checkpoint = f"{task['revision']}\0commit: Task {task['id']}: {task['title']}"
-            if (not head or head[0] != checkpoint or branch != checkpoint + "\n"
-                    or head[-1].partition("\0")[0] != task["base"] or not os.path.samestat(info, path.lstat())
-                    or registered_worktree(registration) != path):
-                raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
-            owner = self.record_worktree(task, path, registration)
+            with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
+                self.check_legacy_worktree(task, path, registration, run_git)
+                owner = self.record_worktree(task, path, registration, checkout_fd, registration_fd)
         owner.check_checkout(path, registration)
         return owner
 
@@ -373,9 +396,12 @@ class Workspace:
                 run_git(repo, "worktree", "add", str(path), branch)
             else:
                 run_git(repo, "worktree", "add", "-b", branch, str(path), task["base"])
-        self.validate_worktree(repo, path, run_git)
-        if creating:
-            self.record_worktree(task, path, Path(run_git(path, "rev-parse", "--absolute-git-dir")))
+            registration = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
+            with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
+                self.validate_worktree(repo, path, run_git)
+                self.record_worktree(task, path, registration, checkout_fd, registration_fd)
+        else:
+            self.validate_worktree(repo, path, run_git)
         self.check(path, task, job, run_git)
         if job["merge_target"]:
             self.prepare_merge(path, job["merge_target"], run_git)

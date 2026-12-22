@@ -1276,6 +1276,55 @@ class Harness(unittest.TestCase):
         self.assertIn("Cannot verify", result["reason"])
         self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
 
+    def test_legacy_cleanup_preserves_a_replacement_before_recording_ownership(self):
+        self.check_legacy_replacement(registration_only=False)
+
+    def test_legacy_cleanup_preserves_a_replaced_registration_for_the_same_directory(self):
+        self.check_legacy_replacement(registration_only=True)
+
+    def check_legacy_replacement(self, *, registration_only):
+        task = self.submit("Replace a legacy checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        self.ws.worktree_record(task).unlink()
+        (registration / "zavod-owner").unlink()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        blocker = worktree / "notes"
+        blocker.write_text("local")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        blocker.unlink()
+        merged = self.cmd("show", task=task["id"])
+        self.assertEqual(merged["state"], "merged")
+        record = self.ws.record_worktree
+        registrations = None
+
+        def replace_before_record(*args, **kwargs):
+            nonlocal registrations
+            if registration_only:
+                saved = registration.rename(self.root / "saved")
+                shutil.copytree(saved, registration)
+            else:
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+            self.assertEqual(Path(git(worktree, "rev-parse", "--absolute-git-dir")), registration)
+            registrations = git(self.repo, "worktree", "list", "--porcelain")
+            return record(*args, **kwargs)
+
+        with (patch.object(self.ws, "record_worktree", replace_before_record),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(registrations)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        self.assertFalse((registration / "zavod-owner").exists())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), merged["revision"])
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
     def test_cleanup_preserves_a_replacement_at_the_isolation_move(self):
         self.check_cleanup_replacement(deregister=False)
 
