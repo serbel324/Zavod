@@ -31,6 +31,7 @@ const replyDrafts = new Map();
 let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
+const pendingRepositoryStatuses = new Map();
 let taskDiff = null;
 let hostsMarkup = null;
 let quotaRequest = null;
@@ -57,7 +58,10 @@ function readTaskRoute(search) {
 
 function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
-  if (handoffToken) token = handoffToken;
+  if (handoffToken && handoffToken !== token) {
+    pendingRepositoryStatuses.clear();
+    token = handoffToken;
+  }
   if ($("#dialog").open) $("#dialog").close();
   const linkedTask = readTaskRoute(location.search);
   const saved = history.state;
@@ -119,6 +123,7 @@ function disconnect(message = "") {
   discussionHidden = false;
   selectedRepository = "";
   repositoryPanel = null;
+  pendingRepositoryStatuses.clear();
   hostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
@@ -284,6 +289,19 @@ function reviewIcon(name) {
   return `<svg class="review-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${reviewPaths[name]}"/></svg>`;
 }
 
+function authorChecks(task) {
+  const report = task.author_report;
+  if (!task.revision || report?.revision !== task.revision || !report.checks?.length) {
+    return '<p class="hint">No author report for this revision.</p>';
+  }
+  const rows = report.checks.map(({check, outcome, detail}) => {
+    const status = ["passed", "failed", "blocked", "omitted"].includes(outcome) ? outcome : "unknown";
+    return `<dt>${badge(status)}</dt><dd>${escapeHTML(check)}${detail ? ` — ${escapeHTML(detail)}` : ""}</dd>`;
+  });
+  return `<section><h3>Author-reported checks <span class="meta">· Turn #${escapeHTML(report.turn)}
+    · ${escapeHTML(report.revision.slice(0, 12))}</span></h3><dl class="refs author-checks">${rows.join("")}</dl></section>`;
+}
+
 function overview(task) {
   let designReview = task.design ? "Requested" : "Author’s discretion";
   if (task.human_design_review) designReview = "Human approval required";
@@ -301,6 +319,7 @@ function overview(task) {
     ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse(), {compact: true})}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
+    ${draft ? "" : authorChecks(task)}
     ${draft ? `<dl class="refs">${autoMerge}</dl>` : ""}
     <details class="task-facts"><summary>${reviewIcon("branch")}
       <span class="mono">${escapeHTML(task.branch || repoName(task.repository))}</span>
@@ -641,14 +660,16 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.task && !compact) {
       refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
     }
-    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+    const status = turn.outcome === "skipped" ? "skipped" : turn.status;
+    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12),
+      turn.outcome && turn.outcome !== status && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
     let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
     const selectedAttempt = retries?.selected.get(turn.id);
     if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
       title = retryCheckbox(turn.id, title, retries);
     }
-    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+    let html = `<article class="entry"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
@@ -694,6 +715,8 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.status === "failed") {
       const disabled = retries?.pending ? " disabled" : "";
       html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
+    } else if (turn.can_skip) {
+      html += `<div class="actions"><button type="button" data-skip="${turn.id}">Skip</button></div>`;
     }
     return html + "</article>";
   }).join("");
@@ -969,13 +992,21 @@ function repositoriesPage(path) {
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
-    const panel = {key, path, focusedTaskLink};
-    repositoryPanel = panel;
-    api("repository-status", {repo: path}).then(result => { panel.result = result; })
-      .catch(error => { panel.error = error.message; })
-      .finally(() => { if (view && page === "repositories" && repositoryPanel === panel) paint(); });
+    repositoryPanel = {key, path, focusedTaskLink};
   }
   const {result, error} = repositoryPanel;
+  if (result === undefined && error === undefined && !pendingRepositoryStatuses.has(path)) {
+    // Refreshes replace the panel. Only the latest panel still needs a request when this one settles.
+    const panel = repositoryPanel;
+    pendingRepositoryStatuses.set(path, panel);
+    api("repository-status", {repo: path}).then(result => { panel.result = result; })
+      .catch(error => { panel.error = error.message; })
+      .finally(() => {
+        if (pendingRepositoryStatuses.get(path) !== panel) return;
+        pendingRepositoryStatuses.delete(path);
+        if (page === "repositories" && repositoryPanel?.path === path) paint();
+      });
+  }
   const message = repositoryMessages.get(path);
   const head = `<section class="panel repository-summary"><div class="panel-head">
     <span class="meta mono">${escapeHTML(path)}</span><div class="actions">
@@ -1756,6 +1787,18 @@ function messageForm(kind, task) {
   });
 }
 
+function skipExperiment(id) {
+  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turn = turns?.find(item => item.id === id && item.can_skip);
+  if (!turn) return;
+  const {task, revision, request} = turn;
+  modal("Skip local follow-up?", `<p>Task #${task} · Turn #${id}</p>
+    <p class="prose">Revision <code>${escapeHTML(revision)}</code></p>
+    <p class="prose">Scenario\n${escapeHTML(request)}</p>
+    <p>This experiment will stay in the task history as skipped and won’t run.</p>`,
+    "Skip experiment", () => api("skip-experiment", {task, job: id, revision}));
+}
+
 async function answerTurn(button) {
   const {answer, choice} = button.dataset;
   const turns = page === "turns" ? view.jobs : view.detail?.turns;
@@ -2150,6 +2193,7 @@ document.addEventListener("click", async event => {
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
     else if (data.reviewDesign) await reviewDesign(control);
+    else if (data.skip) skipExperiment(Number(data.skip));
     else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
       const dialog = $("#dialog");

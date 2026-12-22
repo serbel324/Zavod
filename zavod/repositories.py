@@ -150,6 +150,12 @@ class PullDestinationMismatch(Invalid):
         super().__init__("The previously published pull request belongs to a different repository.")
 
 
+class DirtyMergeCheckout(Invalid):
+    def __init__(self, checkout):
+        super().__init__(f"Commit or stash changes in {checkout} before merging.")
+        self.checkout = checkout
+
+
 class MergePending(Invalid):
     def __init__(self, message, *, retry_at=None):
         super().__init__(message)
@@ -2738,7 +2744,7 @@ def check_merge_checkout(checkout, base, *, run_git=git):
         raise Invalid(f"Finish the Git operation in {checkout} before merging.")
     if run_git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
                "--ignore-submodules=none"):
-        raise Invalid(f"Commit or stash changes in {checkout} before merging.")
+        raise DirtyMergeCheckout(checkout)
     head = run_git(checkout, "rev-parse", "HEAD")
     return head, untracked_paths(checkout, run_git)
 

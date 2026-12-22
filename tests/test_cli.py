@@ -24,6 +24,15 @@ class CliTest(unittest.TestCase):
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
 
+    def test_show_preserves_author_report_and_older_task_detail(self):
+        task = {"id": 8, "revision": "a" * 40, "turns": []}
+        report = {"turn": 7, "revision": task["revision"], "checks": [
+            {"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"}]}
+        for detail in (task, dict(task, author_report=report)):
+            code, stdout, stderr, _ = self.run_cli("show", "8", responses=[detail], commands=["show"])
+            self.assertEqual((code, stderr), (0, ""))
+            self.assertEqual(json.loads(stdout), detail)
+
     def test_distributed_experiment_uses_distinct_command_for_legacy_servers(self):
         query = 'SELECT "literal $value";\nSELECT 2;'
         for scenario, options, endpoint, extra in [
@@ -37,6 +46,18 @@ class CliTest(unittest.TestCase):
                                                   *options, responses=[{}], commands=[endpoint])
             self.assertEqual((code, stderr), (0, ""))
             self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
+
+    def test_skip_experiment_requires_the_selected_turns_revision(self):
+        revision = "a" * 40
+        args = ("skip-experiment", "8", "17")
+        result = dict(task=8, id=17, status="done", outcome="skipped", result_revision=revision, attempts=0)
+        code, stdout, stderr, bodies = self.run_cli(*args, "--revision", revision, responses=[result],
+                                                   commands=["skip-experiment"])
+        self.assertEqual((code, stderr, bodies), (0, "", [dict(task=8, job=17, revision=revision)]))
+        self.assertEqual(json.loads(stdout), result)
+        with self.assertRaises(SystemExit) as rejected:
+            self.run_cli(*args, responses=[])
+        self.assertEqual(rejected.exception.code, 2)
 
     def test_cluster_options_require_explicit_ydb_and_positive_host_count(self):
         args = ("experiment", "8", "SELECT 1;", "--pass-condition", "one row")

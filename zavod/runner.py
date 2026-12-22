@@ -12,7 +12,8 @@ import threading
 from .codex_rpc import query_codex
 from .guard import guarded_command
 from .models import active_profile, printable_choice, read_config, valid_model_id
-from .protocol import ACTIONS, ROLES, Invalid, result_schema, validate_result
+from .protocol import (ACTIONS, MAX_CHECK_DETAIL, MAX_CHECK_NAME, MAX_CHECKS, ROLES, Invalid, result_schema,
+                       validate_result)
 from .workspace import git
 
 
@@ -24,9 +25,18 @@ DIRECTIONS = {
     ),
     "implement": (
         "Implement the smallest change that satisfies the acceptance criteria and preserves supported behavior. "
-        "Limit review-driven rework to the task's currently open issues. Run relevant checks. "
+        "Limit review-driven rework to the task's currently open issues. Run relevant checks where permitted. "
         "If the work warrants a design review first, choose propose_design with the proposal "
         "in your message. The harness commits your work. Leave the branch selected. Explain changes and checks.\n\n"
+        "On rework, consult the previous author report and thread. Before repeating an expensive build blocked "
+        "by the environment, cheaply check whether the missing prerequisite changed. If unchanged, skip the repeat, "
+        "use feasible targeted checks within the build settings and disclose what remains unverified. "
+        "A prior check is not evidence that a different revision passed.\n\n"
+        f"On submit, give 1–{MAX_CHECKS} concise author_checks for the final worktree. Name each check "
+        f"(up to {MAX_CHECK_NAME} characters). Use passed or failed only for checks you actually ran on this version. "
+        "Use blocked for an unmet prerequisite and omitted for a skipped check. Put the reason in the detail field "
+        f"(up to {MAX_CHECK_DETAIL} characters, empty allowed for completed checks). If nothing ran, report why. "
+        "Keep scheduled experiment results separate. For other actions leave author_checks empty.\n\n"
         "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
         "the user acted on through to the write and its recorded result. Before handoff, walk through "
         "one plausible intervening change. Check that the write respects the user's intent and the "
@@ -65,13 +75,17 @@ DIRECTIONS = {
     "sceptic": (
         "Assess only the proposed blockers in turn.review_batch.candidates, numbered from 1. "
         "Read the task, acceptance criteria, user clarifications and applicable repository instructions. "
-        "Check each claim against the reviewed design in the thread or the pinned diff from task.base "
-        "to turn.revision. Work read-only, without builds or tests. Keep a finding only when concrete "
-        "evidence shows an unmet requirement or a material regression caused or exposed by the change. "
-        "Filter optional improvements, unrelated defects, duplicates and speculation. Return one verdict "
-        "per candidate in order. For keep, the reason becomes the issue. State the specific failure, "
-        "location and consequence in one sentence, leaving the remedy to the author. For filter, give "
-        "one sentence explaining why the finding can be dropped."
+        "Work read-only, without builds or tests. Independently test each premise against the reviewed "
+        "design in the thread or the pinned diff from task.base to turn.revision. Verify the requirement "
+        "or prior behavior, trace whether the trigger is reachable and check what actually fails. "
+        "Seek counterevidence such as a guard, an unsupported input or an existing issue covering the "
+        "same failure. Keep a finding only when concrete evidence proves an unmet requirement or a "
+        "material regression caused or exposed by the change. Narrow overstated claims to the proven "
+        "failure. Filter optional improvements, unrelated defects, duplicates and speculation. "
+        "There is no filtering quota. Never drop a real blocker because it is costly to fix. "
+        "Do not prescribe a fix. Return one verdict per candidate in order with a one-sentence reason. "
+        "For keep, the reason becomes the issue. State the trigger, location, decisive evidence and "
+        "consequence. For filter, identify the failed premise or decisive counterevidence."
     ),
     "experiment": (
         "Run the requested scenario at the assigned commit on the Zavod host. A local run cannot establish "
@@ -95,8 +109,11 @@ REVIEW_DIRECTIONS = (
     "are optional improvements. Use Certain when evidence establishes the finding, Possible when "
     "evidence favors it but a specific premise remains unproved, and Unsure for a hypothesis with "
     "limited or mixed evidence. Name any unresolved premise.\n\n"
-    "Propose only new, established blockers in open_issues, one self-contained entry per finding. Summarize "
-    "blockers and report nonblocking observations in message. Reassess existing open findings using "
+    "Propose only new, established blockers in open_issues. Keep each entry concise and self-contained. "
+    "Describe the smallest demonstrable failure, including the requirement or supported behavior, "
+    "triggering conditions, location, evidence and consequence. Separate genuinely distinct failures. "
+    "Leave optional remedies, implementation preferences and test plans out of the candidate. "
+    "Summarize blockers and report nonblocking observations in message. Reassess existing open findings using "
     "their IDs. Use resolve_issues only for verified fixes and dismiss_issues only for findings opened "
     "by the reviewer that you explicitly agree to dismiss. Explain each disposition in message and "
     "leave unused issue arrays empty. Choose changes when the listed blockers are the only obstacles "
@@ -345,8 +362,9 @@ def prompt(context):
         instructions += (
             " This author turn was requested to reconcile the task with a merge target. See turn.request for the target. "
             "The harness starts the merge in this worktree and preserves any partial resolution on resume. "
-            "Inspect the merge result, reconcile any remaining conflicts, and run relevant checks. List every path still "
-            "marked unmerged by Git in resolved_conflicts once you have chosen its final contents or deletion. "
+            "Inspect the merge result, reconcile any remaining conflicts, and check the final result where permitted. "
+            "List every path still marked unmerged by Git in resolved_conflicts once you have chosen its final "
+            "contents or deletion. "
             "Use exact paths relative to the worktree root, including paths whose current contents you chose "
             "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
             "resolved_conflicts array and ask for the decision you need."
