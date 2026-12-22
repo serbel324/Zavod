@@ -886,7 +886,7 @@ class Repository:
                 visible.append(pull)
         return candidates, visible
 
-    def delivery_pulls(self, tasks, *, conflicts_only=False):
+    def delivery_pulls(self, tasks, *, pin_errors=None):
         if not self.project or not tasks:
             return []
         deadline = monotonic() + GITHUB_TIMEOUT
@@ -897,10 +897,12 @@ class Repository:
             if task["pull_pins"] or task["conflict_pull"]:
                 try:
                     pin = self.destination_pin(task, repository_id, timeout=pull_lookup_timeout(deadline))
-                except PullDestinationMismatch:
-                    if not conflicts_only:
+                except (PullDestinationMismatch, GitHubError) as error:
+                    if pin_errors is None or github_read_retry(error) is not None:
                         raise
-                    # scan_branches rechecks the cached identity per conflicting task before scheduling it.
+                    # This head is omitted from the query. A later successful pin read
+                    # cannot make the incomplete candidate set safe for this task.
+                    pin_errors[task["id"]] = error
                     continue
                 if pin:
                     numbers.add(pin["number"])
@@ -1128,7 +1130,8 @@ class Repository:
             yield has_conflicts
 
     def branch_status(self, tasks, base, pulls, fetch_refs, *, history_start=None, merged_revision=None,
-                      include_published=False, check_history=True, run_git=git, automatic=False, check=None):
+                      include_published=False, check_history=True, run_git=git, automatic=False, check=None,
+                      pin_errors=None):
         repository_id = self.destination_details()["id"] if self.project else None
         result = BranchStatus(repository_id=repository_id)
         if not tasks:
@@ -1151,7 +1154,7 @@ class Repository:
         with self.conflict_probe(base, tip, run_git, automatic=automatic, check=check) as has_conflicts:
             self.scan_branches(result, tasks, heads, base, published, open_pulls, legacy_original_pulls, has_conflicts,
                                conflicts_only, history_start, include_published, check_history, run_git,
-                               retry_scan_reads=automatic and conflicts_only)
+                               retry_scan_reads=automatic and conflicts_only, pin_errors=pin_errors)
         return result
 
     def approved_heads(self, task):
@@ -1162,7 +1165,8 @@ class Repository:
         return heads
 
     def scan_branches(self, result, tasks, heads, base, published, open_pulls, legacy_original_pulls, has_conflicts,
-                      conflicts_only, history_start, include_published, check_history, run_git, *, retry_scan_reads):
+                      conflicts_only, history_start, include_published, check_history, run_git, *,
+                      retry_scan_reads, pin_errors):
         tip = result.tip
         repository_id = result.repository_id
         start_index = 0
@@ -1194,6 +1198,10 @@ class Repository:
             can_integrate = approved_head and common is not None
             # Only conflicting branches need GitHub history for post-merge scheduling.
             if conflicts_only and (not can_integrate or not has_conflicts(revision, common)):
+                continue
+            if pin_errors and task["id"] in pin_errors:
+                if result.check_error is None:
+                    result.check_error = pin_errors[task["id"]]
                 continue
             source = self.delivery_head(task) if self.project else branch
             candidates = published.get(source, ())
@@ -1583,10 +1591,11 @@ class Repository:
                 target, _ = self.auto_merge_target(destination)
             if target != base:
                 return BranchStatus()
-            pulls = self.delivery_pulls(tasks, conflicts_only=True)
+            pin_errors = {}
+            pulls = self.delivery_pulls(tasks, pin_errors=pin_errors)
             return self.branch_status(
                 tasks, base, pulls, fetch_refs, merged_revision=merged_revision,
-                run_git=run_git, automatic=automatic, check=check)
+                run_git=run_git, automatic=automatic, check=check, pin_errors=pin_errors)
 
     def integrate(self, command, task, base, *, expected_pull=None, reserve_publication_branch, remember_pr_commit,
                   remember_creation=None):

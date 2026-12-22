@@ -4652,6 +4652,12 @@ signal.pause()
             self.assertEqual(self.store.chat(task["id"])[-1]["revision"], reviewed)
 
     def test_post_merge_scan_isolates_a_stale_legacy_pin(self):
+        self.check_post_merge_legacy_pin(missing=False)
+
+    def test_post_merge_scan_isolates_a_missing_legacy_repository(self):
+        self.check_post_merge_legacy_pin(missing=True)
+
+    def check_post_merge_legacy_pin(self, *, missing):
         unpublished = self.submit("Unpublished conflict")
         stale = self.submit("Legacy publication")
         self.service.start()
@@ -4672,8 +4678,11 @@ signal.pause()
         def github(endpoint="", *args, timeout=None, project=None):
             if project:
                 self.assertEqual(project, pin["project"])
-                if unavailable:
-                    raise GitHubTimeout("Legacy repository lookup timed out")
+                if transient:
+                    raise transient
+                legacy_lookups.append(project)
+                if missing:
+                    raise GitHubError("Legacy repository not found", status=404)
                 return "2"
             if not endpoint:
                 return json.dumps(dict(id=1, node_id="R_project", base="stable", owner="team"))
@@ -4694,13 +4703,15 @@ signal.pause()
 
         with (self.scoped_pull_queries(respond) as queries, patch.object(Repository, "github", side_effect=github),
               patch.object(Repository, "branch_tip", return_value=nullcontext(target))):
-            unavailable = True
-            with self.assertRaises(MergePending):
-                scan()
-            self.assertEqual(queries, [])
-            self.assertEqual(len(self.store.delivered_tasks(path)), 2)
-            unavailable = False
+            legacy_lookups = []
+            for transient in (GitHubTimeout("Legacy repository lookup timed out"), GitHubError("Limited", status=429)):
+                with self.assertRaises(MergePending):
+                    scan()
+                self.assertEqual(queries, [])
+                self.assertEqual(len(self.store.delivered_tasks(path)), 2)
+            transient = None
             result = scan()
+        self.assertEqual(legacy_lookups, [pin["project"]])
         self.assertEqual(len(queries), 1)
         self.assertEqual(result["conflict_resolution_tasks"], [unpublished["id"]])
         self.assertIn("conflict_check_error", result)
