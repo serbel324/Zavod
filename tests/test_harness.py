@@ -9510,6 +9510,116 @@ signal.pause()
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
 
+    def test_skip_only_selected_followup_on_merged_task_across_restart(self):
+        self.service.build_slots = 0
+        task = self.submit("Keep historical experiments")["id"]
+        old = "a" * 40
+        current = "b" * 40
+        with self.store.db:
+            issue = self.store.new_issue(task, "user", "Check compatibility")
+            self.store.close_issue(task, issue, "user", "resolved", "Verified")
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Ready"), old)
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed",
+                              followup_scenario="Check old format", pass_condition="Readable"), old)
+        selected = self.cmd("jobs")[-1]
+        self.assertTrue(selected.pop("can_skip"))
+        request = dict(task=task, job=selected["id"], revision=selected["revision"])
+        self.cmd("experiment", task=task, scenario="Keep this old run", pass_condition="Works")
+        with self.store.db:
+            self.store.queue_conflict_resolution(self.store.task(task), "main", "c" * 40, None,
+                                                 job_id=self.store.next_id("jobs"))
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Updated"), current)
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed"), current)
+            self.assertTrue(self.store.mark_task_merged(task, current))
+        self.cmd("experiment", task=task, scenario="Check new format", pass_condition="Readable")
+        before = self.cmd("show", task=task)
+        history = self.cmd("chat", task=task)
+        backlog = self.service.view({"page": "build-hosts"})
+        self.assertEqual((backlog["build_slots"], backlog["queued_experiments"]), (0, 3))
+        self.assertIsNone(self.store.claim(0))
+
+        skipped = self.cmd("skip-experiment", **request)
+        self.assertEqual(skipped, dict(selected, status="done", outcome="skipped", result_revision=old))
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        with self.assertRaises(Invalid):
+            self.cmd("retry", job=selected["id"])
+        expected = [skipped if turn["id"] == selected["id"] else turn for turn in before["turns"]]
+        self.assertEqual(self.cmd("show", task=task), dict(before, turns=expected))
+        message, = self.cmd("chat", task=task)[len(history):]
+        self.assertEqual((message["speaker"], message["task"], message["job"], message["revision"]),
+                         ("user", task, selected["id"], old))
+        self.assertIn("Skipped", message["body"])
+        self.assertNotEqual(self.service.version("build-hosts"), backlog["version"])
+        self.assertEqual(self.service.view({"page": "build-hosts"})["queued_experiments"], 2)
+        self.assertEqual(self.cmd("config")["queued_experiments"], 2)
+        self.assertEqual(self.service.view({"page": "turns"})["counts"]["queued"], 2)
+        self.assertEqual(self.cmd("list", include_merged=True)[0]["turn_summary"],
+                         [dict(stage="experiment", status="queued", count=2)])
+
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("chat", task=task), [*history, message])
+        self.assertEqual(self.cmd("jobs"), expected)
+        with self.store.db:
+            for sibling in [turn for turn in expected if turn["status"] == "queued"]:
+                claimed = self.store.claim(1)
+                self.assertEqual(claimed["id"], sibling["id"])
+                self.store.finish(claimed, dict(action="pass", message="Ran"), claimed["revision"])
+            self.assertIsNone(self.store.claim(1))
+        self.assertEqual(self.store.job(selected["id"]), skipped)
+
+    def test_skip_loses_to_claim_even_after_interrupted_turn_is_requeued(self):
+        task = self.submit("Claim first")
+        with self.store.db:
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Ready"), task["revision"])
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed"), task["revision"])
+        self.cmd("experiment", task=task["id"], scenario="Race", pass_condition="Works")
+        turn = self.cmd("jobs")[-1]
+        request = dict(task=turn["task"], job=turn["id"], revision=turn["revision"])
+        self.assertTrue(turn["can_skip"])
+        history = self.cmd("chat", task=task["id"])
+        # Capacity returns between opening the confirmation and submitting it.
+        with self.service.changed, self.store.db:
+            claimed = self.store.claim(1)
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        self.assertEqual(self.store.job(turn["id"]), claimed)
+        self.close_store()
+        self.open_store()
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        self.assertEqual(self.cmd("jobs")[-1], dict(claimed, status="queued"))
+        self.assertEqual(self.cmd("chat", task=task["id"]), history)
+
+    def test_skip_rejects_wrong_identity_blocking_distributed_and_reserved_turns(self):
+        task = self.submit("Reject invalid skips")
+        task_id = task["id"]
+        revision = task["revision"]
+        other = self.cmd("draft", title="Other task")["id"]
+        with self.store.db:
+            eligible = self.store.enqueue(task_id, "experiment", revision, "Local", "Works")
+            self.store.enqueue(task_id, "experiment", revision, "Blocking", "Works", "implement")
+            self.store.enqueue(task_id, "experiment", revision, "SELECT 1", "Works",
+                               cluster=dict(deployment="ydb", min_hosts=1, labels=[]))
+            reserved = self.store.enqueue(task_id, "experiment", revision, "Reserved", "Works")
+            self.store.db.execute("INSERT INTO clusters(id,name,slice,labels) VALUES(1,'fixture','pair','[]')")
+            self.store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(1,?,'run','{}')",
+                                  (reserved,))
+        before = self.service.view({"page": "turns", "task": task_id})
+        history = self.cmd("chat", task=task_id)
+        self.assertEqual([turn["id"] for turn in before["jobs"] if turn.get("can_skip")], [eligible])
+        request = dict(task=task_id, job=eligible, revision=revision)
+        invalid = [dict(job=turn["id"]) for turn in before["jobs"] if turn["id"] != eligible]
+        invalid.extend([dict(task=other), dict(job=999), dict(job=True), dict(revision=revision[:12]),
+                        dict(revision=None), dict(repo="unknown")])
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(Invalid):
+                self.cmd("skip-experiment", **{**request, **changes})
+        self.assertEqual(self.service.view({"page": "turns", "task": task_id}), before)
+        self.assertEqual(self.cmd("chat", task=task_id), history)
+        self.assertEqual(self.store.one("SELECT job FROM reservations")["job"], reserved)
+
     def test_human_design_review_waits_and_rejects_a_stale_approval(self):
         task = self.cmd("draft", title="Review the design with a human", human_design_review=True, experiments=False)
         task_id = task["id"]

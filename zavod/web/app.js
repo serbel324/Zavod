@@ -646,14 +646,16 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.task && !compact) {
       refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
     }
-    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+    const status = turn.outcome === "skipped" ? "skipped" : turn.status;
+    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12),
+      turn.outcome && turn.outcome !== status && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
     let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
     const selectedAttempt = retries?.selected.get(turn.id);
     if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
       title = retryCheckbox(turn.id, title, retries);
     }
-    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+    let html = `<article class="entry"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
@@ -699,6 +701,8 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.status === "failed") {
       const disabled = retries?.pending ? " disabled" : "";
       html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
+    } else if (turn.can_skip) {
+      html += `<div class="actions"><button type="button" data-skip="${turn.id}">Skip</button></div>`;
     }
     return html + "</article>";
   }).join("");
@@ -1769,6 +1773,18 @@ function messageForm(kind, task) {
   });
 }
 
+function skipExperiment(id) {
+  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turn = turns?.find(item => item.id === id && item.can_skip);
+  if (!turn) return;
+  const {task, revision, request} = turn;
+  modal("Skip local follow-up?", `<p>Task #${task} · Turn #${id}</p>
+    <p class="prose">Revision <code>${escapeHTML(revision)}</code></p>
+    <p class="prose">Scenario\n${escapeHTML(request)}</p>
+    <p>This experiment will stay in the task history as skipped and won’t run.</p>`,
+    "Skip experiment", () => api("skip-experiment", {task, job: id, revision}));
+}
+
 async function answerTurn(button) {
   const {answer, choice} = button.dataset;
   const turns = page === "turns" ? view.jobs : view.detail?.turns;
@@ -2163,6 +2179,7 @@ document.addEventListener("click", async event => {
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
     else if (data.reviewDesign) await reviewDesign(control);
+    else if (data.skip) skipExperiment(Number(data.skip));
     else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
       const dialog = $("#dialog");

@@ -38,6 +38,18 @@ class CliTest(unittest.TestCase):
             self.assertEqual((code, stderr), (0, ""))
             self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
 
+    def test_skip_experiment_requires_the_selected_turns_revision(self):
+        revision = "a" * 40
+        args = ("skip-experiment", "8", "17")
+        result = dict(task=8, id=17, status="done", outcome="skipped", result_revision=revision, attempts=0)
+        code, stdout, stderr, bodies = self.run_cli(*args, "--revision", revision, responses=[result],
+                                                   commands=["skip-experiment"])
+        self.assertEqual((code, stderr, bodies), (0, "", [dict(task=8, job=17, revision=revision)]))
+        self.assertEqual(json.loads(stdout), result)
+        with self.assertRaises(SystemExit) as rejected:
+            self.run_cli(*args, responses=[])
+        self.assertEqual(rejected.exception.code, 2)
+
     def test_cluster_options_require_explicit_ydb_and_positive_host_count(self):
         args = ("experiment", "8", "SELECT 1;", "--pass-condition", "one row")
         for options in (("--label", "ssd"), ("--min-hosts", "3"), ("--deployment", "ydb", "--min-hosts", "0")):

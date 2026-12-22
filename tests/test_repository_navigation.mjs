@@ -60,6 +60,7 @@ function mockWorkspace(repositories, tasks = [], {
   const replies = [];
   const designDecisions = [];
   const retries = [];
+  const skips = [];
   const configWrites = [];
   const clusterWrites = [];
   const hostWrites = [];
@@ -264,6 +265,10 @@ function mockWorkspace(repositories, tasks = [], {
         retries.push(request);
         return Promise.resolve(retryApi?.(request) ?? {}).then(response);
       }
+      if (path === "/api/skip-experiment") {
+        return new Promise(resolve => skips.push({request: JSON.parse(body),
+          finish: () => resolve(response({})), reject: error => resolve(failure(error))}));
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -308,7 +313,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
-    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers,
+    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -1176,6 +1181,61 @@ test("Build Hosts changes local build permission and Turns shows how to resume e
   assert.match(content.innerHTML, /Allow local builds and tests in Build Hosts\. Start the server with --build-slots/);
   await renderPolicy(true, 0);
   assert.match(content.innerHTML, /Start the server with --build-slots/);
+});
+
+test("Turns confirms the pinned local follow-up and keeps the selection across live updates", async () => {
+  const repository = "/checkouts/source";
+  const revision = "a".repeat(40);
+  const selected = {id: 17, task: 8, repository, revision, request: "Read <old> & new", stage: "experiment",
+    status: "queued", attempts: 0, can_skip: true};
+  const jobs = [selected, {...selected, id: 18, can_skip: false, resume_stage: "implement"}];
+  const task = {id: 8, repository, title: "Merged", state: "merged", revision: "b".repeat(40), turns: jobs};
+  const {element, clickButton, submitForm, renderView, skips, views} = mockWorkspace([repository], [task], {
+    jobs, url: "http://localhost/?task=8&tab=turns",
+  });
+  const content = element("#content");
+  await renderView();
+  assert.match(content.innerHTML, /data-skip="17">Skip/);
+  await clickButton({skip: "17"});
+  await clickButton({action: "close"});
+  assert.deepEqual(skips, []);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.deepEqual(content.innerHTML.match(/data-skip="\d+"/g), ['data-skip="17"']);
+  await clickButton({skip: "17"});
+  const confirmation = element("#fields").innerHTML;
+  assert.match(confirmation, /Task #8 · Turn #17/);
+  assert.ok(confirmation.includes(revision));
+  assert.match(confirmation, /Read &lt;old&gt; &amp; new/);
+  assert.equal(skips.length, 0);
+
+  jobs[0] = {...selected, status: "running", attempts: 1, can_skip: false};
+  await renderView();
+  assert.doesNotMatch(content.innerHTML, /data-skip=/);
+  const stale = submitForm({});
+  assert.deepEqual(skips[0].request, {task: 8, job: 17, revision});
+  skips[0].reject("Turn already started");
+  await stale;
+  assert.equal(element("#form-error").textContent, "Turn already started");
+  await clickButton({action: "close"});
+
+  jobs.push({...selected, id: 19});
+  await renderView();
+  await clickButton({skip: "19"});
+  const pending = submitForm({});
+  await submitForm({});
+  assert.equal(skips.length, 2);
+  assert.deepEqual(skips[1].request, {task: 8, job: 19, revision});
+  const poll = views.at(-1);
+  skips[1].finish();
+  await pending;
+  assert.equal(element("#dialog").open, false);
+  assert.ok(poll.signal.aborted);
+  jobs[2] = {...jobs[2], status: "done", outcome: "skipped", can_skip: false};
+  await renderView();
+  assert.match(content.innerHTML, /badge skipped">Skipped/);
+  assert.doesNotMatch(content.innerHTML, /data-skip=|Passed|badge done/);
 });
 
 test("saving untouched local build settings preserves a concurrent change", async () => {
