@@ -73,6 +73,20 @@ def git_with_legacy_push_url(checkout, *args, **options):
 
 
 class ImplementationPrompt(unittest.TestCase):
+    def test_rework_traces_related_paths_within_open_issue_scope(self):
+        context = {
+            "task": {"experiments": False, "criteria": "Retrying PR creation must not create a duplicate."},
+            "turn": {"stage": "implement"},
+            "issues": [{"id": 7, "state": "open", "body": "A lost response can lead to duplicate automatic PRs."}],
+        }
+        instructions, serialized = prompt(context).rsplit("\n", 1)
+        self.assertEqual(json.loads(serialized), context)
+        self.assertIn("multiple supported entry points", instructions)
+        self.assertIn("trace the same requirement through each relevant path", instructions)
+        self.assertIn("including retries or recovery where applicable", instructions)
+        self.assertIn("When fixing a blocker, check other supported paths for the same cause", instructions)
+        self.assertIn("Limit review-driven rework to the task's currently open issues", instructions)
+
     def test_rework_checks_prerequisites_even_with_experiments_disabled(self):
         context = {"turn": {"stage": "implement", "merge_target": "target"}, "task": {"experiments": False},
                    "allow_local_builds": False}
@@ -98,12 +112,17 @@ class ImplementationPrompt(unittest.TestCase):
                 self.assertIn("focused regression check when warranted", instructions)
                 self.assertIn("which outcome remains unverified and why", instructions)
 
-    def test_other_stages_omit_implementation_check(self):
-        for stage in ("design", "design_review", "code_review", "experiment", "help"):
+    def test_path_checks_are_specific_to_implementation_and_code_review(self):
+        for stage in ("design", "implement", "design_review", "code_review", "sceptic", "experiment", "help"):
             with self.subTest(stage=stage):
                 context = {"turn": {"stage": stage}, "task": {"state": "active", "experiments": True}}
                 instructions, _ = prompt(context).rsplit("\n", 1)
-                self.assertNotIn("delayed or concurrent write", instructions)
+                self.assertEqual("delayed or concurrent write" in instructions, stage == "implement")
+                self.assertEqual("multiple supported entry points" in instructions, stage == "implement")
+                self.assertEqual("When fixing a blocker" in instructions, stage == "implement")
+                self.assertEqual("disprove each required outcome" in instructions, stage == "code_review")
+                self.assertEqual("cited limitation" in instructions, stage == "code_review")
+                self.assertEqual("For a confirmed defect" in instructions, stage == "code_review")
 
 
 class ReviewPrompt(unittest.TestCase):
@@ -111,6 +130,13 @@ class ReviewPrompt(unittest.TestCase):
         self.assertIn("On every code review, inspect the entire committed change", instructions)
         self.assertIn("`git diff <base> <revision>`", instructions)
         self.assertIn("task.base and turn.revision", instructions)
+        self.assertIn("Before relying on prior conclusions or passing examples, independently try to "
+                      "disprove each required outcome on this pinned diff", instructions)
+        self.assertIn("whether any cited limitation contradicts a requirement, even if previously accepted", instructions)
+        self.assertIn("For a confirmed defect, check related supported paths for the same cause in this pass",
+                      instructions)
+        self.assertIn("Report concrete evidence from affected paths together, without speculation or duplicate issues",
+                      instructions)
         self.assertIn("1. Code quality and dependencies", instructions)
         self.assertIn("2. Algorithms, protocols, and data structures", instructions)
         self.assertIn("3. Correctness", instructions)
@@ -133,14 +159,16 @@ class ReviewPrompt(unittest.TestCase):
 
     def test_re_review_reports_fixes_and_reconsiders_prior_observations(self):
         prior_review = {"job": 129, "speaker": "reviewer", "revision": "preview-v1",
-                        "body": "Issue #7: preview lowercases the branch. A stale cached target affects preview only."}
+                        "body": "Issue #7: preview lowercases the branch. Accepted limitation: preview can show "
+                                "a stale cached target."}
         for revision, update in (
             ("preview-v2", "Preserved branch spelling in preview."),
             ("publish-v3", "Preserved branch spelling and used the cached target for publication too."),
         ):
             with self.subTest(revision=revision):
                 context = {
-                    "task": {"base": "base-commit", "experiments": False},
+                    "task": {"base": "base-commit", "experiments": False,
+                             "criteria": "Preview and publication must use the current target."},
                     "turn": {"stage": "code_review", "revision": revision},
                     "thread": [prior_review, {"speaker": "author", "revision": revision, "body": update}],
                     "issues": [{"id": 7, "state": "open", "body": "Preview lowercases the branch"}],
@@ -172,6 +200,7 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertIn("Leave optional remedies, implementation preferences and test plans out", instructions)
                 self.assertIn("resolve_issues only for verified fixes", instructions)
                 self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
+                self.assertIn("The sceptic will assess new candidates", instructions)
                 self.assertIn("request a focused experiment with setup", instructions)
                 self.assertIn("put the scenario in message and its pass condition in pass_condition", instructions)
                 self.assertIn("When build_slots is zero, an experiment waits for a local build slot", instructions)
