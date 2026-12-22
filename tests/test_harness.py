@@ -1276,6 +1276,54 @@ class Harness(unittest.TestCase):
         self.assertIn("Cannot verify", result["reason"])
         self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
 
+    def test_review_does_not_claim_a_replacement_after_worktree_add(self):
+        self.check_replacement_after_worktree_add(locked=False)
+
+    def test_review_preserves_a_replacement_lock_after_worktree_add(self):
+        self.check_replacement_after_worktree_add(locked=True)
+
+    def check_replacement_after_worktree_add(self, *, locked):
+        task = self.submit("Recreate the review checkout")
+        self.service.start()
+        self.wait_idle()
+        task = self.store.task(task["id"])
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        owner = self.ws.read_worktree_owner(task)
+        git(self.repo, "worktree", "remove", str(worktree))
+        review = dict(stage="code_review", revision=task["revision"], merge_target=None)
+
+        def replace_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                # Replace even a locked checkout before prepare can pin either directory.
+                if (registration / "locked").exists():
+                    git(self.repo, "worktree", "unlock", str(worktree))
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+                if locked:
+                    git(self.repo, "worktree", "lock", "--reason", "private", str(worktree))
+            return result
+
+        with self.assertRaises(Invalid):
+            self.ws.prepare(task, review, replace_after_add)
+        self.assertEqual(self.ws.read_worktree_owner(task), owner)
+        self.assertEqual(Path(git(worktree, "rev-parse", "--absolute-git-dir")), registration)
+        self.assertFalse((registration / "zavod-owner").exists())
+        if locked:
+            self.assertEqual((registration / "locked").read_text().strip(), "private")
+            git(self.repo, "worktree", "unlock", str(worktree))
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), task["revision"])
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+
     def test_legacy_cleanup_preserves_a_replacement_before_recording_ownership(self):
         self.check_legacy_replacement(registration_only=False)
 

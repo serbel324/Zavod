@@ -1,5 +1,5 @@
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -129,6 +129,13 @@ def pinned_directory(path):
         os.close(directory)
 
 
+def release_worktree_lock(path, stream):
+    # Publication consumes the file. A later lock may already be
+    # present, including in a replacement registration.
+    if path.exists() and os.path.samestat(path.lstat(), os.fstat(stream.fileno())):
+        path.unlink()
+
+
 @contextmanager
 def worktree_lock_file(path, contents):
     with path.open("xb") as stream:
@@ -137,10 +144,24 @@ def worktree_lock_file(path, contents):
             stream.flush()
             yield stream
         finally:
-            # Publication consumes the file. A later lock may already be
-            # present, including in a replacement registration.
-            if path.exists() and os.path.samestat(path.lstat(), os.fstat(stream.fileno())):
-                path.unlink()
+            release_worktree_lock(path, stream)
+
+
+@contextmanager
+def worktree_creation_lock(registration, reason):
+    path = registration / "locked"
+    try:
+        lock = path.open("rb")
+    except FileNotFoundError as error:
+        raise Invalid(f"Missing worktree creation lock at {registration}.") from error
+    with lock:
+        if (lock.read().removesuffix(b"\n") != reason.encode()
+                or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
+            raise Invalid(f"The worktree creation lock at {registration} was replaced.")
+        try:
+            yield lock
+        finally:
+            release_worktree_lock(path, lock)
 
 
 @dataclass(frozen=True)
@@ -312,7 +333,7 @@ class Workspace:
         except TypeError as error:
             raise Invalid("Invalid Zavod worktree ownership record.") from error
 
-    def record_worktree(self, task, path, registration, checkout_fd, registration_fd):
+    def record_worktree(self, task, path, registration, checkout_fd, registration_fd, *, creation_lock=None):
         info = os.fstat(checkout_fd)
         owner = WorktreeOwner(str(registration), info.st_dev, info.st_ino, uuid4().hex)
 
@@ -323,8 +344,12 @@ class Workspace:
                 raise Invalid(f"The original Git registration at {path} was replaced.")
 
         check_identity()
-        with worktree_lock_file(registration / "locked", b"Zavod recording worktree ownership\n") as lock:
+        lock_context = (nullcontext(creation_lock) if creation_lock is not None else
+                        worktree_lock_file(registration / "locked", b"Zavod recording worktree ownership\n"))
+        with lock_context as lock:
             check_identity()
+            if not os.path.samestat((registration / "locked").lstat(), os.fstat(lock.fileno())):
+                raise Invalid(f"The worktree lock at {path} was replaced.")
             record = self.worktree_record(task)
             record.parent.mkdir(exist_ok=True)
             # Never follow a reused registration name when publishing the token.
@@ -392,14 +417,16 @@ class Workspace:
         creating = not path.exists()
         if creating:
             existing = run_git(repo, "branch", "--list", branch)
-            if existing:
-                run_git(repo, "worktree", "add", str(path), branch)
-            else:
-                run_git(repo, "worktree", "add", "-b", branch, str(path), task["base"])
+            # Git must lock the new registration before returning. A replacement
+            # can reuse both the checkout path and registration name before we pin them.
+            reason = f"Zavod creating worktree {uuid4().hex}"
+            target = (str(path), branch) if existing else ("-b", branch, str(path), task["base"])
+            run_git(repo, "worktree", "add", "--lock", "--reason", reason, *target)
             registration = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
-            with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
+            with (pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd,
+                  worktree_creation_lock(registration, reason) as lock):
                 self.validate_worktree(repo, path, run_git)
-                self.record_worktree(task, path, registration, checkout_fd, registration_fd)
+                self.record_worktree(task, path, registration, checkout_fd, registration_fd, creation_lock=lock)
         else:
             self.validate_worktree(repo, path, run_git)
         self.check(path, task, job, run_git)
