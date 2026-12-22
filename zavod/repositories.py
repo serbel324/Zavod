@@ -147,6 +147,13 @@ def history_time_remaining(deadline, now):
     return remaining
 
 
+def pull_lookup_timeout(deadline):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise GitHubTimeout("Listing open task pull requests timed out. Refresh the repository and retry.")
+    return remaining
+
+
 def remote_location(url):
     """Describe the transport without returning usernames, passwords, or query strings."""
     if re.match(r"^[a-zA-Z0-9+.-]+::", url):
@@ -799,7 +806,7 @@ class Repository:
             pin = None
             if task["pull_pins"] or task["conflict_pull"]:
                 try:
-                    pin = self.destination_pin(task, repository_id, timeout=history_time_remaining(deadline, monotonic()))
+                    pin = self.destination_pin(task, repository_id, timeout=pull_lookup_timeout(deadline))
                 except Invalid:
                     # The branch check reports an unverified legacy destination for delivered tasks.
                     pass
@@ -874,6 +881,24 @@ class Repository:
                 visible.append(pull)
         return candidates, visible
 
+    def delivery_pulls(self, tasks):
+        if not self.project or not tasks:
+            return []
+        deadline = monotonic() + GITHUB_TIMEOUT
+        repository_id = self.destination_details()["id"]
+        heads = set()
+        numbers = set()
+        for task in tasks:
+            heads.add(self.delivery_head(task))
+            if self.original_target and task["legacy_publication_branch"]:
+                heads.add(task["legacy_publication_branch"])
+            if task["pull_pins"] or task["conflict_pull"]:
+                pin = self.destination_pin(task, repository_id, timeout=pull_lookup_timeout(deadline))
+                if pin:
+                    numbers.add(pin["number"])
+        # Leave competing revisions and other bases for scan_branches to evaluate.
+        return self.query_overview_pulls(sorted(heads), sorted(numbers), deadline)
+
     def query_overview_pulls(self, heads, numbers, deadline):
         # headRefName also finds PRs from forks with the same owner as the destination.
         # Batch connections and saved numbers to keep the request size bounded.
@@ -901,13 +926,10 @@ class Repository:
                     "head: headRefName revision: headRefOid source: headRepository { nameWithOwner databaseId } "
                     "base: baseRefName }"
                 )
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    raise GitHubTimeout("Listing open task pull requests timed out. Refresh the repository and retry.")
                 try:
                     data = json.loads(self.github_api(
                         "graphql", "--include", "-f", f"query={query}", "-f", f"id={destination['node_id']}",
-                        timeout=remaining))
+                        timeout=pull_lookup_timeout(deadline)))
                 except GitHubError as error:
                     if error.status is not None or not error.response:
                         raise
@@ -918,22 +940,46 @@ class Repository:
                     if not errors or any(failure.get("type") != "NOT_FOUND" or failure.get("path") not in number_paths
                                          for failure in errors):
                         raise
+                else:
+                    if not isinstance(data, dict) or data.get("errors"):
+                        raise GitHubError("GitHub returned errors while listing task pull requests.")
+                incomplete = "GitHub returned an incomplete list of task pull requests."
                 response = (data.get("data") or {}).get("node")
-                if response is None or response["databaseId"] != destination["id"]:
+                if not isinstance(response, dict) or not response.get("databaseId"):
+                    raise GitHubError(incomplete)
+                if response["databaseId"] != destination["id"]:
                     raise Invalid("The pull request destination changed. Refresh the repository and retry.")
                 next_page = []
-                for index, (lookup, _) in enumerate(page):
-                    result = response[f"pr{index}"]
+                for index, (lookup, cursor) in enumerate(page):
+                    alias = f"pr{index}"
+                    if alias not in response:
+                        raise GitHubError(incomplete)
+                    result = response[alias]
                     if isinstance(lookup, int):
-                        rows = [result] if result else []
+                        rows = [result] if result is not None else []
                     else:
+                        if not isinstance(result, dict) or not isinstance(result.get("nodes"), list):
+                            raise GitHubError(incomplete)
                         rows = result["nodes"]
-                        if result["pageInfo"]["hasNextPage"]:
-                            next_page.append((lookup, result["pageInfo"]["endCursor"]))
+                        info = result.get("pageInfo")
+                        if not isinstance(info, dict) or not isinstance(info.get("hasNextPage"), bool):
+                            raise GitHubError(incomplete)
+                        if info["hasNextPage"]:
+                            after = info.get("endCursor")
+                            if not isinstance(after, str) or not after or after == cursor:
+                                raise GitHubError(incomplete)
+                            next_page.append((lookup, after))
                     for pull in rows:
+                        if not isinstance(pull, dict) or pull.get("state") not in ("OPEN", "CLOSED", "MERGED"):
+                            raise GitHubError(incomplete)
                         if pull.pop("state") != "OPEN":
                             continue
+                        if ("source" not in pull or "author" not in pull
+                                or not all(pull.get(key) for key in ("number", "head", "revision", "base"))):
+                            raise GitHubError(incomplete)
                         source = pull["source"] or {}
+                        if pull["source"] is not None and not source.get("databaseId"):
+                            raise GitHubError(incomplete)
                         pull.update(source=source.get("nameWithOwner"), author=(pull["author"] or {}).get("login"),
                                     source_id=source.get("databaseId"), base_id=response["databaseId"])
                         pull["same_repository"] = same_repository(pull)
@@ -1453,9 +1499,7 @@ class Repository:
 
     def check_delivery(self, task, base, fetch_refs, *, include_published=False, pinned_open=None, run_git=git,
                        automatic=False, check=None):
-        pulls = [pinned_open] if pinned_open else []
-        if self.project and pinned_open is None:
-            pulls = self.open_pulls()
+        pulls = [pinned_open] if pinned_open is not None else self.delivery_pulls([task])
         if automatic and pinned_open is None:
             # Reapproval starts a fresh merge turn. It must not create a replacement
             # PR or switch destinations for a repair already bound to an open PR.
@@ -1526,7 +1570,7 @@ class Repository:
                 target, _ = self.auto_merge_target(destination)
             if target != base:
                 return BranchStatus()
-            pulls = self.open_pulls() if self.project else []
+            pulls = self.delivery_pulls(tasks)
             return self.branch_status(
                 tasks, base, pulls, fetch_refs, merged_revision=merged_revision,
                 run_git=run_git, automatic=automatic, check=check)

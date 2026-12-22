@@ -4173,7 +4173,6 @@ signal.pause()
         competing = dict(approved_pull, number=8, revision=task["base"])
         other_fork = dict(approved_pull, number=9, source=dict(nameWithOwner="other/project", databaseId=2))
         heads = sorted([alias, previous["branch"], elsewhere["branch"], missing["branch"]])
-        queries = []
 
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
@@ -4181,15 +4180,7 @@ signal.pause()
             self.assertEqual(endpoint, "/pulls")
             return ""
 
-        run = subprocess.run
-
-        def run_gh(command, **options):
-            if command[0] != "gh":
-                return run(command, **options)
-            self.assertEqual(command[4], "graphql")
-            self.assertIn("id=R_project", command)
-            query = next(arg.removeprefix("query=") for arg in command if arg.startswith("query="))
-            queries.append(query)
+        def respond(query):
             if len(queries) == 1:
                 self.assertIn("pullRequest(number: 3)", query)
                 self.assertIn("pullRequest(number: 5)", query)
@@ -4204,19 +4195,17 @@ signal.pause()
                                         pageInfo=dict(hasNextPage=True, endCursor="next-page"))
                     node[f"pr{index}"] = response
                 body = dict(data=dict(node=node), errors=[dict(type="NOT_FOUND", path=["node", "pr1"])])
-                return subprocess.CompletedProcess(command, 1, stdout="HTTP/2 200 OK\n\n" + json.dumps(body),
+                return subprocess.CompletedProcess([], 1, stdout="HTTP/2 200 OK\n\n" + json.dumps(body),
                                                    stderr="Missing pull request")
             self.assertIn(f"headRefName: {json.dumps(alias)}", query)
             self.assertEqual(query.count("headRefName:"), 1)
             self.assertIn('after: "next-page"', query)
             self.assertNotIn("pullRequest(number:", query)
-            node = dict(databaseId=1, pr0=dict(nodes=[approved_pull], pageInfo=dict(hasNextPage=False)))
-            return subprocess.CompletedProcess(command, 0, stdout="HTTP/2 200 OK\n\n" + json.dumps(dict(data=dict(node=node))))
+            return dict(databaseId=1, pr0=dict(nodes=[approved_pull], pageInfo=dict(hasNextPage=False)))
 
-        with (patch.object(Repository, "query_overview_pulls", QUERY_OVERVIEW_PULLS),
+        with (self.scoped_pull_queries(respond) as queries,
               patch.object(Repository, "branch_tip", return_value=nullcontext(task["base"])),
-              patch.object(Repository, "github", side_effect=github),
-              patch("zavod.repositories.subprocess.run", side_effect=run_gh)):
+              patch.object(Repository, "github", side_effect=github)):
             status = self.cmd("repository-status", repo="source")
         self.assertEqual(len(queries), 2)
         self.assertEqual([(pr["number"], pr["revision"]) for pr in status["pulls"]],
@@ -4229,6 +4218,161 @@ signal.pause()
                          [dict(host="github.com", repository_id=1, base="stable", number=7, revision=revision)])
         previous_delivery = self.store.delivered_task(previous["id"], path, previous_revision, allow_merged=True)
         self.assertEqual(previous_delivery["pull_pins"][0]["revision"], previous_revision)
+
+    @contextmanager
+    def scoped_pull_queries(self, respond):
+        run = subprocess.run
+        queries = []
+
+        def run_gh(command, **options):
+            if command[0] != "gh":
+                return run(command, **options)
+            self.assertEqual(command[4], "graphql")
+            self.assertIn("id=R_project", command)
+            self.assertIn("--include", command)
+            self.assertGreater(options["timeout"], 0)
+            self.assertLessEqual(options["timeout"], repositories.GITHUB_TIMEOUT)
+            query = next(arg.removeprefix("query=") for arg in command if arg.startswith("query="))
+            queries.append(query)
+            node = respond(query)
+            if isinstance(node, subprocess.CompletedProcess):
+                return node
+            body = json.dumps(dict(data=dict(node=node)))
+            return subprocess.CompletedProcess(command, 0, stdout="HTTP/2 200 OK\n\n" + body)
+
+        with (patch.object(Repository, "query_overview_pulls", QUERY_OVERVIEW_PULLS),
+              patch("zavod.repositories.subprocess.run", side_effect=run_gh)):
+            yield queries
+
+    def test_delivery_queries_only_the_reserved_fork_head_and_destination_pin(self):
+        task = self.submit("Publish from a reserved fork ref")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        remotes, details, _ = self.configure_fork_remotes()
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        details[original]["node_id"] = "R_project"
+        alias = task["branch"] + "-2"
+        head = "zavod-upstream/1/" + alias
+        request = dict(repo="source", project=original, source_project=fork, base="stable",
+                       task=task["id"], revision=revision)
+        previous = task["base"]
+        pin = dict(host="github.com", repository_id=1, number=7, base="stable", revision=previous)
+        with self.store.db:
+            delivery = self.store.delivered_task(task["id"], str(self.repo), revision)
+            self.store.set_publication_branch(delivery, alias, target="original", head=head)
+            self.store.remember_pull(delivery, dict(pin, repository_id=2, number=8))
+            self.store.remember_pull(self.store.delivered_task(task["id"], str(self.repo), revision), pin)
+        pull = dict(number=7, state="OPEN", head=head, base="stable", revision=previous, draft=False,
+                    source=dict(nameWithOwner="team/fork", databaseId=2), author=None, title="Previous delivery")
+
+        def github(repository, endpoint="", *args, timeout=None, project=None):
+            if not endpoint:
+                return json.dumps(details[(project or repository.project).casefold()])
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            self.assertIn(f"head=team:{head}", args)
+            return ""
+
+        def respond(query):
+            self.assertEqual(query.count("headRefName:"), 1)
+            self.assertIn(f'headRefName: "{head}", first: 100', query)
+            self.assertEqual(query.count("pullRequest(number:"), 1)
+            self.assertIn("pr0: pullRequest(number: 7)", query)
+            return dict(databaseId=1, pr0=pull, pr1=dict(nodes=[pull], pageInfo=dict(hasNextPage=False)))
+
+        with (patch.object(Repository, "github", autospec=True, side_effect=github),
+              self.scoped_pull_queries(respond) as queries):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            for command in ("create-pr", "resolve-conflicts"):
+                with self.assertRaises(Invalid):
+                    self.cmd(command, **request)
+            # GitHub still reports the old PR revision after a teammate moved the fork ref.
+            ref = "refs/heads/" + head
+            git(self.repo, "commit", "--allow-empty", "-qm", "Concurrent change")
+            competing = git(self.repo, "rev-parse", "HEAD")
+            git(self.repo, "push", str(remotes["origin"]), f"HEAD:{ref}")
+            with self.assertRaises(Invalid):
+                self.cmd("update-pr", **request, number=7, pull_revision=previous)
+            self.assertEqual(git(remotes["origin"], "rev-parse", ref), competing)
+            delivery = self.store.delivered_task(task["id"], str(self.repo), revision)
+            self.assertIn(pin, delivery["pull_pins"])
+            git(remotes["origin"], "update-ref", ref, previous, competing)
+            self.assertEqual(self.cmd("update-pr", **request, number=7, pull_revision=previous), {"number": 7})
+            self.assertEqual(git(remotes["origin"], "rev-parse", ref), revision)
+            delivery = self.store.delivered_task(task["id"], str(self.repo), revision)
+            self.assertIn(dict(pin, revision=revision), delivery["pull_pins"])
+            self.assertEqual(len(queries), 4)
+
+    def test_delivery_paginates_only_the_task_head_and_requires_every_page(self):
+        task = self.submit("Find a release PR on the second scoped page")
+        self.service.start()
+        self.wait_idle()
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        revision = self.store.task(task["id"])["revision"]
+        delivery = self.store.delivered_task(task["id"], str(self.repo), revision)
+        head = task["branch"]
+        request = dict(repo="source", project="github.com/team/project", base="stable", task=task["id"], revision=revision)
+        pull = dict(number=7, state="OPEN", head=head, base="release", revision=revision, draft=False,
+                    source=dict(nameWithOwner="team/project", databaseId=1), author=None, title="Release PR")
+        others = [dict(pull, number=100 + index, source=dict(databaseId=index + 2, nameWithOwner=f"fork{index}/project"))
+                  for index in range(100)]
+
+        def github(endpoint="", *args, timeout=None):
+            if not endpoint:
+                return json.dumps(dict(base="stable", owner="team", id=1, node_id="R_project"))
+            if endpoint == "/pulls/7":
+                return json.dumps(dict(pull, state="open", base="stable", merged=False, source_id=1, base_id=1))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            self.assertIn(f"head=team:{head}", args)
+            return ""
+
+        def respond(query):
+            self.assertEqual(query.count("pullRequests("), 1)
+            self.assertIn(f'pullRequests(states: [OPEN], headRefName: "{head}", first: 100', query)
+            self.assertNotIn("pullRequest(number:", query)
+            scoped = [row for row in upstream if row["head"] == head]
+            if "after:" not in query:
+                return dict(databaseId=1, pr0=dict(nodes=scoped[:100], pageInfo=dict(hasNextPage=True, endCursor="next")))
+            self.assertIn('after: "next"', query)
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("gh", 60)
+            if failure == "throttled":
+                return subprocess.CompletedProcess([], 1, stdout="HTTP/2 429 Error\nRetry-After: 90\n\n{}", stderr="Limited")
+            if failure == "partial":
+                return dict(databaseId=1)
+            if failure == "missing cursor":
+                return dict(databaseId=1, pr0=dict(nodes=[], pageInfo=dict(hasNextPage=True, endCursor=None)))
+            if failure == "missing source ID":
+                return dict(databaseId=1, pr0=dict(nodes=[dict(pull, source={})], pageInfo=dict(hasNextPage=False)))
+            return dict(databaseId=1, pr0=dict(nodes=scoped[100:], pageInfo=dict(hasNextPage=False)))
+
+        repository = Repository(self.repo)
+        failure = None
+        with (self.scoped_pull_queries(respond) as queries, patch.object(Repository, "github", side_effect=github),
+              patch.object(Repository, "branch_tip", return_value=nullcontext(task["base"])),
+              patch.object(Repository, "create_pr") as create, ExitStack() as refs):
+            for pages in (1, 20):
+                upstream = others + [dict(head=f"unrelated-{index}") for index in range(pages * 100)] + [pull]
+                queries.clear()
+                with self.assertRaisesRegex(Invalid, "no longer ready"):
+                    self.cmd("create-pr", **request)
+                self.assertEqual(len(queries), 2)
+            queries.clear()
+            repository.conflicts_after_merge([], "stable", task["base"], refs)
+            destination = dict(project=request["project"], repository_id=1, base="stable", number=7, head=head)
+            _, status = repository.auto_merge_status(delivery, destination, refs)
+            self.assertEqual(status.ready[0].entry["pull"]["number"], 7)
+            self.assertEqual(queries, [])
+            for failure in ("timeout", "throttled", "partial", "missing cursor", "missing source ID"):
+                with self.subTest(failure=failure), self.assertRaises((GitHubTimeout, GitHubError)):
+                    self.cmd("create-pr", **request)
+                with self.assertRaises(MergePending) as pending:
+                    repository.auto_merge_status(delivery, None, refs)
+                if failure == "throttled":
+                    self.assertIsNotNone(pending.exception.retry_at)
+            create.assert_not_called()
 
     def test_merge_pull_pins_reviewed_request_and_rechecks_provider_state(self):
         task = self.submit("merge the approved GitHub pull request")
@@ -8205,23 +8349,30 @@ signal.pause()
         git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
         pull = dict(number=8, head=task["branch"], base="stable", base_revision=task["base"], draft=False,
                     state="open", mergeable=True, commits=1, source_id=1, base_id=1, merged=False, merge_revision=None)
-        competing_pull = dict(number=9, head=conflicting["branch"], base="stable", draft=False, state="open",
-                              source_id=1, base_id=1, revision=conflicting["base"])
+        competing_pull = dict(number=9, head=conflicting["branch"], base="stable", draft=False, state="OPEN",
+                              source=dict(nameWithOwner="team/project", databaseId=1), author=None,
+                              revision=conflicting["base"])
         writes = []
         failed_reads = []
         now = time()
         rate_limit = int(now) + 3600
 
+        def respond(query):
+            head = conflicting["branch"] if pull["merged"] else task["branch"]
+            self.assertEqual(query.count("headRefName:"), 1)
+            self.assertIn(f'headRefName: "{head}"', query)
+            self.assertNotIn("pullRequest(number:", query)
+            if pull["merged"] and not failed_reads:
+                failed_reads.append("listing")
+                return subprocess.CompletedProcess([], 1, stdout="HTTP/2 503 Error\n\n{}", stderr="Unavailable")
+            nodes = [competing_pull] if pull["merged"] else []
+            return dict(databaseId=1, pr0=dict(nodes=nodes, pageInfo=dict(hasNextPage=False)))
+
         def github(endpoint="", *args, timeout=None):
             if not endpoint:
-                return json.dumps(dict(base="stable", owner="team", id=1, squash=True))
+                return json.dumps(dict(base="stable", owner="team", id=1, node_id="R_project", squash=True))
             if endpoint == "/rules/branches/stable?per_page=100":
                 return ""
-            if endpoint.startswith("/pulls?"):
-                if pull["merged"] and not failed_reads:
-                    failed_reads.append("listing")
-                    raise GitHubError("Temporarily unavailable", status=503)
-                return json.dumps(competing_pull) if pull["merged"] else ""
             if endpoint == "/pulls" and "state=closed" in args:
                 if pull["merged"] and failed_reads == ["listing"]:
                     failed_reads.append("history")
@@ -8255,6 +8406,7 @@ signal.pause()
         with (patch("zavod.service.time", side_effect=lambda: now),
               patch("zavod.store.time", side_effect=lambda: now),
               patch("zavod.repositories.network_git", side_effect=network),
+              self.scoped_pull_queries(respond),
               patch.object(Repository, "github", side_effect=github)):
             self.service.start()
             for attempt, deadline in ((["listing"], now + 30), (["listing", "history"], rate_limit),
@@ -8316,8 +8468,7 @@ signal.pause()
             git(self.repo, "commit", "-qm", "Another PR lands outside Zavod")
             git(self.repo, "push", str(remote), "main:stable")
             # The PR disappears between the periodic scan and the new merge turn.
-            with (patch.object(Repository, "query_overview_pulls", return_value=[pull]),
-                  patch.object(Repository, "open_pulls", return_value=[])):
+            with patch.object(Repository, "query_overview_pulls", side_effect=[[pull], []]):
                 self.service.check_pulls(path)
                 self.wait_idle()
             repaired = self.cmd("show", task=task["id"])
