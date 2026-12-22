@@ -4651,6 +4651,63 @@ signal.pause()
             self.assertNotIn("auto_update", pin)
             self.assertEqual(self.store.chat(task["id"])[-1]["revision"], reviewed)
 
+    def test_post_merge_scan_isolates_a_stale_legacy_pin(self):
+        unpublished = self.submit("Unpublished conflict")
+        stale = self.submit("Legacy publication")
+        self.service.start()
+        self.wait_idle()
+        self.cmd("halt")
+        path = str(self.repo)
+        approved = self.store.task(unpublished["id"])["revision"]
+        revision = self.store.task(stale["id"])["revision"]
+        pin = dict(project="github.com/team/old", number=7, base="stable", revision=revision)
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(pin), stale["id"]))
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        (self.repo / "feature").write_text("Merged change\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflicts with both deliveries")
+        target = git(self.repo, "rev-parse", "HEAD")
+
+        def github(endpoint="", *args, timeout=None, project=None):
+            if project:
+                self.assertEqual(project, pin["project"])
+                if unavailable:
+                    raise GitHubTimeout("Legacy repository lookup timed out")
+                return "2"
+            if not endpoint:
+                return json.dumps(dict(id=1, node_id="R_project", base="stable", owner="team"))
+            self.assertEqual(endpoint, "/pulls")
+            self.assertIn("state=closed", args)
+            return ""
+
+        def respond(query):
+            self.assertNotIn("pullRequest(number:", query)
+            self.assertEqual(query.count("headRefName:"), 1)
+            self.assertIn(f'headRefName: "{unpublished["branch"]}"', query)
+            return dict(databaseId=1, pr0=dict(nodes=[], pageInfo=dict(hasNextPage=False)))
+
+        def scan():
+            with ExitStack() as refs:
+                return self.service.schedule_post_merge_conflicts(Repository(self.repo), path, "stable", target, refs,
+                                                                  automatic=True)
+
+        with (self.scoped_pull_queries(respond) as queries, patch.object(Repository, "github", side_effect=github),
+              patch.object(Repository, "branch_tip", return_value=nullcontext(target))):
+            unavailable = True
+            with self.assertRaises(MergePending):
+                scan()
+            self.assertEqual(queries, [])
+            self.assertEqual(len(self.store.delivered_tasks(path)), 2)
+            unavailable = False
+            result = scan()
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(result["conflict_resolution_tasks"], [unpublished["id"]])
+        self.assertIn("conflict_check_error", result)
+        job = self.cmd("show", task=unpublished["id"])["turns"][-1]
+        self.assertEqual((job["revision"], job["merge_target"], job["status"]), (approved, target, "queued"))
+        self.assertEqual(self.store.delivered_task(stale["id"], path, revision)["conflict_pull"], pin)
+
     def test_post_merge_conflict_preserves_manual_and_automatic_publication(self):
         manual = self.submit("Manual repair")
         automatic = self.submit("Automatic repair")

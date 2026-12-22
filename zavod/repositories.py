@@ -104,6 +104,11 @@ class GitRemoteTimeout(Invalid):
     pass
 
 
+class PullDestinationMismatch(Invalid):
+    def __init__(self):
+        super().__init__("The previously published pull request belongs to a different repository.")
+
+
 class MergePending(Invalid):
     def __init__(self, message, *, retry_at=None):
         super().__init__(message)
@@ -727,9 +732,9 @@ class Repository:
                     if self.fork and old_id is not None:
                         other = self.fork.upstream.details if not self.original_target else self.source_details
                         if old_id != other["id"]:
-                            raise Invalid("The previously published pull request belongs to a different repository.")
+                            raise PullDestinationMismatch()
         if not self.fork_identity and (pin or task["pull_pins"]):
-            raise Invalid("The previously published pull request belongs to a different repository.")
+            raise PullDestinationMismatch()
         return None
 
     def closed_pull(self, number, repository_id, *, timeout):
@@ -881,7 +886,7 @@ class Repository:
                 visible.append(pull)
         return candidates, visible
 
-    def delivery_pulls(self, tasks):
+    def delivery_pulls(self, tasks, *, conflicts_only=False):
         if not self.project or not tasks:
             return []
         deadline = monotonic() + GITHUB_TIMEOUT
@@ -889,13 +894,21 @@ class Repository:
         heads = set()
         numbers = set()
         for task in tasks:
+            if task["pull_pins"] or task["conflict_pull"]:
+                try:
+                    pin = self.destination_pin(task, repository_id, timeout=pull_lookup_timeout(deadline))
+                except PullDestinationMismatch:
+                    if not conflicts_only:
+                        raise
+                    # scan_branches rechecks the cached identity per conflicting task before scheduling it.
+                    continue
+                if pin:
+                    numbers.add(pin["number"])
             heads.add(self.delivery_head(task))
             if self.original_target and task["legacy_publication_branch"]:
                 heads.add(task["legacy_publication_branch"])
-            if task["pull_pins"] or task["conflict_pull"]:
-                pin = self.destination_pin(task, repository_id, timeout=pull_lookup_timeout(deadline))
-                if pin:
-                    numbers.add(pin["number"])
+        if not heads:
+            return []
         # Leave competing revisions and other bases for scan_branches to evaluate.
         return self.query_overview_pulls(sorted(heads), sorted(numbers), deadline)
 
@@ -1570,7 +1583,7 @@ class Repository:
                 target, _ = self.auto_merge_target(destination)
             if target != base:
                 return BranchStatus()
-            pulls = self.delivery_pulls(tasks)
+            pulls = self.delivery_pulls(tasks, conflicts_only=True)
             return self.branch_status(
                 tasks, base, pulls, fetch_refs, merged_revision=merged_revision,
                 run_git=run_git, automatic=automatic, check=check)
