@@ -13,6 +13,9 @@ from .ssh_hosts import host_key, host_values
 
 GENERATED_TITLE_CHARS = 80
 PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publication_branch"}
+SKIPPABLE_EXPERIMENT = """j.stage='experiment' AND j.status='queued' AND j.attempts=0
+                          AND j.task IS NOT NULL AND j.revision IS NOT NULL AND j.resume_stage IS NULL
+                          AND j.cluster IS NULL AND NOT EXISTS (SELECT 1 FROM reservations WHERE job=j.id)"""
 
 
 def load_delivery(task):
@@ -30,6 +33,8 @@ def load_model_info(record):
 
 
 def load_turn(record):
+    # Task detail exposes just the matching report, not a copy of every prior check.
+    record.pop("author_checks", None)
     for key in ("cluster", "assignment"):
         if value := record.pop(key, None):
             record[key] = json.loads(value)
@@ -104,7 +109,7 @@ class Store:
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
                 resume_stage TEXT, status TEXT NOT NULL DEFAULT 'queued', error TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT, result_revision TEXT, author_checks TEXT,
                 merge_target TEXT, auto_merge_destination TEXT, auto_merge_scan_revision TEXT,
                 retry_at REAL NOT NULL DEFAULT 0, input_request TEXT, model_info TEXT, review_batch TEXT,
                 request_message INTEGER REFERENCES messages(id) ON DELETE SET NULL,
@@ -155,7 +160,7 @@ class Store:
             if "human_design_review" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
-            for column in ("cluster", "assignment"):
+            for column in ("cluster", "assignment", "author_checks"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
@@ -661,18 +666,49 @@ class Store:
     def job(self, job_id):
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
+    def latest_author_report(self, task_id):
+        # A submission can create a commit (including a merge) after the agent replies.
+        row = self.db.execute("""SELECT id,result_revision,author_checks FROM jobs
+                                 WHERE task=? AND stage='implement' AND status='done' AND outcome='submit'
+                                 ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+        if not row or not row["author_checks"] or not row["result_revision"]:
+            return None
+        return {"turn": row["id"], "revision": row["result_revision"], "checks": json.loads(row["author_checks"])}
+
+    def author_report(self, task_id, revision):
+        report = self.latest_author_report(task_id)
+        if report and report["revision"] == revision:
+            return report
+        return None
+
     def turns(self, *, task=None, repository=None):
-        turns = self.rows("""SELECT j.*, m.body AS proposal FROM jobs j LEFT JOIN messages m
+        turns = self.rows(f"""SELECT j.*, m.body AS proposal, ({SKIPPABLE_EXPERIMENT}) AS can_skip
+                             FROM jobs j LEFT JOIN messages m
                                ON m.id=j.request_message AND j.stage='human_design_review' AND j.status='waiting_input'
                              WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) ORDER BY j.id""",
                           task, task, repository, repository)
         for turn in turns:
             load_turn(turn)
+            if turn.pop("can_skip"):
+                turn["can_skip"] = True
             if turn["proposal"] is None:
                 del turn["proposal"]
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
+
+    def skip_experiment(self, task_id, data):
+        job_id = integer(data.get("job"), "job")
+        revision = nonempty(data.get("revision"), "revision")
+        # A follow-up stays pinned even if the task has since delivered a newer revision.
+        updated = self.db.execute(f"""UPDATE jobs AS j SET status='done',outcome='skipped',result_revision=revision
+                                      WHERE j.id=? AND j.task=? AND j.revision=? AND {SKIPPABLE_EXPERIMENT}""",
+                                  (job_id, task_id, revision))
+        if not updated.rowcount:
+            raise Invalid("No matching unstarted local follow-up is queued. Refresh Turns and check the revision.")
+        self.message(task_id, "user", f"Skipped local follow-up experiment turn #{job_id} without running it.",
+                     revision, job_id)
+        return self.job(job_id)
 
     def turn_attempts(self, ids, repository):
         ids = sorted(set(ids))
@@ -903,8 +939,11 @@ class Store:
         task_id = task["id"]
         if cmd == "delete":
             return self.delete_task(task_id)
+        if cmd == "skip-experiment":
+            return self.skip_experiment(task_id, data)
         if cmd == "show":
-            return {**task, "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
+            return {**task, "author_report": self.author_report(task_id, task["revision"]),
+                    "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
         if cmd == "edit":
@@ -1073,8 +1112,13 @@ class Store:
         if job["stage"] == "experiment" and job["request_message"] is not None:
             # A blocking experiment's scenario is already in its requesting turn's message.
             job = {**job, "request": f"Run the scenario in message #{job['request_message']}."}
-        return {"task": self.task(task_id) if task_id is not None else None, "turn": job,
-                "thread": history, "issues": self.issues(task_id)}
+        context = {"task": self.task(task_id) if task_id is not None else None, "turn": job,
+                   "thread": history, "issues": self.issues(task_id)}
+        if job["stage"] == "implement":
+            context["previous_author_report"] = self.latest_author_report(task_id)
+        elif job["stage"] == "code_review":
+            context["author_report"] = self.author_report(task_id, job["revision"])
+        return context
 
     def finish_auto_merge(self, job, outcome, message=None):
         updated = self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,
@@ -1186,8 +1230,9 @@ class Store:
             request = json.dumps({"question": message, "options": options})
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
         message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
-        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=? WHERE id=?",
-                        (action, revision, turn))
+        checks = result.get("author_checks") if stage == "implement" and action == "submit" else None
+        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=? WHERE id=?",
+                        (action, revision, json.dumps(checks) if checks else None, turn))
         if stage == "help":
             return
         if stage == "experiment":

@@ -31,6 +31,7 @@ const replyDrafts = new Map();
 let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
+const pendingRepositoryStatuses = new Map();
 let taskDiff = null;
 let hostsMarkup = null;
 let quotaRequest = null;
@@ -57,7 +58,10 @@ function readTaskRoute(search) {
 
 function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
-  if (handoffToken) token = handoffToken;
+  if (handoffToken && handoffToken !== token) {
+    pendingRepositoryStatuses.clear();
+    token = handoffToken;
+  }
   if ($("#dialog").open) $("#dialog").close();
   const linkedTask = readTaskRoute(location.search);
   const saved = history.state;
@@ -119,6 +123,7 @@ function disconnect(message = "") {
   discussionHidden = false;
   selectedRepository = "";
   repositoryPanel = null;
+  pendingRepositoryStatuses.clear();
   hostsMarkup = null;
   repositoryMessages.clear();
   turnsRepository = "";
@@ -284,6 +289,19 @@ function reviewIcon(name) {
   return `<svg class="review-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${reviewPaths[name]}"/></svg>`;
 }
 
+function authorChecks(task) {
+  const report = task.author_report;
+  if (!task.revision || report?.revision !== task.revision || !report.checks?.length) {
+    return '<p class="hint">No author report for this revision.</p>';
+  }
+  const rows = report.checks.map(({check, outcome, detail}) => {
+    const status = ["passed", "failed", "blocked", "omitted"].includes(outcome) ? outcome : "unknown";
+    return `<dt>${badge(status)}</dt><dd>${escapeHTML(check)}${detail ? ` — ${escapeHTML(detail)}` : ""}</dd>`;
+  });
+  return `<section><h3>Author-reported checks <span class="meta">· Turn #${escapeHTML(report.turn)}
+    · ${escapeHTML(report.revision.slice(0, 12))}</span></h3><dl class="refs author-checks">${rows.join("")}</dl></section>`;
+}
+
 function overview(task) {
   let designReview = task.design ? "Requested" : "Author’s discretion";
   if (task.human_design_review) designReview = "Human approval required";
@@ -301,6 +319,7 @@ function overview(task) {
     ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse(), {compact: true})}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
+    ${draft ? "" : authorChecks(task)}
     ${draft ? `<dl class="refs">${autoMerge}</dl>` : ""}
     <details class="task-facts"><summary>${reviewIcon("branch")}
       <span class="mono">${escapeHTML(task.branch || repoName(task.repository))}</span>
@@ -428,8 +447,9 @@ function diffPath(header) {
 
 function diffFile(lines, locations) {
   const header = lines[0];
-  const file = {added: 0, removed: 0};
+  const file = {header, added: 0, removed: 0};
   const headers = [];
+  const metadata = [];
   let before;
   let after;
   let oldLine;
@@ -445,6 +465,8 @@ function diffFile(lines, locations) {
       continue;
     }
     if (oldLine === undefined) {
+      // Git's full index identifies both blobs, including binary changes. Keep paths and modes too.
+      metadata.push(line);
       if (line.startsWith("--- ")) before = diffPath(line);
       else if (line.startsWith("+++ ")) after = diffPath(line);
       else if (line.startsWith("rename from ")) before = line.slice(12);
@@ -486,6 +508,7 @@ function diffFile(lines, locations) {
   }
   file.rows = rows.join("");
   file.headers = headers.join("\n");
+  file.version = metadata.join("\n");
   return file;
 }
 
@@ -493,11 +516,20 @@ function diffStats({added, removed}) {
   return `<span class="diff-stats"><span>+${added}</span> <span>−${removed}</span></span>`;
 }
 
-function diffMarkup({diff, truncated}, locations) {
-  if (!diff) return '<p class="hint">No committed changes.</p>';
+function forgetAbsentViewedFiles(prefix, viewFiles) {
+  const present = new Set(viewFiles.map(file => file.key));
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(prefix) && !present.has(key)) localStorage.removeItem(key);
+    }
+  } catch { /* The diff remains usable when browser storage is blocked. */ }
+}
+
+function diffMarkup({diff, truncated}, panel) {
+  const {locations, viewFiles} = panel;
   // Bound the number of highlighted rows even for patches full of short lines.
   const lineLimit = 10000;
-  const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
+  const lines = diff ? diff.replace(/\n$/, "").split("\n", lineLimit + 1) : [];
   const partial = truncated || lines.length > lineLimit;
   const groups = [];
   for (const line of lines.slice(0, lineLimit)) {
@@ -509,10 +541,27 @@ function diffMarkup({diff, truncated}, locations) {
   const sections = files.map((file, index) => {
     totals.added += file.added;
     totals.removed += file.removed;
-    return `<details class="diff-file" id="diff-file-${index}" open>
-      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}</summary>
+    // A clipped file may show more lines in the next comparison, even if its blob is unchanged.
+    const clipped = partial && index === files.length - 1;
+    const key = panel.viewPrefix + file.header;
+    const version = file.version + (clipped ? "\npartial " + panel.revision : "");
+    viewFiles.push({key, version});
+    let viewed = false;
+    try {
+      const saved = localStorage.getItem(key);
+      viewed = saved === version;
+      // Forget superseded marks even if the user never checks the replacement before a revert.
+      if (saved && !viewed) localStorage.removeItem(key);
+    } catch { /* The diff remains usable when browser storage is blocked. */ }
+    return `<details class="diff-file" id="diff-file-${index}"${viewed ? "" : " open"}>
+      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
+        <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${escapeHTML(file.name)}"${viewed ? " checked" : ""}>Viewed</label>
+      </summary>
       <div class="task-diff">${file.rows}</div></details>`;
   });
+  // Only a complete comparison proves that an omitted file is no longer changed.
+  if (!partial) forgetAbsentViewedFiles(panel.viewPrefix, viewFiles);
+  if (!diff) return '<p class="hint">No committed changes.</p>';
   const options = files.map((file, index) =>
     `<option value="${index}">${escapeHTML(file.name)} (+${file.added} −${file.removed})</option>`);
   return `${partial ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : ""}
@@ -531,14 +580,22 @@ function comparisonKey({id, repository, base, revision}) {
 
 function committedChanges(task) {
   const {id, repository, base, revision} = task;
-  if (!base || !revision || base === revision) return '<p class="hint">No committed changes yet.</p>';
+  const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
+  if (!base || !revision || base === revision) {
+    taskDiff = null;
+    if (base && base === revision) forgetAbsentViewedFiles(viewPrefix, []);
+    return '<p class="hint">No committed changes yet.</p>';
+  }
   if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
   const key = comparisonKey(task);
   if (taskDiff?.key !== key) {
-    const panel = {key, locations: [], html: '<p class="meta" role="status">Loading changes…</p>'};
+    const panel = {key, revision, locations: [], viewPrefix, viewFiles: [],
+      html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision})
-      .then(result => { panel.html = diffMarkup(result, panel.locations); })
+      .then(result => {
+        if (taskDiff === panel) panel.html = diffMarkup(result, panel);
+      })
       .catch(error => {
         panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
       })
@@ -603,14 +660,16 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.task && !compact) {
       refs.push(`<a data-task-link="turn-${escapeHTML(turn.id)}" href="${escapeHTML(taskUrl(turn.task, "turns"))}">Task #${escapeHTML(turn.task)}</a>`);
     }
-    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12), turn.outcome && label(turn.outcome)]
+    const status = turn.outcome === "skipped" ? "skipped" : turn.status;
+    if (!compact) refs.push(...[repoName(turn.repository), turn.revision?.slice(0, 12),
+      turn.outcome && turn.outcome !== status && label(turn.outcome)]
       .filter(Boolean).map(escapeHTML));
     let title = `<strong>${escapeHTML(label(turn.stage))}</strong>`;
     const selectedAttempt = retries?.selected.get(turn.id);
     if (retries && (turn.status === "failed" || selectedAttempt !== undefined)) {
       title = retryCheckbox(turn.id, title, retries);
     }
-    let html = `<article class="entry"><div class="turn-heading">${badge(turn.status)}
+    let html = `<article class="entry"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
     if (selectedAttempt !== undefined && selectedAttempt !== turn.attempts) {
       html += `<p class="hint" data-retry-attempt>Selected attempt ${selectedAttempt}. Current attempt ${turn.attempts}.</p>`;
@@ -656,6 +715,8 @@ function turnList(turns, {retries, compact = false} = {}) {
     if (turn.status === "failed") {
       const disabled = retries?.pending ? " disabled" : "";
       html += `<div class="actions"><button data-retry="${turn.id}" data-attempt="${turn.attempts}"${disabled}>Retry turn</button></div>`;
+    } else if (turn.can_skip) {
+      html += `<div class="actions"><button type="button" data-skip="${turn.id}">Skip</button></div>`;
     }
     return html + "</article>";
   }).join("");
@@ -931,13 +992,21 @@ function repositoriesPage(path) {
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
-    const panel = {key, path, focusedTaskLink};
-    repositoryPanel = panel;
-    api("repository-status", {repo: path}).then(result => { panel.result = result; })
-      .catch(error => { panel.error = error.message; })
-      .finally(() => { if (view && page === "repositories" && repositoryPanel === panel) paint(); });
+    repositoryPanel = {key, path, focusedTaskLink};
   }
   const {result, error} = repositoryPanel;
+  if (result === undefined && error === undefined && !pendingRepositoryStatuses.has(path)) {
+    // Refreshes replace the panel. Only the latest panel still needs a request when this one settles.
+    const panel = repositoryPanel;
+    pendingRepositoryStatuses.set(path, panel);
+    api("repository-status", {repo: path}).then(result => { panel.result = result; })
+      .catch(error => { panel.error = error.message; })
+      .finally(() => {
+        if (pendingRepositoryStatuses.get(path) !== panel) return;
+        pendingRepositoryStatuses.delete(path);
+        if (page === "repositories" && repositoryPanel?.path === path) paint();
+      });
+  }
   const message = repositoryMessages.get(path);
   const head = `<section class="panel repository-summary"><div class="panel-head">
     <span class="meta mono">${escapeHTML(path)}</span><div class="actions">
@@ -1718,6 +1787,18 @@ function messageForm(kind, task) {
   });
 }
 
+function skipExperiment(id) {
+  const turns = page === "turns" ? view.jobs : view.detail?.turns;
+  const turn = turns?.find(item => item.id === id && item.can_skip);
+  if (!turn) return;
+  const {task, revision, request} = turn;
+  modal("Skip local follow-up?", `<p>Task #${task} · Turn #${id}</p>
+    <p class="prose">Revision <code>${escapeHTML(revision)}</code></p>
+    <p class="prose">Scenario\n${escapeHTML(request)}</p>
+    <p>This experiment will stay in the task history as skipped and won’t run.</p>`,
+    "Skip experiment", () => api("skip-experiment", {task, job: id, revision}));
+}
+
 async function answerTurn(button) {
   const {answer, choice} = button.dataset;
   const turns = page === "turns" ? view.jobs : view.detail?.turns;
@@ -2112,6 +2193,7 @@ document.addEventListener("click", async event => {
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
     else if (data.reviewDesign) await reviewDesign(control);
+    else if (data.skip) skipExperiment(Number(data.skip));
     else if (data.retry) { await api("retry", {job: Number(data.retry), attempt: Number(data.attempt)}); }
     else if (data.schedule) {
       const dialog = $("#dialog");
@@ -2194,6 +2276,17 @@ $("#content").addEventListener("submit", async event => {
 
 $("#content").addEventListener("change", async event => {
   const {target} = event;
+  if (target.dataset?.viewed !== undefined) {
+    const {key, version} = taskDiff.viewFiles[Number(target.dataset.viewed)];
+    target.closest(".diff-file").open = !target.checked;
+    try {
+      if (target.checked) localStorage.setItem(key, version);
+      else if (localStorage.getItem(key) === version) localStorage.removeItem(key);
+    } catch {
+      notice("Could not save viewed files in this browser.");
+    }
+    return;
+  }
   if (target.id === "diff-jump" && target.value) {
     const file = $(`#diff-file-${Number(target.value)}`);
     target.value = "";

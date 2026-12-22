@@ -322,7 +322,8 @@ class ClusterTest(unittest.TestCase):
         for value in (None, {}, {"min_hosts": 1, "labels": []}, {"min_hosts": 2, "labels": "wrong"}):
             with self.assertRaises(Invalid):
                 self.request(task, value)
-        result = dict(action="experiment", message="probe", pass_condition="pinned", input_options=[], cluster=REQUEST)
+        result = dict(action="experiment", message="probe", pass_condition="pinned", input_options=[], cluster=REQUEST,
+                      author_checks=[])
         validate_result("implement", result, clusters=True)
         with self.assertRaises(Invalid):
             validate_result("implement", result, experiments=False, clusters=True)

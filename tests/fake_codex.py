@@ -265,6 +265,18 @@ def main():
             findings = any(issue["state"] == "open" for issue in context["issues"])
             Path("feature").write_text("revised\n" if findings else "implemented\n")
             action, message = "submit", "Implementation ready for review"
+        result["author_checks"] = []
+        if action == "submit":
+            checks = result["author_checks"]
+            if job["merge_target"]:
+                checks.append({"check": "Inspect merge", "outcome": "passed", "detail": ""})
+            elif title != "blocked checks":
+                checks.append({"check": "Inspect feature", "outcome": "passed", "detail": ""})
+            if title == "cycle" and (prior := context["previous_author_report"]):
+                assert prior["revision"] == job["revision"]
+                checks.append({"check": "Focused tests", "outcome": "omitted", "detail": "libc++ still missing"})
+            elif title in ("recover", "cycle", "blocked checks"):
+                checks.append({"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"})
     else:
         result.update(open_issues=[], blocking_issues=[], resolve_issues=[], dismiss_issues=[])
         if stage == "code_review" and title == "cycle" and not context["issues"]:

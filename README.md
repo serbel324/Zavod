@@ -158,6 +158,8 @@ Tasks become **Merged** when Zavod confirms their approved revision was integrat
 
 With `--build-slots N`, the server host provides N experiment slots when local builds are allowed, also subject to the global parallel-agent limit. Each local experiment runs in a disposable checkout of its assigned commit. An author or reviewer can request a blocking experiment with a scenario and pass condition. A reviewer can nominate follow-up testing on approval, and a human can schedule an experiment on a delivered task. Follow-ups run after eligible task work. The default of zero build slots keeps local experiments queued until the server is started with capacity.
 
+In **Turns**, choose **Skip** to retire one queued local follow-up that has never started. The request stays in the task history as skipped. From the CLI, use `python3 -m zavod skip-experiment TASK_ID TURN_ID --revision FULL_COMMIT_ID` with the turn’s pinned revision from `python3 -m zavod jobs`. Earlier revisions remain queued until run or explicitly skipped.
+
 To disable scheduled experiments for a task, clear **Allow experiments** in the draft or use `--no-experiments` with `draft` or `edit` in the CLI. This applies to agent requests and experiments scheduled by a human after delivery. When local builds are allowed, authors can still run checks in their worktree.
 
 ### YDB installations

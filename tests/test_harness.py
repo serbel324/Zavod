@@ -87,6 +87,18 @@ class ImplementationPrompt(unittest.TestCase):
         self.assertIn("When fixing a blocker, check other supported paths for the same cause", instructions)
         self.assertIn("Limit review-driven rework to the task's currently open issues", instructions)
 
+    def test_rework_checks_prerequisites_even_with_experiments_disabled(self):
+        context = {"turn": {"stage": "implement", "merge_target": "target"}, "task": {"experiments": False},
+                   "allow_local_builds": False}
+        instructions, _ = prompt(context).rsplit("\n", 1)
+        self.assertIn("check whether the missing prerequisite changed", instructions)
+        self.assertIn("skip the repeat", instructions)
+        self.assertIn("feasible targeted checks", instructions)
+        self.assertIn("A prior check is not evidence that a different revision passed", instructions)
+        self.assertIn("author_checks for the final worktree", instructions)
+        self.assertIn("Do not build or run tests on the Zavod server", instructions)
+        self.assertIn("Scheduled experiments are disabled", instructions)
+
     def test_delayed_write_check_in_assembled_instructions(self):
         for allowed in (True, False):
             with self.subTest(allow_local_builds=allowed):
@@ -293,6 +305,35 @@ class ReviewPrompt(unittest.TestCase):
                     self.assertIn("dedicated to that cluster and never shared with other users or clusters", instructions)
 
 
+class AuthorChecksProtocol(unittest.TestCase):
+    def test_only_implementation_submissions_report_checks(self):
+        for stage in ("design", "code_review", "experiment", "help"):
+            self.assertNotIn("author_checks", result_schema(stage)["properties"])
+        schema = result_schema("implement", experiments=False, resolve_conflicts=True)
+        self.assertIn("author_checks", schema["required"])
+        item = schema["properties"]["author_checks"]["items"]
+        self.assertEqual(set(item["required"]), {"check", "outcome", "detail"})
+        self.assertFalse(item["additionalProperties"])
+        result = dict(action="submit", message="Ready", input_options=[], resolved_conflicts=["feature"],
+                      author_checks=[dict(check="Unit tests", outcome="failed", detail="One failure"),
+                                     dict(check="Integration", outcome="blocked", detail="Missing library")])
+        validate_result("implement", result, experiments=False, resolve_conflicts=True)
+        with self.assertRaises(Invalid):
+            validate_result("implement", dict(result, action="propose_design"), experiments=False, resolve_conflicts=True)
+
+    def test_report_requires_explicit_bounded_checks_and_reasons_for_gaps(self):
+        result = dict(action="submit", message="Tests passed", input_options=[])
+        check = dict(check="Unit tests", outcome="passed", detail="")
+        with self.assertRaises(Invalid):
+            validate_result("implement", result, experiments=False)
+        for checks in (None, [], "passed", [check] * 7, [None], [{"check": "Unit tests"}],
+                       [dict(check, extra=True)], [dict(check, outcome="unknown")], [dict(check, check=" ")],
+                       [dict(check, outcome="blocked")], [dict(check, outcome="omitted", detail="  ")],
+                       [dict(check, detail=False)], [dict(check, check="x" * 121)], [dict(check, detail="x" * 241)]):
+            with self.subTest(checks=checks), self.assertRaises(Invalid):
+                validate_result("implement", dict(result, author_checks=checks), experiments=False)
+
+
 class ReviewProtocol(unittest.TestCase):
     def test_agent_cluster_requests_require_ydb_and_at_least_one_host(self):
         schema = result_schema("implement", clusters=True)["properties"]["cluster"]
@@ -300,7 +341,8 @@ class ReviewProtocol(unittest.TestCase):
         self.assertIn("deployment", schema["required"])
         self.assertEqual(schema["properties"]["min_hosts"]["minimum"], 1)
         request = {"min_hosts": 1, "labels": [], "deployment": "ydb"}
-        response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[])
+        response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[],
+                        author_checks=[])
         validate_result("implement", dict(response, cluster=request), clusters=True)
         validate_result("implement", dict(response, cluster=None), clusters=True)
         for cluster in ({"min_hosts": 2, "labels": []}, dict(request, deployment="podman"),
@@ -335,7 +377,7 @@ class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
         for stage, response in (
             ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass",
-                           "input_options": []}),
+                           "input_options": [], "author_checks": []}),
             ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
                              "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
                              "dismiss_issues": [], "blocking_issues": [], "input_options": []}),
@@ -348,7 +390,7 @@ class ExperimentProtocol(unittest.TestCase):
 
 class InputProtocol(unittest.TestCase):
     def test_suggested_answers_are_required_only_for_input_requests(self):
-        response = {"action": "input", "message": "Which interface should we support?"}
+        response = {"action": "input", "message": "Which interface should we support?", "author_checks": []}
         with self.assertRaises(Invalid):
             validate_result("implement", response, experiments=False)
         for options in ("Keep it", [], ["Keep it"], ["Keep it", " "], ["Keep it", False],
@@ -448,6 +490,7 @@ class Harness(unittest.TestCase):
         version = self.service.version("tasks")
         result = self.cmd("task-diff", **request)
         self.assertIn("diff --git a/feature b/feature", result["diff"])
+        self.assertIn(".." + git(self.repo, "rev-parse", f"{revision}:feature"), result["diff"])
         self.assertIn("+review this\ufffd\n", result["diff"])
         self.assertNotIn("later commit", result["diff"])
         self.assertNotIn("unsaved work", result["diff"])
@@ -3882,6 +3925,9 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.wait_idle()
         failed = self.store.job(job["id"])
         self.assertEqual(failed["status"], "failed")
+        previous = self.cmd("show", task=task["id"])["author_report"]
+        self.assertEqual(previous["revision"], branch["revision"])
+        self.assertNotEqual(previous["turn"], job["id"])
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"), target)
         self.assertIn("leftover conflict markers", failed["error"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
@@ -3914,6 +3960,9 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.assertFalse(resolved["experiments"])
         self.assertEqual(resolved["base"], target)
         review = resolved["turns"][-1]
+        self.assertEqual(resolved["author_report"], {
+            "turn": job["id"], "revision": git(worktree, "rev-parse", "HEAD"),
+            "checks": [{"check": "Inspect merge", "outcome": "passed", "detail": ""}]})
         self.assertEqual((review["stage"], review["revision"], review["outcome"]),
                          ("code_review", resolved["revision"], "approve"))
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
@@ -4331,7 +4380,8 @@ signal.pause()
             self.assertTrue(self.ws.task_worktree(task).is_dir())
             self.assertEqual(self.cmd("merge-pr", **request), expected)
             self.assertFalse(self.ws.task_worktree(task).exists())
-            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
+            self.assertEqual(writes, [("--method", "PUT", "--include", "-f", f"sha={revision}",
+                                       "-f", "merge_method=squash")] * 4)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
 
@@ -4345,7 +4395,8 @@ signal.pause()
             confirmation["revision"] = rebase_head
             self.assertEqual(self.cmd("merge-pr", **{**request, "number": number, "revision": rebase_head}),
                              {"number": number, "revision": merge_revision})
-            self.assertEqual(writes[-1], ("--method", "PUT", "-f", f"sha={rebase_head}", "-f", "merge_method=rebase"))
+            self.assertEqual(writes[-1], ("--method", "PUT", "--include", "-f", f"sha={rebase_head}",
+                                          "-f", "merge_method=rebase"))
             self.assertEqual(self.cmd("show", task=rebased["id"])["state"], "merged")
 
     def test_periodic_pull_check_reviews_then_pushes_only_the_original_head(self):
@@ -5604,6 +5655,83 @@ signal.pause()
             self.assertEqual(git(remotes["workfork"], "rev-parse", task["branch"]), revision)
             self.assertIsNone(git(remotes["origin"], "show-ref", "--verify", "--quiet",
                                   f"refs/heads/{task['branch']}", absent_status=1))
+
+    def test_fork_rediscovery_timeout_blocks_actions_even_with_a_verified_fallback(self):
+        task = self.submit("Publish through the named fork")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        _, details, transport = self.configure_fork_remotes("fork")
+        origin = "github.com/elsewhere/project"
+        git(self.repo, "remote", "add", "origin", f"https://{origin}.git")
+        details[origin] = dict(id=3, base="main")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        failure = GitHubTimeout("GitHub repository metadata lookup timed out after 24 seconds.")
+        unavailable = None
+
+        def metadata(repository, *, project=None, timeout=None):
+            key = (project or repository.project).casefold()
+            if key == unavailable:
+                raise failure
+            return details[key]
+
+        with (patch.object(Repository, "repository_details", autospec=True, side_effect=metadata),
+              patch.object(Repository, "integrate") as write, patch.object(Repository, "github_api") as api):
+            repository = Repository(self.repo)
+            repository.configure_destination(None, None)
+            base, repository_id = repository.auto_merge_target(None)
+            self.assertEqual((repository.project, repository_id, base), (fork, 2, "fork-main"))
+            destination = dict(project=fork, repository_id=repository_id, base=base, number=8)
+
+            # A timeout on another remote must not hide an ID mismatch for a verified pair.
+            unavailable = origin
+            repository = Repository(self.repo)
+            repository.configure_destination(None, None)
+            with ExitStack() as fetch_refs, self.assertRaisesRegex(Invalid, "GitHub repository ID changed"):
+                repository.auto_merge_status(task, dict(destination, repository_id=5), fetch_refs)
+
+            # After a transfer the configured URL still points to the original by ID.
+            cases = ((original, "team/project"), (fork, "team/project"), (original, "new/project"))
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="create-pr", unavailable=unavailable, source=source_name):
+                    with self.assertRaises(Invalid) as raised:
+                        self.cmd("create-pr", repo="source", project=fork, source_project=fork, base="fork-main",
+                                 task=task["id"], revision=revision)
+                    self.assertIs(type(raised.exception), Invalid)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+
+                with self.subTest(action="auto-merge", unavailable=unavailable, source=source_name):
+                    repository = Repository(self.repo)
+                    repository.configure_destination(None, None)
+                    self.assertEqual(repository.project, origin)
+                    with ExitStack() as fetch_refs, self.assertRaises(Invalid) as raised:
+                        repository.auto_merge_status(task, destination, fetch_refs)
+                    self.assertIs(type(raised.exception), Invalid)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+            unavailable = fork
+            with self.assertRaisesRegex(Invalid, "Confirm the verified origin"):
+                self.cmd("create-pr", repo="source", project=origin, base="main", task=task["id"], revision=revision)
+            with self.assertRaisesRegex(Invalid, "destination changed"):
+                self.cmd("create-pr", repo="source", project="github.com/old/project", base="main",
+                         task=task["id"], revision=revision)
+            write.assert_not_called()
+
+            details[origin]["source"] = dict(id=4, name="elsewhere/original")
+            details["github.com/elsewhere/original"] = dict(id=4, base="main")
+            git(self.repo, "remote", "add", "other", "https://github.com/elsewhere/original.git")
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="set-pr-target", unavailable=unavailable, source=source_name):
+                    with self.assertRaises(Invalid) as raised:
+                        self.cmd("set-pr-target", repo="source", project=f"github.com/{source_name}", source_project=fork)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+            self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
+            api.assert_not_called()
+            transport.assert_not_called()
 
     def test_named_fork_pair_routes_delivery_and_sync_with_an_unrelated_origin(self):
         task = self.submit("Publish through the named fork")
@@ -7669,9 +7797,12 @@ signal.pause()
     def test_auto_merge_does_not_retry_against_a_replaced_head(self):
         self.check_created_pr_auto_merge(manual=False, replace_head=True)
 
+    def test_auto_merge_warns_and_rechecks_when_github_enables_it_on_a_changed_base(self):
+        self.check_created_pr_auto_merge(manual=False, retarget=True)
+
     def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False,
                                     merge_during_poll=False, refresh_overview=False, rate_limit_status=None,
-                                    claim_before_creation=False, reject_creation=False):
+                                    claim_before_creation=False, reject_creation=False, retarget=False):
         if merge_during_poll or refresh_overview:
             other = self.cmd("draft", title="cycle", experiments=False)
             self.cmd("submit", task=other["id"])
@@ -7760,8 +7891,10 @@ signal.pause()
             if replace_head:
                 move_head()
                 raise GitHubError("Head no longer matches")
+            if retarget:
+                pull["base"] = "SENTINEL-other-base"
             pull.update(mergeable=True, auto_merge={"merge_method": "merge"})
-            return json.dumps(dict(id=pull["node_id"], baseRefName="stable", headRefOid=pull["revision"],
+            return json.dumps(dict(id=pull["node_id"], baseRefName=pull["base"], headRefOid=pull["revision"],
                                    autoMergeRequest=dict(mergeMethod="MERGE")))
 
         def retry():
@@ -7845,6 +7978,14 @@ signal.pause()
             self.assertEqual(pin["revision"], approved)
             if expected_mutations:
                 self.assertIn(f"head={approved}", mutation.call_args.args)
+            if retarget:
+                pending = self.cmd("show", task=task["id"])["turns"][-1]
+                self.assertEqual(pending["status"], "queued")
+                self.assertEqual(pin["base"], "stable")
+                self.assertIn("PR #8", pending["error"])
+                self.assertIn("Auto-merge may already be active", pending["error"])
+                self.assertIn("Check the PR on GitHub before retrying", pending["error"])
+                self.assertNotIn("SENTINEL", pending["error"])
             if manual and not refresh_overview and not rate_limit_status and not timeout_at:
                 return
             if refresh_overview:
@@ -7856,10 +7997,13 @@ signal.pause()
                 if rate_limit_status and replace_head:
                     move_head()
                 retry()
-                if replace_head:
+                if replace_head or retarget:
                     self.wait_idle()
                     detail = self.cmd("show", task=task["id"])
                     self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+                    if retarget:
+                        self.assertEqual(provider.call_args.args[0], "/pulls/8")
+                        self.assertIn("PR #8 changed", detail["turns"][-1]["error"])
                     delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
                     self.assertEqual(delivery["pull_pins"], [pin])
                     self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
@@ -9269,6 +9413,10 @@ signal.pause()
             db.execute("INSERT INTO settings VALUES(1,?,'legacy',3,1)", (str(self.repo),))
             db.execute("INSERT INTO tasks VALUES(9,'fix','','',0,4,'active','zavod/legacy/9',?,?)",
                        (revision, revision))
+            db.execute("INSERT INTO jobs VALUES(11,9,'implement',?,'','',NULL,'done',NULL,1,'submit',?)",
+                       (revision, revision))
+            db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(9,11,'author',?,?)",
+                       ("[submit] All tests passed.", revision))
             db.execute("INSERT INTO jobs VALUES(12,9,'code_review',?,'','',NULL,'running',NULL,1,NULL,NULL)",
                        (revision,))
             db.execute("INSERT INTO jobs VALUES(13,NULL,'help',NULL,'advice','',NULL,'queued',NULL,0,NULL,NULL)")
@@ -9312,7 +9460,9 @@ signal.pause()
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
             self.assertIsNone(store.claim(1))
-            waiting = store.command("show", {"task": 9}, self.ws)["turns"][-1]
+            detail = store.command("show", {"task": 9}, self.ws)
+            self.assertIsNone(detail["author_report"])
+            waiting = detail["turns"][-1]
             self.assertEqual(waiting["input_request"], {"question": "Which interface should we keep?", "options": []})
             with store.db:
                 store.command("reply", {"task": 9, "job": 14, "attempt": 1, "message": "Keep both"}, self.ws)
@@ -9415,8 +9565,46 @@ signal.pause()
         self.assertEqual([(t["stage"], t["attempts"]) for t in state["turns"]],
                          [("implement", 1), ("code_review", 1)])
         self.assertEqual(revision, state["turns"][1]["revision"])
+        self.assertNotEqual(author["revision"], revision)
+        self.assertEqual(state["author_report"], {
+            "turn": author["id"], "revision": revision, "checks": [
+                {"check": "Inspect feature", "outcome": "passed", "detail": ""},
+                {"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"},
+            ]})
+        self.assertEqual(self.service.view({"task": task["id"]})["detail"]["author_report"], state["author_report"])
         self.assertEqual(git(self.repo, "rev-parse", state["branch"]), revision)
         self.assertFalse((self.repo / "feature").exists())
+
+    def test_fully_blocked_report_is_informational(self):
+        task = self.submit("blocked checks")
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered")
+        self.assertEqual(detail["author_report"]["checks"], [
+            {"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"}])
+
+    def test_rework_checkpoint_cannot_carry_forward_an_earlier_pass(self):
+        task = self.submit("Rework")["id"]
+        self.cmd("issue", task=task, message="Check a boundary")
+        with self.store.db:
+            author = self.store.claim(1)
+            checks = [dict(check="Boundary", outcome="passed", detail="")]
+            self.store.finish(author, dict(action="submit", message="Ready", author_checks=checks), "a" * 40)
+            review = self.store.claim(1)
+            self.assertEqual(self.store.context(review)["author_report"]["checks"], checks)
+            self.store.finish(review, dict(action="approve", message="Reviewed"), review["revision"])
+            rework = self.store.claim(1)
+            self.store.finish(rework, dict(action="input", message="Which boundary?", input_options=["A", "B"]),
+                              "b" * 40)
+        detail = self.cmd("show", task=task)
+        self.assertEqual(detail["revision"], "b" * 40)
+        self.assertIsNone(detail["author_report"])
+        self.cmd("reply", task=task, message="A")
+        with self.store.db:
+            resumed = self.store.claim(1)
+            previous = self.store.context(resumed)["previous_author_report"]
+            self.assertEqual(previous, {"turn": author["id"], "revision": "a" * 40, "checks": checks})
 
     def test_design_revision_cycle_and_both_experiment_paths(self):
         task = self.submit("cycle", design=True)
@@ -9435,6 +9623,10 @@ signal.pause()
             self.assertEqual((turn["outcome"], turn["revision"]), ("pass", state["revision"]))
         reviews = [t["revision"] for t in state["turns"] if t["stage"] == "code_review"]
         self.assertNotEqual(reviews[0], reviews[1])
+        report = state["author_report"]
+        self.assertEqual((report["turn"], report["revision"]), (state["turns"][5]["id"], reviews[1]))
+        self.assertEqual(report["checks"][-1], {"check": "Focused tests", "outcome": "omitted",
+                                                "detail": "libc++ still missing"})
         self.cmd("experiment", task=task["id"], scenario="Run on request", pass_condition="passes on request")
         self.wait_idle()
         manual = self.cmd("show", task=task["id"])["turns"][-1]
@@ -9442,6 +9634,116 @@ signal.pause()
                          ("experiment", "pass", state["revision"]))
         tree = self.ws.state / "worktrees" / str(task["id"])
         self.assertFalse((tree / "experiment-artifact").exists())
+
+    def test_skip_only_selected_followup_on_merged_task_across_restart(self):
+        self.service.build_slots = 0
+        task = self.submit("Keep historical experiments")["id"]
+        old = "a" * 40
+        current = "b" * 40
+        with self.store.db:
+            issue = self.store.new_issue(task, "user", "Check compatibility")
+            self.store.close_issue(task, issue, "user", "resolved", "Verified")
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Ready"), old)
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed",
+                              followup_scenario="Check old format", pass_condition="Readable"), old)
+        selected = self.cmd("jobs")[-1]
+        self.assertTrue(selected.pop("can_skip"))
+        request = dict(task=task, job=selected["id"], revision=selected["revision"])
+        self.cmd("experiment", task=task, scenario="Keep this old run", pass_condition="Works")
+        with self.store.db:
+            self.store.queue_conflict_resolution(self.store.task(task), "main", "c" * 40, None,
+                                                 job_id=self.store.next_id("jobs"))
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Updated"), current)
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed"), current)
+            self.assertTrue(self.store.mark_task_merged(task, current))
+        self.cmd("experiment", task=task, scenario="Check new format", pass_condition="Readable")
+        before = self.cmd("show", task=task)
+        history = self.cmd("chat", task=task)
+        backlog = self.service.view({"page": "build-hosts"})
+        self.assertEqual((backlog["build_slots"], backlog["queued_experiments"]), (0, 3))
+        self.assertIsNone(self.store.claim(0))
+
+        skipped = self.cmd("skip-experiment", **request)
+        self.assertEqual(skipped, dict(selected, status="done", outcome="skipped", result_revision=old))
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        with self.assertRaises(Invalid):
+            self.cmd("retry", job=selected["id"])
+        expected = [skipped if turn["id"] == selected["id"] else turn for turn in before["turns"]]
+        self.assertEqual(self.cmd("show", task=task), dict(before, turns=expected))
+        message, = self.cmd("chat", task=task)[len(history):]
+        self.assertEqual((message["speaker"], message["task"], message["job"], message["revision"]),
+                         ("user", task, selected["id"], old))
+        self.assertIn("Skipped", message["body"])
+        self.assertNotEqual(self.service.version("build-hosts"), backlog["version"])
+        self.assertEqual(self.service.view({"page": "build-hosts"})["queued_experiments"], 2)
+        self.assertEqual(self.cmd("config")["queued_experiments"], 2)
+        self.assertEqual(self.service.view({"page": "turns"})["counts"]["queued"], 2)
+        self.assertEqual(self.cmd("list", include_merged=True)[0]["turn_summary"],
+                         [dict(stage="experiment", status="queued", count=2)])
+
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("chat", task=task), [*history, message])
+        self.assertEqual(self.cmd("jobs"), expected)
+        with self.store.db:
+            for sibling in [turn for turn in expected if turn["status"] == "queued"]:
+                claimed = self.store.claim(1)
+                self.assertEqual(claimed["id"], sibling["id"])
+                self.store.finish(claimed, dict(action="pass", message="Ran"), claimed["revision"])
+            self.assertIsNone(self.store.claim(1))
+        self.assertEqual(self.store.job(selected["id"]), skipped)
+
+    def test_skip_loses_to_claim_even_after_interrupted_turn_is_requeued(self):
+        task = self.submit("Claim first")
+        with self.store.db:
+            self.store.finish(self.store.claim(0), dict(action="submit", message="Ready"), task["revision"])
+            self.store.finish(self.store.claim(0), dict(action="approve", message="Reviewed"), task["revision"])
+        self.cmd("experiment", task=task["id"], scenario="Race", pass_condition="Works")
+        turn = self.cmd("jobs")[-1]
+        request = dict(task=turn["task"], job=turn["id"], revision=turn["revision"])
+        self.assertTrue(turn["can_skip"])
+        history = self.cmd("chat", task=task["id"])
+        # Capacity returns between opening the confirmation and submitting it.
+        with self.service.changed, self.store.db:
+            claimed = self.store.claim(1)
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        self.assertEqual(self.store.job(turn["id"]), claimed)
+        self.close_store()
+        self.open_store()
+        with self.assertRaises(Invalid):
+            self.cmd("skip-experiment", **request)
+        self.assertEqual(self.cmd("jobs")[-1], dict(claimed, status="queued"))
+        self.assertEqual(self.cmd("chat", task=task["id"]), history)
+
+    def test_skip_rejects_wrong_identity_blocking_distributed_and_reserved_turns(self):
+        task = self.submit("Reject invalid skips")
+        task_id = task["id"]
+        revision = task["revision"]
+        other = self.cmd("draft", title="Other task")["id"]
+        with self.store.db:
+            eligible = self.store.enqueue(task_id, "experiment", revision, "Local", "Works")
+            self.store.enqueue(task_id, "experiment", revision, "Blocking", "Works", "implement")
+            self.store.enqueue(task_id, "experiment", revision, "SELECT 1", "Works",
+                               cluster=dict(deployment="ydb", min_hosts=1, labels=[]))
+            reserved = self.store.enqueue(task_id, "experiment", revision, "Reserved", "Works")
+            self.store.db.execute("INSERT INTO clusters(id,name,slice,labels) VALUES(1,'fixture','pair','[]')")
+            self.store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(1,?,'run','{}')",
+                                  (reserved,))
+        before = self.service.view({"page": "turns", "task": task_id})
+        history = self.cmd("chat", task=task_id)
+        self.assertEqual([turn["id"] for turn in before["jobs"] if turn.get("can_skip")], [eligible])
+        request = dict(task=task_id, job=eligible, revision=revision)
+        invalid = [dict(job=turn["id"]) for turn in before["jobs"] if turn["id"] != eligible]
+        invalid.extend([dict(task=other), dict(job=999), dict(job=True), dict(revision=revision[:12]),
+                        dict(revision=None), dict(repo="unknown")])
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(Invalid):
+                self.cmd("skip-experiment", **{**request, **changes})
+        self.assertEqual(self.service.view({"page": "turns", "task": task_id}), before)
+        self.assertEqual(self.cmd("chat", task=task_id), history)
+        self.assertEqual(self.store.one("SELECT job FROM reservations")["job"], reserved)
 
     def test_human_design_review_waits_and_rejects_a_stale_approval(self):
         task = self.cmd("draft", title="Review the design with a human", human_design_review=True, experiments=False)

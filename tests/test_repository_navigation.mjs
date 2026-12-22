@@ -60,6 +60,7 @@ function mockWorkspace(repositories, tasks = [], {
   const replies = [];
   const designDecisions = [];
   const retries = [];
+  const skips = [];
   const configWrites = [];
   const clusterWrites = [];
   const hostWrites = [];
@@ -149,6 +150,11 @@ function mockWorkspace(repositories, tasks = [], {
     document,
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
+    localStorage: {
+      getItem(key) { return this[key] ?? null; },
+      setItem(key, value) { this[key] = value; },
+      removeItem(key) { delete this[key]; },
+    },
     window: browser, ...browser,
     AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
@@ -194,9 +200,10 @@ function mockWorkspace(repositories, tasks = [], {
       }
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
-        const status = response(overview);
-        if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
-        return Promise.resolve(status);
+        if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push((result = overview) => {
+          resolve(result instanceof Error ? failure(result.message) : response(result));
+        }));
+        return Promise.resolve(response(overview));
       }
       if (path === "/api/draft") {
         const request = JSON.parse(body);
@@ -258,6 +265,10 @@ function mockWorkspace(repositories, tasks = [], {
         retries.push(request);
         return Promise.resolve(retryApi?.(request) ?? {}).then(response);
       }
+      if (path === "/api/skip-experiment") {
+        return new Promise(resolve => skips.push({request: JSON.parse(body),
+          finish: () => resolve(response({})), reject: error => resolve(failure(error))}));
+      }
       if (path === "/api/merge-branch") {
         return Promise.resolve(response(mergeResult));
       }
@@ -302,7 +313,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, scheduleChanges,
-    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers,
+    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -1172,6 +1183,61 @@ test("Build Hosts changes local build permission and Turns shows how to resume e
   assert.match(content.innerHTML, /Start the server with --build-slots/);
 });
 
+test("Turns confirms the pinned local follow-up and keeps the selection across live updates", async () => {
+  const repository = "/checkouts/source";
+  const revision = "a".repeat(40);
+  const selected = {id: 17, task: 8, repository, revision, request: "Read <old> & new", stage: "experiment",
+    status: "queued", attempts: 0, can_skip: true};
+  const jobs = [selected, {...selected, id: 18, can_skip: false, resume_stage: "implement"}];
+  const task = {id: 8, repository, title: "Merged", state: "merged", revision: "b".repeat(40), turns: jobs};
+  const {element, clickButton, submitForm, renderView, skips, views} = mockWorkspace([repository], [task], {
+    jobs, url: "http://localhost/?task=8&tab=turns",
+  });
+  const content = element("#content");
+  await renderView();
+  assert.match(content.innerHTML, /data-skip="17">Skip/);
+  await clickButton({skip: "17"});
+  await clickButton({action: "close"});
+  assert.deepEqual(skips, []);
+
+  await clickButton({page: "turns"});
+  await renderView();
+  assert.deepEqual(content.innerHTML.match(/data-skip="\d+"/g), ['data-skip="17"']);
+  await clickButton({skip: "17"});
+  const confirmation = element("#fields").innerHTML;
+  assert.match(confirmation, /Task #8 · Turn #17/);
+  assert.ok(confirmation.includes(revision));
+  assert.match(confirmation, /Read &lt;old&gt; &amp; new/);
+  assert.equal(skips.length, 0);
+
+  jobs[0] = {...selected, status: "running", attempts: 1, can_skip: false};
+  await renderView();
+  assert.doesNotMatch(content.innerHTML, /data-skip=/);
+  const stale = submitForm({});
+  assert.deepEqual(skips[0].request, {task: 8, job: 17, revision});
+  skips[0].reject("Turn already started");
+  await stale;
+  assert.equal(element("#form-error").textContent, "Turn already started");
+  await clickButton({action: "close"});
+
+  jobs.push({...selected, id: 19});
+  await renderView();
+  await clickButton({skip: "19"});
+  const pending = submitForm({});
+  await submitForm({});
+  assert.equal(skips.length, 2);
+  assert.deepEqual(skips[1].request, {task: 8, job: 19, revision});
+  const poll = views.at(-1);
+  skips[1].finish();
+  await pending;
+  assert.equal(element("#dialog").open, false);
+  assert.ok(poll.signal.aborted);
+  jobs[2] = {...jobs[2], status: "done", outcome: "skipped", can_skip: false};
+  await renderView();
+  assert.match(content.innerHTML, /badge skipped">Skipped/);
+  assert.doesNotMatch(content.innerHTML, /data-skip=|Passed|badge done/);
+});
+
 test("saving untouched local build settings preserves a concurrent change", async () => {
   const repositories = ["/checkouts/source"];
   const {element, configWrites, clickButton, submitForm, renderView} = mockWorkspace(repositories);
@@ -1264,6 +1330,46 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   assert.doesNotMatch(content.innerHTML, /Turn #23/);
 });
 
+test("Overview shows only checks reported by the author for the exact revision", async () => {
+  const repository = "/checkouts/source";
+  const revision = "a".repeat(40);
+  const task = {id: 4, title: "Verify changes", repository, revision, state: "delivered", experiments: true,
+    turns: [{id: 7, stage: "implement", status: "done", outcome: "submit", result_revision: revision},
+      {id: 9, stage: "experiment", status: "done", outcome: "pass", revision}]};
+  const messages = [{id: 1, job: 7, speaker: "author", body: "[submit] Tests passed", created: "2026-12-10"},
+    {id: 2, job: 9, speaker: "experimenter", body: "[pass] Experiment result", created: "2026-12-10"}];
+  const {renderView, element, clickButton} = mockWorkspace([repository], [task], {threads: new Map([[4, messages]])});
+  const overview = () => element("#content").innerHTML.split('<aside class="discussion-panel"')[0];
+  await renderView();
+  assert.match(overview(), /No author report for this revision/);
+  assert.doesNotMatch(overview(), /Author-reported checks|Tests passed|Experiment result/);
+
+  const blocked = {check: "Build <test>", outcome: "blocked", detail: "Missing <lib> & headers"};
+  task.author_report = {turn: 7, revision, checks: [{check: "Unit tests", outcome: "passed", detail: ""}, blocked,
+    {check: "Full suite", outcome: "omitted", detail: "No build"}, {check: "Lint", outcome: "failed", detail: "2 errors"}]};
+  await renderView();
+  assert.match(overview(), /Author-reported checks.*Turn #7.*aaaaaaaaaaaa.*Passed.*Unit tests/s);
+  assert.match(overview(), /Blocked.*Build &lt;test&gt; — Missing &lt;lib&gt; &amp; headers/s);
+  assert.match(overview(), /Omitted.*Full suite — No build.*Failed.*Lint — 2 errors/s);
+  assert.doesNotMatch(overview(), /<test>|<lib>|Experiment result/);
+  task.author_report.checks = [blocked];
+  await renderView();
+  assert.match(overview(), /Blocked.*Missing/s);
+  assert.doesNotMatch(overview(), /Passed|Unit tests/);
+  task.author_report.checks = [{check: "No outcome", detail: "Pass mentioned in prose"}];
+  await renderView();
+  assert.match(overview(), /Unknown.*No outcome/s);
+  assert.doesNotMatch(overview(), /Passed/);
+
+  task.author_report.checks = [blocked];
+  task.revision = revision.slice(0, -1) + "b";
+  await renderView();
+  assert.match(overview(), /No author report for this revision/);
+  assert.doesNotMatch(overview(), /Blocked|Missing|Author-reported checks/);
+  await clickButton({tab: "discussion"});
+  assert.match(element("#content").innerHTML, /Experiment result.*Tests passed/s);
+});
+
 test("Code review dedicates the tab to the branch diff and follows the displayed commits", async () => {
   const repository = "/checkouts/source";
   const task = {id: 4, title: "Review changes", repository, state: "active", branch: "topic/<fix>", base: "a".repeat(40),
@@ -1344,6 +1450,105 @@ test("Code review keeps collapsed files across live polls and opens a jump targe
   assert.deepEqual(files.map(file => file.open), [false, true]);
   await clickButton({action: "expand-files"});
   assert.deepEqual(files.map(file => file.open), [true, true]);
+});
+
+test("Viewed files follow their Git changes across iterations and tab visits", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const content = element("#content");
+  const mode = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const image = blob => `diff --git a/icon b/icon\nindex aaa..${blob} 100644\nBinary files a/icon and b/icon differ\n`;
+  async function show(diff, truncated = false) {
+    diffs.at(-1).finish({diff, truncated});
+    await setImmediate();
+    return [...content.innerHTML.matchAll(/<details class="diff-file"[^>]*>.*?<\/summary>/gs)].map(([header]) => {
+      assert.match(header, /type="checkbox"[^>]*>Viewed/);
+      return {open: header.includes(" open>"), viewed: header.includes(" checked>")};
+    });
+  }
+  async function toggle(index, checked) {
+    const file = {open: checked};
+    const target = {dataset: {viewed: String(index)}, checked, closest: () => file};
+    await content.listeners.get("change")({target});
+    assert.equal(file.open, !checked);
+  }
+  const unread = {open: true, viewed: false};
+  const read = {open: false, viewed: true};
+  await renderView();
+  assert.deepEqual(await show(mode + image("bbb")), [unread, unread]);
+  await toggle(0, true);
+  await toggle(1, true);
+  task.revision = "pending";
+  await renderView();
+  const pending = diffs.at(-1);
+  task.revision = "c";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
+  await toggle(1, false);
+  await toggle(0, true);
+  pending.finish({diff: image("bbb") + mode});
+  await setImmediate();
+  await clickButton({tab: "overview"});
+  await clickButton({tab: "code_review"});
+  assert.deepEqual(await show(image("ccc") + mode), [read, unread]);
+  await toggle(1, true);
+  task.revision = "reverted";
+  await renderView();
+  assert.deepEqual(await show(image("bbb") + mode), [unread, read]);
+
+  // Even an unchecked intermediate version invalidates the previous mark.
+  task.revision = "restored";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
+  await toggle(0, true);
+
+  const text = "diff --git a/x b/x\nindex aaa..ddd 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new";
+  task.revision = "d";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, unread]);
+  await toggle(1, true);
+  task.revision = "e";
+  await renderView();
+  assert.deepEqual(await show(text), [unread]);
+});
+
+test("Viewed marks expire when a complete comparison omits a file", async t => {
+  const added = "diff --git a/new b/new\nnew file mode 100644\nindex 000..abc\n";
+  const other = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  for (const [name, result, keep] of [
+    ["another file remains", {diff: other}, false],
+    ["empty diff", {diff: ""}, false],
+    ["back at base", null, false],
+    ["server truncation", {diff: other, truncated: true}, true],
+    ["line limit", {diff: other + "metadata\n".repeat(10000) + added}, true],
+  ]) {
+    await t.test(name, async () => {
+      const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+      const {renderView, diffs, element} =
+        mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+      const content = element("#content");
+      await renderView();
+      diffs.at(-1).finish({diff: other + added});
+      await setImmediate();
+      const [, viewed] = content.innerHTML.match(/data-viewed="(\d+)" aria-label="Viewed new"/);
+      await content.listeners.get("change")({target: {dataset: {viewed}, checked: true, closest: () => ({})}});
+
+      task.revision = result ? "c" : task.base;
+      await renderView();
+      if (result) {
+        diffs.at(-1).finish(result);
+        await setImmediate();
+      }
+      task.revision = "b";
+      await renderView();
+      diffs.at(-1).finish({diff: other + added});
+      await setImmediate();
+      const html = content.innerHTML;
+      assert.equal(html.includes('aria-label="Viewed new" checked'), keep);
+      assert.equal(html.includes('id="diff-file-1" open'), !keep);
+    });
+  }
 });
 
 test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {
@@ -1884,6 +2089,109 @@ test("Overview refreshes only for changes to its selected checkout", async () =>
 
   await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
   assert.deepEqual(overviews, [first, first]);
+});
+
+test("Overview combines three refreshes and two checkout changes into one fresh follow-up", async () => {
+  const repository = "/checkouts/source";
+  const repos = [repository];
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace(repos, [], {deferRepositoryStatus: true});
+  const content = element("#content");
+  const showVersion = version => renderView(undefined, repos, {repository_versions: {[repository]: version}});
+  await renderView();
+  await clickButton({repository});
+  await showVersion(0);
+  for (let count = 0; count < 3; count++) await clickButton({action: "refresh-repository"});
+  await showVersion(1);
+  await showVersion(2);
+  assert.deepEqual(overviews, [repository]);
+
+  const stale = {id: 1, title: "Obsolete branch", branch: "topic", revision: "old"};
+  repositoryStatuses[0]({connection: "local", remotes: [], branches: [stale]});
+  await setImmediate();
+  assert.deepEqual(overviews, [repository, repository]);
+  assert.match(content.innerHTML, /Loading repository/);
+  assert.doesNotMatch(content.innerHTML, /Obsolete branch|data-integrate/);
+
+  repositoryStatuses[1]({connection: "local", remotes: [], branches: [], checkout_branch: "fresh"});
+  await setImmediate();
+  await showVersion(2);
+  assert.match(content.innerHTML, /<dd>fresh/);
+  assert.deepEqual(overviews, [repository, repository]);
+});
+
+test("Overview follows up after a superseded failure and allows Refresh after a current failure", async () => {
+  const repository = "/checkouts/source";
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace([repository], [], {deferRepositoryStatus: true});
+  const content = element("#content");
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository]);
+  repositoryStatuses[0](new Error("Obsolete error"));
+  await setImmediate();
+  assert.match(content.innerHTML, /Loading repository/);
+  assert.doesNotMatch(content.innerHTML, /Obsolete error/);
+  repositoryStatuses[1](new Error("Status unavailable"));
+  await setImmediate();
+  assert.match(content.innerHTML, /Status unavailable/);
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository, repository, repository]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  assert.match(content.innerHTML, /Local only/);
+});
+
+test("Overview loads other checkouts independently and ignores a late response after switching back", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace([first, second], [], {deferRepositoryStatus: true});
+  await renderView();
+  for (const repository of [first, second, first]) {
+    await clickButton({repository});
+    await renderView();
+  }
+  assert.deepEqual(overviews, [first, second]);
+  repositoryStatuses[0]();
+  await setImmediate();
+  assert.deepEqual(overviews, [first, second, first]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Local only/);
+  const current = content.innerHTML;
+  repositoryStatuses[1](new Error("Late error"));
+  await setImmediate();
+  assert.equal(content.innerHTML, current);
+  assert.deepEqual(overviews, [first, second, first]);
+});
+
+test("a token handoff isolates pending Overview requests for the same checkout", async () => {
+  const repository = "/checkouts/source";
+  const {element, clickButton, renderView, overviews, repositoryStatuses, followFragment} =
+    mockWorkspace([repository], [], {deferRepositoryStatus: true});
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  followFragment("#token=replacement");
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  assert.deepEqual(overviews, [repository, repository]);
+  repositoryStatuses[0]();
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /Loading repository/);
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository, repository]);
+  repositoryStatuses[1]();
+  await setImmediate();
+  assert.deepEqual(overviews, [repository, repository, repository]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /Local only/);
 });
 
 test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
