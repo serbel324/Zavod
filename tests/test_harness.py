@@ -419,6 +419,7 @@ class Harness(unittest.TestCase):
         version = self.service.version("tasks")
         result = self.cmd("task-diff", **request)
         self.assertIn("diff --git a/feature b/feature", result["diff"])
+        self.assertIn(".." + git(self.repo, "rev-parse", f"{revision}:feature"), result["diff"])
         self.assertIn("+review this\ufffd\n", result["diff"])
         self.assertNotIn("later commit", result["diff"])
         self.assertNotIn("unsaved work", result["diff"])

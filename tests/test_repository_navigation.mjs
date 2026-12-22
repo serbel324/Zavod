@@ -76,6 +76,7 @@ function mockWorkspace(repositories, tasks = [], {
   });
   const browser = browserHistory(url);
   const storage = new Map([["zavod.token", storedToken]]);
+  const local = new Map();
   let click;
   const element = selector => {
     if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
@@ -149,6 +150,8 @@ function mockWorkspace(repositories, tasks = [], {
     document,
     sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
+    localStorage: {getItem: key => local.get(key), setItem: (key, value) => local.set(key, value),
+      removeItem: key => local.delete(key)},
     window: browser, ...browser,
     AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
@@ -1344,6 +1347,52 @@ test("Code review keeps collapsed files across live polls and opens a jump targe
   assert.deepEqual(files.map(file => file.open), [false, true]);
   await clickButton({action: "expand-files"});
   assert.deepEqual(files.map(file => file.open), [true, true]);
+});
+
+test("Viewed files follow their Git changes across iterations and tab visits", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const content = element("#content");
+  const mode = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const image = blob => `diff --git a/icon b/icon\nindex aaa..${blob} 100644\nBinary files a/icon and b/icon differ\n`;
+  async function show(diff, truncated = false) {
+    diffs.at(-1).finish({diff, truncated});
+    await setImmediate();
+    return [...content.innerHTML.matchAll(/<details class="diff-file"[^>]*>.*?<\/summary>/gs)].map(([header]) => {
+      assert.match(header, /type="checkbox"[^>]*>Viewed/);
+      return {open: header.includes(" open>"), viewed: header.includes(" checked>")};
+    });
+  }
+  async function toggle(index, checked) {
+    const file = {open: checked};
+    const target = {dataset: {viewed: String(index)}, checked, closest: () => file};
+    await content.listeners.get("change")({target});
+    assert.equal(file.open, !checked);
+  }
+  const unread = {open: true, viewed: false};
+  const read = {open: false, viewed: true};
+  await renderView();
+  assert.deepEqual(await show(mode + image("bbb")), [unread, unread]);
+  await toggle(0, true);
+  await toggle(1, true);
+  task.revision = "c";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
+  await toggle(1, false);
+  await toggle(0, true);
+  await clickButton({tab: "overview"});
+  await clickButton({tab: "code_review"});
+  assert.deepEqual(await show(image("ccc") + mode), [read, unread]);
+
+  const text = "diff --git a/x b/x\nindex aaa..ddd 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new";
+  task.revision = "d";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, unread]);
+  await toggle(1, true);
+  task.revision = "e";
+  await renderView();
+  assert.deepEqual(await show(text), [unread]);
 });
 
 test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {

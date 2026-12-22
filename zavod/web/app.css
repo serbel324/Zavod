@@ -343,6 +343,8 @@ label.check { display: flex; align-items: center; gap: 9px }
 .diff-file summary:hover { background: var(--soft) }
 .diff-file summary .mono { font-size: .8125rem; font-weight: 600; white-space: pre-wrap }
 .diff-file .diff-stats { margin-left: auto }
+.diff-file .check { flex: none; margin: 0; gap: 5px; font-size: .8125rem; cursor: pointer }
+.diff-file .check input { margin: 0; cursor: pointer }
 .task-diff, .review-snippet { font: .8125rem/1.6 var(--mono); tab-size: 4; overflow-wrap: anywhere }
 .review-snippet { white-space: pre-wrap; background: var(--base); padding: 8px; max-height: 10rem; overflow: auto }
 .task-diff { border-top: 1px solid var(--line) }

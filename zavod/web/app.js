@@ -430,6 +430,7 @@ function diffFile(lines, locations) {
   const header = lines[0];
   const file = {added: 0, removed: 0};
   const headers = [];
+  const metadata = [];
   let before;
   let after;
   let oldLine;
@@ -445,6 +446,8 @@ function diffFile(lines, locations) {
       continue;
     }
     if (oldLine === undefined) {
+      // Git's full index identifies both blobs, including binary changes. Keep paths and modes too.
+      metadata.push(line);
       if (line.startsWith("--- ")) before = diffPath(line);
       else if (line.startsWith("+++ ")) after = diffPath(line);
       else if (line.startsWith("rename from ")) before = line.slice(12);
@@ -486,6 +489,7 @@ function diffFile(lines, locations) {
   }
   file.rows = rows.join("");
   file.headers = headers.join("\n");
+  file.version = metadata.join("\n");
   return file;
 }
 
@@ -493,8 +497,9 @@ function diffStats({added, removed}) {
   return `<span class="diff-stats"><span>+${added}</span> <span>−${removed}</span></span>`;
 }
 
-function diffMarkup({diff, truncated}, locations) {
+function diffMarkup({diff, truncated}, panel) {
   if (!diff) return '<p class="hint">No committed changes.</p>';
+  const {locations, viewKeys} = panel;
   // Bound the number of highlighted rows even for patches full of short lines.
   const lineLimit = 10000;
   const lines = diff.replace(/\n$/, "").split("\n", lineLimit + 1);
@@ -509,8 +514,18 @@ function diffMarkup({diff, truncated}, locations) {
   const sections = files.map((file, index) => {
     totals.added += file.added;
     totals.removed += file.removed;
-    return `<details class="diff-file" id="diff-file-${index}" open>
-      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}</summary>
+    // A clipped file may show more lines in the next comparison, even if its blob is unchanged.
+    const clipped = partial && index === files.length - 1;
+    const key = panel.viewPrefix + file.version + (clipped ? "\npartial " + panel.revision : "");
+    viewKeys.push(key);
+    let viewed = false;
+    try {
+      viewed = localStorage.getItem(key) === "1";
+    } catch { /* The diff remains usable when browser storage is blocked. */ }
+    return `<details class="diff-file" id="diff-file-${index}"${viewed ? "" : " open"}>
+      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
+        <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${escapeHTML(file.name)}"${viewed ? " checked" : ""}>Viewed</label>
+      </summary>
       <div class="task-diff">${file.rows}</div></details>`;
   });
   const options = files.map((file, index) =>
@@ -535,10 +550,12 @@ function committedChanges(task) {
   if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
   const key = comparisonKey(task);
   if (taskDiff?.key !== key) {
-    const panel = {key, locations: [], html: '<p class="meta" role="status">Loading changes…</p>'};
+    const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
+    const panel = {key, revision, locations: [], viewPrefix, viewKeys: [],
+      html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision})
-      .then(result => { panel.html = diffMarkup(result, panel.locations); })
+      .then(result => { panel.html = diffMarkup(result, panel); })
       .catch(error => {
         panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
       })
@@ -2194,6 +2211,17 @@ $("#content").addEventListener("submit", async event => {
 
 $("#content").addEventListener("change", async event => {
   const {target} = event;
+  if (target.dataset?.viewed !== undefined) {
+    const key = taskDiff.viewKeys[Number(target.dataset.viewed)];
+    target.closest(".diff-file").open = !target.checked;
+    try {
+      if (target.checked) localStorage.setItem(key, "1");
+      else localStorage.removeItem(key);
+    } catch {
+      notice("Could not save viewed files in this browser.");
+    }
+    return;
+  }
   if (target.id === "diff-jump" && target.value) {
     const file = $(`#diff-file-${Number(target.value)}`);
     target.value = "";
