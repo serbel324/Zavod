@@ -4303,7 +4303,8 @@ signal.pause()
             self.assertTrue(self.ws.task_worktree(task).is_dir())
             self.assertEqual(self.cmd("merge-pr", **request), expected)
             self.assertFalse(self.ws.task_worktree(task).exists())
-            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
+            self.assertEqual(writes, [("--method", "PUT", "--include", "-f", f"sha={revision}",
+                                       "-f", "merge_method=squash")] * 4)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
 
@@ -4317,7 +4318,8 @@ signal.pause()
             confirmation["revision"] = rebase_head
             self.assertEqual(self.cmd("merge-pr", **{**request, "number": number, "revision": rebase_head}),
                              {"number": number, "revision": merge_revision})
-            self.assertEqual(writes[-1], ("--method", "PUT", "-f", f"sha={rebase_head}", "-f", "merge_method=rebase"))
+            self.assertEqual(writes[-1], ("--method", "PUT", "--include", "-f", f"sha={rebase_head}",
+                                          "-f", "merge_method=rebase"))
             self.assertEqual(self.cmd("show", task=rebased["id"])["state"], "merged")
 
     def test_periodic_pull_check_reviews_then_pushes_only_the_original_head(self):
@@ -5576,6 +5578,83 @@ signal.pause()
             self.assertEqual(git(remotes["workfork"], "rev-parse", task["branch"]), revision)
             self.assertIsNone(git(remotes["origin"], "show-ref", "--verify", "--quiet",
                                   f"refs/heads/{task['branch']}", absent_status=1))
+
+    def test_fork_rediscovery_timeout_blocks_actions_even_with_a_verified_fallback(self):
+        task = self.submit("Publish through the named fork")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        _, details, transport = self.configure_fork_remotes("fork")
+        origin = "github.com/elsewhere/project"
+        git(self.repo, "remote", "add", "origin", f"https://{origin}.git")
+        details[origin] = dict(id=3, base="main")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        failure = GitHubTimeout("GitHub repository metadata lookup timed out after 24 seconds.")
+        unavailable = None
+
+        def metadata(repository, *, project=None, timeout=None):
+            key = (project or repository.project).casefold()
+            if key == unavailable:
+                raise failure
+            return details[key]
+
+        with (patch.object(Repository, "repository_details", autospec=True, side_effect=metadata),
+              patch.object(Repository, "integrate") as write, patch.object(Repository, "github_api") as api):
+            repository = Repository(self.repo)
+            repository.configure_destination(None, None)
+            base, repository_id = repository.auto_merge_target(None)
+            self.assertEqual((repository.project, repository_id, base), (fork, 2, "fork-main"))
+            destination = dict(project=fork, repository_id=repository_id, base=base, number=8)
+
+            # A timeout on another remote must not hide an ID mismatch for a verified pair.
+            unavailable = origin
+            repository = Repository(self.repo)
+            repository.configure_destination(None, None)
+            with ExitStack() as fetch_refs, self.assertRaisesRegex(Invalid, "GitHub repository ID changed"):
+                repository.auto_merge_status(task, dict(destination, repository_id=5), fetch_refs)
+
+            # After a transfer the configured URL still points to the original by ID.
+            cases = ((original, "team/project"), (fork, "team/project"), (original, "new/project"))
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="create-pr", unavailable=unavailable, source=source_name):
+                    with self.assertRaises(Invalid) as raised:
+                        self.cmd("create-pr", repo="source", project=fork, source_project=fork, base="fork-main",
+                                 task=task["id"], revision=revision)
+                    self.assertIs(type(raised.exception), Invalid)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+
+                with self.subTest(action="auto-merge", unavailable=unavailable, source=source_name):
+                    repository = Repository(self.repo)
+                    repository.configure_destination(None, None)
+                    self.assertEqual(repository.project, origin)
+                    with ExitStack() as fetch_refs, self.assertRaises(Invalid) as raised:
+                        repository.auto_merge_status(task, destination, fetch_refs)
+                    self.assertIs(type(raised.exception), Invalid)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+            unavailable = fork
+            with self.assertRaisesRegex(Invalid, "Confirm the verified origin"):
+                self.cmd("create-pr", repo="source", project=origin, base="main", task=task["id"], revision=revision)
+            with self.assertRaisesRegex(Invalid, "destination changed"):
+                self.cmd("create-pr", repo="source", project="github.com/old/project", base="main",
+                         task=task["id"], revision=revision)
+            write.assert_not_called()
+
+            details[origin]["source"] = dict(id=4, name="elsewhere/original")
+            details["github.com/elsewhere/original"] = dict(id=4, base="main")
+            git(self.repo, "remote", "add", "other", "https://github.com/elsewhere/original.git")
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="set-pr-target", unavailable=unavailable, source=source_name):
+                    with self.assertRaises(Invalid) as raised:
+                        self.cmd("set-pr-target", repo="source", project=f"github.com/{source_name}", source_project=fork)
+                    self.assertIs(raised.exception.__cause__, failure)
+                    self.assertIn(str(failure), str(raised.exception))
+            self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
+            api.assert_not_called()
+            transport.assert_not_called()
 
     def test_named_fork_pair_routes_delivery_and_sync_with_an_unrelated_origin(self):
         task = self.submit("Publish through the named fork")
@@ -7660,9 +7739,12 @@ signal.pause()
     def test_auto_merge_does_not_retry_against_a_replaced_head(self):
         self.check_created_pr_auto_merge(manual=False, replace_head=True)
 
+    def test_auto_merge_warns_and_rechecks_when_github_enables_it_on_a_changed_base(self):
+        self.check_created_pr_auto_merge(manual=False, retarget=True)
+
     def check_created_pr_auto_merge(self, *, manual, replace_head=False, timeout_at=None, squash=False,
                                     merge_during_poll=False, refresh_overview=False, rate_limit_status=None,
-                                    claim_before_creation=False, reject_creation=False):
+                                    claim_before_creation=False, reject_creation=False, retarget=False):
         if merge_during_poll or refresh_overview:
             other = self.cmd("draft", title="cycle", experiments=False)
             self.cmd("submit", task=other["id"])
@@ -7751,8 +7833,10 @@ signal.pause()
             if replace_head:
                 move_head()
                 raise GitHubError("Head no longer matches")
+            if retarget:
+                pull["base"] = "SENTINEL-other-base"
             pull.update(mergeable=True, auto_merge={"merge_method": "merge"})
-            return json.dumps(dict(id=pull["node_id"], baseRefName="stable", headRefOid=pull["revision"],
+            return json.dumps(dict(id=pull["node_id"], baseRefName=pull["base"], headRefOid=pull["revision"],
                                    autoMergeRequest=dict(mergeMethod="MERGE")))
 
         def retry():
@@ -7836,6 +7920,14 @@ signal.pause()
             self.assertEqual(pin["revision"], approved)
             if expected_mutations:
                 self.assertIn(f"head={approved}", mutation.call_args.args)
+            if retarget:
+                pending = self.cmd("show", task=task["id"])["turns"][-1]
+                self.assertEqual(pending["status"], "queued")
+                self.assertEqual(pin["base"], "stable")
+                self.assertIn("PR #8", pending["error"])
+                self.assertIn("Auto-merge may already be active", pending["error"])
+                self.assertIn("Check the PR on GitHub before retrying", pending["error"])
+                self.assertNotIn("SENTINEL", pending["error"])
             if manual and not refresh_overview and not rate_limit_status and not timeout_at:
                 return
             if refresh_overview:
@@ -7847,10 +7939,13 @@ signal.pause()
                 if rate_limit_status and replace_head:
                     move_head()
                 retry()
-                if replace_head:
+                if replace_head or retarget:
                     self.wait_idle()
                     detail = self.cmd("show", task=task["id"])
                     self.assertEqual((detail["state"], detail["turns"][-1]["status"]), ("delivered", "failed"))
+                    if retarget:
+                        self.assertEqual(provider.call_args.args[0], "/pulls/8")
+                        self.assertIn("PR #8 changed", detail["turns"][-1]["error"])
                     delivery = self.store.delivered_task(task["id"], str(self.repo), approved)
                     self.assertEqual(delivery["pull_pins"], [pin])
                     self.assertFalse(any("PUT" in call.args for call in provider.call_args_list))
