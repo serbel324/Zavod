@@ -2838,7 +2838,7 @@ def discard_tracked_files(checkout, revision, run_git):
     shutil.rmtree(staging)
 
 
-def remove_isolated_worktree(repo, checkout, revision, run_git):
+def remove_isolated_worktree(repo, checkout, branch, revision, run_git):
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
     # Finish recovery or deregistration even if the merge was cancelled.
@@ -2846,18 +2846,35 @@ def remove_isolated_worktree(repo, checkout, revision, run_git):
     with ExitStack() as cleanup:
         # Keep the real index available for recovery and exclude concurrent staging.
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+
+        def check_registration():
+            if (index.parent / "locked").exists():
+                raise Invalid("The worktree was locked during cleanup.")
+            # Git can store the backlink relative to the worktree's admin directory.
+            target = os.fsdecode((index.parent / "gitdir").read_bytes().removesuffix(b"\n"))
+            if (index.parent / target).resolve() != gitfile or gitfile.read_bytes() != link:
+                raise Invalid("The worktree registration changed during cleanup.")
+
         lock = index_lock_path(index)
-        lock.touch(exist_ok=False)
+        handle = cleanup.enter_context(lock.open("xb"))
         cleanup.callback(lock.unlink)
+        # A retry can race an external ref update even after the checkout
+        # moved. Verify HEAD and hold Git's locks through the filesystem write.
+        cleanup.enter_context(prepared_ref_transaction(
+            checkout, "HEAD", PRIVATE_REF_UPDATE, f"verify HEAD {revision}\n", None, handle.fileno(), commit=False))
+        if run_git(checkout, "symbolic-ref", "--no-recurse", "HEAD") != BRANCH_REF_PREFIX + branch:
+            raise Invalid("The worktree branch changed during cleanup.")
         if run_git(checkout, "diff", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
                    revision, "--", absent_status=1) is None:
             raise Invalid("The worktree index changed during cleanup.")
+        check_registration()
         discard_tracked_files(checkout, revision, run_git)
         try:
             # Remove only empty directories. Late creations must survive cleanup.
             for _, directories, _, parent in os.fwalk(checkout, topdown=False):
                 for name in directories:
                     os.rmdir(name, dir_fd=parent)
+            check_registration()
             gitfile.unlink()
             try:
                 checkout.rmdir()
