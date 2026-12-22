@@ -223,6 +223,7 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual(view["cluster_hosts"], [])
         active, idle = view["clusters"]
         self.assertEqual(active["manual_cleanup"], {"run": run, "hosts": ["node1", "node2"]})
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
         self.assertEqual((idle["hosts"], idle["version"], idle["status"]), ([], 3, "needs YDB configuration"))
         self.assertIsNone(self.claim(8))
         with (patch.object(build_hosts, "probe_host", return_value={"status": "ssh_failed"}),
@@ -323,6 +324,9 @@ class ClusterTest(unittest.TestCase):
         self.service.command("add-build-host", dict(name="YDB", hostname="builder", repositories=["/ydb"]))
         self.service.command("add-cluster", {**self.form(1, 2), "repositories": ["/ydb"]})
         self.refresh()
+        alias = self.service.command("add-build-host", dict(name="Alias", hostname="alias", repositories=["/zavod"]))
+        with self.service.changed:
+            self.service.notify_build_hosts(alias["id"], self.probe({"id": 1})["identity"])
         for repository, builders, names in (("/ydb", ["builder"], ["Pair"]), ("/zavod", [], [])):
             self.service.command("helper", dict(repo=repository, message="Which resources can I use?"))
             job = self.claim()
@@ -427,6 +431,7 @@ class ClusterTest(unittest.TestCase):
             self.wait(lambda: self.store.one("SELECT manual_cleanup FROM reservations")["manual_cleanup"])
             self.assertEqual(self.store.job(job)["outcome"], "inconclusive")
             self.assertEqual(self.service.view({"page": "clusters"})["clusters"][0]["status"], "manual recovery required")
+            self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
 
     def test_restart_and_task_deletion_require_recovery_before_reuse(self):
         cluster = self.create(1, 2)

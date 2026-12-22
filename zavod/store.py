@@ -457,14 +457,18 @@ class Store:
 
     def allowed_build_hosts(self, repository):
         hosts = self.build_hosts()
-        if not any(host["repositories"] for host in hosts):
+        if not hosts:
             return None
         # A second login or known SSH alias must not bypass a machine's restriction.
         names = {host["id"]: host_key(host["hostname"]) for host in hosts}
         denied = {names[host["id"]] for host in hosts if not allows_repository(host, repository)}
         aliases = self.rows("SELECT host,machine FROM build_host_machines")
         machines = {row["machine"] for row in aliases if names[row["host"]] in denied}
+        machines.update(row["machine"] for row in self.rows("SELECT machine FROM cluster_members"))
+        machines.update(self.recovery_machines())
         denied.update(names[row["host"]] for row in aliases if row["machine"] in machines)
+        if not denied and not any(host["repositories"] for host in hosts):
+            return None
         return [host["hostname"] for host in hosts if names[host["id"]] not in denied]
 
     def cluster_hosts(self):
@@ -474,7 +478,11 @@ class Store:
 
     def excluded_machines(self):
         machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}
+        return machines | self.recovery_machines()
+
+    def recovery_machines(self):
         # A legacy reservation must outlive removal of its old SSH connections.
+        machines = set()
         for row in self.rows("SELECT snapshot FROM reservations WHERE manual_cleanup=1"):
             machines.update(node["identity"]["machine"] for node in json.loads(row["snapshot"])["nodes"])
         return machines
