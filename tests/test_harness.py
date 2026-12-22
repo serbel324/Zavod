@@ -73,6 +73,18 @@ def git_with_legacy_push_url(checkout, *args, **options):
 
 
 class ImplementationPrompt(unittest.TestCase):
+    def test_rework_checks_prerequisites_even_with_experiments_disabled(self):
+        context = {"turn": {"stage": "implement", "merge_target": "target"}, "task": {"experiments": False},
+                   "allow_local_builds": False}
+        instructions, _ = prompt(context).rsplit("\n", 1)
+        self.assertIn("check whether the missing prerequisite changed", instructions)
+        self.assertIn("skip the repeat", instructions)
+        self.assertIn("feasible targeted checks", instructions)
+        self.assertIn("A prior check is not evidence that a different revision passed", instructions)
+        self.assertIn("author_checks for the final worktree", instructions)
+        self.assertIn("Do not build or run tests on the Zavod server", instructions)
+        self.assertIn("Scheduled experiments are disabled", instructions)
+
     def test_delayed_write_check_in_assembled_instructions(self):
         for allowed in (True, False):
             with self.subTest(allow_local_builds=allowed):
@@ -264,6 +276,35 @@ class ReviewPrompt(unittest.TestCase):
                     self.assertIn("dedicated to that cluster and never shared with other users or clusters", instructions)
 
 
+class AuthorChecksProtocol(unittest.TestCase):
+    def test_only_implementation_submissions_report_checks(self):
+        for stage in ("design", "code_review", "experiment", "help"):
+            self.assertNotIn("author_checks", result_schema(stage)["properties"])
+        schema = result_schema("implement", experiments=False, resolve_conflicts=True)
+        self.assertIn("author_checks", schema["required"])
+        item = schema["properties"]["author_checks"]["items"]
+        self.assertEqual(set(item["required"]), {"check", "outcome", "detail"})
+        self.assertFalse(item["additionalProperties"])
+        result = dict(action="submit", message="Ready", input_options=[], resolved_conflicts=["feature"],
+                      author_checks=[dict(check="Unit tests", outcome="failed", detail="One failure"),
+                                     dict(check="Integration", outcome="blocked", detail="Missing library")])
+        validate_result("implement", result, experiments=False, resolve_conflicts=True)
+        with self.assertRaises(Invalid):
+            validate_result("implement", dict(result, action="propose_design"), experiments=False, resolve_conflicts=True)
+
+    def test_report_requires_explicit_bounded_checks_and_reasons_for_gaps(self):
+        result = dict(action="submit", message="Tests passed", input_options=[])
+        check = dict(check="Unit tests", outcome="passed", detail="")
+        with self.assertRaises(Invalid):
+            validate_result("implement", result, experiments=False)
+        for checks in (None, [], "passed", [check] * 7, [None], [{"check": "Unit tests"}],
+                       [dict(check, extra=True)], [dict(check, outcome="unknown")], [dict(check, check=" ")],
+                       [dict(check, outcome="blocked")], [dict(check, outcome="omitted", detail="  ")],
+                       [dict(check, detail=False)], [dict(check, check="x" * 121)], [dict(check, detail="x" * 241)]):
+            with self.subTest(checks=checks), self.assertRaises(Invalid):
+                validate_result("implement", dict(result, author_checks=checks), experiments=False)
+
+
 class ReviewProtocol(unittest.TestCase):
     def test_agent_cluster_requests_require_ydb_and_at_least_one_host(self):
         schema = result_schema("implement", clusters=True)["properties"]["cluster"]
@@ -271,7 +312,8 @@ class ReviewProtocol(unittest.TestCase):
         self.assertIn("deployment", schema["required"])
         self.assertEqual(schema["properties"]["min_hosts"]["minimum"], 1)
         request = {"min_hosts": 1, "labels": [], "deployment": "ydb"}
-        response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[])
+        response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[],
+                        author_checks=[])
         validate_result("implement", dict(response, cluster=request), clusters=True)
         validate_result("implement", dict(response, cluster=None), clusters=True)
         for cluster in ({"min_hosts": 2, "labels": []}, dict(request, deployment="podman"),
@@ -306,7 +348,7 @@ class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
         for stage, response in (
             ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass",
-                           "input_options": []}),
+                           "input_options": [], "author_checks": []}),
             ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
                              "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
                              "dismiss_issues": [], "blocking_issues": [], "input_options": []}),
@@ -319,7 +361,7 @@ class ExperimentProtocol(unittest.TestCase):
 
 class InputProtocol(unittest.TestCase):
     def test_suggested_answers_are_required_only_for_input_requests(self):
-        response = {"action": "input", "message": "Which interface should we support?"}
+        response = {"action": "input", "message": "Which interface should we support?", "author_checks": []}
         with self.assertRaises(Invalid):
             validate_result("implement", response, experiments=False)
         for options in ("Keep it", [], ["Keep it"], ["Keep it", " "], ["Keep it", False],
@@ -3853,6 +3895,9 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.wait_idle()
         failed = self.store.job(job["id"])
         self.assertEqual(failed["status"], "failed")
+        previous = self.cmd("show", task=task["id"])["author_report"]
+        self.assertEqual(previous["revision"], branch["revision"])
+        self.assertNotEqual(previous["turn"], job["id"])
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(objectname)", "refs/zavod/merge-targets"), target)
         self.assertIn("leftover conflict markers", failed["error"])
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), branch["revision"])
@@ -3885,6 +3930,9 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.assertFalse(resolved["experiments"])
         self.assertEqual(resolved["base"], target)
         review = resolved["turns"][-1]
+        self.assertEqual(resolved["author_report"], {
+            "turn": job["id"], "revision": git(worktree, "rev-parse", "HEAD"),
+            "checks": [{"check": "Inspect merge", "outcome": "passed", "detail": ""}]})
         self.assertEqual((review["stage"], review["revision"], review["outcome"]),
                          ("code_review", resolved["revision"], "approve"))
         self.assertEqual(git(self.repo, "for-each-ref", "--format=%(refname)", "refs/zavod/merge-targets"), "")
@@ -9240,6 +9288,10 @@ signal.pause()
             db.execute("INSERT INTO settings VALUES(1,?,'legacy',3,1)", (str(self.repo),))
             db.execute("INSERT INTO tasks VALUES(9,'fix','','',0,4,'active','zavod/legacy/9',?,?)",
                        (revision, revision))
+            db.execute("INSERT INTO jobs VALUES(11,9,'implement',?,'','',NULL,'done',NULL,1,'submit',?)",
+                       (revision, revision))
+            db.execute("INSERT INTO messages(task,job,speaker,body,revision) VALUES(9,11,'author',?,?)",
+                       ("[submit] All tests passed.", revision))
             db.execute("INSERT INTO jobs VALUES(12,9,'code_review',?,'','',NULL,'running',NULL,1,NULL,NULL)",
                        (revision,))
             db.execute("INSERT INTO jobs VALUES(13,NULL,'help',NULL,'advice','',NULL,'queued',NULL,0,NULL,NULL)")
@@ -9283,7 +9335,9 @@ signal.pause()
                 self.assertEqual(store.job(turn)["repository"], str(self.repo))
             self.assertEqual((store.job(12)["revision"], store.job(12)["status"]), (revision, "queued"))
             self.assertIsNone(store.claim(1))
-            waiting = store.command("show", {"task": 9}, self.ws)["turns"][-1]
+            detail = store.command("show", {"task": 9}, self.ws)
+            self.assertIsNone(detail["author_report"])
+            waiting = detail["turns"][-1]
             self.assertEqual(waiting["input_request"], {"question": "Which interface should we keep?", "options": []})
             with store.db:
                 store.command("reply", {"task": 9, "job": 14, "attempt": 1, "message": "Keep both"}, self.ws)
@@ -9386,8 +9440,46 @@ signal.pause()
         self.assertEqual([(t["stage"], t["attempts"]) for t in state["turns"]],
                          [("implement", 1), ("code_review", 1)])
         self.assertEqual(revision, state["turns"][1]["revision"])
+        self.assertNotEqual(author["revision"], revision)
+        self.assertEqual(state["author_report"], {
+            "turn": author["id"], "revision": revision, "checks": [
+                {"check": "Inspect feature", "outcome": "passed", "detail": ""},
+                {"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"},
+            ]})
+        self.assertEqual(self.service.view({"task": task["id"]})["detail"]["author_report"], state["author_report"])
         self.assertEqual(git(self.repo, "rev-parse", state["branch"]), revision)
         self.assertFalse((self.repo / "feature").exists())
+
+    def test_fully_blocked_report_is_informational(self):
+        task = self.submit("blocked checks")
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered")
+        self.assertEqual(detail["author_report"]["checks"], [
+            {"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"}])
+
+    def test_rework_checkpoint_cannot_carry_forward_an_earlier_pass(self):
+        task = self.submit("Rework")["id"]
+        self.cmd("issue", task=task, message="Check a boundary")
+        with self.store.db:
+            author = self.store.claim(1)
+            checks = [dict(check="Boundary", outcome="passed", detail="")]
+            self.store.finish(author, dict(action="submit", message="Ready", author_checks=checks), "a" * 40)
+            review = self.store.claim(1)
+            self.assertEqual(self.store.context(review)["author_report"]["checks"], checks)
+            self.store.finish(review, dict(action="approve", message="Reviewed"), review["revision"])
+            rework = self.store.claim(1)
+            self.store.finish(rework, dict(action="input", message="Which boundary?", input_options=["A", "B"]),
+                              "b" * 40)
+        detail = self.cmd("show", task=task)
+        self.assertEqual(detail["revision"], "b" * 40)
+        self.assertIsNone(detail["author_report"])
+        self.cmd("reply", task=task, message="A")
+        with self.store.db:
+            resumed = self.store.claim(1)
+            previous = self.store.context(resumed)["previous_author_report"]
+            self.assertEqual(previous, {"turn": author["id"], "revision": "a" * 40, "checks": checks})
 
     def test_design_revision_cycle_and_both_experiment_paths(self):
         task = self.submit("cycle", design=True)
@@ -9406,6 +9498,10 @@ signal.pause()
             self.assertEqual((turn["outcome"], turn["revision"]), ("pass", state["revision"]))
         reviews = [t["revision"] for t in state["turns"] if t["stage"] == "code_review"]
         self.assertNotEqual(reviews[0], reviews[1])
+        report = state["author_report"]
+        self.assertEqual((report["turn"], report["revision"]), (state["turns"][5]["id"], reviews[1]))
+        self.assertEqual(report["checks"][-1], {"check": "Focused tests", "outcome": "omitted",
+                                                "detail": "libc++ still missing"})
         self.cmd("experiment", task=task["id"], scenario="Run on request", pass_condition="passes on request")
         self.wait_idle()
         manual = self.cmd("show", task=task["id"])["turns"][-1]

@@ -127,9 +127,9 @@ select { padding: 6px 9px; font-size: .8125rem }
 .badge { display: inline-block; padding: 3px 7px; border-radius: 4px; background: var(--soft); color: var(--dim);
   font-size: .75rem; line-height: 1.25; font-weight: 600 }
 .badge.active, .badge.connected, .badge.delivered, .badge.merged, .badge.done, .badge.resolved,
-.badge.approve, .badge.pass { background: var(--sage); color: var(--green) }
+.badge.approve, .badge.pass, .badge.passed { background: var(--sage); color: var(--green) }
 .badge.running { background: var(--sky); color: var(--blue) }
-.badge.waiting_input, .badge.changes, .badge.input { background: var(--tint); color: var(--attention) }
+.badge.waiting_input, .badge.changes, .badge.input, .badge.blocked { background: var(--tint); color: var(--attention) }
 .badge.fail, .badge.failed, .badge.ssh_failed, .badge.probe_failed { background: color-mix(in srgb, var(--red) 10%, var(--paper)); color: var(--red) }
 .host-local { margin-bottom: 24px }
 .host-local > p, .host-card > p, .host-card > .actions { margin-top: 6px }
@@ -147,6 +147,7 @@ select { padding: 6px 9px; font-size: .8125rem }
 .refs { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; font-size: .83rem; margin: 0 }
 .refs dt { color: var(--dim) }
 .refs dd { margin: 0; min-width: 0 }
+.author-checks { margin-top: 6px; align-items: baseline }
 .entry { padding: 14px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
 .entry:last-child { border: 0; padding-bottom: 0 }
 .entry .item-head { flex-wrap: wrap; gap: 5px }

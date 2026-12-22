@@ -284,6 +284,19 @@ function reviewIcon(name) {
   return `<svg class="review-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${reviewPaths[name]}"/></svg>`;
 }
 
+function authorChecks(task) {
+  const report = task.author_report;
+  if (!task.revision || report?.revision !== task.revision || !report.checks?.length) {
+    return '<p class="hint">No author report for this revision.</p>';
+  }
+  const rows = report.checks.map(({check, outcome, detail}) => {
+    const status = ["passed", "failed", "blocked", "omitted"].includes(outcome) ? outcome : "unknown";
+    return `<dt>${badge(status)}</dt><dd>${escapeHTML(check)}${detail ? ` — ${escapeHTML(detail)}` : ""}</dd>`;
+  });
+  return `<section><h3>Author-reported checks <span class="meta">· Turn #${escapeHTML(report.turn)}
+    · ${escapeHTML(report.revision.slice(0, 12))}</span></h3><dl class="refs author-checks">${rows.join("")}</dl></section>`;
+}
+
 function overview(task) {
   let designReview = task.design ? "Requested" : "Author’s discretion";
   if (task.human_design_review) designReview = "Human approval required";
@@ -301,6 +314,7 @@ function overview(task) {
     ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse(), {compact: true})}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
+    ${draft ? "" : authorChecks(task)}
     ${draft ? `<dl class="refs">${autoMerge}</dl>` : ""}
     <details class="task-facts"><summary>${reviewIcon("branch")}
       <span class="mono">${escapeHTML(task.branch || repoName(task.repository))}</span>
