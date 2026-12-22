@@ -30,6 +30,7 @@ from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_over
 
 
 GITHUB_TIMEOUT = 60
+UNCERTAIN_WRITE = "The write may have succeeded. Check the PR on GitHub before retrying."
 LOCAL_GIT_TIMEOUT = 60
 TEMPORARY_REF_TIMEOUT = 8
 VERIFIED_FETCH_REF_PREFIX = "refs/zavod/fetch/verified/"
@@ -66,8 +67,7 @@ def graphql_rate_limited(response):
 
 
 class GitHubError(Invalid):
-    def __init__(self, message, status=None, headers=None, *, response="", graphql=False):
-        super().__init__(message)
+    def __init__(self, message, status=None, headers=None, *, response="", graphql=False, write_operation=None):
         self.graphql_rate_limited = graphql and status == HTTPStatus.OK and graphql_rate_limited(response)
         if status is not None and status < HTTPStatus.BAD_REQUEST and not self.graphql_rate_limited:
             # The last page may have succeeded before a transport or output failure.
@@ -75,6 +75,10 @@ class GitHubError(Invalid):
         self.status = status
         self.headers = headers or {}
         self.response = response
+        if write_operation and self.is_ambiguous():
+            reason = f" (HTTP {status})" if status is not None else ""
+            message = f"GitHub {write_operation} was not confirmed{reason}. {UNCERTAIN_WRITE}"
+        super().__init__(message)
 
     def is_ambiguous(self):
         return (self.status is None or self.status == HTTPStatus.REQUEST_TIMEOUT
@@ -133,7 +137,7 @@ def github_timeout_message(resource, args, timeout):
     logging.getLogger(__name__).warning("GitHub timeout operation=%s timeout_seconds=%g", operation, timeout)
     message = f"GitHub {operation} timed out after {timeout:g} seconds."
     if write:
-        return message + " The write may have succeeded. Check the PR on GitHub before retrying."
+        return f"{message} {UNCERTAIN_WRITE}"
     return message + " Refresh the repository to check again."
 
 
@@ -671,10 +675,17 @@ class Repository:
     def can_reset_to_fork(self, upstream_id):
         return upstream_id is not None and self.fork_identity is not None
 
+    def project_timeout(self, *projects):
+        return discovery_timeout(self.discovery_failures.get(project.casefold())
+                                 for project in projects if isinstance(project, str))
+
     def check_fork(self, project):
-        if not self.fork and (timeout := discovery_timeout(self.discovery_failures.values())):
-            raise Invalid(f"Could not verify the fork and its original remote. {timeout}") from timeout
         if not self.fork or project != self.source_project:
+            timeout = self.project_timeout(project)
+            if not self.fork and not timeout:
+                timeout = discovery_timeout(self.discovery_failures.values())
+            if timeout:
+                raise Invalid(f"Could not verify the fork and its original remote. {timeout}") from timeout
             raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
 
     def pr_preference(self, project, fork_project, upstream_id, fork_identity):
@@ -693,6 +704,8 @@ class Repository:
 
     def check_project(self, project, source_project, *, origin_confirmation):
         if project != self.project or (self.original_target and source_project != self.source_project):
+            if timeout := self.project_timeout(project, source_project):
+                raise Invalid(f"Could not verify the pull request destination. {timeout}") from timeout
             raise Invalid("The repository destination changed. Refresh before continuing.")
         if self.origin_confirmation is not None and origin_confirmation != self.origin_confirmation:
             raise Invalid("Confirm the verified origin as the pull request destination before continuing.")
@@ -828,8 +841,10 @@ class Repository:
                 bodies.append(body.strip())
             output = "\n".join(body for body in bodies if body)
         if result.returncode:
+            operation, write = github_operation(resource, args)
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
-                              status, headers, response=output, graphql=resource == "graphql")
+                              status, headers, response=output, graphql=resource == "graphql",
+                              write_operation=operation if write else None)
         return output.strip()
 
     def open_pulls(self):
@@ -1861,7 +1876,6 @@ class Repository:
             head_repo = ["-f", f"head_repo={self.source_details['name']}"]
         if remember_creation is not None and not self.can_enable_auto_merge(task, revision):
             remember_creation = None
-        options = ("--include",) if automatic or remember_creation is not None else ()
         # GitHub resolves both branch names at creation. A target rewind can
         # expose extra commits even when the head still matches the pushed SHA.
         confirmed = (f'select(.head.sha == "{revision}" and .head.ref == {json.dumps(head)} '
@@ -1871,7 +1885,7 @@ class Repository:
             with publish():
                 if remember_creation is not None:
                     remember_creation(head)
-                number = self.github("/pulls", "--method", "POST", *options, "-f", f"base={base}", "-f", f"head={pull_head}",
+                number = self.github("/pulls", "--method", "POST", "--include", "-f", f"base={base}", "-f", f"head={pull_head}",
                                      *head_repo, "-f", f"title={task['title']}", "-f", f"body={task['description']}",
                                      "--jq", confirmed)
             result = {"number": int(number)} if number else None
@@ -2097,12 +2111,11 @@ class Repository:
             number, base, revision, expected_branch=expected_branch, repository_id=repository_id, source_id=source_id,
             automatic=automatic, single_commit=single_commit, verified_tip=verified_tip, deliveries=deliveries)
         endpoint = f"/pulls/{number}"
-        options = ("--include",) if automatic else ()
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target."
         try:
             with publish():
-                result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
+                result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", "--include",
                                                "-f", f"sha={revision}", "-f", f"merge_method={method}"))
         except GitHubError as error:
             if automatic and (retry_at := error.rate_limit_retry_at()) is not None:

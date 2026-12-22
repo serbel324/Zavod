@@ -6,8 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from zavod.protocol import Invalid
-from zavod.repositories import (DestinationUnavailable, GitHubTimeout, GitRemoteTimeout, MergePending, Repository,
-                                network_git, retry_github_reads)
+from zavod.repositories import (DestinationUnavailable, GitHubError, GitHubTimeout, GitRemoteTimeout, MergePending,
+                                Repository, network_git, retry_github_reads)
 
 
 def timeout_gh(command, *, timeout, **options):
@@ -87,7 +87,7 @@ class GitHubTimeoutTests(unittest.TestCase):
                 self.assertIn("repository metadata lookup timed out after 48 seconds", status[field])
                 self.assertNotIn("Restore", status[field])
 
-    def test_writes_warn_before_retry_and_keep_automatic_merges_pending(self):
+    def write_requests(self):
         repo = self.repository
         task = dict(branch="SENTINEL-head", publication_branches={"fork": None},
                     title="SENTINEL-title", description="SENTINEL-description")
@@ -98,10 +98,49 @@ class GitHubTimeoutTests(unittest.TestCase):
             for automatic in (False, True):
                 create = partial(repo.create_pr, task, "main", pin["revision"], None, None, automatic=automatic)
                 merge = partial(repo.merge_pull, 8, "main", pin["revision"], automatic=automatic)
-                self.check_timeout(create, "PR creation", 60, write=True, pending=automatic)
-                self.check_timeout(merge, "PR merge", 60, write=True, pending=automatic)
+                yield create, "PR creation", automatic
+                yield merge, "PR merge", automatic
             enable = partial(repo.enable_pull_auto_merge, pin, task["branch"], publish=nullcontext)
-            self.check_timeout(enable, "PR auto-merge request", 60, write=True, pending=True)
+            yield enable, "PR auto-merge request", True
+
+    def test_writes_warn_before_retry_and_keep_automatic_merges_pending(self):
+        for request, operation, pending in self.write_requests():
+            self.check_timeout(request, operation, 60, write=True, pending=pending)
+
+    def test_ambiguous_write_responses_keep_status_and_warn_without_retrying(self):
+        for request, operation, pending in self.write_requests():
+            for status in (None, 408, 504, 422):
+                with self.subTest(operation=operation, pending=pending, status=status):
+                    self.check_write_error(request, operation, pending, status)
+
+    def check_write_error(self, request, operation, pending, status):
+        headers = f"HTTP/2 {status} Error\nX-Test: SENTINEL-header\n\n" if status else ""
+        ambiguous = status != 422
+        result = subprocess.CompletedProcess([], 1, stdout=headers + "SENTINEL-body",
+                                             stderr="SENTINEL-error" if ambiguous else "Rejected")
+        wrapped = pending and (ambiguous or operation == "PR auto-merge request")
+        with (patch("zavod.repositories.subprocess.run", return_value=result) as run,
+              self.assertRaises(MergePending if wrapped else GitHubError) as raised):
+            request()
+        run.assert_called_once()
+        self.assertIn("--include", run.call_args.args[0])
+        error = raised.exception
+        if wrapped:
+            self.assertIsNone(error.retry_at)
+            error = error.__cause__
+        self.assertIsInstance(error, GitHubError)
+        self.assertEqual(error.status, status)
+        self.assertEqual(error.headers, {"x-test": "SENTINEL-header"} if status else {})
+        self.assertEqual(error.response, "SENTINEL-body")
+        self.assertEqual(error.is_ambiguous(), ambiguous)
+        message = str(raised.exception)
+        self.assertNotIn("SENTINEL", message)
+        self.assertEqual("may have succeeded" in message, ambiguous)
+        self.assertEqual("Check the PR on GitHub before retrying" in message, ambiguous)
+        if ambiguous:
+            self.assertIn(operation, message)
+        else:
+            self.assertIn("Rejected", message)
 
     def test_merge_confirmation_timeout_keeps_the_reported_result(self):
         repo = self.repository

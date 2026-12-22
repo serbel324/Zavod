@@ -4303,7 +4303,8 @@ signal.pause()
             self.assertTrue(self.ws.task_worktree(task).is_dir())
             self.assertEqual(self.cmd("merge-pr", **request), expected)
             self.assertFalse(self.ws.task_worktree(task).exists())
-            self.assertEqual(writes, [("--method", "PUT", "-f", f"sha={revision}", "-f", "merge_method=squash")] * 4)
+            self.assertEqual(writes, [("--method", "PUT", "--include", "-f", f"sha={revision}",
+                                       "-f", "merge_method=squash")] * 4)
             self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
             self.assertGreater(self.service.view({})["repository_version"], before["repository_version"])
 
@@ -4317,7 +4318,8 @@ signal.pause()
             confirmation["revision"] = rebase_head
             self.assertEqual(self.cmd("merge-pr", **{**request, "number": number, "revision": rebase_head}),
                              {"number": number, "revision": merge_revision})
-            self.assertEqual(writes[-1], ("--method", "PUT", "-f", f"sha={rebase_head}", "-f", "merge_method=rebase"))
+            self.assertEqual(writes[-1], ("--method", "PUT", "--include", "-f", f"sha={rebase_head}",
+                                          "-f", "merge_method=rebase"))
             self.assertEqual(self.cmd("show", task=rebased["id"])["state"], "merged")
 
     def test_periodic_pull_check_reviews_then_pushes_only_the_original_head(self):
@@ -5576,6 +5578,45 @@ signal.pause()
             self.assertEqual(git(remotes["workfork"], "rev-parse", task["branch"]), revision)
             self.assertIsNone(git(remotes["origin"], "show-ref", "--verify", "--quiet",
                                   f"refs/heads/{task['branch']}", absent_status=1))
+
+    def test_fork_rediscovery_timeout_blocks_actions_even_with_a_verified_fallback(self):
+        task = self.submit("Publish through the named fork")
+        self.service.start()
+        self.wait_idle()
+        revision = self.store.task(task["id"])["revision"]
+        _, details, transport = self.configure_fork_remotes("fork")
+        origin = "github.com/elsewhere/project"
+        git(self.repo, "remote", "add", "origin", f"https://{origin}.git")
+        details[origin] = dict(id=3, base="main")
+        fork = "github.com/team/fork"
+        failure = GitHubTimeout("GitHub repository metadata lookup timed out after 24 seconds.")
+
+        def metadata(*, project, timeout):
+            if project == fork:
+                raise failure
+            return details[project.casefold()]
+
+        with (patch.object(Repository, "repository_details", side_effect=metadata),
+              patch.object(Repository, "integrate") as write):
+            with self.assertRaises(Invalid) as raised:
+                self.cmd("create-pr", repo="source", project=fork, source_project=fork, base="fork-main",
+                         task=task["id"], revision=revision)
+            self.assertIs(raised.exception.__cause__, failure)
+            self.assertIn(str(failure), str(raised.exception))
+            with self.assertRaisesRegex(Invalid, "Confirm the verified origin"):
+                self.cmd("create-pr", repo="source", project=origin, base="main", task=task["id"], revision=revision)
+            with self.assertRaisesRegex(Invalid, "destination changed"):
+                self.cmd("create-pr", repo="source", project="github.com/old/project", base="main",
+                         task=task["id"], revision=revision)
+            write.assert_not_called()
+
+            details[origin]["source"] = dict(id=1, name="team/project")
+            with self.assertRaises(Invalid) as raised:
+                self.cmd("set-pr-target", repo="source", project="github.com/team/project", source_project=fork)
+            self.assertIs(raised.exception.__cause__, failure)
+            self.assertIn(str(failure), str(raised.exception))
+            self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
+            transport.assert_not_called()
 
     def test_named_fork_pair_routes_delivery_and_sync_with_an_unrelated_origin(self):
         task = self.submit("Publish through the named fork")
