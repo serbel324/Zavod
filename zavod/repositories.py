@@ -100,6 +100,43 @@ class GitHubTimeout(Invalid):
     pass
 
 
+def github_operation(resource, args):
+    # Only fixed labels may reach diagnostics. GraphQL reads and writes share an endpoint.
+    match resource.split("/"):
+        case ["graphql"]:
+            query = next((arg.removeprefix("query=").lstrip() for arg in args if arg.startswith("query=")), "")
+            if query.startswith("mutation") and "enablePullRequestAutoMerge(" in query:
+                return "PR auto-merge request", True
+            if query.startswith("query ZavodTaskPulls"):
+                return "open task PR lookup", False
+            if "canBeRebased" in query:
+                return "PR rebase check", False
+        case ["repos", _, _]:
+            return "repository metadata lookup", False
+        case ["repos", _, _, endpoint] if endpoint.startswith("pulls?state=open"):
+            return "open PR listing", False
+        case ["repos", _, _, "pulls"]:
+            if args[:2] == ("--method", "POST"):
+                return "PR creation", True
+            return "PR history lookup", False
+        case ["repos", _, _, "pulls", _, "merge"] if args[:2] == ("--method", "PUT"):
+            return "PR merge", True
+        case ["repos", _, _, "pulls", _]:
+            return "PR lookup", False
+        case ["repos", _, _, "rules", "branches", _]:
+            return "branch rules lookup", False
+    return "API request", False
+
+
+def github_timeout_message(resource, args, timeout):
+    operation, write = github_operation(resource, args)
+    logging.getLogger(__name__).warning("GitHub timeout operation=%s timeout_seconds=%g", operation, timeout)
+    message = f"GitHub {operation} timed out after {timeout:g} seconds."
+    if write:
+        return message + " The write may have succeeded. Check the PR on GitHub before retrying."
+    return message + " Refresh the repository to check again."
+
+
 class GitRemoteTimeout(Invalid):
     pass
 
@@ -110,10 +147,17 @@ class MergePending(Invalid):
         self.retry_at = retry_at
 
 
+def discovery_timeout(errors):
+    return next((error for error in errors if isinstance(error, GitHubTimeout)), None)
+
+
 class DestinationUnavailable(Invalid):
     def __init__(self, message, read_errors):
-        super().__init__(message)
         self.read_errors = tuple(read_errors)
+        timeout = discovery_timeout(self.read_errors)
+        if timeout:
+            message = f"Could not verify the pull request destination. {timeout}"
+        super().__init__(message)
 
 
 def github_read_retry(error):
@@ -143,7 +187,8 @@ def retry_github_reads():
 def history_time_remaining(deadline, now):
     remaining = deadline - now
     if remaining <= 0:
-        raise Invalid("GitHub pull request history timed out. Refresh the repository and retry.")
+        raise Invalid(f"GitHub pull request history timed out after {GITHUB_TIMEOUT} seconds. "
+                      "Refresh the repository and retry.")
     return remaining
 
 
@@ -525,7 +570,8 @@ class Repository:
                 try:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
-                        raise GitHubTimeout("GitHub repository discovery timed out. Refresh the repository and retry.")
+                        raise GitHubTimeout(f"GitHub repository discovery timed out after {GITHUB_TIMEOUT} seconds. "
+                                            "Refresh the repository and retry.")
                     # Leave time for the other remotes if this candidate does not respond.
                     details = self.repository_details(project=project, timeout=remaining / pending)
                     if not isinstance(details, dict) or not details.get("id"):
@@ -583,6 +629,8 @@ class Repository:
                 raise DestinationUnavailable(str(next(iter(failures.values()))), failures.values())
             if failures and upstream_id is None and not fork_identity and primary not in original_ids:
                 if primary is None:
+                    if timeout := discovery_timeout(failures.values()):
+                        raise Invalid(f"Unable to determine the pull request destination. {timeout}") from timeout
                     raise Invalid("Unable to determine the pull request destination. Review the configured remotes and refresh.")
                 # An unavailable remote could be a fork. Keep the verified origin visible and
                 # require explicit confirmation before directing an operation there.
@@ -623,6 +671,12 @@ class Repository:
     def can_reset_to_fork(self, upstream_id):
         return upstream_id is not None and self.fork_identity is not None
 
+    def check_fork(self, project):
+        if not self.fork and (timeout := discovery_timeout(self.discovery_failures.values())):
+            raise Invalid(f"Could not verify the fork and its original remote. {timeout}") from timeout
+        if not self.fork or project != self.source_project:
+            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
+
     def pr_preference(self, project, fork_project, upstream_id, fork_identity):
         try:
             self.configure_destination(upstream_id, fork_identity)
@@ -630,8 +684,7 @@ class Repository:
             if self.can_reset_to_fork(upstream_id) and project == fork_project == self.source_project:
                 return None, self.fork_identity
             raise
-        if not self.fork or fork_project != self.source_project:
-            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
+        self.check_fork(fork_project)
         if project == self.source_project:
             return None, self.fork_identity
         if project == self.fork.upstream_project:
@@ -754,8 +807,9 @@ class Repository:
                 cwd=self.path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
         except FileNotFoundError as error:
             raise Invalid("Install GitHub CLI (gh) on the server and run gh auth login.") from error
-        except subprocess.TimeoutExpired as error:
-            raise GitHubTimeout("GitHub timed out. Refresh the repository and retry.") from error
+        except subprocess.TimeoutExpired:
+            # Background checks log tracebacks. TimeoutExpired includes the full command.
+            raise GitHubTimeout(github_timeout_message(resource, args, timeout)) from None
         output = result.stdout
         status = None
         headers = {}
@@ -903,7 +957,8 @@ class Repository:
                 )
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    raise GitHubTimeout("Listing open task pull requests timed out. Refresh the repository and retry.")
+                    raise GitHubTimeout(f"Listing open task pull requests timed out after {GITHUB_TIMEOUT} seconds. "
+                                        "Refresh the repository and retry.")
                 try:
                     data = json.loads(self.github_api(
                         "graphql", "--include", "-f", f"query={query}", "-f", f"id={destination['node_id']}",
@@ -1317,6 +1372,8 @@ class Repository:
         try:
             self.configure_destination(upstream_id, fork_identity)
         except Invalid as error:
+            if origin_confirmation is not None and discovery_timeout(self.discovery_failures.values()):
+                raise Invalid(str(error)) from error
             destination_error = str(error)
         if origin_confirmation is not None and (destination_error or origin_confirmation != self.origin_confirmation):
             raise Invalid("The verified origin changed. Refresh before confirming merged tasks.")
@@ -1331,6 +1388,8 @@ class Repository:
         }
         if self.discovery_warning:
             status["discovery_warning"] = self.discovery_warning
+            if destination_error is None and (timeout := discovery_timeout(self.discovery_failures.values())):
+                status["discovery_warning"] += f" {timeout}"
         if destination_error is not None:
             status["destination_error"] = destination_error
             if self.can_reset_to_fork(upstream_id):
@@ -1883,8 +1942,7 @@ class Repository:
 
     def sync_fork(self, project, upstream_project, upstream_id, fork_identity):
         self.configure_destination(upstream_id, fork_identity)
-        if not self.fork or project != self.source_project:
-            raise Invalid("The fork or its original remote changed. Refresh the repository and retry.")
+        self.check_fork(project)
         if upstream_project != self.fork.upstream_project:
             raise Invalid("The original repository changed. Refresh before syncing the fork.")
         self.select_upstream()
@@ -2041,7 +2099,7 @@ class Repository:
         endpoint = f"/pulls/{number}"
         options = ("--include",) if automatic else ()
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
-        unverified = f"GitHub reported merging PR #{number}. Unable to verify its target. Refresh the repository."
+        unverified = f"GitHub reported merging PR #{number}. Unable to verify its target."
         try:
             with publish():
                 result = json.loads(self.github(f"{endpoint}/merge", "--method", "PUT", *options,
@@ -2065,11 +2123,15 @@ class Repository:
         try:
             landed = json.loads(self.github(endpoint, "--jq", "{merged,base:.base.ref,base_id:.base.repo.id,revision:.head.sha}"))
         except (Invalid, json.JSONDecodeError) as error:
+            if isinstance(error, GitHubTimeout):
+                unverified += f" {error}"
+            else:
+                unverified += " Refresh the repository."
             if automatic:
                 raise MergePending(unverified) from error
             raise Invalid(unverified) from error
         if landed.get("merged") is not True or landed.get("revision") != revision or not landed.get("base"):
-            raise Invalid(unverified)
+            raise Invalid(unverified + " Refresh the repository.")
         if repository_id is not None and landed.get("base_id") != repository_id:
             raise Invalid(f"GitHub reported merging PR #{number} in a different repository.")
         if landed["base"] != base:
