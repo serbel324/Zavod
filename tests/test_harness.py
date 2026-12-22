@@ -5605,14 +5605,27 @@ signal.pause()
             base, repository_id = repository.auto_merge_target(None)
             self.assertEqual((repository.project, repository_id, base), (fork, 2, "fork-main"))
             destination = dict(project=fork, repository_id=repository_id, base=base, number=8)
-            for unavailable in (original, fork):
-                with self.subTest(unavailable=unavailable):
+
+            # A timeout on another remote must not hide an ID mismatch for a verified pair.
+            unavailable = origin
+            repository = Repository(self.repo)
+            repository.configure_destination(None, None)
+            with ExitStack() as fetch_refs, self.assertRaisesRegex(Invalid, "GitHub repository ID changed"):
+                repository.auto_merge_status(task, dict(destination, repository_id=5), fetch_refs)
+
+            # After a transfer the configured URL still points to the original by ID.
+            cases = ((original, "team/project"), (fork, "team/project"), (original, "new/project"))
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="create-pr", unavailable=unavailable, source=source_name):
                     with self.assertRaises(Invalid) as raised:
                         self.cmd("create-pr", repo="source", project=fork, source_project=fork, base="fork-main",
                                  task=task["id"], revision=revision)
+                    self.assertIs(type(raised.exception), Invalid)
                     self.assertIs(raised.exception.__cause__, failure)
                     self.assertIn(str(failure), str(raised.exception))
 
+                with self.subTest(action="auto-merge", unavailable=unavailable, source=source_name):
                     repository = Repository(self.repo)
                     repository.configure_destination(None, None)
                     self.assertEqual(repository.project, origin)
@@ -5632,10 +5645,11 @@ signal.pause()
             details[origin]["source"] = dict(id=4, name="elsewhere/original")
             details["github.com/elsewhere/original"] = dict(id=4, base="main")
             git(self.repo, "remote", "add", "other", "https://github.com/elsewhere/original.git")
-            for unavailable in (original, fork):
-                with self.subTest(unavailable=unavailable):
+            for unavailable, source_name in cases:
+                details[fork]["source"]["name"] = source_name
+                with self.subTest(action="set-pr-target", unavailable=unavailable, source=source_name):
                     with self.assertRaises(Invalid) as raised:
-                        self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
+                        self.cmd("set-pr-target", repo="source", project=f"github.com/{source_name}", source_project=fork)
                     self.assertIs(raised.exception.__cause__, failure)
                     self.assertIn(str(failure), str(raised.exception))
             self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))

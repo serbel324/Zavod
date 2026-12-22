@@ -599,6 +599,10 @@ class Repository:
             self.discovery_warning = "Could not verify these GitHub remotes (" + ", ".join(unavailable) + ")."
         self.discovery_failures = failures
         self.original_timeouts.clear()
+        timeouts_by_host = {}
+        for project, error in failures.items():
+            if isinstance(error, GitHubTimeout):
+                timeouts_by_host.setdefault(project.split("/", 1)[0], error)
         original_ids = {}
         pairs = {}
         for identity, entries in aliases.items():
@@ -616,10 +620,11 @@ class Repository:
                 # Redirected and current URLs for the same original count as one repository.
                 original = min(originals, key=lambda candidate: candidate.project.casefold() != upstream.casefold())
                 pairs[identity] = Fork(upstream, original)
-            elif isinstance(error := failures.get(upstream.casefold()), GitHubTimeout):
-                # Actions targeting the fork alone still depend on discovering its pair.
+                continue
+            # A timed-out URL on this host may redirect to the missing original after a transfer.
+            if timeout := discovery_timeout((failures.get(upstream.casefold()), timeouts_by_host.get(entry.host))):
                 for alias in entries:
-                    self.original_timeouts[alias.project.casefold()] = error
+                    self.original_timeouts[alias.project.casefold()] = timeout
 
         primary = next((identity for identity, entries in aliases.items() if entries[0].name == self.remote), None)
         if fork_identity:
