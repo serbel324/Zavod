@@ -152,6 +152,12 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertIn("read-only worktree", instructions)
                 self.assertIn("Do not edit files, run builds or tests", instructions)
                 self.assertIn("only new, established blockers in open_issues", instructions)
+                self.assertIn("each entry concise and self-contained", instructions)
+                self.assertIn("smallest demonstrable failure", instructions)
+                self.assertIn("requirement or supported behavior, triggering conditions, location, evidence and consequence",
+                              instructions)
+                self.assertIn("Separate genuinely distinct failures", instructions)
+                self.assertIn("Leave optional remedies, implementation preferences and test plans out", instructions)
                 self.assertIn("resolve_issues only for verified fixes", instructions)
                 self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
                 self.assertIn("request a focused experiment with setup", instructions)
@@ -162,6 +168,33 @@ class ReviewPrompt(unittest.TestCase):
         self.assertNotIn("git diff", design)
         self.assertNotIn("compare each pass with prior code reviews", design)
         self.assertNotIn("followup_scenario", design)
+
+    def test_sceptic_checks_each_premise_against_the_reviewed_design_or_code(self):
+        for stage, proposal in (("design_review", 17), ("code_review", None)):
+            with self.subTest(stage=stage):
+                batch = {"stage": stage, "turn": 23, "candidates": ["Rename the parser", "Empty input fails"]}
+                context = {"task": {"base": "base-commit", "experiments": False},
+                           "turn": {"stage": "sceptic", "revision": "reviewed-commit",
+                                    "request_message": proposal, "review_batch": batch},
+                           "thread": [{"id": 17, "speaker": "author", "body": "Parser design"}],
+                           "issues": [{"id": 4, "state": "open", "body": "Preserve the public API"}]}
+                instructions, serialized = prompt(context).rsplit("\n", 1)
+                self.assertEqual(json.loads(serialized), context)
+                self.assertEqual("proposal under review is in message #17" in instructions, proposal is not None)
+                self.assertIn("Work read-only, without builds or tests", instructions)
+                self.assertIn("Independently test each premise", instructions)
+                self.assertIn("reviewed design in the thread or the pinned diff from task.base to turn.revision",
+                              instructions)
+                self.assertIn("trace whether the trigger is reachable", instructions)
+                self.assertIn("counterevidence such as a guard, an unsupported input or an existing issue", instructions)
+                self.assertIn("evidence proves an unmet requirement or a material regression", instructions)
+                self.assertIn("Narrow overstated claims to the proven failure", instructions)
+                self.assertIn("no filtering quota", instructions)
+                self.assertIn("Never drop a real blocker because it is costly to fix", instructions)
+                self.assertIn("one verdict per candidate in order", instructions)
+                self.assertIn("Do not prescribe a fix", instructions)
+                self.assertIn("trigger, location, decisive evidence and consequence", instructions)
+                self.assertIn("failed premise or decisive counterevidence", instructions)
 
     def test_requesters_reconsider_a_loopback_run_previously_blocked_at_the_same_commit(self):
         revision = "reviewed-commit"
@@ -9397,7 +9430,13 @@ signal.pause()
         self.assertEqual(state["state"], "delivered")
         blocker, = state["issues"]
         self.assertEqual((blocker["opener"], blocker["state"], blocker["body"]),
-                         ("reviewer", "resolved", "The changed parser rejects the required empty input."))
+                         ("reviewer", "resolved", "On empty input parse() now reads tokens[0] and raises "
+                          "instead of returning []."))
+        discussion = self.store.chat(task["id"])
+        verdict, = [m["body"] for m in discussion if m["speaker"] == "sceptic" and m["body"].startswith("[assess]")]
+        self.assertIn("Filter — Rename the parser module\nThe requested behavior is independent of this cleanup.", verdict)
+        self.assertIn(f"Keep as issue #{blocker['id']} — parse() now raises on empty input, which previously "
+                      f"returned an empty list.\n{blocker['body']}", verdict)
         self.assertEqual([turn["stage"] for turn in state["turns"]],
                          ["design", "design_review", "implement", "code_review", "sceptic", "implement",
                           "code_review", "experiment", "code_review", "experiment"])
