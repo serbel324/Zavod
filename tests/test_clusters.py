@@ -226,6 +226,10 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
         self.assertEqual((idle["hosts"], idle["version"], idle["status"]), ([], 3, "needs YDB configuration"))
         self.assertIsNone(self.claim(8))
+        # The replacement has no machine identity until its first successful probe.
+        self.service.command("remove-build-host", {"host": 1})
+        self.service.command("add-build-host", dict(name="Replacement", hostname="NODE1.", ssh_user="other"))
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
         with (patch.object(build_hosts, "probe_host", return_value={"status": "ssh_failed"}),
               patch.object(cluster_hosts, "probe_host") as cluster_probe,
               patch.object(ydb_deploy, "execute") as remote):
@@ -243,14 +247,16 @@ class ClusterTest(unittest.TestCase):
                 self.service.command(command, {"cluster": active["id"], **data})
         # Removing the old connections cannot release a still-running machine
         # under another name or through a different cluster.
+        self.service.command("remove-build-host", {"host": 2})
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
         for index in (1, 2):
-            self.service.command("remove-build-host", {"host": index})
             self.service.command("add-cluster-host", dict(name=f"New {index}", hostname=f"new{index}"))
         self.refresh()
         with self.assertRaises(Invalid):
             self.create(1, 2, name="Other")
         self.service.command("confirm-cluster-cleanup", {"cluster": active["id"], "run": run})
         self.assertEqual(self.store.rows("SELECT * FROM reservations"), [])
+        self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
         self.assertIsNone(self.claim(8))
         self.service.command("edit-cluster", {**self.form(1, 2), "cluster": active["id"], "version": active["version"]})
         self.refresh()
