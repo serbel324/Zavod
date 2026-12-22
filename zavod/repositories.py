@@ -510,6 +510,7 @@ class Repository:
         self.origin_confirmation = None
         self.verified_details = {}
         self.discovery_failures = {}
+        self.original_timeouts = {}
         self.legacy_repository_ids = {}
 
     def repository_details(self, **options):
@@ -597,6 +598,7 @@ class Repository:
         if unavailable:
             self.discovery_warning = "Could not verify these GitHub remotes (" + ", ".join(unavailable) + ")."
         self.discovery_failures = failures
+        self.original_timeouts.clear()
         original_ids = {}
         pairs = {}
         for identity, entries in aliases.items():
@@ -614,6 +616,10 @@ class Repository:
                 # Redirected and current URLs for the same original count as one repository.
                 original = min(originals, key=lambda candidate: candidate.project.casefold() != upstream.casefold())
                 pairs[identity] = Fork(upstream, original)
+            elif isinstance(error := failures.get(upstream.casefold()), GitHubTimeout):
+                # Actions targeting the fork alone still depend on discovering its pair.
+                for alias in entries:
+                    self.original_timeouts[alias.project.casefold()] = error
 
         primary = next((identity for identity, entries in aliases.items() if entries[0].name == self.remote), None)
         if fork_identity:
@@ -676,8 +682,12 @@ class Repository:
         return upstream_id is not None and self.fork_identity is not None
 
     def project_timeout(self, *projects):
-        return discovery_timeout(self.discovery_failures.get(project.casefold())
-                                 for project in projects if isinstance(project, str))
+        keys = (project.casefold() for project in projects if isinstance(project, str))
+        return discovery_timeout(self.discovery_failures.get(key) or self.original_timeouts.get(key) for key in keys)
+
+    def raise_if_destination_timed_out(self, *projects):
+        if timeout := self.project_timeout(*projects):
+            raise Invalid(f"Could not verify the pull request destination. {timeout}") from timeout
 
     def check_fork(self, project):
         if not self.fork or project != self.source_project:
@@ -704,8 +714,7 @@ class Repository:
 
     def check_project(self, project, source_project, *, origin_confirmation):
         if project != self.project or (self.original_target and source_project != self.source_project):
-            if timeout := self.project_timeout(project, source_project):
-                raise Invalid(f"Could not verify the pull request destination. {timeout}") from timeout
+            self.raise_if_destination_timed_out(project, source_project)
             raise Invalid("The repository destination changed. Refresh before continuing.")
         if self.origin_confirmation is not None and origin_confirmation != self.origin_confirmation:
             raise Invalid("Confirm the verified origin as the pull request destination before continuing.")
@@ -1472,6 +1481,7 @@ class Repository:
             pinned_project = destination["project"]
             pinned_host = pinned_project.split("/", 1)[0] if pinned_project else None
             if (self.host if self.project else None) != pinned_host:
+                self.raise_if_destination_timed_out(pinned_project)
                 raise Invalid("The repository destination changed since automatic merge started.")
         if self.project and destination and destination.get("repository_id") is None:
             raise Invalid("This automatic merge was queued without a GitHub repository ID. "
@@ -1482,6 +1492,7 @@ class Repository:
             if type(repository_id) is not int or repository_id <= 0:
                 raise Invalid("GitHub did not report a valid repository ID.")
             if destination and destination["repository_id"] != repository_id:
+                self.raise_if_destination_timed_out(pinned_project)
                 raise Invalid("The GitHub repository ID changed since automatic merge started.")
             source_id = self.source_details["id"]
             if destination and destination.get("publishing_id", source_id) != source_id:
@@ -2103,7 +2114,8 @@ class Repository:
             raise MergePending(f"GitHub did not confirm auto-merge for PR #{number}. {error}", retry_at=retry_at) from error
         if (not isinstance(result, dict) or result.get("id") != pull["node_id"] or result.get("baseRefName") != base
                 or result.get("headRefOid") != revision or not result.get("autoMergeRequest")):
-            raise MergePending(f"GitHub did not confirm auto-merge for the approved head and target of PR #{number}.")
+            raise MergePending(f"GitHub did not confirm auto-merge for the approved head and target of PR #{number}. "
+                               "Auto-merge may already be active. Check the PR on GitHub before retrying.")
 
     def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
                    publish=nullcontext, automatic=False, single_commit=False, verified_tip=None, deliveries=()):
