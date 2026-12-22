@@ -199,9 +199,10 @@ function mockWorkspace(repositories, tasks = [], {
       }
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
-        const status = response(overview);
-        if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push(() => resolve(status)));
-        return Promise.resolve(status);
+        if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push((result = overview) => {
+          resolve(result instanceof Error ? failure(result.message) : response(result));
+        }));
+        return Promise.resolve(response(overview));
       }
       if (path === "/api/draft") {
         const request = JSON.parse(body);
@@ -1988,6 +1989,109 @@ test("Overview refreshes only for changes to its selected checkout", async () =>
 
   await renderView(undefined, repos, {repository_version: 2, repository_versions: {[first]: 2, [second]: 1}});
   assert.deepEqual(overviews, [first, first]);
+});
+
+test("Overview combines three refreshes and two checkout changes into one fresh follow-up", async () => {
+  const repository = "/checkouts/source";
+  const repos = [repository];
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace(repos, [], {deferRepositoryStatus: true});
+  const content = element("#content");
+  const showVersion = version => renderView(undefined, repos, {repository_versions: {[repository]: version}});
+  await renderView();
+  await clickButton({repository});
+  await showVersion(0);
+  for (let count = 0; count < 3; count++) await clickButton({action: "refresh-repository"});
+  await showVersion(1);
+  await showVersion(2);
+  assert.deepEqual(overviews, [repository]);
+
+  const stale = {id: 1, title: "Obsolete branch", branch: "topic", revision: "old"};
+  repositoryStatuses[0]({connection: "local", remotes: [], branches: [stale]});
+  await setImmediate();
+  assert.deepEqual(overviews, [repository, repository]);
+  assert.match(content.innerHTML, /Loading repository/);
+  assert.doesNotMatch(content.innerHTML, /Obsolete branch|data-integrate/);
+
+  repositoryStatuses[1]({connection: "local", remotes: [], branches: [], checkout_branch: "fresh"});
+  await setImmediate();
+  await showVersion(2);
+  assert.match(content.innerHTML, /<dd>fresh/);
+  assert.deepEqual(overviews, [repository, repository]);
+});
+
+test("Overview follows up after a superseded failure and allows Refresh after a current failure", async () => {
+  const repository = "/checkouts/source";
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace([repository], [], {deferRepositoryStatus: true});
+  const content = element("#content");
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository]);
+  repositoryStatuses[0](new Error("Obsolete error"));
+  await setImmediate();
+  assert.match(content.innerHTML, /Loading repository/);
+  assert.doesNotMatch(content.innerHTML, /Obsolete error/);
+  repositoryStatuses[1](new Error("Status unavailable"));
+  await setImmediate();
+  assert.match(content.innerHTML, /Status unavailable/);
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository, repository, repository]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  assert.match(content.innerHTML, /Local only/);
+});
+
+test("Overview loads other checkouts independently and ignores a late response after switching back", async () => {
+  const first = "/checkouts/first";
+  const second = "/checkouts/second";
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace([first, second], [], {deferRepositoryStatus: true});
+  await renderView();
+  for (const repository of [first, second, first]) {
+    await clickButton({repository});
+    await renderView();
+  }
+  assert.deepEqual(overviews, [first, second]);
+  repositoryStatuses[0]();
+  await setImmediate();
+  assert.deepEqual(overviews, [first, second, first]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Local only/);
+  const current = content.innerHTML;
+  repositoryStatuses[1](new Error("Late error"));
+  await setImmediate();
+  assert.equal(content.innerHTML, current);
+  assert.deepEqual(overviews, [first, second, first]);
+});
+
+test("a token handoff isolates pending Overview requests for the same checkout", async () => {
+  const repository = "/checkouts/source";
+  const {element, clickButton, renderView, overviews, repositoryStatuses, followFragment} =
+    mockWorkspace([repository], [], {deferRepositoryStatus: true});
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  followFragment("#token=replacement");
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  assert.deepEqual(overviews, [repository, repository]);
+  repositoryStatuses[0]();
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /Loading repository/);
+  await clickButton({action: "refresh-repository"});
+  assert.deepEqual(overviews, [repository, repository]);
+  repositoryStatuses[1]();
+  await setImmediate();
+  assert.deepEqual(overviews, [repository, repository, repository]);
+  repositoryStatuses[2]();
+  await setImmediate();
+  assert.match(element("#content").innerHTML, /Local only/);
 });
 
 test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
