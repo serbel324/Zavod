@@ -286,7 +286,8 @@ class BuildHostsTest(unittest.TestCase):
                 self.command("edit-build-host", host=host["id"], **changes)
         saved = self.command("edit-build-host", host=host["id"], hostname="2001:db8::1",
                              port=2222, ssh_user="builder")
-        self.assertEqual(saved, {**host, "hostname": "2001:db8::1", "port": 2222, "ssh_user": "builder"})
+        self.assertEqual(saved, {**host, "hostname": "2001:db8::1", "port": 2222, "ssh_user": "builder",
+                                 "version": host["version"] + 1})
         self.close_service()
         self.open_service()
         snapshot = self.snapshot()
@@ -298,6 +299,47 @@ class BuildHostsTest(unittest.TestCase):
             self.command("check-build-host", host=host["id"])
         replacement = self.command("add-build-host", name="Other builder", hostname="other")
         self.assertNotEqual(replacement["id"], host["id"])
+
+    def test_build_host_repositories_persist_and_stale_forms_cannot_clear_them(self):
+        with self.store.db:
+            self.store.register("/one/project")
+            self.store.register("/other/project")
+        host = self.command("add-build-host", name="Builder", hostname="builder")
+        self.assertEqual(host["repositories"], [])
+        edit = dict(host=host["id"], version=host["version"])
+        for invalid in ("project", ["/unknown"], [None], ["project"], None):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.command("edit-build-host", **edit, repositories=invalid)
+        saved = self.command("edit-build-host", **edit, repositories=["/one/project"])
+        with self.assertRaises(Invalid):
+            self.command("edit-build-host", **edit, repositories=[])
+        self.command("remove-repo", repo="/one/project")
+        self.command("edit-build-host", host=host["id"], name="Renamed")
+        self.close_service()
+        self.open_service()
+        builder = self.snapshot()["build_hosts"][0]
+        self.assertEqual(builder["repositories"], ["/one/project"])
+        self.assertGreater(builder["version"], saved["version"])
+        cleared = self.command("edit-build-host", host=host["id"], version=builder["version"], repositories=[])
+        self.assertEqual(cleared["repositories"], [])
+
+    def test_build_policy_covers_other_logins_and_observed_aliases(self):
+        with self.store.db:
+            for path in ("/ydb", "/fork", "/zavod"):
+                self.store.register(path)
+        self.command("add-build-host", name="Shared", hostname="shared")
+        self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
+        builder = self.command("add-build-host", name="Builder", hostname="builder", repositories=["/ydb", "/fork"])
+        self.command("add-build-host", name="Other login", hostname="BUILDER.", ssh_user="other")
+        alias = self.command("add-build-host", name="Alias", hostname="alias")
+        with self.service.changed:
+            for host in (builder, alias):
+                self.service.notify_build_hosts(host["id"], {"machine": "same"})
+        self.close_service()
+        self.open_service()
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
+        for path in ("/ydb", "/fork"):
+            self.assertEqual(self.store.allowed_build_hosts(path), ["shared", "builder", "BUILDER.", "alias"])
 
     def test_config_reports_capacity_without_reading_or_refreshing_hosts(self):
         self.command("add-build-host", name="Builder", hostname="build-alias")

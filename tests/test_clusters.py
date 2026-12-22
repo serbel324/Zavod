@@ -291,6 +291,51 @@ class ClusterTest(unittest.TestCase):
         self.service.command("remove-cluster", {**original, "version": saved["version"]})
         self.assertEqual(self.service.view({"page": "clusters"})["clusters"], [])
 
+    def test_queued_requests_use_current_repository_access_before_reserving(self):
+        first = self.task("/one/project", "a" * 40)
+        second = self.task("/other/project", "b" * 40)
+        pair = self.create(1, 2)
+        blocked = self.request(first, {**REQUEST, "slice": "Pair"})
+        fallback = self.request(first)
+        allowed = self.request(second)
+        edit = {**pair, **self.form(1, 2)}
+        with self.assertRaises(Invalid):
+            self.service.command("edit-cluster", {**edit, "repositories": ["project"]})
+        self.service.command("edit-cluster", {**edit, "repositories": ["/other/project"]})
+        self.close()
+        self.open()
+        self.refresh()
+        self.create(3, 4, name="Shared")
+        self.assertIn("repository", self.service.command("jobs", {})[0]["waiting"])
+        job = self.claim()
+        self.assertEqual((job["id"], job["assignment"]["name"]), (fallback, "Shared"))
+        job = self.claim()
+        self.assertEqual((job["id"], job["assignment"]["name"]), (allowed, "Pair"))
+        snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations WHERE job=?", allowed)["snapshot"])
+        self.assertEqual((snapshot["repository"], snapshot["revision"]), ("/other/project", "b" * 40))
+        self.assertIsNone(self.claim(8))
+        self.assertNotIn("assignment", self.store.job(blocked))
+
+    def test_agent_resources_are_scoped_to_the_turn_repository(self):
+        with self.store.db:
+            self.store.register("/ydb")
+            self.store.register("/zavod")
+        self.service.command("add-build-host", dict(name="YDB", hostname="builder", repositories=["/ydb"]))
+        self.service.command("add-cluster", {**self.form(1, 2), "repositories": ["/ydb"]})
+        self.refresh()
+        for repository, builders, names in (("/ydb", ["builder"], ["Pair"]), ("/zavod", [], [])):
+            self.service.command("helper", dict(repo=repository, message="Which resources can I use?"))
+            job = self.claim()
+            control = Control()
+            self.service.active[job["id"]] = (job, control)
+            with patch.object(self.runner, "run", return_value=({"action": "reply", "message": "ok"}, None)) as run:
+                self.service.work(job, control, self.store.config())
+            context = run.call_args.args[0]
+            self.assertEqual(context["build_hosts"], builders)
+            self.assertEqual([cluster["name"] for cluster in context["clusters"]], names)
+            self.assertIn("Only use build hosts listed in build_hosts", prompt(context))
+            self.assertNotIn("ssh_user", prompt(context))
+
     def test_contention_across_repositories_and_independent_local_slots(self):
         original = self.create(1, 2)
         first = self.task()
@@ -464,6 +509,7 @@ class ClusterTest(unittest.TestCase):
             self.assertFalse(ydb_deploy.execute(job, snapshot, Control())["ok"])
         self.slice_path.write_text(json.dumps(self.description))
         for override in ({"slice": "../../bad"}, {"deployment": "podman"}, {"revision": "0"*40}, {"cluster_id": 0},
+                         {"repository": "/other"},
                          {"nodes": [{**snapshot["nodes"][0], "cluster_id": 99}, snapshot["nodes"][1]]}):
             self.assertFalse(ydb_deploy.execute(job, {**snapshot, **override}, Control())["ok"])
         for name in ("sha256", "revision", "ydbd"):

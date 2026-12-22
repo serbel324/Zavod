@@ -1255,6 +1255,11 @@ function cleanupLabel(cluster) {
   return cluster.deployment === "ydb" ? "Confirm recovery" : "Confirm manual cleanup";
 }
 
+function repositoryAccess(resource) {
+  const paths = resource.repositories ?? [];
+  return `<p class="meta">Repositories · ${paths.length ? escapeHTML(paths.join(", ")) : "All"}</p>`;
+}
+
 function clusterCard(cluster) {
   const members = cluster.hosts.map(id => view.cluster_hosts.find(host => host.id === id)?.name);
   let controls = "";
@@ -1272,6 +1277,7 @@ function clusterCard(cluster) {
     ${members.length ? `<p>${escapeHTML(members.join(" · "))}</p>` : ""}
     ${cluster.slice ? `<p class="meta">YDB slice · <code>${escapeHTML(cluster.slice)}</code></p>` : ""}
     <p class="meta">Labels · ${escapeHTML(cluster.labels.join(", ") || "None")}</p>
+    ${repositoryAccess(cluster)}
     ${cluster.error ? `<p class="error">${escapeHTML(cluster.error)}</p>` : ""}
     ${cluster.job ? `<p>Turn #${cluster.job}</p>` : ""}
     ${controls}
@@ -1293,6 +1299,7 @@ function hostCard(host, owner) {
   return `<article class="panel panel-pad host-card"><div class="item-head">
     <h3>${escapeHTML(host.name)}</h3>${badge(status)}</div>
     <p class="meta mono">${escapeHTML(destination)}</p>
+    ${page === "build-hosts" ? repositoryAccess(host) : ""}
     ${metrics}
     ${host.error ? `<p class="error">${escapeHTML(host.error)}</p>` : ""}
     ${checked ? `<p class="meta">Last checked <time datetime="${checked.toISOString()}">${escapeHTML(checked.toLocaleString())}</time></p>` : ""}
@@ -1701,7 +1708,20 @@ function experimentForm({id: task, revision}) {
   });
 }
 
+function repositoryFields(resource) {
+  // Keep the paths behind the checkboxes stable while a live refresh changes the inventory.
+  const allowed = resource?.repositories ?? [];
+  const paths = [...new Set([...view.repositories, ...allowed])];
+  const fields = paths.length ? `<fieldset class="resource-repositories"><legend>Allowed repositories</legend>
+    <p class="hint">Leave all unchecked to allow every repository, including new ones.</p>
+    ${paths.map((path, index) => `<label class="check"><input type="checkbox" name="repository-${index}"
+      ${allowed.includes(path) ? "checked" : ""}>${escapeHTML(path)}${view.repositories.includes(path) ? "" : " (removed)"}</label>`).join("")}
+    </fieldset>` : "";
+  return {fields, read: form => paths.length ? paths.filter((path, index) => form.has("repository-" + index)) : undefined};
+}
+
 function clusterForm(cluster) {
+  const repositories = repositoryFields(cluster);
   const hosts = view.cluster_hosts.filter(host =>
     !view.clusters.some(item => item.id !== cluster?.id && item.hosts.includes(host.id)));
   const fields = field("name", "Cluster name", cluster?.name, "text", true) +
@@ -1709,6 +1729,7 @@ function clusterForm(cluster) {
     `<p class="hint">Use the name of the slice description provisioned on the controller.
       Select every host in that description.</p>` +
     field("labels", "Capability labels (comma-separated)", cluster?.labels.join(", ")) +
+    repositories.fields +
     `<p class="hint">Choose at least one verified cluster host. Check the SSH connection if a host is unavailable.</p>` +
     hosts.map(host => `<label class="check"><input type="checkbox" name="member-${host.id}"
       ${cluster?.hosts.includes(host.id) ? "checked" : ""} ${host.member_key || cluster?.hosts.includes(host.id) ? "" : "disabled"}>
@@ -1723,12 +1744,13 @@ function clusterForm(cluster) {
     if (!members.length) throw new Error("Select at least one dedicated cluster host.");
     return api(cluster ? "edit-cluster" : "add-cluster", {
       cluster: cluster?.id, version: cluster?.version, name: form.get("name"), deployment: "ydb", slice,
-      labels: clusterLabels(form), members,
+      labels: clusterLabels(form), members, repositories: repositories.read(form),
     });
   });
 }
 
 function hostForm(kind, host) {
+  const repositories = kind === "build" ? repositoryFields(host) : null;
   const policy = kind === "cluster"
     ? "Reserve this machine for one YDB cluster. It must already have YDB installed and be free of other users and build workloads. " +
       "As the SSH user, create <code>~/.zavod-cluster-hosts</code> with mode <code>0700</code> on local storage " +
@@ -1740,7 +1762,8 @@ function hostForm(kind, host) {
     `<div class="draft-settings">
       ${field("ssh_user", "SSH user (optional)", host?.ssh_user)}
       <label>SSH port (optional)<input name="port" type="number" min="1" max="65535" value="${escapeHTML(host?.port)}"></label>
-    </div><p class="hint">Leave user and port blank to use the SSH defaults. The Zavod server account supplies credentials and trusted host keys.</p>`;
+    </div><p class="hint">Leave user and port blank to use the SSH defaults. The Zavod server account supplies credentials and trusted host keys.</p>` +
+    (repositories?.fields ?? "");
   const operation = host ? "edit" : "add";
   modal(`${label(operation)} ${kind} host`, fields, `Save ${kind} host`, form => {
     const port = form.get("port");
@@ -1751,7 +1774,8 @@ function hostForm(kind, host) {
         if (values[key] === host[key]) delete values[key];
       }
     }
-    return api(`${operation}-${kind}-host`, {host: host?.id, ...values});
+    return api(`${operation}-${kind}-host`, {host: host?.id, version: host?.version, ...values,
+      repositories: repositories?.read(form)});
   });
 }
 
@@ -2158,7 +2182,7 @@ document.addEventListener("click", async event => {
       if (data.hostAction === "edit") hostForm(kind, host);
       if (data.hostAction === "remove") {
         modal(`Remove ${kind} host?`, `<p>${escapeHTML(host.name)}</p>`, `Remove ${kind} host`,
-          () => api(`remove-${kind}-host`, {host: host.id}));
+          () => api(`remove-${kind}-host`, {host: host.id, version: host.version}));
       }
       if (data.hostAction === "check" && !host.checking) await api(`check-${kind}-host`, {host: host.id});
     }

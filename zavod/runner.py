@@ -445,6 +445,11 @@ def prompt(context):
         "Leave distributed deployments to Zavod. The scheduler reserves one cluster. Its hosts must be "
         "dedicated to that cluster and never shared with other users or clusters."
     )
+    if "build_hosts" in context:
+        instructions += (
+            " Only use build hosts listed in build_hosts for this repository, including through build tools. "
+            "If the list is empty or a tool cannot limit selection to these hosts, skip remote builds and tests."
+        )
     return (f"You are the {ROLES[stage]} for Zavod. {instructions}\n"
             "Use the supplied response schema. Write messages for the human-readable task thread.\n"
             + json.dumps(context, ensure_ascii=False))

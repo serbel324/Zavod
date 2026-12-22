@@ -7,7 +7,8 @@ from time import time
 
 from . import clusters
 from .models import role_overrides
-from .protocol import AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, cluster_request, draft_values, integer, nonempty
+from .protocol import (AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, allows_repository, cluster_request, draft_values,
+                       integer, nonempty)
 from .ssh_hosts import host_key, host_values
 
 
@@ -134,6 +135,12 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
             clusters.initialize(self)
+            for table in ("build_hosts", "clusters"):
+                columns = {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}
+                if "repositories" not in columns:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN repositories TEXT NOT NULL DEFAULT '[]'")
+                if "version" not in columns:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
             if self.rows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_models'"):
                 self.db.execute("INSERT INTO agent_settings(role,model) SELECT role,model FROM agent_models")
                 self.db.execute("DROP TABLE agent_models")
@@ -432,8 +439,33 @@ class Store:
     def set_pr_target(self, repository, upstream, fork):
         self.db.execute("UPDATE repositories SET pr_upstream=?,pr_fork=? WHERE path=?", (upstream, fork, repository))
 
+    def resource_repositories(self, data, current):
+        # Unregistering the last allowed checkout must never open a resource to everyone.
+        previous = json.loads(current.get("repositories", "[]"))
+        paths = data.get("repositories", previous)
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            raise Invalid("Expected a list of repository paths")
+        if set(paths).difference(previous, self.repositories()):
+            raise Invalid("Choose registered repository paths. Reopen the form.")
+        return json.dumps(sorted(set(paths)))
+
     def build_hosts(self):
-        return self.rows("SELECT * FROM build_hosts ORDER BY id")
+        hosts = self.rows("SELECT * FROM build_hosts ORDER BY id")
+        for host in hosts:
+            host["repositories"] = json.loads(host["repositories"])
+        return hosts
+
+    def allowed_build_hosts(self, repository):
+        hosts = self.build_hosts()
+        if not any(host["repositories"] for host in hosts):
+            return None
+        # A second login or known SSH alias must not bypass a machine's restriction.
+        names = {host["id"]: host_key(host["hostname"]) for host in hosts}
+        denied = {names[host["id"]] for host in hosts if not allows_repository(host, repository)}
+        aliases = self.rows("SELECT host,machine FROM build_host_machines")
+        machines = {row["machine"] for row in aliases if names[row["host"]] in denied}
+        denied.update(names[row["host"]] for row in aliases if row["machine"] in machines)
+        return [host["hostname"] for host in hosts if names[host["id"]] not in denied]
 
     def cluster_hosts(self):
         return self.rows("""SELECT h.*, m.cluster AS cluster_id, m.machine AS expected_machine,
@@ -449,11 +481,15 @@ class Store:
 
     def configure_host(self, cmd, data):
         dedicated = cmd.endswith("-cluster-host")
+        if dedicated and "repositories" in data:
+            raise Invalid("Set allowed repositories on the cluster")
         table, other = ("cluster_hosts", "build_hosts") if dedicated else ("build_hosts", "cluster_hosts")
         current = {}
         if not cmd.startswith("add-"):
             host = integer(data.get("host"), "host")
             current = self.one(f"SELECT * FROM {table} WHERE id=?", host)
+            if not dedicated and "version" in data and integer(data["version"], "version") != current["version"]:
+                raise Invalid("Build host changed. Reopen the form.")
             if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
             if cmd.startswith("remove-"):
@@ -470,7 +506,14 @@ class Store:
         else:
             host = self.db.execute(f"INSERT INTO {table}(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
                                    values).lastrowid
-        return self.one(f"SELECT * FROM {table} WHERE id=?", host)
+        if not dedicated:
+            paths = self.resource_repositories(data, current)
+            self.db.execute("UPDATE build_hosts SET repositories=?,version=? WHERE id=?",
+                            (paths, current.get("version", 0) + 1, host))
+        saved = self.one(f"SELECT * FROM {table} WHERE id=?", host)
+        if not dedicated:
+            saved["repositories"] = json.loads(saved["repositories"])
+        return saved
 
     def select_repository(self, selector):
         paths = self.repositories()
@@ -1076,7 +1119,7 @@ class Store:
                 break
             if inventory is None:
                 inventory = clusters.inventory(self, cluster_hosts)
-            cluster, _ = clusters.match(json.loads(row["cluster"]), inventory)
+            cluster, _ = clusters.match(json.loads(row["cluster"]), inventory, row["repository"])
             if cluster:
                 clusters.reserve(self, row, cluster, cluster_hosts)
                 break

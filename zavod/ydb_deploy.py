@@ -101,6 +101,7 @@ def stage_binary(directory, root, revision, control):
 def prepare(directory, job, snapshot, control):
     nodes = snapshot["nodes"]
     if (snapshot.get("deployment") != "ydb" or job["cluster"].get("deployment") != "ydb"
+            or snapshot.get("repository") != job["repository"]
             or snapshot["revision"] != job["revision"] or snapshot["run"] != job["assignment"]["run"]
             or snapshot["slice"] != job["assignment"]["slice"]
             or job["cluster"].get("slice", snapshot["slice"]) != snapshot["slice"]

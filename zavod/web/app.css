@@ -219,6 +219,8 @@ dialog:has(.agent-models) { width: min(760px, calc(100% - 28px)) }
 label.check { display: flex; align-items: center; gap: 9px }
 .turn-choice { margin: 0; font-size: inherit; cursor: pointer }
 .check input { width: auto }
+.resource-repositories { margin: 16px 0; min-width: 0; border: 1px solid var(--line); overflow-wrap: anywhere }
+.resource-repositories label { margin-top: 6px; font-weight: 400 }
 .hint { margin-top: 9px }
 .connect { min-height: 100vh; display: grid; place-items: center; padding: 16px }
 .login-card .brand { margin-bottom: 18px }

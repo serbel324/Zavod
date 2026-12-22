@@ -1015,6 +1015,33 @@ test("Build Hosts and Clusters keep SSH connections and controls separate even w
   }
 });
 
+test("resource edits keep the repository paths and version shown when the form opened", async () => {
+  const {element, clickButton, submitForm, renderView, hostWrites, clusterWrites} = mockWorkspace([]);
+  await renderView();
+  const host = {id: 4, version: 2, name: "Builder", hostname: "builder", status: "connected",
+    ssh_user: null, port: null, repositories: ["/old/<project>"]};
+  const cluster = {id: 7, version: 1, name: "Lab", slice: "lab", labels: [], hosts: [4],
+    repositories: ["/ydb"], status: "available"};
+  const inventory = {build_hosts: [host], clusters: [cluster], cluster_hosts: [{...host, member_key: "key"}]};
+  await clickButton({page: "build-hosts"});
+  await renderView(undefined, ["/ydb", "/zavod"], inventory);
+  assert.match(element("#content").innerHTML, /Repositories · \/old\/&lt;project&gt;/);
+  await clickButton({host: "4", hostAction: "edit"});
+  assert.match(element("#fields").innerHTML, /repository-2"\s+checked>\/old\/&lt;project&gt; \(removed\)/);
+  await renderView(undefined, ["/new", "/ydb"], {build_hosts: [{...host, version: 3}]});
+  await submitForm({name: "Builder", hostname: "builder", ssh_user: "", port: "", "repository-0": "on"},
+    element("#save"));
+  assert.deepEqual(hostWrites, [["/api/edit-build-host", {host: 4, version: 2, repositories: ["/ydb"]}]]);
+
+  await clickButton({page: "clusters"});
+  await renderView(undefined, ["/ydb", "/zavod"], inventory);
+  assert.match(element("#content").innerHTML, /Repositories · \/ydb/);
+  await clickButton({cluster: "7", clusterAction: "edit"});
+  assert.match(element("#fields").innerHTML, /repository-0"\s+checked>\/ydb/);
+  await submitForm({name: "Lab", slice: "lab", labels: "", "member-4": "on"}, element("#save"));
+  assert.deepEqual(clusterWrites[0][1].repositories, []);
+});
+
 test("manual cleanup confirmation pins the displayed run and blocks cluster edits while reserved", async () => {
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
   await renderView();

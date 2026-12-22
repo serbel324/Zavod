@@ -69,6 +69,10 @@ def draft_values(data):
     return values
 
 
+def allows_repository(resource, repository):
+    return not resource["repositories"] or repository in resource["repositories"]
+
+
 def labels(values):
     if not isinstance(values, list):
         raise Invalid("Cluster labels must be an array")

@@ -6,7 +6,7 @@ import sqlite3
 from time import time
 import uuid
 
-from .protocol import Invalid, deployment, integer, labels, nonempty, validate_slice_name
+from .protocol import Invalid, allows_repository, deployment, integer, labels, nonempty, validate_slice_name
 from .ssh_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
 
 
@@ -63,6 +63,7 @@ def observed(host):
 
 def configure(store, command, data, hosts):
     cluster = None
+    current = {}
     if command != "add-cluster":
         cluster = integer(data.get("cluster"), "cluster")
         if command == "confirm-cluster-cleanup":
@@ -72,7 +73,7 @@ def configure(store, command, data, hosts):
             if not deleted.rowcount:
                 raise Invalid("No matching run awaiting manual cleanup")
             return {"id": cluster}
-        current = store.one("SELECT version FROM clusters WHERE id=?", cluster)
+        current = store.one("SELECT version,repositories FROM clusters WHERE id=?", cluster)
         if current["version"] != integer(data.get("version"), "version"):
             raise Invalid("Cluster changed. Reopen the form.")
         if store.rows("SELECT 1 FROM reservations WHERE cluster=?", cluster):
@@ -100,12 +101,13 @@ def configure(store, command, data, hosts):
         if ":" in host["hostname"]:
             raise Invalid("Use a DNS name or SSH alias for IPv6 hosts with ydbd_slice")
         selected.append((host["id"], host["identity"]["machine"], host["identity"]["account"]))
-    values = (name, slice_name, json.dumps(labels(data.get("labels", []))))
+    values = (name, slice_name, json.dumps(labels(data.get("labels", []))), store.resource_repositories(data, current))
     try:
         if cluster is None:
-            cluster = store.db.execute("INSERT INTO clusters(name,slice,labels) VALUES(?,?,?)", values).lastrowid
+            cluster = store.db.execute("INSERT INTO clusters(name,slice,labels,repositories) VALUES(?,?,?,?)",
+                                       values).lastrowid
         else:
-            store.db.execute("UPDATE clusters SET name=?,slice=?,labels=?,version=version+1 WHERE id=?",
+            store.db.execute("UPDATE clusters SET name=?,slice=?,labels=?,repositories=?,version=version+1 WHERE id=?",
                              (*values, cluster))
             store.db.execute("DELETE FROM cluster_members WHERE cluster=?", (cluster,))
         store.db.executemany("INSERT INTO cluster_members(cluster,host,machine,account) VALUES(?,?,?,?)",
@@ -123,6 +125,7 @@ def inventory(store, hosts):
         cluster["slice"] = cluster["slice"] or None
         cluster["deployment"] = "ydb" if cluster["slice"] else None
         cluster["labels"] = json.loads(cluster["labels"])
+        cluster["repositories"] = json.loads(cluster["repositories"])
         members = store.rows("SELECT * FROM cluster_members WHERE cluster=? ORDER BY host", cluster["id"])
         cluster["hosts"] = [member["host"] for member in members]
         cluster["status"] = "available" if members else "needs dedicated hosts"
@@ -152,21 +155,21 @@ def inventory(store, hosts):
     return clusters
 
 
-def capabilities(clusters):
+def capabilities(clusters, repository):
     return [{"name": item["name"], "hosts": len(item["hosts"]), "deployment": item["deployment"],
              "labels": item["labels"], "status": item["status"]}
-            for item in clusters]
+            for item in clusters if allows_repository(item, repository)]
 
 
-def match(request, clusters):
+def match(request, clusters, repository):
     if request.get("deployment") != "ydb":
         return None, "Generic deployments have been retired. Submit a YDB experiment."
-    suitable = [item for item in clusters if item["deployment"] == "ydb"
+    suitable = [item for item in clusters if allows_repository(item, repository) and item["deployment"] == "ydb"
                 and ("slice" not in request or item["slice"] == request["slice"])
                 and len(item["hosts"]) >= request["min_hosts"]
                 and set(request["labels"]).issubset(item["labels"])]
     if not suitable:
-        return None, "No YDB cluster matches the requested slice, host count and labels"
+        return None, "No YDB cluster allowed for this repository matches the requested slice, host count and labels"
     for item in sorted(suitable, key=lambda item: len(item["hosts"])):
         if item["status"] == "available":
             return item, "Waiting for scheduler capacity"
@@ -179,7 +182,7 @@ def reserve(store, job, cluster, hosts):
                   "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
     nodes = [{key: hosts[host][key] for key in ("id", "cluster_id", "hostname", "ssh_user", "port", "identity")}
              for host in cluster["hosts"]]
-    snapshot = {**assignment, "cluster_id": cluster["id"], "nodes": nodes}
+    snapshot = {**assignment, "repository": job["repository"], "cluster_id": cluster["id"], "nodes": nodes}
     store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(?,?,?,?)",
                      (cluster["id"], job["id"], assignment["run"], json.dumps(snapshot)))
     store.db.execute("UPDATE jobs SET assignment=? WHERE id=?", (json.dumps(assignment), job["id"]))

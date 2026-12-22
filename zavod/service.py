@@ -834,7 +834,7 @@ class Service:
                 elif reserved:
                     turn["waiting"] = "Waiting for the previous attempt to finish"
                 else:
-                    _, turn["waiting"] = clusters.match(turn["cluster"], inventory)
+                    _, turn["waiting"] = clusters.match(turn["cluster"], inventory, turn["repository"])
 
     def update_excluded_machines(self):
         machines = self.store.excluded_machines()
@@ -1016,7 +1016,11 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-                context["clusters"] = clusters.capabilities(clusters.inventory(self.store, self.cluster_snapshot()))
+                inventory = clusters.inventory(self.store, self.cluster_snapshot())
+                context["clusters"] = clusters.capabilities(inventory, job["repository"])
+                builders = self.store.allowed_build_hosts(job["repository"])
+                if builders is not None:
+                    context["build_hosts"] = builders
             if job.get("cluster"):
                 result, recovery_required = self.run_ydb_experiment(job, context, control, record_model_settings)
                 revision = job["revision"]
