@@ -1407,13 +1407,36 @@ class Harness(unittest.TestCase):
             self.store.mark_merged(submitted["repository"], submitted["branch"], submitted["revision"])
         reject("merged")
 
+    def control_merge_clock(self):
+        now = int(time())
+        for module in ("zavod.service", "zavod.store"):
+            clock = patch(f"{module}.time", side_effect=lambda: now)
+            clock.start()
+            self.addCleanup(clock.stop)
+
+        def advance_to_retry():
+            nonlocal now
+            with self.service.changed:
+                deadline = self.store.next_retry_at()
+                self.assertGreater(deadline, now)
+                now = deadline
+                self.service.notify()
+
+        return advance_to_retry
+
+    def wait_deferred_merge(self, task, *, after=0):
+        self.wait(lambda: not self.service.active and (self.store.next_retry_at() or 0) > after)
+        self.assertFalse(self.service.repository_locks[task["repository"]].locked())
+        return self.cmd("show", task=task["id"])["turns"][-1]
+
     def test_auto_merge_follows_final_code_approval_and_retries_blocked_local_merge(self):
         draft = self.cmd("draft", title="cycle", design=True, experiments=False, auto_merge=True)
         task = self.cmd("submit", task=draft["id"])
         notes = self.repo / "notes"
         notes.write_text("uncommitted")
+        retry = self.control_merge_clock()
         self.service.start()
-        self.wait_idle()
+        merge = self.wait_deferred_merge(task)
 
         approved = self.cmd("show", task=task["id"])
         self.assertEqual(approved["state"], "delivered")
@@ -1422,28 +1445,123 @@ class Harness(unittest.TestCase):
             ("design", "submit"), ("design_review", "approve"), ("implement", "submit"),
             ("code_review", "changes"), ("sceptic", "assess"), ("implement", "submit"), ("code_review", "approve"),
         ])
-        merge = approved["turns"][-1]
         self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
-                         ("auto_merge", "failed", approved["revision"]))
+                         ("auto_merge", "queued", approved["revision"]))
+        self.assertIn(str(self.repo), merge["error"])
+        self.assertEqual(json.loads(merge["auto_merge_destination"]),
+                         {"project": None, "repository_id": None, "base": "main", "number": None})
+        discussion = self.cmd("chat", task=task["id"])
+        retry()
+        pending = self.wait_deferred_merge(task, after=merge["retry_at"])
+        self.assertEqual(pending, {**merge, "attempts": 2, "retry_at": pending["retry_at"]})
+        self.assertEqual(self.cmd("chat", task=task["id"]), discussion)
         self.assertTrue(self.ws.task_worktree(task).is_dir())
         self.assertEqual(notes.read_text(), "uncommitted")
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
 
-        notes.unlink()
+        self.cmd("halt")
         self.close_store()
         self.open_store()
-        self.cmd("retry", job=merge["id"])
+        self.assertEqual(self.store.job(merge["id"]), pending)
+        self.assertIsNone(self.store.claim(1))
+        notes.unlink()
         listed, = self.service.view({"repo": "source"})["tasks"]
         self.assertEqual((listed["state"], listed["turn_summary"]),
                          ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
         self.service.start()
+        retry()
+        self.assertTrue(self.cmd("config")["halted"])
+        self.assertEqual(self.store.job(merge["id"]), pending)
+        self.cmd("resume")
         self.wait_idle()
         landed = self.cmd("show", task=task["id"])
         self.assertEqual(landed["state"], "merged")
-        self.assertEqual(landed["turns"][-1]["outcome"], "merged")
+        finished = landed["turns"][-1]
+        self.assertEqual((finished["id"], finished["attempts"], finished["outcome"], finished["result_revision"]),
+                         (merge["id"], 3, "merged", approved["revision"]))
         self.assertFalse(self.ws.task_worktree(task).exists())
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), approved["revision"])
         self.assertEqual(git(self.repo, "rev-parse", "ORIG_HEAD"), task["base"])
+
+    def test_deferred_auto_merge_skips_a_manual_merge_after_staged_changes_are_committed(self):
+        draft = self.cmd("draft", title="Merge manually while waiting", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        notes = self.repo / "notes"
+        notes.write_text("staged")
+        git(self.repo, "add", "notes")
+        retry = self.control_merge_clock()
+        with patch.object(self.service, "schedule_post_merge_conflicts",
+                          wraps=self.service.schedule_post_merge_conflicts) as scan:
+            self.service.start()
+            pending = self.wait_deferred_merge(task)
+            request = dict(repo="source", task=task["id"], revision=pending["revision"], base="main", project=None)
+            with self.assertRaises(repositories.DirtyMergeCheckout):
+                self.cmd("merge-branch", **request)
+            self.assertEqual(git(self.repo, "show", ":notes"), "staged")
+            self.assertEqual(notes.read_text(), "staged")
+            self.assertEqual(git(self.repo, "rev-parse", "HEAD"), task["base"])
+            git(self.repo, "commit", "-qm", "Save my notes")
+            result = self.cmd("merge-branch", **request)
+            retry()
+            self.wait_idle()
+            scan.assert_called_once()
+
+        self.assertEqual(self.store.job(pending["id"])["outcome"], "skipped")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), result["revision"])
+        self.assertEqual(git(self.repo, "rev-parse", "main^2"), pending["revision"])
+
+    def test_auto_merge_defers_a_late_unstaged_edit_and_rechecks_conflicts_on_retry(self):
+        feature = self.repo / "feature"
+        feature.write_text("original")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Track feature")
+        draft = self.cmd("draft", title="Edit during publication", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        retry = self.control_merge_clock()
+
+        @contextmanager
+        def edit_after_prepare(*args):
+            with prepare_ref_update(*args):
+                feature.write_text("independent edit")
+                yield
+
+        with patch("zavod.repositories.prepare_ref_update", edit_after_prepare):
+            self.service.start()
+            pending = self.wait_deferred_merge(task)
+        self.assertEqual(git(self.repo, "rev-parse", "main"), task["base"])
+        self.assertEqual(git(self.repo, "show", ":feature"), "original")
+        self.assertEqual(feature.read_text(), "independent edit")
+        self.assertFalse((self.repo / ".git/index.lock").exists())
+        self.assertFalse((self.repo / ".git/zavod-publication/transaction").exists())
+
+        git(self.repo, "commit", "-qam", "Keep independent edit")
+        target = git(self.repo, "rev-parse", "HEAD")
+        retry()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        deferred, resolution, review, merge = detail["turns"][-4:]
+        self.assertEqual((deferred["id"], deferred["outcome"]), (pending["id"], "conflicts"))
+        self.assertEqual(resolution["merge_target"], target)
+        self.assertEqual((review["stage"], review["outcome"]), ("code_review", "approve"))
+        self.assertNotEqual(review["revision"], pending["revision"])
+        self.assertEqual((merge["outcome"], merge["result_revision"]), ("merged", review["revision"]))
+        self.assertEqual(git(self.repo, "rev-parse", "main"), review["revision"])
+        self.assertEqual(feature.read_text(), "implemented\nindependent edit\n")
+
+    def test_auto_merge_does_not_defer_an_ongoing_git_operation_with_edits(self):
+        draft = self.cmd("draft", title="Ongoing cherry-pick", auto_merge=True)
+        task = self.cmd("submit", task=draft["id"])
+        marker = self.repo / ".git/CHERRY_PICK_HEAD"
+        marker.write_text(task["base"] + "\n")
+        notes = self.repo / "notes"
+        notes.write_text("in progress")
+        self.service.start()
+        self.wait_idle()
+        turn = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((turn["stage"], turn["status"], turn["retry_at"]), ("auto_merge", "failed", 0))
+        self.assertEqual(marker.read_text().strip(), task["base"])
+        self.assertEqual(notes.read_text(), "in progress")
+        self.assertEqual(git(self.repo, "rev-parse", "main"), task["base"])
 
     @contextmanager
     def advance_main_on_auto_merge(self, target):
@@ -5056,7 +5174,7 @@ signal.pause()
             self.assertEqual(self.store.task(task["id"])["state"], "delivered")
             self.assertTrue(self.ws.task_worktree(task).is_dir())
 
-        with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.1),
+        with (patch("zavod.service.AUTO_MERGE_RETRY_INTERVAL", 0.1),
               patch.object(self.runner, "invoke", side_effect=delete_file),
               patch("zavod.repositories.network_git", side_effect=partial(git_with_bare_remote, remote)),
               patch.object(Repository, "github", side_effect=github),
@@ -8480,7 +8598,7 @@ signal.pause()
                 raise GitHubError("Connection closed without HTTP headers")
             return json.dumps(dict(merged=True, sha=merged_revision))
 
-        with (patch("zavod.service.GITHUB_MERGE_RETRY_INTERVAL", 0.3),
+        with (patch("zavod.service.AUTO_MERGE_RETRY_INTERVAL", 0.3),
               patch.object(self.runner, "invoke", side_effect=author_commits),
               patch("zavod.repositories.network_git", side_effect=transport),
               patch.object(Repository, "github", side_effect=github),
