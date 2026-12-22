@@ -13,6 +13,9 @@ from .ssh_hosts import host_key, host_values
 
 GENERATED_TITLE_CHARS = 80
 PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publication_branch"}
+SKIPPABLE_EXPERIMENT = """j.stage='experiment' AND j.status='queued' AND j.attempts=0
+                          AND j.task IS NOT NULL AND j.revision IS NOT NULL AND j.resume_stage IS NULL
+                          AND j.cluster IS NULL AND NOT EXISTS (SELECT 1 FROM reservations WHERE job=j.id)"""
 
 
 def load_delivery(task):
@@ -662,17 +665,33 @@ class Store:
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
     def turns(self, *, task=None, repository=None):
-        turns = self.rows("""SELECT j.*, m.body AS proposal FROM jobs j LEFT JOIN messages m
+        turns = self.rows(f"""SELECT j.*, m.body AS proposal, ({SKIPPABLE_EXPERIMENT}) AS can_skip
+                             FROM jobs j LEFT JOIN messages m
                                ON m.id=j.request_message AND j.stage='human_design_review' AND j.status='waiting_input'
                              WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) ORDER BY j.id""",
                           task, task, repository, repository)
         for turn in turns:
             load_turn(turn)
+            if turn.pop("can_skip"):
+                turn["can_skip"] = True
             if turn["proposal"] is None:
                 del turn["proposal"]
             if turn["input_request"] is not None:
                 turn["input_request"] = json.loads(turn["input_request"])
         return turns
+
+    def skip_experiment(self, task_id, data):
+        job_id = integer(data.get("job"), "job")
+        revision = nonempty(data.get("revision"), "revision")
+        # A follow-up stays pinned even if the task has since delivered a newer revision.
+        updated = self.db.execute(f"""UPDATE jobs AS j SET status='done',outcome='skipped',result_revision=revision
+                                      WHERE j.id=? AND j.task=? AND j.revision=? AND {SKIPPABLE_EXPERIMENT}""",
+                                  (job_id, task_id, revision))
+        if not updated.rowcount:
+            raise Invalid("No matching unstarted local follow-up is queued. Refresh Turns and check the revision.")
+        self.message(task_id, "user", f"Skipped local follow-up experiment turn #{job_id} without running it.",
+                     revision, job_id)
+        return self.job(job_id)
 
     def turn_attempts(self, ids, repository):
         ids = sorted(set(ids))
@@ -903,6 +922,8 @@ class Store:
         task_id = task["id"]
         if cmd == "delete":
             return self.delete_task(task_id)
+        if cmd == "skip-experiment":
+            return self.skip_experiment(task_id, data)
         if cmd == "show":
             return {**task, "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
