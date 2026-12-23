@@ -1325,6 +1325,59 @@ class Harness(unittest.TestCase):
         self.confirm_legacy_worktree(task)
         self.assertEqual(git(self.repo, "show", f"{task['branch']}:partial"), "saved")
 
+    def claim_first_review(self, task):
+        with self.store.db:
+            author = self.store.claim(1)
+        result, revision = self.runner.run(self.store.context(author), Control())
+        with self.store.db:
+            self.store.finish(author, result, revision)
+            review = self.store.claim(1)
+        self.assertEqual((review["task"], review["stage"]), (task["id"], "code_review"))
+        return review
+
+    def test_legacy_review_after_conflict_resolution_resumes_after_confirmation(self):
+        task = self.submit("Upgrade after reconciliation")
+        review = self.claim_first_review(task)
+        (self.repo / "feature").write_text("incoming\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflicting main change")
+        target = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Ready"), review["revision"],
+                              delivery_conflict_target=target)
+            resolution = self.store.claim(1)
+        result, revision = self.runner.run(self.store.context(resolution), Control())
+        with self.store.db:
+            self.store.finish(resolution, result, revision)
+        self.assertEqual(self.store.task(task["id"])["base"], target)
+        self.reopen_without_worktree_owner(task, head=revision)
+        self.service.start()
+        self.confirm_legacy_worktree(task, stage="code_review")
+        self.assertEqual(self.store.task(task["id"])["revision"], revision)
+        self.assertEqual(git(self.repo, "show", f"{revision}:feature"), "implemented\nincoming")
+
+    def test_legacy_interrupted_second_checkpoint_resumes_after_confirmation(self):
+        task = self.submit("Upgrade during rework")
+        review = self.claim_first_review(task)
+        self.cmd("issue", task=task["id"], message="Revise feature")
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Ready"), review["revision"])
+            rework = self.store.claim(1)
+        _, revision = self.runner.run(self.store.context(rework), Control())
+        # Stop after the Git commit but before the database handoff.
+        self.assertNotEqual(revision, review["revision"])
+        self.assertEqual(self.store.task(task["id"])["revision"], review["revision"])
+        path = self.ws.task_worktree(task)
+        (path / "partial").write_text("saved")
+        self.reopen_without_worktree_owner(task, head=revision)
+        self.service.start()
+        self.confirm_legacy_worktree(task)
+        delivered = self.store.task(task["id"])["revision"]
+        self.assertEqual(self.store.job(rework["id"])["result_revision"], delivered)
+        self.assertEqual(git(path, "rev-parse", f"{delivered}^"), revision)
+        self.assertEqual(git(path, "show", f"{delivered}:feature"), "revised")
+        self.assertEqual(git(path, "show", f"{delivered}:partial"), "saved")
+
     def test_legacy_confirmation_does_not_transfer_to_a_replacement(self):
         task = self.start_paused_author()
         self.cmd("halt")
@@ -1348,27 +1401,29 @@ class Harness(unittest.TestCase):
         self.assertFalse((path / "feature").exists())
         self.assertEqual((saved / "partial").read_text(), "saved")
 
-    def reopen_without_worktree_owner(self, task):
+    def reopen_without_worktree_owner(self, task, *, head=None):
         self.close_store()
         path = self.ws.task_worktree(task)
-        self.assertEqual(git(path, "rev-parse", "HEAD"), task["base"])
+        self.assertEqual(git(path, "rev-parse", "HEAD"), head or task["base"])
         self.ws.worktree_record(task).unlink()
         (Path(git(path, "rev-parse", "--absolute-git-dir")) / "zavod-owner").unlink()
         self.open_store()
 
-    def legacy_confirmation_request(self, task):
+    def legacy_confirmation_request(self, task, *, stage="implement"):
         self.wait_idle()
         turn = self.cmd("show", task=task["id"])["turns"][-1]
-        self.assertEqual((turn["stage"], turn["status"]), ("implement", "failed"))
+        self.assertEqual((turn["stage"], turn["status"]), (stage, "failed"))
         path = self.ws.task_worktree(task)
-        self.assertFalse((path / "feature").exists())
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        if git(path, "rev-parse", "HEAD") == task["base"]:
+            self.assertFalse((path / "feature").exists())
         command = shlex.split(turn["error"].splitlines()[-1])
         self.assertEqual(command[:6], ["git", "-C", str(self.repo), "worktree", "lock", "--reason"])
         self.assertEqual(command[7:], [str(path)])
         return turn, command
 
-    def confirm_legacy_worktree(self, task):
-        turn, command = self.legacy_confirmation_request(task)
+    def confirm_legacy_worktree(self, task, *, stage="implement"):
+        turn, command = self.legacy_confirmation_request(task, stage=stage)
         subprocess.run(command, check=True)
         self.cmd("retry", job=turn["id"])
         self.wait_idle()
@@ -1413,7 +1468,7 @@ class Harness(unittest.TestCase):
         git(worktree, "add", "feature")
         git(worktree, "commit", "-qm", f"Task {task['id']}: {task['title']}")
         revision = git(worktree, "rev-parse", "HEAD")
-        self.ws.check_legacy_worktree(dict(task, revision=revision), worktree, registration, git)
+        self.assertTrue(self.ws.has_legacy_checkpoint(dict(task, revision=revision), worktree, registration, git))
         with self.assertRaises(Invalid):
             self.service.clean_task_checkout(dict(task, revision=revision), worktree, None)
         self.assertFalse((registration / "zavod-owner").exists())

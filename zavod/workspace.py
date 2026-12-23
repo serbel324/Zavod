@@ -377,7 +377,7 @@ class Workspace:
             temporary.replace(record)
         return owner
 
-    def check_legacy_worktree(self, task, path, registration, run_git):
+    def has_legacy_checkpoint(self, task, path, registration, run_git):
         # Before ownership records, checkpoint() left matching entries in
         # the private HEAD and shared branch reflogs. A new checkout at the
         # approved commit only has a checkout/reset entry in its HEAD log.
@@ -385,13 +385,11 @@ class Workspace:
         head = run_git(path, *log, "HEAD", "--", preserve_output=True).splitlines()
         branch = run_git(path, *log, "-1", BRANCH_REF_PREFIX + task["branch"], "--", preserve_output=True)
         checkpoint = f"{task['revision']}\0commit: Task {task['id']}: {task['title']}"
-        if (not head or head[0] != checkpoint or branch != checkpoint + "\n"
-                or head[-1].partition("\0")[0] != task["base"]):
-            raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
+        return (bool(head) and head[0] == checkpoint and branch == checkpoint + "\n"
+                and head[-1].partition("\0")[0] == task["base"])
 
     def confirm_legacy_worktree(self, task, path, registration, checkout_fd, registration_fd, head, run_git):
-        # Before the first checkpoint even a replacement can have the same
-        # reflogs. Require the operator to identify this particular checkout.
+        # Bind the operator's confirmation to this checkout and its current HEAD.
         common = Path(run_git(task["repository"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
         if (registration.parent != common / "worktrees" or registered_worktree(registration) != path
                 or (path / ".git").is_symlink() or (registration / "zavod-owner").exists()):
@@ -417,12 +415,17 @@ class Workspace:
         owner = self.read_worktree_owner(task)
         if owner is None:
             with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
-                if turn_head is not None and task["state"] == "active" and task["revision"] == task["base"]:
+                # Resolution can change the stored base, and an interrupted
+                # checkpoint can leave HEAD ahead of the stored revision.
+                active_turn = turn_head is not None and task["state"] == "active"
+                before_first_checkpoint = active_turn and task["revision"] == task["base"]
+                if not before_first_checkpoint and self.has_legacy_checkpoint(task, path, registration, run_git):
+                    owner = self.record_worktree(task, path, registration, checkout_fd, registration_fd)
+                elif active_turn:
                     owner = self.confirm_legacy_worktree(task, path, registration, checkout_fd, registration_fd,
                                                          turn_head, run_git)
                 else:
-                    self.check_legacy_worktree(task, path, registration, run_git)
-                    owner = self.record_worktree(task, path, registration, checkout_fd, registration_fd)
+                    raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
         owner.check_checkout(path, registration)
         return owner
 
