@@ -7,7 +7,7 @@ from time import time
 import uuid
 
 from .protocol import Invalid, allows_repository, deployment, integer, labels, nonempty, validate_slice_name
-from .ssh_hosts import CHECK_INTERVAL, CHECK_TIMEOUT
+from .ssh_hosts import CHECK_INTERVAL, CHECK_TIMEOUT, host_key
 
 
 SCHEMA = """
@@ -48,6 +48,21 @@ def initialize(store):
         host INTEGER PRIMARY KEY REFERENCES cluster_hosts,
         machine TEXT UNIQUE NOT NULL, account TEXT NOT NULL
     )""")
+    store.db.execute("""CREATE TABLE IF NOT EXISTS cluster_member_addresses (
+        cluster INTEGER NOT NULL REFERENCES clusters ON DELETE CASCADE,
+        machine TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY(cluster, machine, address)
+    )""")
+    # On upgrade, the reservation may be the only remaining record of a member's IP.
+    for node in store.reservation_nodes():
+        if node["identity"].get("address"):
+            remember_address(store, node["id"], node["identity"])
+
+
+def remember_address(store, host, identity):
+    # A new address does not prove that the machine stopped using the old one.
+    store.db.execute("""INSERT OR IGNORE INTO cluster_member_addresses(cluster,machine,address)
+                        SELECT cluster,machine,? FROM cluster_members WHERE host=? AND machine=? AND account=?""",
+                     (host_key(identity["address"]), host, identity["machine"], identity["account"]))
 
 
 def member_key(host):
@@ -112,6 +127,11 @@ def configure(store, command, data, hosts):
             store.db.execute("DELETE FROM cluster_members WHERE cluster=?", (cluster,))
         store.db.executemany("INSERT INTO cluster_members(cluster,host,machine,account) VALUES(?,?,?,?)",
                              [(cluster, *entry) for entry in selected])
+        # An edit replaces the rows even for machines that remain dedicated.
+        store.db.execute("""DELETE FROM cluster_member_addresses WHERE cluster=? AND machine NOT IN
+                            (SELECT machine FROM cluster_members WHERE cluster=?)""", (cluster, cluster))
+        for host, _, _ in selected:
+            remember_address(store, host, hosts[host]["identity"])
     except sqlite3.IntegrityError:
         raise Invalid("Use a unique cluster name, YDB slice and distinct machines dedicated to this cluster") from None
     return store.one("SELECT id,version FROM clusters WHERE id=?", cluster)

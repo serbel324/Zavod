@@ -210,6 +210,7 @@ class ClusterTest(unittest.TestCase):
             DROP INDEX ydb_slices;
             ALTER TABLE clusters RENAME COLUMN slice TO image;
             UPDATE clusters SET image='legacy-image';
+            DROP TABLE cluster_member_addresses;
             DROP TABLE build_host_machines;
             DROP TABLE build_hosts;
             ALTER TABLE cluster_hosts RENAME TO build_hosts;
@@ -432,13 +433,38 @@ class ClusterTest(unittest.TestCase):
         with self.subTest(state="reserved"):
             hosts = self.service.cluster_snapshot()
             self.assertEqual(self.store.allowed_build_hosts("/zavod", cluster_hosts=hosts.values()), ["shared"])
+        # Upgrade from a database where only the reservation recorded these addresses.
+        with self.store.db:
+            self.store.db.execute("DROP TABLE cluster_member_addresses")
         self.close()
         self.open()
         with self.subTest(state="manual recovery"):
             self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
         self.service.command("confirm-cluster-cleanup", {**cluster, "run": run})
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
         self.service.command("remove-cluster", cluster)
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.1", "::ffff:10.0.0.2", "shared"])
+
+    def test_member_addresses_survive_failed_probes_and_restart_until_removed(self):
+        cluster = self.create(1, 2)
+        for hostname in ("10.0.0.1", "10.0.1.1", "10.0.0.2", "10.0.0.3"):
+            self.service.command("add-build-host", dict(name=hostname, hostname=hostname))
+        changed = self.probe({"id": 1})
+        changed["identity"]["address"] = "10.0.1.1"
+        with self.service.changed:
+            self.service.notify_cluster_hosts(1, changed)
+            self.service.notify_cluster_hosts(1, {"status": "ssh_failed"})
+            self.service.notify_cluster_hosts(1, self.probe({"id": 3}))
+        self.close()
+        self.open()
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.3"])
+        self.refresh()
+        pending = self.probe({"id": 2})
+        self.service.command("edit-cluster", {**cluster, **self.form(1, 4)})
+        # A check started before the edit cannot restore the removed member's address.
+        with self.service.changed:
+            self.service.notify_cluster_hosts(2, pending)
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.2", "10.0.0.3"])
 
     def test_new_build_alias_interrupts_deployment_and_holds_reservation(self):
         self.create(1, 2)

@@ -463,6 +463,7 @@ class Store:
         names = {host["id"]: host_key(host["hostname"]) for host in hosts}
         denied = {names[host["id"]] for host in hosts if not allows_repository(host, repository)}
         machines = {row["machine"] for row in self.rows("SELECT machine FROM cluster_members")}
+        denied.update(row["address"] for row in self.rows("SELECT address FROM cluster_member_addresses"))
         # A builder may not have reported its machine yet. Keep reserved addresses
         # excluded even if the latest cluster probe failed or changed addresses.
         for host in cluster_hosts:

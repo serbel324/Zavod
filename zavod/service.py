@@ -861,6 +861,9 @@ class Service:
         self.build_hosts_changed.notify_all()
 
     def notify_cluster_hosts(self, host=None, sample=None):
+        if sample and sample.get("identity"):
+            with self.store.db:
+                clusters.remember_address(self.store, host, sample["identity"])
         if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
             self.notify()
         self.cluster_hosts_serial += 1
