@@ -558,6 +558,58 @@ class ClusterTest(unittest.TestCase):
             self.service.notify_cluster_hosts(4, alternate)
         self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
 
+    def test_display_name_edit_keeps_an_in_flight_cluster_probe(self):
+        task = self.task("ydb")
+        repository = self.store.task(task)["repository"]
+        self.service.command("add-cluster", {**self.form(1, 2), "repositories": [repository]})
+        alias = self.service.command("add-cluster-host", dict(name="Alias", hostname="alternate"))
+        observation = self.probe(alias)
+        observation["identity"]["machine"] = self.probe({"id": 1})["identity"]["machine"]
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def probe(config):
+            if config["id"] != alias["id"]:
+                return self.probe(config)
+            if started.is_set():
+                return {"status": "ssh_failed"}
+            started.set()
+            release.wait(5)
+            return observation
+
+        def sample():
+            return self.service.cluster_snapshot()[alias["id"]]
+
+        self.service.command("halt", {})
+        with patch.object(cluster_hosts, "probe_host", probe):
+            self.service.start()
+            self.assertTrue(started.wait(5))
+            self.service.command("edit-cluster-host", dict(host=alias["id"], name="Renamed"))
+            release.set()
+            changed = self.service.cluster_hosts_changed
+            with changed:
+                self.assertTrue(changed.wait_for(lambda: sample()["status"] != "pending", 5))
+                self.assertEqual(sample()["name"], "Renamed")
+                self.assertEqual(sample()["status"], "connected")
+                self.assertEqual(sample()["identity"], observation["identity"])
+                self.service.command("check-cluster-host", {"host": alias["id"]})
+                self.assertTrue(changed.wait_for(lambda: sample()["status"] == "ssh_failed", 5))
+            self.close()
+
+        self.open()
+        self.refresh()
+        job = self.request(task)
+        with self.store.db:
+            self.store.register("/zavod")
+        address = observation["identity"]["address"]
+        builder = self.service.command("add-build-host", dict(name="Builder", hostname=address, repositories=["/zavod"]))
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+        self.assertIsNone(self.claim())
+        self.service.command("remove-build-host", {"host": builder["id"]})
+        self.refresh()
+        self.assertEqual(self.claim()["id"], job)
+
     def test_dedication_keeps_alternate_addresses_after_a_failed_probe(self):
         task = self.task("/ydb", "a" * 40)
         with self.store.db:

@@ -234,8 +234,8 @@ class HostMonitor:
     def probe_settings(self, config):
         if self.kind == "build":
             return config["hostname"], config["ssh_user"], config["port"]
-        # Cluster probes also depend on membership and identity checks.
-        return config
+        # Only the display name is independent of SSH, membership and identity checks.
+        return {key: value for key, value in config.items() if key != "name"}
 
     def configure(self, hosts):
         checks = {}
@@ -243,7 +243,7 @@ class HostMonitor:
             host = config["id"]
             previous = self.hosts.get(host)
             if previous and self.probe_settings(previous.config) == self.probe_settings(config):
-                # Keep the running check and cached sample, but publish the latest policy and version.
+                # Keep the running check and cached sample, but publish the latest metadata.
                 previous.config = config
                 checks[host] = previous
             else:
