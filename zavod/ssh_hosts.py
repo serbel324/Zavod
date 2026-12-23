@@ -231,12 +231,23 @@ class HostMonitor:
         for worker in self.workers:
             worker.join()
 
+    def probe_settings(self, config):
+        if self.kind == "build":
+            return config["hostname"], config["ssh_user"], config["port"]
+        # Cluster probes also depend on membership and identity checks.
+        return config
+
     def configure(self, hosts):
         checks = {}
         for config in hosts:
             host = config["id"]
             previous = self.hosts.get(host)
-            checks[host] = previous if previous and previous.config == config else HostCheck(config)
+            if previous and self.probe_settings(previous.config) == self.probe_settings(config):
+                # Keep the running check and cached sample, but publish the latest policy and version.
+                previous.config = config
+                checks[host] = previous
+            else:
+                checks[host] = HostCheck(config)
         self.hosts = checks
 
     def snapshot(self):
@@ -269,10 +280,11 @@ class HostMonitor:
                 check = self.next_check()
                 if check is None:
                     return
-                host = check.config["id"]
+                config = check.config
+                host = config["id"]
                 self.running[host] = check
                 self.notify()
-            sample = self.probes.probe_host(check.config)
+            sample = self.probes.probe_host(config)
             with self.changed:
                 del self.running[host]
                 # If the connection changed while SSH ran, the new entry has its own check due.

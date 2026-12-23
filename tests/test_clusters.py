@@ -191,6 +191,44 @@ class ClusterTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.claim()["assignment"]["name"], "Pair")
 
+    def test_unassigned_connection_links_builder_policies_to_addresses_in_both_directions(self):
+        with self.store.db:
+            self.store.register("/ydb")
+        builder = self.service.command("add-build-host", dict(name="Builder", hostname="builder",
+                                                              repositories=["/ydb"]))
+        observation = self.probe({"id": 1})
+        with self.service.changed:
+            self.service.notify_build_hosts(builder["id"], observation["identity"])
+        address = self.service.command("add-build-host", dict(name="Address", hostname="::ffff:10.0.0.1"))
+        self.service.command("add-build-host", dict(name="Shared", hostname="shared"))
+
+        def check_policy():
+            hosts = self.service.cluster_snapshot()
+            self.assertEqual(self.store.allowed_build_hosts("/zavod", cluster_hosts=hosts.values()), ["shared"])
+            self.assertEqual(self.store.allowed_build_hosts("/ydb", cluster_hosts=hosts.values()),
+                             ["builder", "::ffff:10.0.0.1", "shared"])
+
+        self.assertEqual(self.service.cluster_snapshot()[1]["status"], "host unavailable")
+        check_policy()
+        self.service.command("edit-build-host", dict(host=builder["id"], repositories=[]))
+        self.service.command("edit-build-host", dict(host=address["id"], repositories=["/ydb"]))
+        check_policy()
+        with self.service.changed:
+            self.service.notify_cluster_hosts(1, observation)
+        self.service.cluster_hosts.hosts[1].sample = {"status": "ssh_failed"}
+        check_policy()
+        self.close()
+        self.open()
+        check_policy()
+        self.service.command("remove-cluster-host", {"host": 1})
+        check_policy()
+        # Once both endpoints are gone, a new registration starts without the old association.
+        self.service.command("edit-build-host", dict(host=address["id"], hostname="other"))
+        self.service.command("edit-build-host", dict(host=address["id"], hostname="10.0.0.1"))
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["builder", "shared"])
+        self.service.command("edit-build-host", dict(host=address["id"], repositories=[]))
+        self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
+
     def test_upgrade_keeps_builders_and_quarantines_legacy_membership_and_cleanup(self):
         self.create(1, 2)
         self.create(3, 4, name="Idle")

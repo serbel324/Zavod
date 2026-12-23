@@ -17,7 +17,7 @@ from .repositories import (GitHubError, MergePending, Repository, guarded_local_
                            recover_temporary_refs, retry_github_reads)
 from .runner import AgentExit, Control, Interrupted
 from .server_info import server_info
-from .ssh_hosts import HostMonitor
+from .ssh_hosts import HostMonitor, host_key
 from .workspace import alternate_task_branch, git, local_branches
 
 
@@ -865,6 +865,9 @@ class Service:
             identity = sample["identity"]
             hostname = self.cluster_hosts.hosts[host].config["hostname"]
             with self.store.db:
+                # Even an unassigned connection can identify a restricted builder's IP.
+                self.store.db.execute("INSERT OR IGNORE INTO observed_addresses VALUES(?,?,?)",
+                                      (host_key(hostname), host_key(identity["address"]), identity["machine"]))
                 clusters.remember_addresses(self.store, identity["machine"], hostname, identity["address"])
         if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
             self.notify()

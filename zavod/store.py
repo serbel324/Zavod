@@ -1,3 +1,4 @@
+from collections import defaultdict
 import json
 import re
 import sqlite3
@@ -91,6 +92,10 @@ class Store:
             CREATE TABLE IF NOT EXISTS build_host_machines (
                 host INTEGER NOT NULL REFERENCES build_hosts ON DELETE CASCADE,
                 machine TEXT NOT NULL, PRIMARY KEY(host, machine)
+            );
+            CREATE TABLE IF NOT EXISTS observed_addresses (
+                hostname TEXT NOT NULL, address TEXT NOT NULL, machine TEXT NOT NULL,
+                PRIMARY KEY(hostname, address, machine)
             );
             CREATE TABLE IF NOT EXISTS id_sequences (
                 name TEXT PRIMARY KEY, last_id INTEGER NOT NULL
@@ -471,14 +476,36 @@ class Store:
             if address := node["identity"].get("address"):
                 denied.add(host_key(address))
             machines.add(node["identity"]["machine"])
+        # A policy can start at either the SSH alias or the IP. Follow all
+        # known links, including multiple observations of the same name.
+        builders = set(names.values())
+        aliases = defaultdict(set)
+
+        def link(name, machine):
+            # A cluster connection can change targets. Its name must not
+            # join unrelated machines unless a builder actually uses it.
+            if name in builders:
+                aliases[name].add(("machine", machine))
+                aliases[("machine", machine)].add(name)
+
+        for row in self.rows("SELECT host,machine FROM build_host_machines"):
+            link(names[row["host"]], row["machine"])
+        for row in self.rows("SELECT * FROM observed_addresses"):
+            link(row["hostname"], row["machine"])
+            link(row["address"], row["machine"])
         for host in cluster_hosts:
-            identity = host.get("identity")
-            if identity and (host["cluster_id"] or identity["machine"] in machines):
-                denied.add(host_key(identity["address"]))
-        aliases = self.rows("SELECT host,machine FROM build_host_machines")
-        machines.update(row["machine"] for row in aliases if names[row["host"]] in denied)
-        denied.update(names[row["host"]] for row in aliases if row["machine"] in machines)
-        if denied.isdisjoint(names.values()) and not any(host["repositories"] for host in hosts):
+            if identity := host.get("identity"):
+                address = host_key(identity["address"])
+                link(address, identity["machine"])
+                if host["cluster_id"]:
+                    denied.add(address)
+        denied.update(("machine", machine) for machine in machines)
+        pending = list(denied)
+        while pending:
+            for alias in aliases[pending.pop()] - denied:
+                denied.add(alias)
+                pending.append(alias)
+        if denied.isdisjoint(builders) and not any(host["repositories"] for host in hosts):
             return None
         return [host["hostname"] for host in hosts if names[host["id"]] not in denied]
 
@@ -515,6 +542,16 @@ class Store:
                 break
         self.db.execute("DELETE FROM build_host_machines WHERE host=?", (host["id"],))
 
+    def forget_unused_addresses(self):
+        # Keep a verified association while either endpoint is still registered,
+        # even if the SSH account that made the observation has been removed.
+        registered = {host_key(row["hostname"]) for row in self.rows(
+            "SELECT hostname FROM build_hosts UNION ALL SELECT hostname FROM cluster_hosts")}
+        unused = [(row["hostname"], row["address"]) for row in self.rows(
+            "SELECT DISTINCT hostname,address FROM observed_addresses")
+            if row["hostname"] not in registered and row["address"] not in registered]
+        self.db.executemany("DELETE FROM observed_addresses WHERE hostname=? AND address=?", unused)
+
     def configure_host(self, cmd, data):
         dedicated = cmd.endswith("-cluster-host")
         if dedicated and "repositories" in data:
@@ -532,15 +569,19 @@ class Store:
                 if not dedicated:
                     self.forget_builder_machines(current)
                 self.db.execute(f"DELETE FROM {table} WHERE id=?", (host,))
+                self.forget_unused_addresses()
                 return {"id": host}
         values = host_values({**current, **data})
         hostname = host_key(values[1])
         if any(host_key(row["hostname"]) == hostname for row in self.rows(f"SELECT hostname FROM {other}")):
             raise Invalid("Build hosts and dedicated cluster hosts must be separate machines")
         if current:
-            if not dedicated and host_key(current["hostname"]) != hostname:
+            renamed = host_key(current["hostname"]) != hostname
+            if not dedicated and renamed:
                 self.forget_builder_machines(current)
             self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?", (*values, host))
+            if renamed:
+                self.forget_unused_addresses()
         else:
             host = self.db.execute(f"INSERT INTO {table}(name,hostname,ssh_user,port) VALUES(?,?,?,?)",
                                    values).lastrowid

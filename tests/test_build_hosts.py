@@ -416,6 +416,43 @@ class BuildHostsTest(unittest.TestCase):
         self.assertEqual(snapshot["tasks"], [])
         self.assertIsNone(snapshot["detail"])
 
+    def test_policy_edit_keeps_the_first_probe_and_applies_its_machine_to_the_new_policy(self):
+        started = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def probe(config):
+            if config["hostname"] == "builder":
+                if started.is_set():
+                    return {"status": "ssh_failed"}
+                started.set()
+                release.wait(5)
+            return {"status": "connected", "machine": "same"}
+
+        with patch("zavod.build_hosts.probe_host", side_effect=probe):
+            self.service.start()
+            with self.service.changed, self.store.db:
+                self.store.register("/ydb")
+            self.command("add-build-host", name="Alias", hostname="alias")
+            self.wait(lambda: self.snapshot()["build_hosts"][0]["status"] == "connected")
+            builder = self.command("add-build-host", name="Builder", hostname="builder")
+            self.assertTrue(started.wait(5))
+            saved = self.command("edit-build-host", host=builder["id"], version=builder["version"],
+                                 repositories=["/ydb"])
+            release.set()
+            self.wait(lambda: self.snapshot()["build_hosts"][1]["status"] != "pending")
+            self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+            self.assertEqual(self.store.allowed_build_hosts("/ydb"), ["alias", "builder"])
+            sample = self.snapshot()["build_hosts"][1]
+            self.assertEqual(sample["status"], "connected")
+            self.assertEqual(sample["version"], saved["version"])
+            self.assertEqual(sample["repositories"], ["/ydb"])
+            self.command("edit-build-host", host=builder["id"], name="Renamed")
+            self.assertEqual(self.snapshot()["build_hosts"][1]["status"], "connected")
+            self.command("check-build-host", host=builder["id"])
+            self.wait(lambda: self.snapshot()["build_hosts"][1]["status"] == "ssh_failed")
+            self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+
     def test_checks_hosts_independently_and_discards_the_sample_for_an_edited_connection(self):
         release_old = threading.Event()
         release_new = threading.Event()
