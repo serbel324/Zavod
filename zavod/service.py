@@ -131,10 +131,7 @@ class Service:
             if name in ("add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup"):
                 with self.store.db:
                     result = clusters.configure(self.store, name, data, self.cluster_snapshot())
-                if name == "confirm-cluster-cleanup":
-                    self.update_excluded_machines()
-                else:
-                    self.cluster_hosts.configure(self.cluster_connections())
+                self.update_excluded_machines(reconfigure=True)
                 self.notify()
                 return result
             if name in ("add-cluster-host", "edit-cluster-host", "remove-cluster-host"):
@@ -147,7 +144,8 @@ class Service:
                 with self.store.db:
                     result = self.store.configure_host(name, data)
                 self.build_hosts.configure(self.store.build_hosts())
-                self.update_excluded_machines()
+                if self.update_excluded_machines():
+                    self.notify_cluster_hosts()
                 self.notify_build_hosts()
                 return result
             if name in ("check-build-host", "check-cluster-host"):
@@ -836,17 +834,17 @@ class Service:
                 else:
                     _, turn["waiting"] = clusters.match(turn["cluster"], inventory, turn["repository"])
 
-    def update_excluded_machines(self):
+    def update_excluded_machines(self, *, reconfigure=False):
         machines = self.store.excluded_machines()
-        if machines == self.excluded_machines:
-            return
+        if machines == self.excluded_machines and not reconfigure:
+            return False
         self.excluded_machines = machines
         self.cluster_hosts.configure(self.cluster_connections())
-        for member in self.store.rows("""SELECT r.job FROM reservations r JOIN cluster_members m ON m.cluster=r.cluster
-                                          JOIN build_host_machines b ON b.machine=m.machine"""):
-            if member["job"] in self.active:
+        for member in self.store.rows("""SELECT r.job,m.machine FROM reservations r
+                                          JOIN cluster_members m ON m.cluster=r.cluster WHERE r.manual_cleanup=0"""):
+            if member["machine"] in machines and member["job"] in self.active:
                 self.active[member["job"]][1].cancel()
-        self.notify_cluster_hosts()
+        return True
 
     def notify_build_hosts(self, host=None, sample=None):
         # Remember aliases across restarts and failed checks. A build server
@@ -855,8 +853,8 @@ class Service:
             with self.store.db:
                 added = self.store.db.execute("INSERT OR IGNORE INTO build_host_machines VALUES(?,?)",
                                               (host, sample["machine"]))
-            if added.rowcount:
-                self.update_excluded_machines()
+            if added.rowcount and self.update_excluded_machines():
+                self.notify_cluster_hosts()
         self.build_hosts_serial += 1
         self.build_hosts_changed.notify_all()
 
@@ -866,9 +864,11 @@ class Service:
             hostname = self.cluster_hosts.hosts[host].config["hostname"]
             with self.store.db:
                 # Even an unassigned connection can identify a restricted builder's IP.
-                self.store.db.execute("INSERT OR IGNORE INTO observed_addresses VALUES(?,?,?)",
-                                      (host_key(hostname), host_key(identity["address"]), identity["machine"]))
+                added = self.store.db.execute("INSERT OR IGNORE INTO observed_addresses VALUES(?,?,?)",
+                                              (host_key(hostname), host_key(identity["address"]), identity["machine"]))
                 clusters.remember_addresses(self.store, identity["machine"], hostname, identity["address"])
+            if added.rowcount:
+                self.update_excluded_machines()
         if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
             self.notify()
         self.cluster_hosts_serial += 1

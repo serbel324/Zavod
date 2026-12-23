@@ -516,6 +516,14 @@ class Store:
 
     def excluded_machines(self):
         machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}
+        # A registered builder is never a deployment target, even before its
+        # first successful probe. Cluster probes may already identify it.
+        builders = {host_key(row["hostname"]) for row in self.rows("SELECT hostname FROM build_hosts")}
+        if builders:
+            machines.update(row["machine"] for row in self.rows("SELECT * FROM observed_addresses")
+                            if row["hostname"] in builders or row["address"] in builders)
+            machines.update(row["machine"] for row in self.rows("SELECT machine,address FROM cluster_member_addresses")
+                            if row["address"] in builders)
         machines.update(node["identity"]["machine"] for node in self.reservation_nodes(recovery_only=True))
         return machines
 

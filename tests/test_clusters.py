@@ -191,6 +191,37 @@ class ClusterTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.claim()["assignment"]["name"], "Pair")
 
+    def test_builder_address_blocks_dispatch_without_a_builder_fingerprint(self):
+        with self.store.db:
+            self.store.register("/ydb")
+        self.create(1, 2)
+        job = self.request(self.task("/zavod", "a" * 40), {**REQUEST, "slice": "Pair"})
+        builder = self.service.command("add-build-host", dict(name="Builder", hostname="::ffff:10.0.0.1",
+                                                              repositories=["/ydb"]))
+        self.assertIsNone(self.claim())
+        with self.service.changed:
+            self.service.notify_build_hosts(builder["id"], {"status": "ssh_failed"})
+        self.assertIsNone(self.claim())
+        self.close()
+        self.open()
+        self.refresh()
+        self.assertIsNone(self.claim())
+        self.assertNotIn("assignment", self.store.job(job))
+        self.service.command("edit-build-host", dict(host=builder["id"], hostname="other"))
+        self.refresh()
+        self.assertEqual(self.claim()["id"], job)
+
+    def test_cluster_probe_detects_an_already_registered_builder_address(self):
+        self.create(1, 2)
+        self.service.command("add-build-host", dict(name="Builder", hostname="10.0.1.1"))
+        self.request(self.task("/zavod", "a" * 40))
+        changed = self.probe({"id": 1})
+        changed["identity"]["address"] = "10.0.1.1"
+        with self.service.changed:
+            self.service.cluster_hosts.hosts[1].sample = changed
+            self.service.notify_cluster_hosts(1, changed)
+        self.assertIsNone(self.claim())
+
     def test_unassigned_connection_links_builder_policies_to_addresses_in_both_directions(self):
         with self.store.db:
             self.store.register("/ydb")
@@ -299,7 +330,7 @@ class ClusterTest(unittest.TestCase):
         alternate["identity"].update(account="other", address="10.0.1.1")
         with self.service.changed:
             self.service.notify_cluster_hosts(1, alternate)
-        self.service.command("add-build-host", dict(name="Alternate", hostname="10.0.1.1"))
+        builder = self.service.command("add-build-host", dict(name="Alternate", hostname="10.0.1.1"))
         self.close()
         self.open()
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
@@ -310,7 +341,12 @@ class ClusterTest(unittest.TestCase):
         self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
         self.assertIsNone(self.claim(8))
         self.refresh()
-        self.service.command("edit-cluster", {**self.form(1, 2), "cluster": active["id"], "version": active["version"]})
+        # Recovery ended, but the alternate address is still registered for builds.
+        edit = {**self.form(1, 2), "cluster": active["id"], "version": active["version"]}
+        with self.assertRaises(Invalid):
+            self.service.command("edit-cluster", edit)
+        self.service.command("remove-build-host", {"host": builder["id"]})
+        self.service.command("edit-cluster", edit)
         self.refresh()
         self.assertIsNone(self.claim())
         new_job = self.request(self.task("another"))
@@ -479,10 +515,10 @@ class ClusterTest(unittest.TestCase):
         run = self.claim()["assignment"]["run"]
         with self.store.db:
             self.store.register("/zavod")
-        for hostname in ("10.0.0.1", "::ffff:10.0.0.2", "shared"):
-            self.service.command("add-build-host", dict(name=hostname, hostname=hostname, repositories=["/zavod"]))
         # A later observation cannot release the address pinned by this run.
         self.service.cluster_hosts.hosts[1].sample["identity"]["address"] = "10.0.1.1"
+        for hostname in ("10.0.0.1", "::ffff:10.0.0.2", "shared"):
+            self.service.command("add-build-host", dict(name=hostname, hostname=hostname, repositories=["/zavod"]))
         with self.subTest(state="reserved"):
             hosts = self.service.cluster_snapshot()
             self.assertEqual(self.store.allowed_build_hosts("/zavod", cluster_hosts=hosts.values()), ["shared"])
@@ -524,7 +560,8 @@ class ClusterTest(unittest.TestCase):
 
     def test_member_addresses_survive_failed_probes_and_restart_until_removed(self):
         cluster = self.create(1, 2)
-        for hostname in ("10.0.0.1", "10.0.1.1", "10.0.0.2", "10.0.0.3"):
+        first_node = ("10.0.0.1", "10.0.1.1")
+        for hostname in (*first_node, "10.0.0.2", "10.0.0.3"):
             self.service.command("add-build-host", dict(name=hostname, hostname=hostname))
         changed = self.probe({"id": 1})
         changed["identity"]["address"] = "10.0.1.1"
@@ -535,19 +572,32 @@ class ClusterTest(unittest.TestCase):
         self.close()
         self.open()
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.3"])
+        # Clear the conflicts on node 1 so it can be selected again during the edit.
+        for builder in self.store.build_hosts():
+            if builder["hostname"] in first_node:
+                self.service.command("remove-build-host", {"host": builder["id"]})
         self.refresh()
         pending = self.probe({"id": 2})
         self.service.command("edit-cluster", {**cluster, **self.form(1, 4)})
+        for hostname in first_node:
+            self.service.command("add-build-host", dict(name=hostname, hostname=hostname))
         # A check started before the edit cannot restore the removed member's address.
         with self.service.changed:
             self.service.notify_cluster_hosts(2, pending)
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.2", "10.0.0.3"])
 
     def test_new_build_alias_interrupts_deployment_and_holds_reservation(self):
+        machine = self.probe({"id": 1})["identity"]["machine"]
+        self.check_builder_interruption("builder-alias", {"status": "connected", "machine": machine})
+
+    def test_new_builder_address_interrupts_deployment_without_a_fingerprint(self):
+        self.check_builder_interruption("10.0.0.1", {"status": "ssh_failed"})
+
+    def check_builder_interruption(self, hostname, probe):
+        repository = self.store.task(self.task("ydb"))["repository"]
         self.create(1, 2)
         job = self.request(self.task())
         started = threading.Event()
-        machine = self.probe({"id": 1})["identity"]["machine"]
 
         def update(job, snapshot, control):
             started.set()
@@ -555,15 +605,18 @@ class ClusterTest(unittest.TestCase):
             self.fail("Unverified YDB update continued")
 
         with (patch.object(cluster_hosts, "probe_host", self.probe),
-              patch.object(build_hosts, "probe_host", return_value={"status": "connected", "machine": machine}),
+              patch.object(build_hosts, "probe_host", return_value=probe),
               patch.object(ydb_deploy, "execute", update)):
             self.service.start()
             self.assertTrue(started.wait(10))
-            self.service.command("add-build-host", dict(name="Shared", hostname="builder-alias"))
+            with self.service.changed:
+                run = self.store.job(job)["assignment"]["run"]
+            self.service.command("add-build-host", dict(name="Shared", hostname=hostname, repositories=[repository]))
             self.wait(lambda: self.store.one("SELECT manual_cleanup FROM reservations")["manual_cleanup"])
+            self.assertEqual(self.store.one("SELECT run FROM reservations")["run"], run)
             self.assertEqual(self.store.job(job)["outcome"], "inconclusive")
             self.assertEqual(self.service.view({"page": "clusters"})["clusters"][0]["status"], "manual recovery required")
-            self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+            self.assertEqual(self.store.allowed_build_hosts(repository), [])
 
     def test_restart_and_task_deletion_require_recovery_before_reuse(self):
         cluster = self.create(1, 2)
