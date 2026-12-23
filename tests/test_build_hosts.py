@@ -341,6 +341,36 @@ class BuildHostsTest(unittest.TestCase):
         for path in ("/ydb", "/fork"):
             self.assertEqual(self.store.allowed_build_hosts(path), ["shared", "builder", "BUILDER.", "alias"])
 
+    def test_builder_aliases_survive_removing_or_renaming_the_probed_login(self):
+        with self.store.db:
+            self.store.register("/ydb")
+            self.store.register("/zavod")
+        builder = self.command("add-build-host", name="Builder", hostname="builder", repositories=["/ydb"])
+        removed = self.command("add-build-host", name="First", hostname="alias", ssh_user="first")
+        renamed = self.command("add-build-host", name="Second", hostname="other", ssh_user="first")
+        pending = [self.command("add-build-host", name=name, hostname=name, ssh_user="second")
+                   for name in ("ALIAS.", "OTHER.")]
+        with self.service.changed:
+            for host in (builder, removed, renamed):
+                self.service.notify_build_hosts(host["id"], {"machine": "same"})
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+
+        self.command("remove-build-host", host=removed["id"])
+        self.command("edit-build-host", host=renamed["id"], hostname="new")
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["new"])
+        with self.service.changed:
+            for host in pending:
+                self.service.notify_build_hosts(host["id"], {"status": "ssh_failed"})
+        self.close_service()
+        self.open_service()
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["new"])
+        self.assertEqual(self.store.allowed_build_hosts("/ydb"), ["builder", "new", "ALIAS.", "OTHER."])
+
+        for host in pending:
+            self.command("remove-build-host", host=host["id"])
+        self.command("add-build-host", name="Replacement", hostname="alias")
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["new", "alias"])
+
     def test_config_reports_capacity_without_reading_or_refreshing_hosts(self):
         self.command("add-build-host", name="Builder", hostname="build-alias")
         before = self.snapshot()

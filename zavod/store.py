@@ -499,9 +499,20 @@ class Store:
                 yield {**node, "cluster_id": row["cluster"]}
 
     def forget_builder_machines(self, host):
+        machines = self.rows("SELECT machine FROM build_host_machines WHERE host=?", host["id"])
+        if not machines:
+            return
         # A builder rename or removal must not release a known cluster alias.
-        for row in self.rows("SELECT machine FROM build_host_machines WHERE host=?", host["id"]):
+        for row in machines:
             clusters.remember_addresses(self, row["machine"], host["hostname"])
+        # Policies group logins by hostname. Keep the observations on one
+        # remaining login until the last connection to that name goes away.
+        hostname = host_key(host["hostname"])
+        for other in self.rows("SELECT id,hostname FROM build_hosts WHERE id!=?", host["id"]):
+            if host_key(other["hostname"]) == hostname:
+                self.db.execute("UPDATE OR IGNORE build_host_machines SET host=? WHERE host=?",
+                                (other["id"], host["id"]))
+                break
         self.db.execute("DELETE FROM build_host_machines WHERE host=?", (host["id"],))
 
     def configure_host(self, cmd, data):
