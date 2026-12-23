@@ -117,6 +117,27 @@ class ClusterTest(unittest.TestCase):
             self.assertTrue((private / "account-id").is_file())
             self.assertEqual(list(builder.iterdir()), [])
 
+    def test_ssh_warnings_do_not_interfere_with_cluster_observations(self):
+        host = self.service.cluster_hosts.hosts[1].config
+        self.assertIn("LogLevel=ERROR", cluster_hosts.ssh_command(host))
+        identity = self.probe(host)["identity"]
+        warning = """** WARNING: connection is not using a post-quantum key exchange algorithm.
+** This session may be vulnerable to "store now, decrypt later" attacks.
+** The server may need to be upgraded. See https://openssh.com/pq.html"""
+        code = f"""
+import sys
+print({warning!r}, file=sys.stderr)
+print("zavod-identity " + {json.dumps(identity)!r})
+print({ssh_hosts.PROBE_MARKER!r}, flush=True)
+print({warning!r}, file=sys.stderr)
+print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
+"""
+        with patch.object(cluster_hosts, "ssh_command", return_value=[sys.executable, "-c", code]):
+            self.assertEqual(cluster_hosts.probe_host(host), {
+                "status": "connected", "identity": identity, "ydb_ready": True, "uptime": "up 2 days",
+                "disk_available_kib": 1024, "disk_used_percent": 20,
+            })
+
     def test_build_and_cluster_connections_have_independent_ids_checks_and_reservations(self):
         builder = self.service.command("add-build-host", dict(name="Builder", hostname="shared"))
         self.assertEqual(builder["id"], 1)
