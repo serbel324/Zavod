@@ -1276,6 +1276,72 @@ class Harness(unittest.TestCase):
         self.assertIn("Cannot verify", result["reason"])
         self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
 
+    def test_first_author_rejects_an_occupied_path_until_the_checkout_is_moved(self):
+        task = self.submit("Occupied checkout")
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "worktree", "add", str(worktree), task["branch"])
+        self.service.start()
+        self.wait_idle()
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual(turn["status"], "failed")
+        self.assertFalse((worktree / "feature").exists())
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), task["base"])
+
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(worktree), str(saved))
+        git(saved, "switch", "--detach")
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        self.cmd("repository-status", repo="source")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(saved, "rev-parse", "HEAD"), task["base"])
+
+    def test_first_author_retry_does_not_claim_a_replacement_after_worktree_add(self):
+        task = self.submit("Keep the replacement checkout")
+        worktree = self.ws.task_worktree(task)
+
+        def replace_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                git(self.repo, "worktree", "unlock", str(worktree))
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+            return result
+
+        with patch("zavod.runner.git", replace_after_add):
+            self.service.start()
+            self.wait_idle()
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual(turn["status"], "failed")
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        self.close_store()
+        self.ws = Workspace(self.ws.state)
+        self.open_store()
+        self.cmd("retry", job=turn["id"])
+        with patch.object(self.runner, "invoke", wraps=self.runner.invoke) as invoke:
+            self.service.start()
+            self.wait_idle()
+            invoke.assert_not_called()
+        retried, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual((retried["status"], retried["attempts"]), ("failed", 2))
+        self.assertFalse((worktree / "feature").exists())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+
+        # Even matching historical checkpoint evidence cannot undo the failed creation.
+        (worktree / "feature").write_text("private\n")
+        git(worktree, "add", "feature")
+        git(worktree, "commit", "-qm", f"Task {task['id']}: {task['title']}")
+        revision = git(worktree, "rev-parse", "HEAD")
+        self.ws.check_legacy_worktree(dict(task, revision=revision), worktree, registration, git)
+        with self.assertRaises(Invalid):
+            self.service.clean_task_checkout(dict(task, revision=revision), worktree, None)
+        self.assertFalse((registration / "zavod-owner").exists())
+        self.assertEqual(registered_worktree(registration), worktree)
+        self.assertEqual((worktree / "feature").read_text(), "private\n")
+
     def test_review_does_not_claim_a_replacement_after_worktree_add(self):
         self.check_replacement_after_worktree_add(locked=False)
 
@@ -3644,10 +3710,9 @@ class Harness(unittest.TestCase):
         git(self.repo, "config", "includeIf.onbranch:main.path", "main-trust")
         git(self.repo, "config", "--file", str(metadata / "main-trust"), "gpg.ssh.revocationFile", ".git/revoked")
 
-        author = self.ws.state / "worktrees" / str(task["id"])
-        author.parent.mkdir()
         git(self.repo, "config", "extensions.worktreeConfig", "true")
-        git(self.repo, "worktree", "add", str(author), task["branch"])
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        author = self.ws.prepare(task, turn, git)
         git(author, "config", "--worktree", "gpg.format", "ssh")
         git(author, "config", "--worktree", "user.signingKey", str(key))
         git(author, "config", "--worktree", "commit.gpgSign", "true")

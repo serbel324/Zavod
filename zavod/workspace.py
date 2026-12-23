@@ -325,11 +325,18 @@ class Workspace:
     def worktree_record(self, task):
         return self.state / "worktree-owners" / str(task["id"])
 
-    def read_worktree_owner(self, task):
+    def read_worktree_owner(self, task, *, allow_pending=False):
         try:
-            return WorktreeOwner(**json.loads(self.worktree_record(task).read_text()))
+            record = self.worktree_record(task).read_text()
         except FileNotFoundError:
             return None
+        if not record:
+            if allow_pending:
+                return None
+            raise Invalid(f"Zavod could not verify ownership of the worktree at {self.task_worktree(task)}. "
+                          "Inspect the checkout and free the task path and branch before retrying.")
+        try:
+            return WorktreeOwner(**json.loads(record))
         except TypeError as error:
             raise Invalid("Invalid Zavod worktree ownership record.") from error
 
@@ -390,7 +397,7 @@ class Workspace:
         def isolated(candidate):
             return candidate.parent == path.parent and re.fullmatch(rf"\.{task['id']}-[0-9a-f]{{32}}", candidate.name)
 
-        owner = self.read_worktree_owner(task)
+        owner = self.read_worktree_owner(task, allow_pending=True)
         if owner and owner.retired_registration().exists():
             raise Invalid(f"Worktree metadata remains at {owner.retired_registration()}. Inspect it before retrying.")
         common = Path(run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
@@ -416,6 +423,12 @@ class Workspace:
         repo = Path(task["repository"])
         creating = not path.exists()
         if creating:
+            # Only a missing record permits legacy adoption. Reserve an empty
+            # record before Git runs, preserving any prior owner until the new
+            # one is verified and atomically published by record_worktree.
+            record = self.worktree_record(task)
+            record.parent.mkdir(exist_ok=True)
+            record.touch()
             existing = run_git(repo, "branch", "--list", branch)
             # Git must lock the new registration before returning. A replacement
             # can reuse both the checkout path and registration name before we pin them.
@@ -508,6 +521,10 @@ class Workspace:
             run_git(path, "merge-base", "--is-ancestor", job["revision"], head)
         elif head != job["revision"] or run_git(path, "status", "--porcelain"):
             raise Invalid("Review requires the clean worktree at the assigned revision")
+        # Verify legacy evidence before a new checkpoint can manufacture it,
+        # and recheck the managed checkout when the author returns.
+        if path == self.task_worktree(task):
+            self.worktree_owner(task, path, run_git)
         return head
 
     def checkpoint(self, path, task, job, run_git, *, resolved_conflicts=()):
