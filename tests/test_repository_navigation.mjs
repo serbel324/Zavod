@@ -1704,6 +1704,94 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
 });
 
+test("Dragging + previews and submits only the selected side of the displayed hunk", async () => {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb",
+    turns: [], issues: []};
+  const {renderView, clickButton, submitForm, diffs, element, document, lineReviews} =
+    mockWorkspace([task.repository], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = ["diff --git a/old b/new", "--- a/old", "+++ b/new", "@@ -8,3 +10,4 @@",
+    " before", "-gone", "+<one>", "+two", " after", "@@ -40,0 +50 @@", "+next",
+    "diff --git a/file b/file", "--- a/file", "+++ b/file", "@@ -0,0 +1 @@", "+other"].join("\n");
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+
+  const content = element("#content");
+  const file = new EventTarget();
+  file.setPointerCapture = id => assert.equal(id, 1);
+  const selected = new Set();
+  const rows = [...content.innerHTML.matchAll(/class="diff-row (\w+)".*?data-review-line="(\d+)"/gs)]
+    .map(([, kind, reviewLine], index) => {
+      const button = {dataset: {reviewLine}, closest: selector => {
+        if (selector === ".task-diff") return file;
+        if (selector === ".diff-row") return rows[index];
+        if (selector === "[data-review-line]") return button;
+      }};
+      return {
+        closest: selector => selector === ".diff-row" ? rows[index] : null,
+        querySelector: selector => selector === "[data-review-line]" ? button : null,
+        get nextElementSibling() { return rows[index + 1]; },
+        matches: selector => selector.includes("." + kind),
+        classList: {add: () => selected.add(index), remove: () => selected.delete(index)},
+      };
+    });
+  document.elementFromPoint = (x, y) => rows[y];
+  const press = index => content.listeners.get("pointerdown")({pointerType: "mouse", button: 0, pointerId: 1,
+    clientY: index, target: rows[index].querySelector("[data-review-line]")});
+  const send = (type, index) => file.dispatchEvent(Object.assign(new Event(type), {pointerId: 1, clientY: index}));
+  const fields = () => element("#fields").innerHTML;
+  const end = () => fields().match(/name="end_line"[^>]+value="(\d+)"/)[1];
+
+  press(2);
+  send("pointerup", 2);
+  assert.equal(end(), "11");
+  assert.match(fields(), />\+&lt;one&gt;<\/pre>/);
+  await clickButton({action: "close"});
+
+  press(3);
+  send("pointermove", 0);
+  assert.deepEqual([...selected], [0, 2, 3]);
+  send("pointerup", 0);
+  assert.equal(selected.size, 0);
+  assert.match(fields(), /new:10 · revision bbb.*> before\n\+&lt;one&gt;\n\+two<\/pre>/s);
+  assert.equal(end(), "12");
+  await submitForm({action: "review", message: "Check this", end_line: end()});
+  await renderView();
+  assert.match(content.innerHTML, /new:10–12 · revision/);
+
+  for (const index of [1, 5, 6, 99]) {
+    press(2);
+    send("pointermove", 3);
+    send("pointerup", index);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+  for (const cancel of ["lostpointercapture", "pointercancel"]) {
+    press(0);
+    send(cancel, 2);
+    send("pointerup", 2);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+
+  press(1);
+  task.revision = "ccc";
+  await renderView();
+  diffs[1].finish({diff});
+  await setImmediate();
+  send("pointerup", 4);
+  assert.equal(element("#dialog").open, false);
+  await clickButton({removeComment: "0"});
+
+  press(1);
+  send("pointerup", 4);
+  assert.match(fields(), /old:9 · base aaa.*>-gone\n after<\/pre>/s);
+  assert.equal(end(), "10");
+  await submitForm({action: "helper", message: "Why?", end_line: end()});
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "ccc", path: "old",
+    side: "base", line: 9, end_line: 10, action: "helper", message: "Why?"}]);
+});
+
 test("Discussion asks the helper during human review and pins the questions shown in the editor", async () => {
   const task = {id: 4, title: "Changes", repository: "/source", state: "active", issues: [],
     turns: [{id: 11, task: 4, stage: "human_code_review", repository: "/source", status: "waiting_input"}]};
