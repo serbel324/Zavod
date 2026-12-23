@@ -503,8 +503,10 @@ class BranchStatus:
 
 
 class Repository:
-    def __init__(self, path, *, run_git=git):
+    def __init__(self, path, *, run_git=git, defer_if_busy=False):
         self.path = path
+        # A linked checkout can acquire the shared lock between recovery, probing and publication.
+        self.defer_if_busy = defer_if_busy
         self.remotes = [name for name in run_git(path, "remote", preserve_output=True).split("\n") if name]
         self.remote = None
         self.remote_url = None
@@ -1855,8 +1857,9 @@ class Repository:
 
     @contextmanager
     def local_target(self, base, *, run_git, check=None, probe=False, control=None):
-        with local_target_lock(self.path, run_git, check) as (directory, lock_fd):
-            recover_target(self.path, directory, check, lock_fd)
+        timeout = 0 if self.defer_if_busy else LOCAL_GIT_TIMEOUT
+        with local_target_lock(self.path, run_git, check, timeout=timeout) as (directory, lock_fd):
+            recover_target(self.path, directory, check, lock_fd, defer_if_busy=self.defer_if_busy)
             with locked_local_target(self.path, base, run_git, directory, lock_fd,
                                      probe=probe, control=control) as target:
                 yield target
@@ -1904,7 +1907,8 @@ class Repository:
             if divergent or verify == "true" or self.has_merge_options(checkout, base, run_git):
                 revision = prepare_local_merge(checkout, base, head, revision, options, run_git)
             with publish() as check:
-                publish_checkout(checkout, base, head, revision, message, check, run_git)
+                publish_checkout(checkout, base, head, revision, message, check, run_git,
+                                 defer_if_busy=self.defer_if_busy)
             # Notification runs after the ref, index and worktree agree. A stopped
             # notification leaves a landed revision that the next turn can confirm.
             try:
@@ -2947,13 +2951,13 @@ def local_target_lock(checkout, run_git, check=None, *, timeout=LOCAL_GIT_TIMEOU
         yield directory, lock_fd
 
 
-def recover_local_publication(path, *, run_git, check=None, temporary_only=False):
+def recover_local_publication(path, *, run_git, check=None, temporary_only=False, defer_if_busy=False):
     directory = publication_directory(path, run_git)
     if temporary_only and not any((directory / name).exists() for name in (TEMPORARY_TARGET_RECORD, DELIVERY_SCRATCH)):
         return
     if directory.exists():
-        with target_publication_lock(directory, check) as lock_fd:
-            recover_target(path, directory, check, lock_fd)
+        with target_publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
+            recover_target(path, directory, check, lock_fd, defer_if_busy=defer_if_busy)
 
 
 def recover_target(path, directory, check, target_lock_fd, *, defer_if_busy=False):
@@ -3172,10 +3176,10 @@ def reconcile_publication(directory, lock_fd):
     return False
 
 
-def publish_checkout(checkout, base, head, revision, message, check, run_git):
+def publish_checkout(checkout, base, head, revision, message, check, run_git, *, defer_if_busy=False):
     index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
     directory = publication_directory(checkout, run_git)
-    with publication_lock(directory, check) as lock_fd:
+    with publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
         journal = directory / "transaction"
         if journal.exists():
             raise Invalid("An interrupted local merge needs recovery. Refresh the repository before merging.")

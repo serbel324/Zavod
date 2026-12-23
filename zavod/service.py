@@ -1439,8 +1439,10 @@ class Service:
                     task = self.store.delivered_task(task_id, path, revision, allow_merged=reconciling)
 
             run_git = guarded_local_git(control)
-            repository = Repository(self.workspace.checkout(path, run_git), run_git=run_git)
-            recover_local_publication(repository.path, run_git=run_git, check=control.check)
+            repository = Repository(self.workspace.checkout(path, run_git), run_git=run_git,
+                                    defer_if_busy=job["autonomous"])
+            recover_local_publication(repository.path, run_git=run_git, check=control.check,
+                                      defer_if_busy=job["autonomous"])
             with retry_github_reads():
                 repository.configure_destination(upstream_id, fork_identity)
             if scan_revision is not None:

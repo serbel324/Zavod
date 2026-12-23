@@ -243,16 +243,63 @@ class ProrabTest(unittest.TestCase):
                              [turn["revision"]])
 
     def test_busy_checkout_defers_autonomous_merge_and_releases_only_slot(self):
+        self.check_deferred_merge(self.service.repository_locks[self.repo])
+
+    def test_linked_publication_defers_autonomous_merge_and_releases_only_slot(self):
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "-qb", "linked", str(linked))
+        self.check_deferred_merge(repositories.local_target_lock(linked, git))
+
+    def queue_autonomous_merge(self):
         self.enable(submit=True, auto_merge=True)
         for stage in ("prorab", "prorab_submit", "implement", "code_review"):
             self.assertEqual(self.run_job(self.claim())["stage"], stage)
-        approved = self.store.task(1)["revision"]
         merge = self.store.turns(task=1)[-1]
         self.assertEqual(merge["stage"], "auto_merge")
-        manual = self.check_deferred_publication(merge, self.service.repository_locks[self.repo], "merged")
+        return merge
+
+    def check_deferred_merge(self, lock):
+        merge = self.queue_autonomous_merge()
+        approved = self.store.task(1)["revision"]
+        manual = self.check_deferred_publication(merge, lock, "merged")
         with self.service.changed:
             self.assertEqual(self.store.task(1)["state"], "merged")
         self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [manual, approved])
+
+    def test_autonomous_merge_retries_contention_after_initial_recovery(self):
+        merge = self.queue_autonomous_merge()
+        git(self.repo, "commit", "--allow-empty", "-qm", "Diverge before conflict probe")
+        manual = git(self.repo, "rev-parse", "main")
+        directory = repositories.publication_directory(self.repo, git)
+        local_target = Repository.local_target
+
+        def contend(repository, base, **options):
+            # Another writer can win either acquisition after the initial recovery releases the lock.
+            if options.get("probe", False) == block_probe:
+                locks.enter_context(repositories.target_publication_lock(directory, None))
+            return local_target(repository, base, **options)
+
+        def expect_deferral():
+            deferred = self.run_job(self.claim())
+            self.assertEqual((deferred["id"], deferred["status"]), (merge["id"], "queued"), deferred)
+            self.assertGreater(deferred["retry_at"], clock.return_value)
+            self.assertEqual(git(self.repo, "rev-parse", "main"), manual)
+            clock.return_value = deferred["retry_at"]
+
+        with (patch("zavod.store.time", return_value=self.now) as clock, patch("zavod.service.time", clock),
+              patch.object(repositories, "sleep", side_effect=AssertionError("Unexpected lock wait"))):
+            for block_probe in (True, False):
+                with ExitStack() as locks, patch.object(Repository, "local_target", contend):
+                    expect_deferral()
+            with repositories.publication_lock(directory, None):
+                journal = directory / "transaction"
+                journal.touch()
+                expect_deferral()
+                journal.unlink()
+                expect_deferral()
+            finished = self.run_job(self.claim())
+        self.assertEqual((finished["outcome"], finished["result_revision"]), ("merged", merge["revision"]))
+        self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [manual, merge["revision"]])
 
     def check_deferred_publication(self, turn, lock, outcome):
         self.assertEqual(self.store.config()["parallelism"], 1)
