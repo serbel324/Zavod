@@ -265,7 +265,12 @@ def decide(store, current, data):
             transition(store, owner, "done" if action == "reject" else "ready", message)
             if can_reject:
                 cancel_obsolete_experiments(store)
-            wake(store, repo, "Finding feedback", "idle")
+            exploration = investigation(store, repo)
+            if exploration["status"] == "idle":
+                # Empty exploration turns also increment failures. Feedback can end
+                # that wait or a normal cooldown, but must preserve retries after errors.
+                if not exploration["failures"] or store.job(exploration["last_turn"])["outcome"] == "done":
+                    transition(store, exploration["id"], "ready", "Finding feedback")
         else:
             transition(store, owner, "finding", f"Finding #{item['id']} {status}")
     event(store, owner, "user", f"{action} finding #{item['id']} {message}\n" + json.dumps(values, ensure_ascii=False),

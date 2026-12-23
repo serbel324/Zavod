@@ -610,6 +610,54 @@ class ProrabTest(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.command("message", repo=other, investigation=1, message="wrong checkout")
 
+    def test_finding_feedback_preserves_independent_source_backoff(self):
+        self.enable(cooldown=10, external=True, sources=["owner/repo"])
+        self.plan(answer("propose", finding=FINDING))
+        self.command("open", message="Check upstream issues")
+        self.now += 10
+        limited = repositories.GitHubError("Limited", 429, {"retry-after": "3600"})
+        with (patch("zavod.repositories.time", return_value=self.now),
+              patch.object(Repository, "github", side_effect=limited)):
+            self.plan(answer("issues", "owner/repo"))
+        waiting = self.command()["investigations"][-1]
+        self.assertEqual((waiting["status"], waiting["failures"], waiting["due"]), ("idle", 1, self.now + 3600))
+
+        self.now += 10
+        research = self.command("investigate", finding=1, version=1, message="Measure it")
+        discovery, owner, other = research["investigations"]
+        self.assertEqual(other, waiting)
+        self.assertEqual((discovery["status"], owner["status"]), ("ready", "ready"))
+        self.assertEqual(self.plan(answer("done"))["investigation"], owner["id"])
+        self.now += 10
+        self.assertEqual(self.plan(answer("done"))["investigation"], discovery["id"])
+
+        self.now += 10
+        finding, = self.command()["findings"]
+        rejected = self.command("reject", finding=finding["id"], version=finding["version"], message="Too rare")
+        discovery, owner, other = rejected["investigations"]
+        self.assertEqual(other, waiting)
+        self.assertEqual((discovery["status"], owner["status"]), ("ready", "done"))
+        self.assertEqual(self.plan(answer("wait", "commit"))["investigation"], discovery["id"])
+        self.close()
+        self.start()
+        self.now = waiting["due"] - 1
+        self.assertIsNone(self.claim())
+        self.assertEqual(prorab.next_wake(self.store), waiting["due"])
+        self.now += 1
+        self.assertEqual(self.claim()["investigation"], waiting["id"])
+
+    def test_finding_feedback_leaves_failed_exploration_in_backoff(self):
+        self.enable(external=True, sources=["owner/repo"])
+        self.command("open", message="Check empty input")
+        self.plan(answer("propose", finding=FINDING))
+        with patch.object(Repository, "github", side_effect=OSError("Offline")):
+            self.plan(answer("issues", "owner/repo"))
+        waiting = self.command()["investigations"][0]
+        self.assertEqual(waiting["failures"], 1)
+        rejected = self.command("reject", finding=1, version=1, message="Too rare")
+        self.assertEqual(rejected["investigations"][0], waiting)
+        self.assertIsNone(self.claim())
+
     def test_sleep_cooldown_commit_and_backoff_survive_restart(self):
         self.enable(cooldown=10)
         self.plan(answer("wait", "1100"))
