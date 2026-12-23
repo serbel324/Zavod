@@ -221,12 +221,14 @@ function mockWorkspace(repositories, tasks = [], {
           return draft;
         }, reject(error) { resolve(failure(error)); }}));
       }
-      if (path === "/api/edit") {
+      if (path === "/api/edit-draft") {
         const request = JSON.parse(body);
-        return new Promise(resolve => edits.push({request, save(title) {
+        return new Promise(resolve => edits.push({request, save(title, changes = {}) {
           const draft = tasks.find(candidate => candidate.id === request.task);
-          draft.title = title;
+          Object.assign(draft, {title}, changes);
           resolve(response(draft));
+        }, conflict(conflicts, draft_guards) {
+          resolve({ok: false, status: 409, json: async () => ({error: "Draft changed", conflicts, draft_guards})});
         }}));
       }
       if (path === "/api/enable-auto-merge") {
@@ -474,7 +476,7 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
     workspace.element("#save"));
   const [edit] = workspace.edits;
-  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle});
+  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle, expected: {title: draft.title}});
 
   workspace.history.back();
   await workspace.renderView();
@@ -2827,6 +2829,205 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
 
+test("two draft editors retain their opening values through polls, conflicts and explicit reconciliation", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "Original", description: "",
+    priority: 0, revision: null, branch: null, experiments: 1, turns: []};
+  const tasks = [draft];
+  const first = mockWorkspace([repository], tasks);
+  const second = mockWorkspace([repository], tasks);
+  for (const editor of [first, second]) {
+    await editor.renderView();
+    await editor.clickButton({action: "edit"});
+  }
+  const fields = {title: "Parser", description: "", priority: "0", revision: "", branch: "", experiments: "on"};
+  const criteria = "First </textarea> edit";
+  const saving = first.submitForm({...fields, criteria}, first.element("#save"));
+  assert.deepEqual(first.edits[0].request, {task: 1, criteria, expected: {criteria: "Original"}});
+  first.edits[0].save("Parser", {criteria});
+  await saving;
+  await second.renderView();
+
+  const {element, edits, submitForm} = second;
+  const mine = {...fields, title: "New title", criteria: "Second"};
+  const request = {task: 1, title: mine.title, criteria: mine.criteria, expected: {title: "Parser", criteria: "Original"}};
+  const error = element("#form-error");
+  error.focus = () => { second.document.activeElement = error; };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pending = submitForm(mine, element("#save"));
+    assert.deepEqual(edits[attempt].request, request);
+    edits[attempt].conflict({criteria});
+    await pending;
+    assert.equal(edits.length, attempt + 1);
+    assert.ok(element("#dialog").open);
+    assert.equal(element("#save").disabled, false);
+    assert.equal(second.document.activeElement, error);
+    assert.match(element("#draft-conflict").innerHTML, /Saved acceptance criteria.*First &lt;\/textarea&gt; edit/s);
+  }
+  // A helper changes the same field after the user reviews the first conflict.
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  tasks[0] = {...draft, criteria: "Helper"};
+  await second.renderView();
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, {title: "Parser", criteria});
+  edits[2].conflict({criteria: "Helper"});
+  await retry;
+  assert.match(element("#draft-conflict").innerHTML, /Helper/);
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const merged = submitForm({...mine, criteria: "Helper and second"}, element("#save"));
+  assert.deepEqual(edits[3].request, {...request, criteria: "Helper and second",
+    expected: {title: "Parser", criteria: "Helper"}});
+  edits[3].save(mine.title, {criteria: "Helper and second"});
+  await merged;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("large draft saves use compact opening and reviewed guards without changing the displayed text", async () => {
+  const repository = "/source";
+  const guards = {description: {sha256: "a".repeat(64)}, criteria: {sha256: "b".repeat(64)}};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", priority: 0, turns: [],
+    description: "D".repeat(800 * 1024), criteria: "C".repeat(800 * 1024), draft_guards: guards};
+  const tasks = [draft];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: draft.title, priority: "0", revision: "", branch: "",
+    description: "D".repeat(300 * 1024), criteria: "C".repeat(300 * 1024)};
+  const shorter = {description: fields.description, criteria: fields.criteria};
+  const current = {description: {sha256: "e".repeat(64)}, criteria: {sha256: "c".repeat(64)}};
+  tasks[0] = {...draft, ...shorter, draft_guards: current};
+  await renderView();
+  const saving = submitForm(fields, element("#save"));
+  assert.ok(JSON.stringify(edits[0].request).length < 1024 * 1024);
+  assert.deepEqual(edits[0].request, {task: 1, ...shorter, expected: guards});
+  edits[0].save(draft.title, shorter);
+  await saving;
+  assert.equal(element("#dialog").open, false);
+
+  await renderView();
+  await clickButton({action: "edit"});
+  const mine = {...fields, criteria: "Mine"};
+  const pending = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, criteria: "Mine", expected: {criteria: current.criteria}});
+  const reviewed = {criteria: {sha256: "d".repeat(64)}};
+  const saved = "Helper " + "x".repeat(800 * 1024);
+  edits[1].conflict({criteria: saved}, reviewed);
+  await pending;
+  assert.ok(element("#draft-conflict").innerHTML.includes(saved));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, reviewed);
+  edits[2].conflict({criteria: "Shorter"}, {});
+  await retry;
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const confirmed = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[3].request.expected, {criteria: "Shorter"});
+  edits[3].save(draft.title, {criteria: "Mine"});
+  await confirmed;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("confirming a return to empty criteria guards the reviewed value with the other edits", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: "New title", criteria: "Mine", priority: "0", revision: "", branch: ""};
+  const saving = submitForm(fields, element("#save"));
+  edits[0].conflict({criteria: "First"});
+  await saving;
+  for (const [index, reviewed] of ["First", "Helper"].entries()) {
+    const confirm = element("#draft-conflict #confirm-draft-edit");
+    assert.equal(confirm.checked, false);
+    confirm.checked = true;
+    const retry = submitForm({...fields, criteria: ""}, element("#save"));
+    const edit = edits[index + 1];
+    assert.deepEqual(edit.request, {task: 1, title: fields.title, criteria: "",
+      expected: {title: "Parser", criteria: reviewed}});
+    if (index === 0) edit.conflict({criteria: "Helper"});
+    else edit.save(fields.title, {criteria: ""});
+    await retry;
+    assert.equal(element("#dialog").open, index === 0);
+  }
+});
+
+test("draft priorities preserve exact CLI values on open, conflict and confirmation", async () => {
+  const repository = "/source";
+  const priority = "9007199254740993";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  assert.ok(element("#fields").innerHTML.includes(`value="${priority}"`));
+  const fields = {title: "Parser", priority, revision: "", branch: ""};
+  const saving = submitForm({...fields, priority: "7"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 7, expected: {priority}});
+  const current = "9007199254740992";
+  edits[0].conflict({priority: current});
+  await saving;
+  assert.ok(element("#draft-conflict").innerHTML.includes(current));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(fields, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, priority, expected: {priority: current}});
+  edits[1].save(draft.title, {priority});
+  await retry;
+  await renderView();
+  await clickButton({action: "edit"});
+  const disjoint = submitForm({...fields, criteria: "Mine"}, element("#save"));
+  assert.deepEqual(edits[2].request, {task: 1, criteria: "Mine", expected: {criteria: ""}});
+  edits[2].save(draft.title, {criteria: "Mine"});
+  await disjoint;
+});
+
+test("normalized opening refs stay out of disjoint saves and retain exact guards when edited", async () => {
+  const repository = "/source";
+  const refs = {branch: "area/name/topic\uFEFF", revision: "\uFEFFmain\nline"};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: [], ...refs};
+  for (const changeRefs of [false, true]) {
+    const tasks = [draft];
+    const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+    const controls = {branch: refs.branch, revision: "\uFEFFmainline"};
+    element("#fields").querySelectorAll = () => Object.entries(controls).map(([name, value]) => ({name, value}));
+    await renderView();
+    await clickButton({action: "edit"});
+    tasks[0] = {...draft, branch: "area/name/other", revision: "other"};
+    await renderView();
+    const changes = changeRefs ? {branch: "area/name/mine", revision: "mine"} : {};
+    const saving = submitForm({title: "Parser", criteria: "Mine", priority: "0", ...controls, ...changes}, element("#save"));
+    assert.deepEqual(edits[0].request, {task: 1, criteria: "Mine", ...changes,
+      expected: {criteria: "", ...(changeRefs ? refs : {})}});
+    if (changeRefs) edits[0].conflict({branch: tasks[0].branch, revision: tasks[0].revision});
+    else edits[0].save(draft.title, {criteria: "Mine"});
+    await saving;
+    assert.equal(element("#dialog").open, changeRefs);
+  }
+});
+
+test("a helper's disjoint draft edit stays out of the browser patch and late conflicts leave new forms alone", async () => {
+  const repository = "/source";
+  const tasks = [{id: 1, repository, title: "Parser", criteria: "Original", state: "draft", priority: 0,
+    experiments: 1, human_code_review: 1, turns: []}];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  tasks[0] = {...tasks[0], criteria: "Helper"};
+  await renderView();
+  const pending = submitForm({title: "Parser", criteria: "Original", revision: " main ", branch: "",
+    priority: "9", experiments: "on", auto_merge: "on"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 9, revision: "main", human_code_review: false, auto_merge: true,
+    expected: {priority: 0, revision: null, human_code_review: true, auto_merge: false}});
+  await clickButton({action: "close"});
+  await clickButton({action: "edit"});
+  edits[0].conflict({priority: 7});
+  await pending;
+  assert.equal(element("#draft-conflict").innerHTML, "");
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#fields").innerHTML, /Helper/);
+});
+
 test("clearing a saved draft title sends the empty title and displays the generated one", async () => {
   const repository = "/checkouts/source";
   const draft = {id: 1, repository, title: "Original title", description: "Generated title\nMore details",
@@ -2840,7 +3041,7 @@ test("clearing a saved draft title sends the empty title and displays the genera
     criteria: "", experiments: "on"}, element("#save"));
 
   assert.equal(edits.length, 1);
-  assert.deepEqual(edits[0].request, {task: draft.id, title: ""});
+  assert.deepEqual(edits[0].request, {task: draft.id, title: "", expected: {title: draft.title}});
   edits[0].save("Generated title");
   await saved;
   await renderView();

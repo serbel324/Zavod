@@ -99,6 +99,8 @@ async function api(command, data, signal) {
   if (!response.ok) {
     const error = new Error(result.error ?? response.statusText);
     error.status = response.status;
+    error.conflicts = result.conflicts;
+    error.draftGuards = result.draft_guards;
     throw error;
   }
   return result;
@@ -1631,7 +1633,7 @@ function field(name, title, value = "", type = "text", required = false) {
   const must = required ? " required" : "";
   const content = escapeHTML(value);
   return `<label>${title}` + (type === "textarea"
-    ? `<textarea name="${name}"${must}>${content}</textarea>`
+    ? `<textarea name="${name}"${must}>\n${content}</textarea>`
     : `<input name="${name}" type="${type}" value="${content}"${must}>`) + "</label>";
 }
 
@@ -1654,6 +1656,7 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   $("#submit-task").hidden = !showSubmitTask;
   setEditorPending(false);
   $("#form-error").textContent = "";
+  $("#draft-conflict").innerHTML = "";
   submitEditor = callback;
   $("#dialog").showModal();
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
@@ -1688,8 +1691,38 @@ async function submitTask(task, settings) {
 
 const autoMergeWarning = '<p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>';
 
+function showDraftConflict(conflicts) {
+  const names = {criteria: "acceptance criteria", revision: "starting revision", branch: "branch name"};
+  const saved = Object.entries(conflicts).map(([key, value]) =>
+    `<label>Saved ${names[key] ?? escapeHTML(key)}<textarea readonly>\n${escapeHTML(value)}</textarea></label>`);
+  $("#draft-conflict").innerHTML = `<p class="hint">Compare the saved values below with your edits above.
+    Copy any changes you want to keep into your fields, then confirm and save again.</p>
+    ${saved.join("")}
+    <label class="check"><input type="checkbox" id="confirm-draft-edit">
+      I’ve reviewed these values. Apply my edits over this version.</label>`;
+}
+
+function draftPriority(value, edit) {
+  const number = Number(value);
+  if (Number.isSafeInteger(number)) return number;
+  // Guarded edits can round-trip CLI priorities as decimal text without rounding.
+  if (edit && /^-?\d{1,19}$/.test(value)) return value;
+  throw new Error(edit ? "Enter a signed 64-bit whole-number priority." :
+    "Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
+}
+
+function draftRef(value) {
+  return value.trim() || null;
+}
+
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
+  const displayed = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
+    human_design_review: Boolean(task.human_design_review), human_code_review: Boolean(task.human_code_review),
+    branch: task.branch ?? null, revision: task.revision ?? null, auto_merge: Boolean(task.auto_merge)};
+  const original = {...displayed, ...task.draft_guards};
+  let conflicts;
+  const conflictGuards = {};
   const repository = selectedRepository;
   const fields = field("title", "Title (optional)", task.title) +
     '<p class="hint">Leave blank to use a short title from the description.</p>' +
@@ -1713,25 +1746,38 @@ function taskForm(edit) {
       human_design_review: form.has("human_design_review"),
       human_code_review: form.has("human_code_review"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
-      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
-      branch: form.get("branch").trim() || null};
-    // Send only the fields the human edited so a helper can update other fields concurrently.
+      priority: draftPriority(form.get("priority"), edit), revision: draftRef(form.get("revision")),
+      branch: draftRef(form.get("branch"))};
+    // Polls can replace view.detail while the dialog is open. Only explicit review
+    // advances the comparison, and only to the values shown in the conflict.
+    const expected = {};
     if (edit) {
-      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
-        human_design_review: Boolean(task.human_design_review), human_code_review: Boolean(task.human_code_review),
-        branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
+      const reviewed = conflicts && $("#draft-conflict #confirm-draft-edit").checked;
       for (const key of Object.keys(values)) {
-        if (values[key] === original[key]) delete values[key];
+        if (reviewed && key in conflicts) expected[key] = conflictGuards[key];
+        else if (values[key] === displayed[key]) delete values[key];
+        else expected[key] = original[key];
       }
-    }
-    if ("priority" in values && !Number.isSafeInteger(values.priority)) {
-      throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
+      if (typeof expected.priority === "number" && !Number.isSafeInteger(expected.priority)) {
+        throw new Error("Restart the server and reopen the draft to compare this priority exactly.");
+      }
     }
     // The operator can dismiss the editor and review the draft again before the save returns.
     if (edit && ("auto_merge" in values || "human_code_review" in values)) {
       displayedDraftSettings = draftSettings({...task, ...values});
     }
-    const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
+    let result;
+    try {
+      result = edit ? await api("edit-draft", {...values, task: task.id, expected}) : await api("draft", values);
+    } catch (error) {
+      if (edit && isCurrent() && error.status === 409 && error.conflicts) {
+        conflicts = {...conflicts, ...error.conflicts};
+        // A later conflict can replace a long saved value with short text or vice versa.
+        Object.assign(conflictGuards, error.conflicts, error.draftGuards);
+        showDraftConflict(conflicts);
+      }
+      throw error;
+    }
     for (const setting of ["human_design_review", "human_code_review"]) {
       if (setting in values && Boolean(result[setting]) !== values[setting]) {
         throw new Error(`The server did not save the requested ${setting.replaceAll("_", " ")} setting.`);
@@ -1750,7 +1796,14 @@ function taskForm(edit) {
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
     if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
-  if (edit) displayedDraftSettings = draftSettings(task);
+  if (edit) {
+    // Compare controls after browser line-break normalization and the same trimming
+    // used on submit. Keep the exact server values for the write guard.
+    for (const input of $("#fields").querySelectorAll('input[type="text"], textarea')) {
+      displayed[input.name] = ["revision", "branch"].includes(input.name) ? draftRef(input.value) : input.value;
+    }
+    displayedDraftSettings = draftSettings(task);
+  }
 }
 
 function clusterLabels(form) {
@@ -2714,8 +2767,10 @@ $("#editor").addEventListener("submit", async event => {
     if (current) dialog.close();
     if (current || !isNewTask) refreshView();
   } catch (error) {
-    if (isCurrent()) $("#form-error").textContent = error.message;
-    else notice(error.message);
+    if (isCurrent()) {
+      $("#form-error").textContent = error.message;
+      if (error.status === 409) $("#form-error").focus();
+    } else notice(error.message);
   } finally {
     if (submitEditor === editor) setEditorPending(false);
   }
