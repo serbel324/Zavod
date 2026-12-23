@@ -154,12 +154,12 @@ function refreshView() {
   return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
 }
 
-async function watch({deferHistory = false, focusTaskTab = false} = {}) {
+async function watch({deferHistory = false, focusTaskTab = false, investigation} = {}) {
   watching?.controller.abort();
   if (page !== "turns" || turnRetries?.repository !== turnsRepository) turnRetries = null;
   if (!token) return;
   const controller = new AbortController();
-  const navigation = {controller, deferHistory, focusTaskTab};
+  const navigation = {controller, deferHistory, focusTaskTab, investigation};
   watching = navigation;
   if (!deferHistory) saveLocation();
   // Making the previous view inert can blur the control that started this request.
@@ -204,6 +204,10 @@ async function watch({deferHistory = false, focusTaskTab = false} = {}) {
         $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
       }
       navigation.focusTaskTab = false;
+      if (navigation.investigation !== undefined) {
+        openTurnInvestigation(Number(navigation.investigation));
+        navigation.investigation = undefined;
+      }
       saveLocation(!navigation.deferHistory);
       navigation.deferHistory = false;
     } catch (error) {
@@ -726,7 +730,8 @@ function turnList(turns, {retries, compact = false} = {}) {
       title = retryCheckbox(turn.id, title, retries);
     }
     if (turn.investigation && page !== "prorab") {
-      refs.push(`<button data-prorab-repo="${escapeHTML(turn.repository)}">Investigation #${turn.investigation}</button>`);
+      refs.push(`<button type="button" id="turn-history-${turn.id}" data-prorab-repo="${escapeHTML(turn.repository)}"
+        data-investigation="${turn.investigation}">Investigation #${turn.investigation}</button>`);
     }
     let html = `<article class="entry" id="turn-${turn.id}"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
@@ -1618,6 +1623,8 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   if (focusedControl?.sortOrder) {
     const sort = content.querySelector("[data-sort-order]");
     if (sort?.dataset.sortOrder === focusedControl.sortOrder) sort.focus({preventScroll: true});
+  } else if (page === "turns" && focusedControl?.investigation) {
+    content.querySelector(`#${focused.id}`)?.focus({preventScroll: true});
   } else if (focusedControl?.selectTurn) {
     content.querySelector(`[data-select-turn="${Number(focusedControl.selectTurn)}"]`)?.focus({preventScroll: true});
   } else if (focusedControl?.action === "retry-selected") {
@@ -2202,6 +2209,25 @@ function prorabPage() {
     ${panel("Related turns", "", turnList(turns))}</div>`;
 }
 
+function openTurnInvestigation(id) {
+  const {prorab} = view;
+  if (prorab?.repository !== selectedRepository || !prorab.investigations.some(item => item.id === id)) {
+    notice(`Investigation #${id} is unavailable in this repository.`);
+    $("#notice").tabIndex = -1;
+    $("#notice").focus();
+    return;
+  }
+  const dialog = $("#dialog");
+  if (dialog.open) return;
+  // The original turn is gone, and live updates can replace the card while history is open.
+  dialog.addEventListener("close", () => {
+    if (!dialog.open && page === "prorab" && selectedRepository === prorab.repository) {
+      $("#content").querySelector(`[data-prorab="history"][data-id="${id}"]`)?.focus();
+    }
+  }, {once: true});
+  prorabAction("history", id);
+}
+
 async function prorabAction(command, id) {
   const current = view.prorab;
   const {repository: repo, policy} = current;
@@ -2232,22 +2258,33 @@ async function prorabAction(command, id) {
     return;
   }
   if (command === "history") {
+    modal(id ? "Investigation #" + id : "History", '<label>Search events<input id="history-query"></label>' +
+      '<button type="button" id="history-search">Search</button><div id="history-results"></div>', "Close");
+    const results = $("#history-results");
+    let request = 0;
     const search = async before => {
-      const dialog = $("#history-results");
-      const result = await send({action: "show", investigation: id, before, search: $("#history-query").value});
-      if (dialog !== $("#history-results")) return;
-      dialog.innerHTML = thread(result.events);
-      if (result.events.length === 100) {
-        const older = document.createElement("button");
-        older.type = "button";
-        older.textContent = "Older results";
-        older.onclick = () => search(result.events.at(-1).id).catch(error => notice(error.message));
-        dialog.append(older);
+      const currentRequest = ++request;
+      const isCurrent = () => currentRequest === request && $("#dialog").open && results === $("#history-results");
+      $("#form-error").textContent = "";
+      if (!before) results.textContent = "Loading history…";
+      try {
+        const {events} = await send({action: "show", investigation: id, before, search: $("#history-query").value});
+        if (!isCurrent()) return;
+        results.innerHTML = thread(events);
+        if (events.length === 100) {
+          const older = document.createElement("button");
+          older.type = "button";
+          older.textContent = "Older results";
+          older.onclick = () => search(events.at(-1).id);
+          results.append(older);
+        }
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (!before) results.textContent = "";
+        $("#form-error").textContent = `Could not load history. ${error.message}`;
       }
     };
-    modal(id ? "Investigation #" + id : "History", '<label>Search events<input id="history-query"></label>' +
-      '<button type="button" id="history-search">Search</button><div id="history-results"></div>', "Close", () => {});
-    $("#history-search").onclick = () => search().catch(error => notice(error.message));
+    $("#history-search").onclick = () => search();
     await search();
     return;
   }
@@ -2458,7 +2495,7 @@ document.addEventListener("click", async event => {
       selectedRepository = data.prorabRepo;
       taskRoute = null;
       page = "prorab";
-      watch();
+      watch({investigation: data.investigation});
     } else if (data.prorab) {
       await prorabAction(data.prorab, Number(data.id) || undefined);
     } else if (data.taskLink !== undefined) {
@@ -2704,6 +2741,7 @@ $("#editor").addEventListener("submit", async event => {
   if ($("#save").disabled) return;
   const isNewTask = !$("#submit-task").hidden;
   const editor = submitEditor;
+  if (!editor) return dialog.close();
   // A dismissed request can finish after the user opens a different form.
   const isCurrent = () => dialog.open && submitEditor === editor;
   try {
