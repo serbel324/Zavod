@@ -2252,7 +2252,7 @@ class Repository:
 
 @contextmanager
 def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconciliations=(), check=None,
-                               reserve_reconciliation_ref=None):
+                               reserve_reconciliation_ref=None, defer_if_busy=False):
     """Keep the reviewed branch and local main stable through the approval handoff."""
     main = "refs/heads/main"
     task_ref = BRANCH_REF_PREFIX + branch
@@ -2276,7 +2276,8 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
         return main, ""
 
     is_ancestor = partial(run_git, checkout, "merge-base", "--is-ancestor", absent_status=1)
-    with local_target_lock(checkout, run_git, check, wait_for_owner=True) as (directory, lock_fd), ExitStack() as verified:
+    target_lock = local_target_lock(checkout, run_git, check, timeout=0 if defer_if_busy else None)
+    with target_lock as (directory, lock_fd), ExitStack() as verified:
         while True:
             ref, tip = target_ref()
             lookup = main + ref[len(main):]
@@ -2294,7 +2295,7 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
                 divergent = (lookup == main and tip and
                              is_ancestor(tip, revision) is None and is_ancestor(revision, tip) is None)
                 if divergent:
-                    recover_target(checkout, directory, check, lock_fd)
+                    recover_target(checkout, directory, check, lock_fd, defer_if_busy=defer_if_busy)
                     if run_git(checkout, "merge-base", tip, revision, absent_status=1) is None:
                         # Local integration requires a common base, even for disjoint trees.
                         conflict = tip
@@ -2935,14 +2936,14 @@ def publication_directory(checkout, run_git):
     return Path(common_dir) / "zavod-publication"
 
 
-def target_publication_lock(directory, check, *, wait_for_owner=False):
-    return publication_lock(directory, check, name="target.lock", wait_for_owner=wait_for_owner)
+def target_publication_lock(directory, check, *, timeout=LOCAL_GIT_TIMEOUT):
+    return publication_lock(directory, check, name="target.lock", timeout=timeout)
 
 
 @contextmanager
-def local_target_lock(checkout, run_git, check=None, *, wait_for_owner=False):
+def local_target_lock(checkout, run_git, check=None, *, timeout=LOCAL_GIT_TIMEOUT):
     directory = publication_directory(checkout, run_git)
-    with target_publication_lock(directory, check, wait_for_owner=wait_for_owner) as lock_fd:
+    with target_publication_lock(directory, check, timeout=timeout) as lock_fd:
         yield directory, lock_fd
 
 
@@ -2955,7 +2956,7 @@ def recover_local_publication(path, *, run_git, check=None, temporary_only=False
             recover_target(path, directory, check, lock_fd)
 
 
-def recover_target(path, directory, check, target_lock_fd):
+def recover_target(path, directory, check, target_lock_fd, *, defer_if_busy=False):
     # Delivery owns this slot for the lifetime of the target lock. Its Git
     # guards inherit the lock so recovery can discard the mirror after a crash.
     scratch = directory / DELIVERY_SCRATCH
@@ -2964,7 +2965,8 @@ def recover_target(path, directory, check, target_lock_fd):
     journal = directory / "transaction"
     record = directory / TEMPORARY_TARGET_RECORD
     if journal.exists():
-        with publication_lock(directory, check) as lock_fd:
+        # A Git child can outlive the owner of the outer target lock.
+        with publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
             if journal.exists():
                 if record.exists() and json.loads(record.read_text()) == json.loads(journal.read_text())["checkout"]:
                     # The ref is authoritative. Once its writer exits, an
@@ -3084,12 +3086,12 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
 
 
 @contextmanager
-def publication_lock(directory, check, *, name="lock", wait_for_owner=False):
+def publication_lock(directory, check, *, name="lock", timeout=LOCAL_GIT_TIMEOUT):
     directory.mkdir(exist_ok=True)
     with (directory / name).open("a") as lock:
         # A Git child can still be releasing locks after the parent dies. It
         # inherits this descriptor so recovery cannot race its final writes.
-        deadline = monotonic() + LOCAL_GIT_TIMEOUT
+        deadline = None if timeout is None else monotonic() + timeout
         while True:
             if check:
                 check()
@@ -3097,7 +3099,9 @@ def publication_lock(directory, check, *, name="lock", wait_for_owner=False):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError as error:
-                if not wait_for_owner and monotonic() >= deadline:
+                if timeout == 0:
+                    raise MergePending("Waiting for shared publication to finish") from error
+                if deadline is not None and monotonic() >= deadline:
                     raise Invalid("Timed out waiting for the interrupted local merge to stop.") from error
                 sleep(0.1)
         yield lock.fileno()

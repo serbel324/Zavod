@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from zavod import prorab
+from zavod import prorab, repositories
 from zavod.__main__ import main
 from zavod.protocol import Invalid, validate_result
 from zavod.repositories import Repository
@@ -210,6 +210,38 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(self.store.task(1)["state"], "merged")
         self.assertTrue(any("merged" in entry["body"] for entry in self.command()["events"]))
 
+    def queue_autonomous_review(self):
+        self.enable(submit=True)
+        for stage in ("prorab", "prorab_submit", "implement"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        return self.store.turns(task=1)[-1]
+
+    def test_busy_checkout_defers_autonomous_approval(self):
+        review = self.queue_autonomous_review()
+        self.check_deferred_delivery(review, self.service.repository_locks[self.repo], "approve")
+
+    def test_linked_publication_defers_autonomous_sceptic_approval(self):
+        self.queue_autonomous_review()
+        review = self.claim()
+        with self.store.db:
+            self.store.finish(review, dict(action="changes", message="Consider a rename",
+                                           open_issues=["Rename the parser module"]), review["revision"])
+        sceptic = self.store.turns(task=1)[-1]
+        linked = self.root / "linked"
+        git(self.repo, "worktree", "add", "-qb", "linked", str(linked))
+        self.check_deferred_delivery(sceptic, repositories.local_target_lock(linked, git), "assess")
+
+    def check_deferred_delivery(self, turn, lock, outcome):
+        with patch.object(self.service.runner, "run", wraps=self.service.runner.run) as run:
+            self.check_deferred_publication(turn, lock, outcome)
+            self.assertEqual(sum(call.args[0]["turn"]["id"] == turn["id"] for call in run.call_args_list), 1)
+        with self.service.changed:
+            task = self.store.task(1)
+            self.assertEqual((task["state"], task["revision"]), ("delivered", turn["revision"]))
+            self.assertEqual([entry["revision"] for entry in self.store.chat(1)
+                              if entry["job"] == turn["id"] and entry["speaker"] in ("reviewer", "sceptic")],
+                             [turn["revision"]])
+
     def test_busy_checkout_defers_autonomous_merge_and_releases_only_slot(self):
         self.enable(submit=True, auto_merge=True)
         for stage in ("prorab", "prorab_submit", "implement", "code_review"):
@@ -217,15 +249,22 @@ class ProrabTest(unittest.TestCase):
         approved = self.store.task(1)["revision"]
         merge = self.store.turns(task=1)[-1]
         self.assertEqual(merge["stage"], "auto_merge")
+        manual = self.check_deferred_publication(merge, self.service.repository_locks[self.repo], "merged")
+        with self.service.changed:
+            self.assertEqual(self.store.task(1)["state"], "merged")
+        self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [manual, approved])
+
+    def check_deferred_publication(self, turn, lock, outcome):
+        self.assertEqual(self.store.config()["parallelism"], 1)
         self.command("open", message="Independent")
         with (patch("zavod.store.time", side_effect=lambda: self.now),
               patch("zavod.service.time", side_effect=lambda: self.now)):
-            with self.service.repository_locks[self.repo]:
+            with lock:
                 self.service.start()
                 with self.service.changed:
                     self.assertTrue(self.service.changed.wait_for(lambda: self.store.rows(
                         "SELECT 1 FROM investigations WHERE subject='Independent' AND status='commit'"), 10))
-                    deferred = self.store.job(merge["id"])
+                    deferred = self.store.job(turn["id"])
                     self.assertEqual(deferred["status"], "queued")
                     self.assertGreater(deferred["retry_at"], self.now)
                     self.service.command("helper", dict(repo=self.repo, message="Human request"))
@@ -238,10 +277,75 @@ class ProrabTest(unittest.TestCase):
                 self.now = deferred["retry_at"]
                 self.service.notify()
                 self.assertTrue(self.service.changed.wait_for(
-                    lambda: self.store.job(merge["id"])["outcome"] == "merged", 10))
-                self.assertEqual(self.store.job(merge["id"])["result_revision"], approved)
-                self.assertEqual(self.store.task(1)["state"], "merged")
-            self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [manual, approved])
+                    lambda: self.store.job(turn["id"])["outcome"] == outcome, 10))
+                finished = self.store.job(turn["id"])
+                self.assertEqual(finished["result_revision"], turn["revision"])
+                self.assertEqual(finished["model_info"], deferred["model_info"])
+            return manual
+
+    def test_deferred_review_rechecks_issues_after_restart(self):
+        review = self.queue_autonomous_review()
+        self.service.command("issue", dict(task=1, message="Check empty lists"))
+        with self.service.repository_locks[self.repo]:
+            deferred = self.run_job(self.claim())
+        self.assertEqual(deferred["status"], "queued")
+        self.close()
+        self.start()
+        self.service.command("dismiss", dict(task=1, issue=1, reason="Already covered"))
+        dismissed, = self.store.issues(1)
+        self.service.command("issue", dict(task=1, message="Cover missing values"))
+        with (patch("zavod.store.time", return_value=deferred["retry_at"]),
+              patch.object(self.service.runner, "run") as run):
+            finished = self.run_job(self.claim())
+            run.assert_not_called()
+        self.assertEqual((finished["id"], finished["result_revision"]), (review["id"], review["revision"]))
+        self.assertEqual(self.store.task(1)["state"], "active")
+        previous, new = self.store.issues(1)
+        self.assertEqual(previous, dismissed)
+        self.assertEqual(new["state"], "open")
+        self.assertEqual(self.store.turns(task=1)[-1]["stage"], "implement")
+
+    def test_delivery_retry_defers_while_an_interrupted_publication_still_owns_its_journal(self):
+        review = self.queue_autonomous_review()
+        with self.service.repository_locks[self.repo]:
+            deferred = self.run_job(self.claim())
+        git(self.repo, "commit", "--allow-empty", "-qm", "Manual update")
+        directory = repositories.publication_directory(self.repo, git)
+        journal = directory / "transaction"
+        with (patch.object(self.service.runner, "run") as run,
+              patch("zavod.store.time", return_value=deferred["retry_at"]) as clock,
+              patch("zavod.service.time", clock)):
+            with (repositories.publication_lock(directory, None),
+                  patch.object(repositories, "sleep", side_effect=AssertionError("Unexpected lock wait"))):
+                journal.touch()
+                retry = self.run_job(self.claim())
+                self.assertEqual((retry["id"], retry["status"]), (review["id"], "queued"))
+                self.assertGreater(retry["retry_at"], deferred["retry_at"])
+                journal.unlink()
+            clock.return_value = retry["retry_at"]
+            finished = self.run_job(self.claim())
+            run.assert_not_called()
+        self.assertEqual((finished["outcome"], finished["result_revision"]), ("approve", review["revision"]))
+
+    def test_deferred_review_cannot_deliver_a_moved_branch(self):
+        review = self.queue_autonomous_review()
+        with self.service.repository_locks[self.repo]:
+            deferred = self.run_job(self.claim())
+        task_ref = "refs/heads/" + self.store.task(1)["branch"]
+        git(self.repo, "update-ref", task_ref, self.revision, review["revision"])
+        with patch("zavod.store.time", return_value=deferred["retry_at"]):
+            failed = self.run_job(self.claim())
+        self.assertEqual((failed["id"], failed["status"], failed["result_revision"]), (review["id"], "failed", None))
+        self.assertEqual(self.store.task(1)["state"], "active")
+        self.assertEqual(git(self.repo, "rev-parse", task_ref), self.revision)
+        self.assertFalse(any(entry["speaker"] == "reviewer" for entry in self.store.chat(1)))
+        git(self.repo, "update-ref", task_ref, review["revision"], self.revision)
+        self.service.command("retry", dict(job=review["id"]))
+        with patch.object(self.service.runner, "run") as run:
+            finished = self.run_job(self.claim())
+            run.assert_not_called()
+        self.assertEqual((finished["outcome"], finished["result_revision"]), ("approve", review["revision"]))
+        self.assertEqual(self.store.task(1)["state"], "delivered")
 
     def test_scheduled_task_waits_are_independent_of_general_task_notifications(self):
         self.enable(max_tasks=2)

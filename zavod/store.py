@@ -35,6 +35,7 @@ def load_model_info(record):
 def load_turn(record):
     # Task detail exposes just the matching report, not a copy of every prior check.
     record.pop("author_checks", None)
+    record.pop("pending_review", None)
     for key in ("cluster", "assignment"):
         if value := record.pop(key, None):
             record[key] = json.loads(value)
@@ -177,7 +178,7 @@ class Store:
                                        SELECT max(task) FROM findings WHERE investigation=investigations.id)
                                    WHERE status='task' AND NOT EXISTS (
                                        SELECT 1 FROM jobs WHERE id=investigations.last_turn AND outcome='wait')""")
-            for column in ("cluster", "assignment", "author_checks"):
+            for column in ("cluster", "assignment", "author_checks", "pending_review"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
@@ -862,9 +863,12 @@ class Store:
         self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", revision, job)
         return issue
 
-    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
+    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None, skip_closed=False):
         row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
         if row["state"] != "open":
+            if skip_closed:
+                # Preserve a human decision made while publication was deferred.
+                return
             raise Invalid(f"Issue #{issue} is already {row['state']}")
         if state == "dismissed" and row["opener"] != speaker:
             raise Invalid(f"Only the {row['opener']} who opened issue #{issue} can dismiss it")
@@ -1151,12 +1155,17 @@ class Store:
         model_info = None
         if row["autonomous"]:
             self.db.execute("UPDATE settings SET prorab_cursor=?", (row["repository"],))
-        if row["stage"] not in ("auto_merge", "prorab_submit", "update_pull"):
+        if row["pending_review"]:
+            # Verification resumes without launching another agent.
+            model_info = row["model_info"]
+        elif row["stage"] not in ("auto_merge", "prorab_submit", "update_pull"):
             role = ROLES[row["stage"]]
             model_info = json.dumps({name: config[field][role] for field, name in MODEL_FIELDS.items()})
         self.db.execute("""UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL,
                            model_info=? WHERE id=?""", (model_info, row["id"]))
         job = self.job(row["id"])
+        if row["pending_review"]:
+            job["pending_review"] = json.loads(row["pending_review"])
         if job["autonomous"]:
             job["policy_version"] = prorab.state(self, job["repository"])["version"]
         if job["stage"] == "prorab":
@@ -1245,9 +1254,10 @@ class Store:
                          "someone retargeting the PR during the request.",
                          job["revision"], job["id"])
 
-    def defer_auto_merge(self, job, retry_at, reason):
-        self.db.execute("UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=? WHERE id=? AND status='running'",
-                        (retry_at, reason, job["id"]))
+    def defer_publication(self, job, retry_at, reason, pending_review=None):
+        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=?,pending_review=?
+                           WHERE id=? AND status='running'""",
+                        (retry_at, reason, json.dumps(pending_review) if pending_review else None, job["id"]))
 
     def has_open_issues(self, task, *, after_review=None):
         closing = set()
@@ -1306,7 +1316,8 @@ class Store:
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
         message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
         checks = result.get("author_checks") if stage == "implement" and action == "submit" else None
-        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=? WHERE id=?",
+        self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=?,
+                           pending_review=NULL WHERE id=?""",
                         (action, revision, json.dumps(checks) if checks else None, turn))
         if stage == "help":
             return
@@ -1326,7 +1337,7 @@ class Store:
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
-                                 turn, decision_message=message_id)
+                                 turn, decision_message=message_id, skip_closed="pending_review" in job)
         if action == "input":
             self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
                             (revision, request, turn))

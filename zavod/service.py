@@ -1141,6 +1141,7 @@ class Service:
 
     def work(self, job, control, config):
         turn = job["id"]
+        pending_review = job.get("pending_review")
 
         def record_model_settings(settings):
             with self.changed, self.store.db:
@@ -1149,6 +1150,9 @@ class Service:
                 self.notify()
 
         try:
+            if pending_review:
+                self.finish_code_approval(job, control=control, **pending_review)
+                return
             if job["stage"] == "prorab":
                 self.plan(job, control, record_model_settings)
                 return
@@ -1186,7 +1190,14 @@ class Service:
             stage = job["stage"]
             review_stage = job["review_batch"]["stage"] if stage == "sceptic" else stage
             if review_stage == "code_review" and result["action"] in ("changes", "approve", "assess"):
-                self.finish_code_approval(job, result, revision, context["task"]["branch"], control)
+                branch = context["task"]["branch"]
+                if job["autonomous"]:
+                    # A saved decision must never close a finding opened after the agent's snapshot.
+                    closing = set(result.get("resolve_issues", ())) | set(result.get("dismiss_issues", ()))
+                    if closing - {issue["id"] for issue in context["issues"] if issue["state"] == "open"}:
+                        raise Invalid("Review decisions must refer to issues open in the reviewed task.")
+                    pending_review = dict(result=result, revision=revision, branch=branch)
+                self.finish_code_approval(job, result, revision, branch, control)
             else:
                 with self.changed, self.store.db:
                     control.check()
@@ -1225,7 +1236,7 @@ class Service:
                     retry_at = time() + AUTO_MERGE_RETRY_INTERVAL
                     if error.retry_at is not None:
                         retry_at = max(retry_at, error.retry_at)
-                    self.store.defer_auto_merge(job, retry_at, str(error))
+                    self.store.defer_publication(job, retry_at, str(error), pending_review)
                 else:
                     updated = self.store.db.execute("""UPDATE jobs SET status='failed',error=?
                                                        WHERE id=? AND status='running'""", (str(error), turn))
@@ -1259,17 +1270,34 @@ class Service:
                     del self.active[turn]
                     self.notify()
 
+    def acquire_checkout(self, lock, job, control):
+        # A manual merge can hold the checkout lock while a user hook is running.
+        if job["autonomous"]:
+            if not lock.acquire(blocking=False):
+                raise MergePending("Waiting for checkout publication to finish")
+        else:
+            while not lock.acquire(timeout=0.1):
+                control.check()
+
     def finish_code_approval(self, job, result, revision, branch, control):
         task, path = job["task"], job["repository"]
-        with self.changed:
+
+        def check_review():
             control.check()
+            if job.get("pending_review"):
+                current = self.store.task(task)
+                if (current["state"] != "active" or current["repository"] != path or current["branch"] != branch
+                        or current["revision"] != revision or job["revision"] != revision):
+                    raise Invalid("The task changed while delivery was deferred.")
+
+        with self.changed:
+            check_review()
             if self.store.has_open_issues(task, after_review=result):
                 with self.store.db:
                     self.store.finish(job, result, revision)
                 return
             reconciliations = self.store.completed_reconciliations(task)
             lock = self.repository_locks[path]
-        # A manual merge can hold the checkout lock while a user hook is running.
         with ExitStack() as cleanup, ExitStack() as locks:
             reconciliation = None
 
@@ -1284,8 +1312,7 @@ class Service:
                     cleanup.callback(self.release_merge_target, reconciliation)
                 return self.merge_target_ref(reconciliation)
 
-            while not lock.acquire(timeout=0.1):
-                control.check()
+            self.acquire_checkout(lock, job, control)
             locks.callback(lock.release)
             conflict_target = None
             probe_error = None
@@ -1294,12 +1321,12 @@ class Service:
                 checkout = self.workspace.checkout(path, run_git)
                 conflict_target = locks.enter_context(repositories.verified_delivery_conflict(
                     checkout, branch, revision, run_git, check=control.check, reconciliations=reconciliations,
-                    reserve_reconciliation_ref=reserve_reconciliation_ref))
+                    reserve_reconciliation_ref=reserve_reconciliation_ref, defer_if_busy=job["autonomous"]))
             except (Invalid, OSError) as error:
                 probe_error = error
 
             with self.changed, self.store.db:
-                control.check()
+                check_review()
                 # A finding opened during the probe takes precedence even if Git failed.
                 if probe_error is not None and not self.store.has_open_issues(task, after_review=result):
                     raise probe_error
@@ -1389,12 +1416,7 @@ class Service:
             lock = self.repository_locks[path]
         # Serialize with manual integration and post-merge conflict scheduling.
         with ExitStack() as fetch_refs:
-            if job["autonomous"]:
-                if not lock.acquire(blocking=False):
-                    raise MergePending("Waiting for checkout publication to finish")
-            else:
-                while not lock.acquire(timeout=0.1):
-                    control.check()
+            self.acquire_checkout(lock, job, control)
             fetch_refs.callback(lock.release)
             with self.changed:
                 control.check()
