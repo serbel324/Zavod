@@ -46,7 +46,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi, modelCatalog,
+  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
 } = {}) {
   const elements = new Map();
@@ -99,6 +99,9 @@ function mockWorkspace(repositories, tasks = [], {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
+          if (selector === "#fields") {
+            for (const id of ["#history-query", "#history-search", "#history-results"]) elements.delete(id);
+          }
           if (selector === "#content") {
             const {activeElement} = document;
             if (activeElement?.dataset?.taskLink !== undefined || [...retryControls.values()].includes(activeElement)) {
@@ -113,6 +116,11 @@ function mockWorkspace(repositories, tasks = [], {
           }
         },
         querySelector(child) {
+          if (selector === "#fields" && child === "input,textarea,select,button" && html.includes('id="history-query"')) {
+            const query = element("#history-query");
+            query.value = "";
+            return query;
+          }
           if (child.startsWith("#") && html.includes(`id="${child.slice(1)}"`)) return element(`${selector} ${child}`);
           if (selector === "#content") return retryControls.get(child) ?? null;
           return null;
@@ -130,8 +138,12 @@ function mockWorkspace(repositories, tasks = [], {
         addEventListener(type, handler) { this.listeners.set(type, handler); },
         classList: {toggle() {}},
         showModal() { this.open = true; },
-        close() { this.open = false; },
-        focus() {},
+        close() {
+          this.open = false;
+          this.listeners.get("close")?.();
+          this.listeners.delete("close");
+        },
+        focus() { document.activeElement = this; },
       });
     }
     return elements.get(selector);
@@ -189,8 +201,9 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(response({}));
       }
       if (path === "/api/prorab") {
-        prorabWrites.push(JSON.parse(body));
-        return Promise.resolve(response({}));
+        const request = JSON.parse(body);
+        prorabWrites.push(request);
+        return Promise.resolve(prorabApi?.(request) ?? {}).then(response);
       }
       if (path === "/api/config") {
         const request = JSON.parse(body);
@@ -221,12 +234,14 @@ function mockWorkspace(repositories, tasks = [], {
           return draft;
         }, reject(error) { resolve(failure(error)); }}));
       }
-      if (path === "/api/edit") {
+      if (path === "/api/edit-draft") {
         const request = JSON.parse(body);
-        return new Promise(resolve => edits.push({request, save(title) {
+        return new Promise(resolve => edits.push({request, save(title, changes = {}) {
           const draft = tasks.find(candidate => candidate.id === request.task);
-          draft.title = title;
+          Object.assign(draft, {title}, changes);
           resolve(response(draft));
+        }, conflict(conflicts, draft_guards) {
+          resolve({ok: false, status: 409, json: async () => ({error: "Draft changed", conflicts, draft_guards})});
         }}));
       }
       if (path === "/api/enable-auto-merge") {
@@ -474,7 +489,7 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
     workspace.element("#save"));
   const [edit] = workspace.edits;
-  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle});
+  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle, expected: {title: draft.title}});
 
   workspace.history.back();
   await workspace.renderView();
@@ -1439,7 +1454,7 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   await setImmediate();
   diffs[0].finish({diff: "+stale"});
   await setImmediate();
-  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
+  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">removed.*class="added">&lt;script&gt;/s);
   assert.doesNotMatch(main(), /stale|<script>/);
   await clickButton({tab: "discussion"});
   assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
@@ -1455,6 +1470,56 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.match(main(), /No committed changes/);
   await clickButton({tab: "overview"});
   assert.match(main(), /<aside class="discussion-panel"/);
+});
+
+test("Code review switches layouts without mixing source text, line actions or hunks", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = [
+    "diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -8,4 +10,3 @@",
+    "   start", "---old", "-\tmore", "+++new", "", "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
+    "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1,2 @@", "+", "+  <tag>",
+  ].join("\n");
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /id="diff-layout".*>Unified<.*>Split</s);
+  assert.doesNotMatch(content.innerHTML, /diff-split/);
+  const bodies = [element("#first"), element("#second")];
+  document.querySelectorAll = selector => selector === ".task-diff" ? bodies : [];
+  const layout = value => content.listeners.get("change")({target: {id: "diff-layout", value}});
+  const code = html => [...html.matchAll(/<span class="(?:context|added|removed)">([^<]*)<\/span>/g)].map(match => match[1]);
+  await layout("split");
+  const [first, second] = bodies[0].innerHTML.split('class="diff-split"').slice(1);
+  const [base, revision] = first.split('class="revision"');
+  assert.deepEqual(code(base), ["  start", "--old", "\tmore", ""]);
+  assert.deepEqual(code(revision), ["  start", "++new", ""]);
+  assert.match(revision, /<div><\/div><div class="diff-row context">/);
+  assert.match(base, /data-review-line="1" aria-label="Review base line 9"/);
+  assert.match(revision, /data-review-line="3" aria-label="Review revision line 11"/);
+  assert.match(second, /gone.*No newline at end of file.*class="revision".*last/s);
+  assert.match(bodies[1].innerHTML, /class="base"><\/div><div class="revision">/);
+  assert.deepEqual(code(bodies[1].innerHTML), ["", "  &lt;tag&gt;"]);
+  await clickButton({reviewLine: "3"});
+  assert.match(element("#fields").innerHTML, /x:11 · revision b.*max="12".*class="review-snippet">\+\+new</s);
+  element("#review-end").listeners.get("input")({target: {valueAsNumber: 12}});
+  assert.equal(element(".review-snippet").textContent, "++new\n");
+  await clickButton({action: "close"});
+  await layout("unified");
+  assert.deepEqual(code(bodies[0].innerHTML), ["  start", "--old", "\tmore", "++new", "", "gone", "last"]);
+  assert.doesNotMatch(bodies[0].innerHTML, /diff-split/);
+  assert.equal(diffs.length, 1);
+  await layout("split");
+  task.revision = "c";
+  await renderView();
+  diffs[1].reject("Unavailable");
+  await setImmediate();
+  await clickButton({action: "retry-diff"});
+  diffs[2].finish({diff});
+  await setImmediate();
+  assert.match(content.innerHTML, /value="split" selected.*diff-split/s);
 });
 
 test("Code review keeps collapsed files across live polls and opens a jump target", async () => {
@@ -1610,7 +1675,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.match(html, /class="gutter">8<.*class="gutter">10</s);
   assert.doesNotMatch(html, /<script>|<new>/);
   await clickButton({reviewLine: "1"});
-  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*--- old.*Open issue/s);
+  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*class="review-snippet">-- old.*Open issue/s);
   task.revision = "ccc";
   await renderView();
   diffs[1].finish({diff});
@@ -1622,7 +1687,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.equal(element("#form-error").textContent, "Comparison changed");
   await clickButton({action: "close"});
   await clickButton({reviewLine: "3"});
-  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*\+&lt;script&gt;/s);
+  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*class="review-snippet">&lt;script&gt;/s);
   await submitForm({action: "issue", message: "Escape this"});
   await renderView();
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "issues"));
@@ -1637,6 +1702,94 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
     side: "revision", line: 52, action: "helper", message: "Explain"});
   await renderView();
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
+});
+
+test("Dragging + previews and submits only the selected side of the displayed hunk", async () => {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb",
+    turns: [], issues: []};
+  const {renderView, clickButton, submitForm, diffs, element, document, lineReviews} =
+    mockWorkspace([task.repository], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = ["diff --git a/old b/new", "--- a/old", "+++ b/new", "@@ -8,3 +10,4 @@",
+    " before", "-gone", "+<one>", "+two", " after", "@@ -40,0 +50 @@", "+next",
+    "diff --git a/file b/file", "--- a/file", "+++ b/file", "@@ -0,0 +1 @@", "+other"].join("\n");
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+
+  const content = element("#content");
+  const file = new EventTarget();
+  file.setPointerCapture = id => assert.equal(id, 1);
+  const selected = new Set();
+  const rows = [...content.innerHTML.matchAll(/class="diff-row (\w+)".*?data-review-line="(\d+)"/gs)]
+    .map(([, kind, reviewLine], index) => {
+      const button = {dataset: {reviewLine}, closest: selector => {
+        if (selector === ".task-diff") return file;
+        if (selector === ".diff-row") return rows[index];
+        if (selector === "[data-review-line]") return button;
+      }};
+      return {
+        closest: selector => selector === ".diff-row" ? rows[index] : null,
+        querySelector: selector => selector === "[data-review-line]" ? button : null,
+        get nextElementSibling() { return rows[index + 1]; },
+        matches: selector => selector.includes("." + kind),
+        classList: {add: () => selected.add(index), remove: () => selected.delete(index)},
+      };
+    });
+  document.elementFromPoint = (x, y) => rows[y];
+  const press = index => content.listeners.get("pointerdown")({pointerType: "mouse", button: 0, pointerId: 1,
+    clientY: index, target: rows[index].querySelector("[data-review-line]")});
+  const send = (type, index) => file.dispatchEvent(Object.assign(new Event(type), {pointerId: 1, clientY: index}));
+  const fields = () => element("#fields").innerHTML;
+  const end = () => fields().match(/name="end_line"[^>]+value="(\d+)"/)[1];
+
+  press(2);
+  send("pointerup", 2);
+  assert.equal(end(), "11");
+  assert.match(fields(), />\+&lt;one&gt;<\/pre>/);
+  await clickButton({action: "close"});
+
+  press(3);
+  send("pointermove", 0);
+  assert.deepEqual([...selected], [0, 2, 3]);
+  send("pointerup", 0);
+  assert.equal(selected.size, 0);
+  assert.match(fields(), /new:10 · revision bbb.*> before\n\+&lt;one&gt;\n\+two<\/pre>/s);
+  assert.equal(end(), "12");
+  await submitForm({action: "review", message: "Check this", end_line: end()});
+  await renderView();
+  assert.match(content.innerHTML, /new:10–12 · revision/);
+
+  for (const index of [1, 5, 6, 99]) {
+    press(2);
+    send("pointermove", 3);
+    send("pointerup", index);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+  for (const cancel of ["lostpointercapture", "pointercancel"]) {
+    press(0);
+    send(cancel, 2);
+    send("pointerup", 2);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+
+  press(1);
+  task.revision = "ccc";
+  await renderView();
+  diffs[1].finish({diff});
+  await setImmediate();
+  send("pointerup", 4);
+  assert.equal(element("#dialog").open, false);
+  await clickButton({removeComment: "0"});
+
+  press(1);
+  send("pointerup", 4);
+  assert.match(fields(), /old:9 · base aaa.*>-gone\n after<\/pre>/s);
+  assert.equal(end(), "10");
+  await submitForm({action: "helper", message: "Why?", end_line: end()});
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "ccc", path: "old",
+    side: "base", line: 9, end_line: 10, action: "helper", message: "Why?"}]);
 });
 
 test("Discussion asks the helper during human review and pins the questions shown in the editor", async () => {
@@ -2827,6 +2980,205 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
 
+test("two draft editors retain their opening values through polls, conflicts and explicit reconciliation", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "Original", description: "",
+    priority: 0, revision: null, branch: null, experiments: 1, turns: []};
+  const tasks = [draft];
+  const first = mockWorkspace([repository], tasks);
+  const second = mockWorkspace([repository], tasks);
+  for (const editor of [first, second]) {
+    await editor.renderView();
+    await editor.clickButton({action: "edit"});
+  }
+  const fields = {title: "Parser", description: "", priority: "0", revision: "", branch: "", experiments: "on"};
+  const criteria = "First </textarea> edit";
+  const saving = first.submitForm({...fields, criteria}, first.element("#save"));
+  assert.deepEqual(first.edits[0].request, {task: 1, criteria, expected: {criteria: "Original"}});
+  first.edits[0].save("Parser", {criteria});
+  await saving;
+  await second.renderView();
+
+  const {element, edits, submitForm} = second;
+  const mine = {...fields, title: "New title", criteria: "Second"};
+  const request = {task: 1, title: mine.title, criteria: mine.criteria, expected: {title: "Parser", criteria: "Original"}};
+  const error = element("#form-error");
+  error.focus = () => { second.document.activeElement = error; };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pending = submitForm(mine, element("#save"));
+    assert.deepEqual(edits[attempt].request, request);
+    edits[attempt].conflict({criteria});
+    await pending;
+    assert.equal(edits.length, attempt + 1);
+    assert.ok(element("#dialog").open);
+    assert.equal(element("#save").disabled, false);
+    assert.equal(second.document.activeElement, error);
+    assert.match(element("#draft-conflict").innerHTML, /Saved acceptance criteria.*First &lt;\/textarea&gt; edit/s);
+  }
+  // A helper changes the same field after the user reviews the first conflict.
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  tasks[0] = {...draft, criteria: "Helper"};
+  await second.renderView();
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, {title: "Parser", criteria});
+  edits[2].conflict({criteria: "Helper"});
+  await retry;
+  assert.match(element("#draft-conflict").innerHTML, /Helper/);
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const merged = submitForm({...mine, criteria: "Helper and second"}, element("#save"));
+  assert.deepEqual(edits[3].request, {...request, criteria: "Helper and second",
+    expected: {title: "Parser", criteria: "Helper"}});
+  edits[3].save(mine.title, {criteria: "Helper and second"});
+  await merged;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("large draft saves use compact opening and reviewed guards without changing the displayed text", async () => {
+  const repository = "/source";
+  const guards = {description: {sha256: "a".repeat(64)}, criteria: {sha256: "b".repeat(64)}};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", priority: 0, turns: [],
+    description: "D".repeat(800 * 1024), criteria: "C".repeat(800 * 1024), draft_guards: guards};
+  const tasks = [draft];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: draft.title, priority: "0", revision: "", branch: "",
+    description: "D".repeat(300 * 1024), criteria: "C".repeat(300 * 1024)};
+  const shorter = {description: fields.description, criteria: fields.criteria};
+  const current = {description: {sha256: "e".repeat(64)}, criteria: {sha256: "c".repeat(64)}};
+  tasks[0] = {...draft, ...shorter, draft_guards: current};
+  await renderView();
+  const saving = submitForm(fields, element("#save"));
+  assert.ok(JSON.stringify(edits[0].request).length < 1024 * 1024);
+  assert.deepEqual(edits[0].request, {task: 1, ...shorter, expected: guards});
+  edits[0].save(draft.title, shorter);
+  await saving;
+  assert.equal(element("#dialog").open, false);
+
+  await renderView();
+  await clickButton({action: "edit"});
+  const mine = {...fields, criteria: "Mine"};
+  const pending = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, criteria: "Mine", expected: {criteria: current.criteria}});
+  const reviewed = {criteria: {sha256: "d".repeat(64)}};
+  const saved = "Helper " + "x".repeat(800 * 1024);
+  edits[1].conflict({criteria: saved}, reviewed);
+  await pending;
+  assert.ok(element("#draft-conflict").innerHTML.includes(saved));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, reviewed);
+  edits[2].conflict({criteria: "Shorter"}, {});
+  await retry;
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const confirmed = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[3].request.expected, {criteria: "Shorter"});
+  edits[3].save(draft.title, {criteria: "Mine"});
+  await confirmed;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("confirming a return to empty criteria guards the reviewed value with the other edits", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: "New title", criteria: "Mine", priority: "0", revision: "", branch: ""};
+  const saving = submitForm(fields, element("#save"));
+  edits[0].conflict({criteria: "First"});
+  await saving;
+  for (const [index, reviewed] of ["First", "Helper"].entries()) {
+    const confirm = element("#draft-conflict #confirm-draft-edit");
+    assert.equal(confirm.checked, false);
+    confirm.checked = true;
+    const retry = submitForm({...fields, criteria: ""}, element("#save"));
+    const edit = edits[index + 1];
+    assert.deepEqual(edit.request, {task: 1, title: fields.title, criteria: "",
+      expected: {title: "Parser", criteria: reviewed}});
+    if (index === 0) edit.conflict({criteria: "Helper"});
+    else edit.save(fields.title, {criteria: ""});
+    await retry;
+    assert.equal(element("#dialog").open, index === 0);
+  }
+});
+
+test("draft priorities preserve exact CLI values on open, conflict and confirmation", async () => {
+  const repository = "/source";
+  const priority = "9007199254740993";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  assert.ok(element("#fields").innerHTML.includes(`value="${priority}"`));
+  const fields = {title: "Parser", priority, revision: "", branch: ""};
+  const saving = submitForm({...fields, priority: "7"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 7, expected: {priority}});
+  const current = "9007199254740992";
+  edits[0].conflict({priority: current});
+  await saving;
+  assert.ok(element("#draft-conflict").innerHTML.includes(current));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(fields, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, priority, expected: {priority: current}});
+  edits[1].save(draft.title, {priority});
+  await retry;
+  await renderView();
+  await clickButton({action: "edit"});
+  const disjoint = submitForm({...fields, criteria: "Mine"}, element("#save"));
+  assert.deepEqual(edits[2].request, {task: 1, criteria: "Mine", expected: {criteria: ""}});
+  edits[2].save(draft.title, {criteria: "Mine"});
+  await disjoint;
+});
+
+test("normalized opening refs stay out of disjoint saves and retain exact guards when edited", async () => {
+  const repository = "/source";
+  const refs = {branch: "area/name/topic\uFEFF", revision: "\uFEFFmain\nline"};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: [], ...refs};
+  for (const changeRefs of [false, true]) {
+    const tasks = [draft];
+    const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+    const controls = {branch: refs.branch, revision: "\uFEFFmainline"};
+    element("#fields").querySelectorAll = () => Object.entries(controls).map(([name, value]) => ({name, value}));
+    await renderView();
+    await clickButton({action: "edit"});
+    tasks[0] = {...draft, branch: "area/name/other", revision: "other"};
+    await renderView();
+    const changes = changeRefs ? {branch: "area/name/mine", revision: "mine"} : {};
+    const saving = submitForm({title: "Parser", criteria: "Mine", priority: "0", ...controls, ...changes}, element("#save"));
+    assert.deepEqual(edits[0].request, {task: 1, criteria: "Mine", ...changes,
+      expected: {criteria: "", ...(changeRefs ? refs : {})}});
+    if (changeRefs) edits[0].conflict({branch: tasks[0].branch, revision: tasks[0].revision});
+    else edits[0].save(draft.title, {criteria: "Mine"});
+    await saving;
+    assert.equal(element("#dialog").open, changeRefs);
+  }
+});
+
+test("a helper's disjoint draft edit stays out of the browser patch and late conflicts leave new forms alone", async () => {
+  const repository = "/source";
+  const tasks = [{id: 1, repository, title: "Parser", criteria: "Original", state: "draft", priority: 0,
+    experiments: 1, human_code_review: 1, turns: []}];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  tasks[0] = {...tasks[0], criteria: "Helper"};
+  await renderView();
+  const pending = submitForm({title: "Parser", criteria: "Original", revision: " main ", branch: "",
+    priority: "9", experiments: "on", auto_merge: "on"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 9, revision: "main", human_code_review: false, auto_merge: true,
+    expected: {priority: 0, revision: null, human_code_review: true, auto_merge: false}});
+  await clickButton({action: "close"});
+  await clickButton({action: "edit"});
+  edits[0].conflict({priority: 7});
+  await pending;
+  assert.equal(element("#draft-conflict").innerHTML, "");
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#fields").innerHTML, /Helper/);
+});
+
 test("clearing a saved draft title sends the empty title and displays the generated one", async () => {
   const repository = "/checkouts/source";
   const draft = {id: 1, repository, title: "Original title", description: "Generated title\nMore details",
@@ -2840,7 +3192,7 @@ test("clearing a saved draft title sends the empty title and displays the genera
     criteria: "", experiments: "on"}, element("#save"));
 
   assert.equal(edits.length, 1);
-  assert.deepEqual(edits[0].request, {task: draft.id, title: ""});
+  assert.deepEqual(edits[0].request, {task: draft.id, title: "", expected: {title: draft.title}});
   edits[0].save("Generated title");
   await saved;
   await renderView();
@@ -3233,6 +3585,110 @@ test("closing a pending submission lets the user inspect and retry the saved dra
   assert.match(content.innerHTML, /class="badge active"/);
 });
 
+function investigationWorkspace(prorabApi) {
+  const repository = "/checkouts/second";
+  const repositories = ["/checkouts/first", repository];
+  const jobs = [1, 2, 3].map(id => ({id, investigation: id, stage: "prorab", status: "failed",
+    repository: id === 1 ? repositories[0] : repository}));
+  const workspace = mockWorkspace(repositories, [], {jobs, prorabApi});
+  const prorab = {repository, policy: {}, usage: {}, findings: [], turns: [], events: [],
+    investigations: [2, 3].map(id => ({id, subject: `Subject ${id}`, status: "idle"}))};
+  const snapshot = (changes = {}, poll) => workspace.renderView(poll, repositories, {prorab: {...prorab, ...changes}});
+  return {...workspace, repository, snapshot};
+}
+
+test("keyboard activation from all Turns opens just the named investigation in its checkout", async () => {
+  const event = {id: 42, speaker: "user", created: "2026-01-01 01:00:00", investigation: 3, body: "Evidence for three"};
+  const {repository, renderView, clickButton, element, views, click, document, snapshot, prorabWrites, history} =
+    investigationWorkspace(() => ({events: [event]}));
+  await renderView();
+  await clickButton({page: "turns"});
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Investigation #1/);
+  const attributes = content.innerHTML.match(/<button\b([^>]*)>Investigation #3<\/button>/)?.[1];
+  assert.match(attributes, /type="button"/);
+  const control = {tagName: "BUTTON", dataset: {
+    prorabRepo: attributes.match(/data-prorab-repo="([^"]+)"/)[1],
+    investigation: attributes.match(/data-investigation="(\d+)"/)[1],
+  }};
+  // Native keyboard activation dispatches a click with no pointer clicks.
+  await click({detail: 0, target: {closest: () => control}});
+  assert.equal(views.at(-1).request.page, "prorab");
+  assert.equal(views.at(-1).request.repo, repository);
+  assert.deepEqual(prorabWrites, []);
+  await snapshot();
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(document.activeElement, element("#history-query"));
+  assert.match(element("#history-results").innerHTML, /Evidence for three/);
+  assert.deepEqual(prorabWrites, [{repo: repository, action: "show", investigation: 3, search: ""}]);
+  await snapshot();
+  const historyButton = element('[data-prorab="history"][data-id="3"]');
+  content.querySelector = selector => selector === '[data-prorab="history"][data-id="3"]' ? historyButton : null;
+  await clickButton({action: "close"});
+  assert.equal(document.activeElement, historyButton);
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  history.back();
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  await clickButton({prorabRepo: repository});
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  assert.equal(prorabWrites.length, 1);
+});
+
+test("missing or superseded investigation targets never open another history", async () => {
+  const {repository, renderView, clickButton, element, views, snapshot, prorabWrites} = investigationWorkspace();
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  const superseded = views.at(-1);
+  await clickButton({page: "turns"});
+  await renderView();
+  await snapshot({}, superseded);
+  assert.ok(!element("#dialog").open);
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  await snapshot({investigations: [{id: 2, subject: "Other", status: "idle"}]});
+  assert.match(element("#notice").textContent, /Investigation #3 is unavailable/);
+  await snapshot();
+  assert.ok(!element("#dialog").open);
+  assert.deepEqual(prorabWrites, []);
+});
+
+test("a failed investigation history request can be retried without losing its scope", async () => {
+  let rejectSearch;
+  const {repository, renderView, clickButton, element, snapshot, prorabWrites} = investigationWorkspace(() => {
+    if (prorabWrites.length === 1) return Promise.reject(new Error("Connection interrupted"));
+    if (prorabWrites.length === 3) return new Promise((resolve, reject) => { rejectSearch = reject; });
+    return {events: []};
+  });
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "2"});
+  await snapshot();
+  assert.equal(element("#dialog-title").textContent, "Investigation #2");
+  assert.match(element("#form-error").textContent, /Could not load history.*Connection interrupted/);
+  element("#history-query").value = "retry";
+  await element("#history-search").onclick();
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#history-results").innerHTML, /No messages yet/);
+  assert.deepEqual(prorabWrites, ["", "retry"].map(search => ({repo: repository, action: "show", investigation: 2, search})));
+  const delayed = element("#history-search").onclick();
+  await clickButton({action: "close"});
+  await clickButton({prorab: "history", id: "3"});
+  rejectSearch(new Error("Old search failed"));
+  await delayed;
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(element("#form-error").textContent, "");
+});
+
 test("Prorab configuration, direction, evidence and approvals keep their checkout and displayed versions", async () => {
   const repository = "/checkouts/source";
   const task = {id: 5, repository, title: "Handle an empty list", state: "active", turns: [], issues: []};
@@ -3242,7 +3698,8 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     fast_modes: {prorab: null}};
   const policy = {enabled: true, paused: false, instructions: "Investigate", sources: [], code: true, external: false,
     local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false,
-    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1};
+    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1,
+    release_size: 1, release_wait: 3600};
   const proposal = {title: "Empty list", description: "Handle it", criteria: "No crash", evidence: "Experiment #4",
     impact: "Avoid crash", priority: 1, design: false, human_design_review: false, human_code_review: false,
     experiments: false, auto_merge: false};
@@ -3269,12 +3726,15 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
   assert.match(content.innerHTML, /Observed &lt;error&gt;/);
   assert.match(content.innerHTML, /Await decision/);
   await clickButton({prorab: "config"});
+  assert.match(element("#fields").innerHTML, /name="release_size" type="number" value="1"/);
+  assert.match(element("#fields").innerHTML, /name="release_wait" type="number" value="3600"/);
   await submitForm({instructions: "Measure latency", sources: "owner/repo", external: "on", code: "on",
-    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "1", max_experiments: "0"});
+    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "3", max_experiments: "0",
+    release_size: "3", release_wait: "600"});
   assert.deepEqual(prorabWrites[0], {action: "config", repo: repository, version: 1,
     settings: {instructions: "Measure latency", sources: ["owner/repo"], code: true, external: true,
       local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false, cooldown: 5,
-      exploration_cooldown: 300, max_tasks: 2, max_findings: 1, max_experiments: 0}});
+      exploration_cooldown: 300, max_tasks: 2, max_findings: 3, max_experiments: 0, release_size: 3, release_wait: 600}});
   await refresh();
   await clickButton({prorab: "memory"});
   await refresh({memory_version: 3, memory: "newer"});
@@ -3293,6 +3753,13 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     evidence: proposal.evidence, impact: proposal.impact, priority: "1", human_code_review: "on"});
   assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
     changes: {...proposal, title: task.title, human_code_review: true}});
+  await refresh({findings: [{...finding, release_due: 2000, status: "batching"}]});
+  assert.match(content.innerHTML, /Release deadline/);
+  await clickButton({prorab: "message", id: "2"});
+  await refresh({findings: [{...finding, version: 4, status: "scheduled"}]});
+  await submitForm({message: "Hold this finding"});
+  assert.deepEqual(prorabWrites[4], {repo: repository, action: "message", investigation: 2,
+    finding: 8, version: 3, message: "Hold this finding"});
   await refresh({findings: [{...finding, task: 5, task_state: "active", status: "scheduled"}]});
   await clickLink(workspace, taskLink(workspace, task.id));
   await refresh();

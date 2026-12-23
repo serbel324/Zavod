@@ -39,7 +39,7 @@ BRANCH_SEGMENT_BYTES = 255
 BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 
 
-def draft_values(data):
+def draft_values(data, *, comparison=False):
     values = {}
     # Draft helpers cannot change operator approval or merge settings.
     settings = {"auto_merge": "boolean", "human_design_review": "boolean", "human_code_review": "boolean"}
@@ -47,7 +47,11 @@ def draft_values(data):
         if key not in data:
             continue
         value = data[key]
-        if key == "priority":
+        if comparison and kind == "string" and isinstance(value, dict):
+            if (value.keys() != {"sha256"} or not isinstance(value["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", value["sha256"])):
+                raise Invalid(f"Invalid comparison for {key}")
+        elif key == "priority":
             if value is None or (isinstance(value, str) and not value.strip()):
                 value = 0
             value = integer(value, key)

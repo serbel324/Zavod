@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 from time import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,8 +28,9 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
                                 retry_github_reads, submodule_check_refs)
 from zavod.runner import Control, Runner, prompt, reported_model_settings
+from zavod.server import Handler
 from zavod.service import Service
-from zavod.store import Store
+from zavod.store import DraftConflict, Store
 from zavod.workspace import Workspace, alternate_task_branch, git, registered_worktree
 
 
@@ -726,6 +728,148 @@ class Harness(unittest.TestCase):
         self.assertEqual((saved["title"], saved["description"], saved["priority"]),
                          (task["title"], task["description"], task["priority"]))
 
+    def test_browser_draft_edits_compare_only_changed_fields_before_any_write(self):
+        draft = self.cmd("draft", title="Parser", criteria="Original")
+        task = draft["id"]
+        first = self.cmd("edit-draft", task=task, criteria="First", expected={"criteria": "Original"})
+        version = self.service.version("tasks")
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="Second", criteria="Second", auto_merge=True,
+                     expected={"title": "Parser", "criteria": "Original", "auto_merge": False})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": "First"})
+        self.assertEqual(self.store.task(task), first)
+        self.assertEqual(self.service.version("tasks"), version)
+
+        updated = self.cmd("edit-draft", task=task, priority=5, expected={"priority": 0})
+        self.assertEqual(updated, {**first, "priority": 5})
+        compatible = self.cmd("edit-draft", task=task, criteria="First", title="New title",
+                              expected={"criteria": "Original", "title": "Parser"})
+        self.assertEqual(compatible, {**updated, "title": "New title"})
+        submitted = self.cmd("submit", task=task)
+        with self.assertRaises(Invalid):
+            self.cmd("edit-draft", task=task, criteria="Late", expected={"criteria": "First"})
+        self.assertEqual(self.store.task(task), submitted)
+
+    def test_browser_draft_clear_rechecks_reviewed_criteria_and_keeps_disjoint_refs(self):
+        task = self.cmd("draft", title="Parser", branch="area/name/topic\ufeff", revision="\ufeffmain")["id"]
+        first = self.cmd("edit", task=task, criteria="First", branch="area/name/other", revision="other")
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="New", criteria="Mine",
+                     expected={"title": "Parser", "criteria": ""})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": "First"})
+        newer = self.cmd("edit", task=task, criteria="Helper")
+        with self.assertRaises(DraftConflict) as retry:
+            self.cmd("edit-draft", task=task, title="New", criteria="",
+                     expected={"title": "Parser", **conflict.exception.conflicts})
+        self.assertEqual(self.store.task(task), newer)
+        saved = self.cmd("edit-draft", task=task, title="New", criteria="",
+                         expected={"title": "Parser", **retry.exception.conflicts})
+        self.assertEqual(saved, {**first, "title": "New", "criteria": ""})
+
+    def post(self, command, status=200, *, headers=None, **data):
+        body = json.dumps(data).encode()
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(service=self.service, token="test")
+        handler.headers = {"Authorization": "Bearer test", "Content-Length": str(len(body)), **(headers or {})}
+        handler.path = "/api/" + command
+        handler.request_version = "HTTP/1.1"
+        handler.rfile = BytesIO(body)
+        handler.wfile = BytesIO()
+        handler.log_request = lambda *args: None
+        handler.do_POST()
+        response_headers, response = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertEqual(int(response_headers.split()[1]), status, response)
+        return json.loads(response)
+
+    def test_legacy_browser_edit_after_restart_cannot_overwrite_a_newer_draft(self):
+        task = self.post("draft", title="Parser", criteria="Original")["id"]
+        self.close_store()
+        self.open_store()
+        current = self.post("edit-draft", headers={"Origin": "http://localhost:8765"},
+                            task=task, criteria="First", expected={"criteria": "Original"})
+        version = self.service.version("tasks")
+        # A reconnected old tab posts its patch to the CLI endpoint without originals.
+        for headers in ({"Origin": "http://localhost:8765"}, {"Origin": "null"},
+                        {"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Mode": "cors"}):
+            with self.subTest(headers=headers):
+                error = self.post("edit", 400, headers=headers, task=task, title="New", criteria="Stale")
+                self.assertIn("Copy your unsaved changes", error["error"])
+                self.assertIn("reload", error["error"])
+                self.assertEqual(self.store.task(task), current)
+                self.assertEqual(self.service.version("tasks"), version)
+        cli = self.post("edit", headers={"User-Agent": "Python-urllib/3.10"}, task=task, criteria="CLI")
+        self.assertEqual(cli, {**current, "criteria": "CLI"})
+
+    def test_large_draft_comparisons_fit_compatible_saves_and_recheck_reviewed_text(self):
+        task = self.post("draft", title="Parser")["id"]
+        originals = {key: char * (800 * 1024) for key, char in (("description", "D"), ("criteria", "C"))}
+        for key, value in originals.items():
+            self.post("edit-draft", task=task, **{key: value}, expected={key: ""})
+        opening = self.post("view", task=task)["detail"]
+        expected = opening["draft_guards"]
+        self.assertEqual(expected.keys(), originals.keys())
+        self.assertLess(len(json.dumps(expected)), 256)
+        self.post("edit-draft", 400, task=task, criteria=expected["criteria"], expected={"criteria": ""})
+        self.post("edit-draft", 400, task=task, criteria="Mine", expected={"criteria": {"sha256": ""}})
+        shortened = {key: value[:300 * 1024] for key, value in originals.items()}
+        for key, value in shortened.items():
+            current = self.post("edit-draft", task=task, **{key: value}, expected={key: expected[key]})
+        compatible = self.post("edit-draft", task=task, **shortened, expected=expected)
+        self.assertEqual(compatible, current)
+
+        patch = dict(task=task, title="New", criteria="Mine")
+        conflict = self.post("edit-draft", 409, **patch, expected={"title": "Parser", "criteria": expected["criteria"]})
+        self.assertEqual(conflict["conflicts"], {"criteria": shortened["criteria"]})
+        self.assertEqual(self.store.task(task), current)
+        newer = self.post("edit", task=task, criteria=shortened["criteria"] + "!")
+        retry = self.post("edit-draft", 409, **patch, expected={"title": "Parser", **conflict["draft_guards"]})
+        self.assertEqual(retry["conflicts"], {"criteria": newer["criteria"]})
+        self.assertEqual(self.store.task(task), newer)
+        saved = self.post("edit-draft", **patch, expected={"title": "Parser", **retry["draft_guards"]})
+        self.assertEqual(saved, {**newer, "title": "New", "criteria": "Mine"})
+
+    def test_browser_draft_http_preserves_exact_priorities_on_conflict_and_retry(self):
+        post = self.post
+        original = 2**53 + 1
+        task = post("draft", title="Parser", priority=original)["id"]
+        opening = post("view", task=task)["detail"]["priority"]
+        self.assertEqual(opening, str(original))
+        current = post("edit", task=task, priority=original - 1)
+        self.assertEqual(current["priority"], original - 1)
+        # A tab left open across a server upgrade can send a rounded JSON number.
+        post("edit-draft", 400, task=task, priority=7, expected={"priority": original - 1})
+        conflict = post("edit-draft", 409, task=task, title="New", priority=7,
+                        expected={"title": "Parser", "priority": opening})
+        self.assertEqual(conflict["conflicts"], {"priority": str(original - 1)})
+        self.assertEqual(self.store.task(task), current)
+        reviewed = conflict["conflicts"]
+        for priority in (-(2**63), 2**63 - 1, original):
+            saved = post("edit-draft", task=task, priority=str(priority), expected=reviewed)
+            self.assertEqual(saved["priority"], str(priority))
+            self.assertEqual(self.store.task(task)["priority"], priority)
+            reviewed = {"priority": saved["priority"]}
+        for invalid in ("7.5", str(2**63), str(-2**63 - 1)):
+            post("edit-draft", 400, task=task, priority=invalid, expected=reviewed)
+        saved = post("edit-draft", task=task, priority=7, expected={"priority": opening})
+        self.assertEqual(saved["priority"], 7)
+
+    def test_browser_draft_edit_requires_complete_comparison_and_uses_effective_values(self):
+        task = self.cmd("draft", title="Old", description="Derived")["id"]
+        saved = self.cmd("edit", task=task, title="Derived", revision="feature", branch="area/name/test")
+        for comparison in ({}, {"expected": None}, {"expected": {}}, {"expected": {"title": 1}},
+                           {"expected": {"title": "Old", "criteria": ""}}):
+            with self.subTest(comparison=comparison), self.assertRaises(Invalid):
+                self.cmd("edit-draft", task=task, title="Other", **comparison)
+        self.assertEqual(self.store.task(task), saved)
+        result = self.cmd("edit-draft", task=task, title="", revision=" feature ", branch="area/name/test",
+                          expected={"title": "Old", "revision": None, "branch": None})
+        self.assertEqual(result, saved)
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="", description="Different", revision="other",
+                     expected={"title": "Old", "description": "Derived", "revision": None})
+        self.assertEqual(conflict.exception.conflicts, {"title": "Derived", "revision": "feature"})
+        self.assertEqual(self.store.task(task), saved)
+
     def test_submit_uses_saved_priority_and_main_at_submission(self):
         task = self.cmd("draft", title="late binding", revision="   ", priority="")
         self.assertEqual(task["priority"], 0)
@@ -1112,6 +1256,11 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.store.job(edit["id"])["outcome"], "edit_draft")
         self.assertEqual(self.store.task(task["id"]), {**task, "criteria": "Parse lists.\nEmpty input returns an empty list."})
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task["id"], criteria="Browser edit", expected={"criteria": task["criteria"]})
+        saved = self.cmd("edit-draft", task=task["id"], priority=10, expected={"priority": task["priority"]})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": saved["criteria"]})
+        self.assertEqual(saved["criteria"], "Parse lists.\nEmpty input returns an empty list.")
 
     def test_helper_edit_respects_concurrent_edits_and_submission(self):
         task = self.cmd("draft", title="Parser", criteria="Original")

@@ -67,6 +67,15 @@ class SshProbeTest(unittest.TestCase):
         result = self.run_probe(f"print('zavod-machine {machine}'); print('metrics failed'); raise SystemExit(1)")
         self.assertEqual(result, {"status": "probe_failed", "machine": machine, "error": "metrics failed"})
 
+    def test_stderr_is_bounded_and_cannot_supply_a_probe_response(self):
+        response = f"zavod-machine {'a' * 64}\n{PROBE_MARKER}"
+        self.assertEqual(self.run_probe(f"import sys; print({response!r}, file=sys.stderr)"),
+                         {"status": "probe_failed", "error": "Host did not return the monitoring response"})
+        self.assertEqual(self.run_probe("import sys; print('Permission denied', file=sys.stderr); sys.exit(255)"),
+                         {"status": "ssh_failed", "error": "Permission denied"})
+        self.assertEqual(self.run_probe("import sys; print('x' * 9000, file=sys.stderr)")["error"],
+                         "SSH check produced too much output")
+
     def test_uses_noninteractive_verified_ssh_and_optional_overrides(self):
         defaults = ssh_command(SSH_HOST)
         self.assertIn("BatchMode=yes", defaults)

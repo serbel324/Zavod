@@ -35,6 +35,7 @@ let selectedRepository = "";
 let repositoryPanel = null;
 const pendingRepositoryStatuses = new Map();
 let taskDiff = null;
+let diffLayout = "unified";
 let hostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
@@ -99,6 +100,8 @@ async function api(command, data, signal) {
   if (!response.ok) {
     const error = new Error(result.error ?? response.statusText);
     error.status = response.status;
+    error.conflicts = result.conflicts;
+    error.draftGuards = result.draft_guards;
     throw error;
   }
   return result;
@@ -154,12 +157,12 @@ function refreshView() {
   return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
 }
 
-async function watch({deferHistory = false, focusTaskTab = false} = {}) {
+async function watch({deferHistory = false, focusTaskTab = false, investigation} = {}) {
   watching?.controller.abort();
   if (page !== "turns" || turnRetries?.repository !== turnsRepository) turnRetries = null;
   if (!token) return;
   const controller = new AbortController();
-  const navigation = {controller, deferHistory, focusTaskTab};
+  const navigation = {controller, deferHistory, focusTaskTab, investigation};
   watching = navigation;
   if (!deferHistory) saveLocation();
   // Making the previous view inert can blur the control that started this request.
@@ -204,6 +207,10 @@ async function watch({deferHistory = false, focusTaskTab = false} = {}) {
         $("#content").querySelector('[data-tab][aria-current="true"]')?.focus();
       }
       navigation.focusTaskTab = false;
+      if (navigation.investigation !== undefined) {
+        openTurnInvestigation(Number(navigation.investigation));
+        navigation.investigation = undefined;
+      }
       saveLocation(!navigation.deferHistory);
       navigation.deferHistory = false;
     } catch (error) {
@@ -460,13 +467,12 @@ function diffFile(lines, locations) {
   let hunkLines;
   const rows = [];
   for (const line of lines) {
-    const text = escapeHTML(line);
     const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunk) {
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
       hunkLines = {base: [], revision: []};
-      rows.push(`<div class="hunk">${text}</div>`);
+      rows.push(`<div class="hunk">${escapeHTML(line)}</div>`);
       continue;
     }
     if (oldLine === undefined) {
@@ -491,33 +497,82 @@ function diffFile(lines, locations) {
       const side = removed ? "base" : "revision";
       const number = removed ? left : right;
       const path = removed ? before : after;
-      if (!added) hunkLines.base.push(line);
-      if (!removed) hunkLines.revision.push(line);
+      const source = line.slice(1);
+      if (!added) hunkLines.base.push(source);
+      if (!removed) hunkLines.revision.push(source);
       let control = "";
       if (path && path !== "/dev/null") {
         const lines = hunkLines[side];
-        const index = locations.push({path, side, line: number, lines, offset: lines.length - 1}) - 1;
+        const location = {path, side, line: number, lines, offset: lines.length - 1};
+        // Context defaults to the revision, but can also bound a range of removed lines.
+        if (!added && !removed && before && before !== "/dev/null") {
+          location.base = {path: before, side: "base", line: left, lines: hunkLines.base, offset: hunkLines.base.length - 1};
+        }
+        const index = locations.push(location) - 1;
         control = `<button type="button" data-review-line="${index}" aria-label="Review ${side} line ${number}"
-          title="Review this line">+</button>`;
+          title="Review this line or drag to select a range">+</button>`;
       }
       let kind = "context";
       if (added) kind = "added";
       if (removed) kind = "removed";
-      rows.push(`<div class="diff-row ${kind}"><span class="gutter">${left}</span><span class="gutter">${right}</span>
-        <span class="line-action">${control}</span><span class="${kind}">${text}</span></div>`);
+      rows.push({kind, left, right, control, text: escapeHTML(source)});
       continue;
     }
-    rows.push(`<div class="diff-meta">${text}</div>`);
+    const meta = `<div class="diff-meta">${escapeHTML(line)}</div>`;
+    // Keep Git's no-newline annotation with its line when pairing replacements.
+    if (line.startsWith("\\ ") && rows.at(-1)?.kind) rows.at(-1).note = meta;
+    else rows.push(meta);
   }
   const fallback = header.replace(/^diff --git a\/(.*) b\/\1$/, "$1");
   file.name = after && after !== "/dev/null" ? after : before || fallback;
   if (before && after && before !== after && before !== "/dev/null" && after !== "/dev/null") {
     file.name = `${before} → ${after}`;
   }
-  file.rows = rows.join("");
+  file.rows = rows;
   file.headers = headers.join("\n");
   file.version = metadata.join("\n");
   return file;
+}
+
+function diffRow({kind, left, right, control, text, note = ""}, side) {
+  const gutter = number => `<span class="gutter">${number}</span>`;
+  let numbers = "";
+  if (side !== "revision") numbers += gutter(left);
+  if (side !== "base") numbers += gutter(right);
+  // Unchanged lines have one review action, on the revision as in unified view.
+  if (side === "base" && kind === "context") control = "";
+  return `<div class="diff-row ${kind}">${numbers}<span class="line-action">${control}</span><span class="${kind}">${text}</span>${note}</div>`;
+}
+
+function diffRows(rows) {
+  if (diffLayout === "unified") return rows.map(row => row.kind ? diffRow(row) : row).join("");
+
+  // Keep each side contiguous in the DOM so copying multiple lines stays on that side.
+  const parts = [];
+  const base = [];
+  const revision = [];
+  function flush() {
+    if (!base.length && !revision.length) return;
+    parts.push(`<div class="diff-split"><div class="base">${base.join("")}</div><div class="revision">${revision.join("")}</div></div>`);
+    base.length = 0;
+    revision.length = 0;
+  }
+  for (const row of rows) {
+    if (!row.kind) {
+      flush();
+      parts.push(row);
+      continue;
+    }
+    if (row.kind === "context") {
+      // Pair changes in order, then resume both sides at the same context line.
+      while (base.length < revision.length) base.push("<div></div>");
+      while (revision.length < base.length) revision.push("<div></div>");
+    }
+    if (row.left !== "") base.push(diffRow(row, "base"));
+    if (row.right !== "") revision.push(diffRow(row, "revision"));
+  }
+  flush();
+  return parts.join("");
 }
 
 function diffStats({added, removed}) {
@@ -545,6 +600,7 @@ function diffMarkup({diff, truncated}, panel) {
     groups.at(-1).push(line);
   }
   const files = groups.map(group => diffFile(group, locations));
+  panel.files = files;
   const totals = {added: 0, removed: 0};
   const sections = files.map((file, index) => {
     totals.added += file.added;
@@ -565,7 +621,7 @@ function diffMarkup({diff, truncated}, panel) {
       <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
         <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${escapeHTML(file.name)}"${viewed ? " checked" : ""}>Viewed</label>
       </summary>
-      <div class="task-diff">${file.rows}</div></details>`;
+      <div class="task-diff">${diffRows(file.rows)}</div></details>`;
   });
   // Only a complete comparison proves that an omitted file is no longer changed.
   if (!partial) forgetAbsentViewedFiles(panel.viewPrefix, viewFiles);
@@ -576,9 +632,12 @@ function diffMarkup({diff, truncated}, panel) {
     <div class="diff-tools">
       <strong>${files.length} ${files.length === 1 ? "file" : "files"}${partial ? " shown" : ""}</strong>${diffStats(totals)}
       <select id="diff-jump" aria-label="Jump to file"><option value="">Jump to file…</option>${options.join("")}</select>
+      <select id="diff-layout" aria-label="Diff view">
+        <option value="unified">Unified</option><option value="split"${diffLayout === "split" ? " selected" : ""}>Split</option>
+      </select>
       ${action("collapse-files", "Collapse all")}${action("expand-files", "Expand all")}
     </div>
-    ${locations.length ? '<p class="hint">Select + on the first line to ask the helper about a line or range. On active tasks you can also review changes or open an issue.</p>' : ""}
+    ${locations.length ? '<p class="hint">Click + for one line or drag from + to select a range on one side of a hunk. Ask the helper, or on active tasks, review changes or open an issue.</p>' : ""}
     ${sections.join("")}`;
 }
 
@@ -726,7 +785,8 @@ function turnList(turns, {retries, compact = false} = {}) {
       title = retryCheckbox(turn.id, title, retries);
     }
     if (turn.investigation && page !== "prorab") {
-      refs.push(`<button data-prorab-repo="${escapeHTML(turn.repository)}">Investigation #${turn.investigation}</button>`);
+      refs.push(`<button type="button" id="turn-history-${turn.id}" data-prorab-repo="${escapeHTML(turn.repository)}"
+        data-investigation="${turn.investigation}">Investigation #${turn.investigation}</button>`);
     }
     let html = `<article class="entry" id="turn-${turn.id}"><div class="turn-heading">${badge(status)}
       ${title}<span class="meta">${refs.join(" · ")}</span></div>${compact ? "" : modelDetails(turn.model_info)}`;
@@ -1618,6 +1678,8 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   if (focusedControl?.sortOrder) {
     const sort = content.querySelector("[data-sort-order]");
     if (sort?.dataset.sortOrder === focusedControl.sortOrder) sort.focus({preventScroll: true});
+  } else if (page === "turns" && focusedControl?.investigation) {
+    content.querySelector(`#${focused.id}`)?.focus({preventScroll: true});
   } else if (focusedControl?.selectTurn) {
     content.querySelector(`[data-select-turn="${Number(focusedControl.selectTurn)}"]`)?.focus({preventScroll: true});
   } else if (focusedControl?.action === "retry-selected") {
@@ -1631,7 +1693,7 @@ function field(name, title, value = "", type = "text", required = false) {
   const must = required ? " required" : "";
   const content = escapeHTML(value);
   return `<label>${title}` + (type === "textarea"
-    ? `<textarea name="${name}"${must}>${content}</textarea>`
+    ? `<textarea name="${name}"${must}>\n${content}</textarea>`
     : `<input name="${name}" type="${type}" value="${content}"${must}>`) + "</label>";
 }
 
@@ -1654,6 +1716,7 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   $("#submit-task").hidden = !showSubmitTask;
   setEditorPending(false);
   $("#form-error").textContent = "";
+  $("#draft-conflict").innerHTML = "";
   submitEditor = callback;
   $("#dialog").showModal();
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
@@ -1688,8 +1751,38 @@ async function submitTask(task, settings) {
 
 const autoMergeWarning = '<p class="hint">Changing a GitHub pull request’s target during automatic merge can land it on the new target branch.</p>';
 
+function showDraftConflict(conflicts) {
+  const names = {criteria: "acceptance criteria", revision: "starting revision", branch: "branch name"};
+  const saved = Object.entries(conflicts).map(([key, value]) =>
+    `<label>Saved ${names[key] ?? escapeHTML(key)}<textarea readonly>\n${escapeHTML(value)}</textarea></label>`);
+  $("#draft-conflict").innerHTML = `<p class="hint">Compare the saved values below with your edits above.
+    Copy any changes you want to keep into your fields, then confirm and save again.</p>
+    ${saved.join("")}
+    <label class="check"><input type="checkbox" id="confirm-draft-edit">
+      I’ve reviewed these values. Apply my edits over this version.</label>`;
+}
+
+function draftPriority(value, edit) {
+  const number = Number(value);
+  if (Number.isSafeInteger(number)) return number;
+  // Guarded edits can round-trip CLI priorities as decimal text without rounding.
+  if (edit && /^-?\d{1,19}$/.test(value)) return value;
+  throw new Error(edit ? "Enter a signed 64-bit whole-number priority." :
+    "Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
+}
+
+function draftRef(value) {
+  return value.trim() || null;
+}
+
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
+  const displayed = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
+    human_design_review: Boolean(task.human_design_review), human_code_review: Boolean(task.human_code_review),
+    branch: task.branch ?? null, revision: task.revision ?? null, auto_merge: Boolean(task.auto_merge)};
+  const original = {...displayed, ...task.draft_guards};
+  let conflicts;
+  const conflictGuards = {};
   const repository = selectedRepository;
   const fields = field("title", "Title (optional)", task.title) +
     '<p class="hint">Leave blank to use a short title from the description.</p>' +
@@ -1713,25 +1806,38 @@ function taskForm(edit) {
       human_design_review: form.has("human_design_review"),
       human_code_review: form.has("human_code_review"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
-      priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
-      branch: form.get("branch").trim() || null};
-    // Send only the fields the human edited so a helper can update other fields concurrently.
+      priority: draftPriority(form.get("priority"), edit), revision: draftRef(form.get("revision")),
+      branch: draftRef(form.get("branch"))};
+    // Polls can replace view.detail while the dialog is open. Only explicit review
+    // advances the comparison, and only to the values shown in the conflict.
+    const expected = {};
     if (edit) {
-      const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
-        human_design_review: Boolean(task.human_design_review), human_code_review: Boolean(task.human_code_review),
-        branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
+      const reviewed = conflicts && $("#draft-conflict #confirm-draft-edit").checked;
       for (const key of Object.keys(values)) {
-        if (values[key] === original[key]) delete values[key];
+        if (reviewed && key in conflicts) expected[key] = conflictGuards[key];
+        else if (values[key] === displayed[key]) delete values[key];
+        else expected[key] = original[key];
       }
-    }
-    if ("priority" in values && !Number.isSafeInteger(values.priority)) {
-      throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
+      if (typeof expected.priority === "number" && !Number.isSafeInteger(expected.priority)) {
+        throw new Error("Restart the server and reopen the draft to compare this priority exactly.");
+      }
     }
     // The operator can dismiss the editor and review the draft again before the save returns.
     if (edit && ("auto_merge" in values || "human_code_review" in values)) {
       displayedDraftSettings = draftSettings({...task, ...values});
     }
-    const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
+    let result;
+    try {
+      result = edit ? await api("edit-draft", {...values, task: task.id, expected}) : await api("draft", values);
+    } catch (error) {
+      if (edit && isCurrent() && error.status === 409 && error.conflicts) {
+        conflicts = {...conflicts, ...error.conflicts};
+        // A later conflict can replace a long saved value with short text or vice versa.
+        Object.assign(conflictGuards, error.conflicts, error.draftGuards);
+        showDraftConflict(conflicts);
+      }
+      throw error;
+    }
     for (const setting of ["human_design_review", "human_code_review"]) {
       if (setting in values && Boolean(result[setting]) !== values[setting]) {
         throw new Error(`The server did not save the requested ${setting.replaceAll("_", " ")} setting.`);
@@ -1750,7 +1856,14 @@ function taskForm(edit) {
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
     if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
-  if (edit) displayedDraftSettings = draftSettings(task);
+  if (edit) {
+    // Compare controls after browser line-break normalization and the same trimming
+    // used on submit. Keep the exact server values for the write guard.
+    for (const input of $("#fields").querySelectorAll('input[type="text"], textarea')) {
+      displayed[input.name] = ["revision", "branch"].includes(input.name) ? draftRef(input.value) : input.value;
+    }
+    displayedDraftSettings = draftSettings(task);
+  }
 }
 
 function clusterLabels(form) {
@@ -1860,9 +1973,75 @@ function hostForm(kind, host) {
   });
 }
 
-function reviewLine(index) {
+function startReviewSelection(event) {
+  if (event.button !== 0 || event.pointerType !== "mouse") return;
+  const button = event.target.closest("[data-review-line]");
+  if (!button) return;
+  const panel = taskDiff;
+  const anchor = panel.locations[button.dataset.reviewLine];
+  const start = button.closest(".diff-row");
+  const file = button.closest(".task-diff");
+  const drag = new AbortController();
+  const options = {signal: drag.signal};
+  const highlighted = [];
+  let endpoint;
+  let range;
+
+  function clear() {
+    for (const row of highlighted) row.classList.remove("review-selected");
+    highlighted.length = 0;
+  }
+
+  function update(pointer) {
+    const row = document.elementFromPoint(pointer.clientX, pointer.clientY)?.closest(".diff-row");
+    if (row === endpoint) return;
+    endpoint = row;
+    clear();
+    range = null;
+    const control = row?.querySelector("[data-review-line]");
+    if (!control) return;
+    let first = anchor;
+    let last = panel.locations[control.dataset.reviewLine];
+    if (first.side === "base") last = last.base ?? last;
+    if (last.side === "base") first = first.base ?? first;
+    // Each side of each hunk has its own array, even across files with identical paths.
+    if (first.lines !== last.lines) return;
+    const backwards = first.line > last.line;
+    if (backwards) [first, last] = [last, first];
+    range = {first, last};
+    const end = backwards ? start : row;
+    const selector = first.side === "base" ? ".context, .removed" : ".context, .added";
+    for (let current = backwards ? row : start; current; current = current.nextElementSibling) {
+      if (current.matches(selector)) {
+        current.classList.add("review-selected");
+        highlighted.push(current);
+      }
+      if (current === end) break;
+    }
+  }
+
+  function finish(pointer) {
+    if (pointer.pointerId !== event.pointerId) return;
+    drag.abort();
+    const released = pointer.type === "pointerup" && panel === taskDiff && !$("#content").inert;
+    if (released) update(pointer);
+    clear();
+    if (released && range) reviewLine(range.first, range.last.line);
+  }
+
+  // Capture on the file so the click following release cannot reopen the starting line.
+  file.setPointerCapture(event.pointerId);
+  file.addEventListener("pointermove", pointer => {
+    if (pointer.pointerId === event.pointerId && panel === taskDiff) update(pointer);
+  }, options);
+  file.addEventListener("pointerup", finish, options);
+  file.addEventListener("pointercancel", finish, options);
+  file.addEventListener("lostpointercapture", finish, options);
+  update(event);
+}
+
+function reviewLine({path, side, line, lines, offset}, through = line) {
   const {id, base, revision} = view.detail;
-  const {path, side, line, lines, offset} = taskDiff.locations[index];
   const {key, target, stale, comments} = reviewDraft(view.detail);
   const canAdd = target && !stale && !pendingReviews.has(key);
   const repository = selectedRepository;
@@ -1872,10 +2051,11 @@ function reviewLine(index) {
       <option value="helper">Ask helper</option>
       <option value="issue">Open issue (blocks approval)</option></select></label>`;
   const last = line + lines.length - offset - 1;
+  const snippet = end => lines.slice(offset, offset + (end - line + 1)).join("\n");
   const fields = `<p class="mono prose">${escapeHTML(path)}:${line} · ${side} ${escapeHTML(view.detail[side].slice(0, 12))}</p>
     ${last > line ? `<label>Through line (${line}–${last})
-      <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${line}" required></label>` : ""}
-    <pre class="review-snippet">${escapeHTML(lines[offset])}</pre>
+      <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${through}" required></label>` : ""}
+    <pre class="review-snippet">${escapeHTML(snippet(through))}</pre>
     ${field("message", "Comment", "", "textarea", true)}${choice}`;
   modal("Review line", fields, choice ? "Confirm" : "Ask helper", async (form, submitter, isCurrent) => {
     const action = form.get("action") || "helper";
@@ -1895,9 +2075,9 @@ function reviewLine(index) {
     if (isCurrent()) selectTasks(repository, id, action === "issue" ? "issues" : "discussion");
   });
   $("#review-end")?.addEventListener("input", event => {
-    const count = event.target.valueAsNumber - line + 1;
-    $(".review-snippet").textContent = lines.slice(offset, offset + count).join("\n");
+    $(".review-snippet").textContent = snippet(event.target.valueAsNumber);
   });
+  if (through > line) $('#fields textarea[name="message"]').focus();
 }
 
 function submitReview() {
@@ -2114,6 +2294,8 @@ const prorabPermissions = {
 const prorabBounds = {
   cooldown: "Minimum seconds between planning turns", exploration_cooldown: "Exploration cooldown in seconds",
   max_tasks: "Outstanding tasks", max_findings: "Unresolved findings", max_experiments: "Investigation experiments",
+  release_size: "Autonomous findings per release (1 for individual tasks)",
+  release_wait: "Maximum seconds to collect a release",
 };
 const findingFields = {title: "Title", description: "Description", criteria: "Acceptance criteria",
   impact: "Impact", evidence: "Evidence", priority: "Priority", design: "Design review",
@@ -2146,9 +2328,9 @@ function findingCard(item) {
   const {id, proposal, status, task, task_state} = item;
   const decision = (name, title) => prorabButton(name, title, id, name === "schedule");
   let controls = status === "researching" ? decision("reject", "Reject") : "";
-  if (["approved", "pending"].includes(status)) controls =
+  if (["approved", "pending", "batching"].includes(status)) controls =
     decision("investigate", "Investigate further") + decision("reject", "Reject") + decision("edit", "Edit") +
-    (status === "pending" ? decision("approve", "Edit and approve") : "") +
+    (status !== "approved" ? decision("approve", "Edit and approve") : "") +
     decision("schedule", status === "approved" ? "Schedule" : "Approve and schedule");
   const workflow = Object.entries(findingFields).filter(([key]) => proposal[key] === true).map(([, title]) => title);
   const related = task && task_state ? `<a data-task-link="finding-${id}" href="${escapeHTML(taskUrl(task, "overview"))}">Task #${task} · ${escapeHTML(task_state)}</a>` : "";
@@ -2156,6 +2338,8 @@ function findingCard(item) {
     <h3>#${id} · ${escapeHTML(proposal.title)}</h3>${badge(status)}</div>
     <p class="meta">Investigation #${item.investigation} · ${escapeHTML(item.revision.slice(0, 12))} · Priority ${proposal.priority}
     ${workflow.join(" · ")}</p>
+    ${status === "batching" ? `<p class="hint">Release deadline ${new Date(item.release_due * 1000).toLocaleString()}.
+      Discussing or deciding on this finding removes it from the batch.</p>` : ""}
     ${["impact", "evidence", "description", "criteria"].map(key =>
       `<p><strong>${findingFields[key]}</strong> · ${escapeHTML(proposal[key])}</p>`).join("")}
     <div class="actions">${related}${prorabButton("message", "Discuss", item.investigation)}${controls}</div></article>`;
@@ -2202,6 +2386,25 @@ function prorabPage() {
     ${panel("Related turns", "", turnList(turns))}</div>`;
 }
 
+function openTurnInvestigation(id) {
+  const {prorab} = view;
+  if (prorab?.repository !== selectedRepository || !prorab.investigations.some(item => item.id === id)) {
+    notice(`Investigation #${id} is unavailable in this repository.`);
+    $("#notice").tabIndex = -1;
+    $("#notice").focus();
+    return;
+  }
+  const dialog = $("#dialog");
+  if (dialog.open) return;
+  // The original turn is gone, and live updates can replace the card while history is open.
+  dialog.addEventListener("close", () => {
+    if (!dialog.open && page === "prorab" && selectedRepository === prorab.repository) {
+      $("#content").querySelector(`[data-prorab="history"][data-id="${id}"]`)?.focus();
+    }
+  }, {once: true});
+  prorabAction("history", id);
+}
+
 async function prorabAction(command, id) {
   const current = view.prorab;
   const {repository: repo, policy} = current;
@@ -2220,7 +2423,7 @@ async function prorabAction(command, id) {
     const fields = {...prorabPermissions, ...prorabBounds};
     modal("Configure Prorab", field("instructions", "Standing instructions", policy.instructions, "textarea", policy.enabled) +
       field("sources", "GitHub issue sources · owner/repo, one per line", policy.sources.join("\n"), "textarea") +
-      '<p class="hint">Both experiment types require committed code access. Zero prevents new work of that kind.</p>' +
+      '<p class="hint">Both experiment types require committed code access. Zero outstanding tasks, findings or experiments prevents new work of that kind. A zero release wait schedules immediately.</p>' +
       prorabFields(fields, policy), "Save settings", form => send({version: current.version,
         settings: {...prorabValues(form, fields, policy), instructions: form.get("instructions"),
           sources: form.get("sources").trim().split(/\s+/).filter(Boolean)}}));
@@ -2232,29 +2435,42 @@ async function prorabAction(command, id) {
     return;
   }
   if (command === "history") {
+    modal(id ? "Investigation #" + id : "History", '<label>Search events<input id="history-query"></label>' +
+      '<button type="button" id="history-search">Search</button><div id="history-results"></div>', "Close");
+    const results = $("#history-results");
+    let request = 0;
     const search = async before => {
-      const dialog = $("#history-results");
-      const result = await send({action: "show", investigation: id, before, search: $("#history-query").value});
-      if (dialog !== $("#history-results")) return;
-      dialog.innerHTML = thread(result.events);
-      if (result.events.length === 100) {
-        const older = document.createElement("button");
-        older.type = "button";
-        older.textContent = "Older results";
-        older.onclick = () => search(result.events.at(-1).id).catch(error => notice(error.message));
-        dialog.append(older);
+      const currentRequest = ++request;
+      const isCurrent = () => currentRequest === request && $("#dialog").open && results === $("#history-results");
+      $("#form-error").textContent = "";
+      if (!before) results.textContent = "Loading history…";
+      try {
+        const {events} = await send({action: "show", investigation: id, before, search: $("#history-query").value});
+        if (!isCurrent()) return;
+        results.innerHTML = thread(events);
+        if (events.length === 100) {
+          const older = document.createElement("button");
+          older.type = "button";
+          older.textContent = "Older results";
+          older.onclick = () => search(events.at(-1).id);
+          results.append(older);
+        }
+      } catch (error) {
+        if (!isCurrent()) return;
+        if (!before) results.textContent = "";
+        $("#form-error").textContent = `Could not load history. ${error.message}`;
       }
     };
-    modal(id ? "Investigation #" + id : "History", '<label>Search events<input id="history-query"></label>' +
-      '<button type="button" id="history-search">Search</button><div id="history-results"></div>', "Close", () => {});
-    $("#history-search").onclick = () => search().catch(error => notice(error.message));
+    $("#history-search").onclick = () => search();
     await search();
     return;
   }
   if (["message", "open"].includes(command)) {
     const title = command === "open" ? "New investigation" : id ? "Reply to investigation #" + id : "Add direction";
+    const pending = current.findings.find(row => row.investigation === id && row.status === "batching");
+    const withdrawal = pending ? {finding: pending.id, version: pending.version} : {};
     modal(title, field("message", command === "open" ? "Subject" : "Message", "", "textarea", true),
-      "Send", form => send({investigation: id, message: form.get("message")}));
+      "Send", form => send({investigation: id, message: form.get("message"), ...withdrawal}));
     return;
   }
   if (["edit", "approve", "schedule", "reject", "investigate"].includes(command)) {
@@ -2458,7 +2674,7 @@ document.addEventListener("click", async event => {
       selectedRepository = data.prorabRepo;
       taskRoute = null;
       page = "prorab";
-      watch();
+      watch({investigation: data.investigation});
     } else if (data.prorab) {
       await prorabAction(data.prorab, Number(data.id) || undefined);
     } else if (data.taskLink !== undefined) {
@@ -2543,7 +2759,7 @@ document.addEventListener("click", async event => {
       if (await submitTask(task.id, task)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
-    else if (data.reviewLine !== undefined) reviewLine(Number(data.reviewLine));
+    else if (data.reviewLine !== undefined) reviewLine(taskDiff.locations[data.reviewLine]);
     else if (data.removeComment !== undefined) {
       const key = reviewKey(view.detail);
       if (pendingReviews.has(key)) return;
@@ -2599,6 +2815,8 @@ $("#repo-filter").addEventListener("change", event => {
   watch();
 });
 
+$("#content").addEventListener("pointerdown", startReviewSelection);
+
 $("#content").addEventListener("input", event => {
   const task = event.target.form?.dataset.replyTask;
   if (!task) return;
@@ -2648,6 +2866,13 @@ $("#content").addEventListener("change", async event => {
     } catch {
       notice("Could not save viewed files in this browser.");
     }
+    return;
+  }
+  if (target.id === "diff-layout") {
+    diffLayout = target.value;
+    document.querySelectorAll(".task-diff").forEach((body, index) => {
+      body.innerHTML = diffRows(taskDiff.files[index].rows);
+    });
     return;
   }
   if (target.id === "diff-jump" && target.value) {
@@ -2704,6 +2929,7 @@ $("#editor").addEventListener("submit", async event => {
   if ($("#save").disabled) return;
   const isNewTask = !$("#submit-task").hidden;
   const editor = submitEditor;
+  if (!editor) return dialog.close();
   // A dismissed request can finish after the user opens a different form.
   const isCurrent = () => dialog.open && submitEditor === editor;
   try {
@@ -2714,8 +2940,10 @@ $("#editor").addEventListener("submit", async event => {
     if (current) dialog.close();
     if (current || !isNewTask) refreshView();
   } catch (error) {
-    if (isCurrent()) $("#form-error").textContent = error.message;
-    else notice(error.message);
+    if (isCurrent()) {
+      $("#form-error").textContent = error.message;
+      if (error.status === 409) $("#form-error").focus();
+    } else notice(error.message);
   } finally {
     if (submitEditor === editor) setEditorPending(false);
   }

@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer
+from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer, nonempty
 
 
 def parser():
@@ -104,6 +104,7 @@ def parser():
     experiment.add_argument("--slice", help="Require a specific YDB slice name")
     experiment.add_argument("--min-hosts", type=int, help="Minimum YDB cluster size (default 1)")
     experiment.add_argument("--label", action="append", help="Required YDB cluster capability (repeatable)")
+    command("cluster-recovery", "List cluster runs awaiting manual recovery or cleanup")
     skip = command("skip-experiment", "Skip a queued local follow-up that has never started", True)
     skip.add_argument("job", metavar="TURN_ID", type=int)
     skip.add_argument("--revision", required=True, help="Full commit ID pinned to this turn, as shown by jobs")
@@ -130,6 +131,8 @@ def parser():
         settings.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
     for key in ("cooldown", "exploration-cooldown", "max-tasks", "max-findings", "max-experiments"):
         settings.add_argument("--" + key, type=int)
+    settings.add_argument("--release-size", type=int, help="Compatible autonomous findings per task (default 1)")
+    settings.add_argument("--release-wait", type=int, help="Maximum seconds to collect a release (default 3600)")
     prorab.add_argument("--changes", type=json.loads, help="Finding edits as a JSON object for edit, approve or schedule")
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")
@@ -190,6 +193,35 @@ def attention_groups(task):
     return groups
 
 
+def cluster_recovery(view):
+    if not isinstance(view, dict) or not isinstance(view.get("clusters"), list):
+        raise ValueError("Cluster inventory unavailable. Upgrade or restart the Zavod server.")
+    reservations = []
+    for cluster in view["clusters"]:
+        if not isinstance(cluster, dict):
+            raise ValueError("Incomplete cluster inventory from the Zavod server.")
+        cluster_id = integer(cluster.get("id"), "Cluster ID")
+        nonempty(cluster.get("name"), "Cluster name")
+        status = nonempty(cluster.get("status"), "Cluster status")
+        cleanup = cluster.get("manual_cleanup")
+        if cleanup is None and status not in ("manual recovery required", "manual cleanup required"):
+            continue
+        if not isinstance(cleanup, dict):
+            raise ValueError(f"Missing manual_cleanup details for cluster #{cluster_id}.")
+        nonempty(cleanup.get("run"), "Recovery run ID")
+        hosts = cleanup.get("hosts")
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError(f"Missing snapshot hosts for cluster #{cluster_id}.")
+        for host in hosts:
+            nonempty(host, "Snapshot hostname")
+        job = cluster.get("job")
+        if job is not None:
+            integer(job, "Turn ID")
+        reservations.append({"id": cluster_id, "name": cluster["name"], "status": status,
+                             "job": job, "manual_cleanup": cleanup})
+    return reservations
+
+
 def display(command, result, *, needs_attention=False):
     if command == "chat":
         for row in result:
@@ -209,6 +241,14 @@ def display(command, result, *, needs_attention=False):
     elif command == "repos":
         for path in result:
             print(path)
+    elif command == "cluster-recovery":
+        if not result:
+            print("No clusters await manual recovery or cleanup.")
+        for cluster in result:
+            turn = f"  Turn #{cluster['job']}" if cluster["job"] is not None else ""
+            cleanup = cluster["manual_cleanup"]
+            print(f"Cluster #{cluster['id']}  {cluster['name']}  {cluster['status']}{turn}")
+            print(f"  Run {cleanup['run']}  Hosts: {', '.join(cleanup['hosts'])}")
     elif command == "list":
         if needs_attention and not result:
             print("No tasks need attention.")
@@ -354,7 +394,10 @@ def main(argv=None):
             # Check support before an older server can submit the task without the requested setting.
             if "auto_merge" not in request_json(url, "show", token, {"task": body["task"]}):
                 raise ValueError("Upgrade or restart the Zavod server to enable automatic merge.")
-        result = request_json(url, command, token, body)
+        if command == "cluster-recovery":
+            result = cluster_recovery(request_json(url, "view", token, {"page": "clusters"}))
+        else:
+            result = request_json(url, command, token, body)
         if needs_attention:
             result = [row for row in result if attention_groups(row)]
         require_config_fields(result, config_fields)

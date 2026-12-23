@@ -24,6 +24,8 @@ class CliTest(unittest.TestCase):
         if commands is not None:
             self.assertEqual([call.args[0].selector for call in urlopen.call_args_list],
                              [f"/api/{name}" for name in commands])
+            for call in urlopen.call_args_list:
+                self.assertEqual(call.args[0].get_header("Authorization"), "Bearer test-token")
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
 
@@ -49,6 +51,57 @@ class CliTest(unittest.TestCase):
                                                   *options, responses=[{}], commands=[endpoint])
             self.assertEqual((code, stderr), (0, ""))
             self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
+
+    def test_cluster_recovery_lists_only_snapshot_details_even_after_task_deletion(self):
+        recovery = {"id": 7, "name": "Pair", "status": "manual recovery required", "job": 42,
+                    "manual_cleanup": {"run": "0123456789abcdef0123456789abcdef", "hosts": ["node2", "node1"]}}
+        legacy = {"id": 9, "name": "Old", "status": "manual cleanup required", "job": None,
+                  "manual_cleanup": {"run": "old-run", "hosts": ["former"]}}
+        view = {"tasks": [], "jobs": [], "cluster_hosts": [{"id": 1, "hostname": "current"}], "clusters": [
+            {"id": 1, "name": "Idle", "status": "available"},
+            {**recovery, "hosts": [1], "deployment": "ydb"},
+            {"id": 8, "name": "Active", "status": "reserved", "job": 43},
+            {**legacy, "hosts": [], "deployment": None},
+            {"id": 10, "name": "Busy", "status": "cleaning", "job": 44},
+        ]}
+        code, stdout, stderr, bodies = self.run_cli("cluster-recovery", responses=[view], commands=["view"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"page": "clusters"}]))
+        self.assertEqual(stdout.splitlines(), [
+            "Cluster #7  Pair  manual recovery required  Turn #42",
+            "  Run 0123456789abcdef0123456789abcdef  Hosts: node2, node1",
+            "Cluster #9  Old  manual cleanup required",
+            "  Run old-run  Hosts: former",
+        ])
+        code, stdout, stderr, bodies = self.run_cli("--json", "cluster-recovery", responses=[view], commands=["view"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"page": "clusters"}]))
+        self.assertEqual(json.loads(stdout), [recovery, legacy])
+
+    def test_cluster_recovery_empty_inventory_and_no_matches(self):
+        idle = {"id": 1, "name": "Idle", "status": "available", "manual_cleanup": None}
+        for clusters in ([], [idle]):
+            for options in ([], ["--json"]):
+                with self.subTest(clusters=clusters, options=options):
+                    code, stdout, stderr, bodies = self.run_cli(
+                        *options, "cluster-recovery", responses=[{"clusters": clusters}], commands=["view"])
+                    self.assertEqual((code, stderr, bodies), (0, "", [{"page": "clusters"}]))
+                    self.assertEqual(stdout, "[]\n" if options else "No clusters await manual recovery or cleanup.\n")
+
+    def test_cluster_recovery_rejects_unavailable_or_incomplete_inventory_before_output(self):
+        cluster = {"id": 1, "name": "Lab", "status": "manual recovery required"}
+        valid = {**cluster, "manual_cleanup": {"run": "abc", "hosts": ["node"]}}
+        invalid = [None, {}, cluster, {**cluster, "status": "manual cleanup required"},
+                   {**valid, "job": "42"}, {**valid, "id": True}, {**valid, "name": ""}, {**valid, "status": None}]
+        for cleanup in (True, {}, {"hosts": ["node"]}, {"run": "abc"}, {"run": "abc", "hosts": []},
+                        {"run": "abc", "hosts": "node"}, {"run": "abc", "hosts": ["node", 2]}):
+            invalid.append({**cluster, "manual_cleanup": cleanup})
+        views = [None, {"tasks": []}, {"clusters": {}}, *({"clusters": [valid, row]} for row in invalid)]
+        for view in views:
+            for options in ([], ["--json"]):
+                with self.subTest(view=view, options=options):
+                    code, stdout, stderr, bodies = self.run_cli(
+                        *options, "cluster-recovery", responses=[view], commands=["view"])
+                    self.assertEqual((code, stdout, bodies), (1, "", [{"page": "clusters"}]))
+                    self.assertTrue(stderr.startswith("zavod: "))
 
     def test_skip_experiment_requires_the_selected_turns_revision(self):
         revision = "a" * 40
