@@ -176,6 +176,17 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, stderr, bodies),
                          (0, "", [{"task": 5, "job": 12, "decision": "changes", "message": "Cover old inputs"}]))
 
+    def test_cli_enables_and_submits_human_code_review(self):
+        code, _, stderr, bodies = self.run_cli("edit", "5", "--human-code-review",
+                                              responses=[{"human_code_review": 1}], commands=["edit"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 5, "human_code_review": True}]))
+        comment = dict(path="file", side="base", line=3, end_line=6, message="Keep this")
+        code, _, stderr, bodies = self.run_cli("review-code", "5", "changes", "--job", "12", "--base", "a",
+                                              "--revision", "b", "--comment", json.dumps(comment),
+                                              responses=[{}], commands=["review-code"])
+        self.assertEqual((code, stderr, bodies), (0, "", [dict(task=5, job=12, base="a", revision="b",
+                                                              decision="changes", comments=[comment])]))
+
     def test_retry_selected_turns_returns_each_result_in_both_output_modes(self):
         turns = [{"id": 5, "attempts": 2, "status": "failed"},
                  {"id": 3, "attempts": 1, "status": "running"},

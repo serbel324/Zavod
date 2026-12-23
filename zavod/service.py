@@ -246,10 +246,9 @@ class Service:
                 raise ShuttingDown("Server is shutting down")
             task = self.store.draft_for_submission(data)
             path, task_id = task["repository"], task["id"]
-            if "human_design_review" in data:
-                expected = draft_values({"human_design_review": data["human_design_review"]})["human_design_review"]
-                if expected != bool(task["human_design_review"]):
-                    raise Invalid("The human design review setting has changed. Review the draft and submit it again.")
+            for setting in ("human_design_review", "human_code_review"):
+                if setting in data and draft_values({setting: data[setting]})[setting] != bool(task[setting]):
+                    raise Invalid(f"The {setting.replace('_', ' ')} setting has changed. Review the draft and submit it again.")
             if "expected_auto_merge" in data:
                 expected = data["expected_auto_merge"]
                 if type(expected) is not bool:

@@ -40,7 +40,8 @@ BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 def draft_values(data):
     values = {}
     # Draft helpers cannot change operator approval or merge settings.
-    for key, kind in (DRAFT_FIELDS | {"auto_merge": "boolean", "human_design_review": "boolean"}).items():
+    settings = {"auto_merge": "boolean", "human_design_review": "boolean", "human_code_review": "boolean"}
+    for key, kind in (DRAFT_FIELDS | settings).items():
         if key not in data:
             continue
         value = data[key]

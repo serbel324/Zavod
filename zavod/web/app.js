@@ -6,7 +6,7 @@ const escapeHTML = value => String(value ?? "").replace(/[&<>"']/g, ch =>
 const labels = {
   implement: "Implementation", design: "Design", code_review: "Code review",
   design_review: "Design review", experiment: "Experiment", help: "Helper", auto_merge: "Automatic merge",
-  human_design_review: "Human design review",
+  human_design_review: "Human design review", human_code_review: "Human code review",
   waiting_input: "Waiting for input", "build-hosts": "Build Hosts",
   pending: "Awaiting check", ssh_failed: "SSH failed", probe_failed: "Check failed",
 };
@@ -25,9 +25,10 @@ let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
-let displayedAutoMerge = null;
+let displayedDraftSettings = null;
 const taskSubmissions = new Map();
 const replyDrafts = new Map();
+const pendingReviews = new Set();
 let discussionHidden = false;
 let selectedRepository = "";
 let repositoryPanel = null;
@@ -117,7 +118,7 @@ function disconnect(message = "") {
   view = null;
   taskDiff = null;
   taskRoute = null;
-  displayedAutoMerge = null;
+  displayedDraftSettings = null;
   taskSubmissions.clear();
   replyDrafts.clear();
   discussionHidden = false;
@@ -313,19 +314,20 @@ function overview(task) {
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
   ].filter(([, value]) => value != null);
   const draft = task.state === "draft";
-  const autoMerge = `<dt>Automatic merge</dt><dd class="mono">${task.auto_merge ? "Enabled" : "Disabled"}</dd>`;
+  const approvalSettings = `<dt>Automatic merge</dt><dd class="mono">${task.auto_merge ? "Enabled" : "Disabled"}</dd>
+    <dt>Code review</dt><dd class="mono">${task.human_code_review ? "Human approval before automated review" : "Automated"}</dd>`;
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
   let html = `<div class="sections">
     ${pending.length ? `<section class="task-attention" aria-label="Needs attention">${turnList(pending.reverse(), {compact: true})}</section>` : ""}
     <section><h3>Description</h3><p class="prose">${escapeHTML(task.description || "No description yet.")}</p></section>
     <section><h3>Acceptance criteria</h3><p class="prose">${escapeHTML(task.criteria || "No criteria specified.")}</p></section>
     ${draft ? "" : authorChecks(task)}
-    ${draft ? `<dl class="refs">${autoMerge}</dl>` : ""}
+    ${draft ? `<dl class="refs">${approvalSettings}</dl>` : ""}
     <details class="task-facts"><summary>${reviewIcon("branch")}
       <span class="mono">${escapeHTML(task.branch || repoName(task.repository))}</span>
       ${task.revision ? `<span class="mono short-revision">· ${escapeHTML(task.revision.slice(0, 10))}</span>` : ""}
       <span class="facts-label">Details</span>${reviewIcon("down")}</summary>
-      <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}${draft ? "" : autoMerge}</dl>
+      <dl class="refs">${refs.map(([name, value]) => `<dt>${name}</dt><dd class="mono">${escapeHTML(value)}</dd>`).join("")}${draft ? "" : approvalSettings}</dl>
     </details>`;
   if (view.repositories.includes(task.repository)) {
     if (draft) html += `<div class="actions">${action("task-helper", "Ask helper")}</div>`;
@@ -454,6 +456,7 @@ function diffFile(lines, locations) {
   let after;
   let oldLine;
   let newLine;
+  let hunkLines;
   const rows = [];
   for (const line of lines) {
     const text = escapeHTML(line);
@@ -461,6 +464,7 @@ function diffFile(lines, locations) {
     if (hunk) {
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
+      hunkLines = {base: [], revision: []};
       rows.push(`<div class="hunk">${text}</div>`);
       continue;
     }
@@ -486,9 +490,12 @@ function diffFile(lines, locations) {
       const side = removed ? "base" : "revision";
       const number = removed ? left : right;
       const path = removed ? before : after;
+      if (!added) hunkLines.base.push(line);
+      if (!removed) hunkLines.revision.push(line);
       let control = "";
       if (path && path !== "/dev/null") {
-        const index = locations.push({path, side, line: number, text: line}) - 1;
+        const lines = hunkLines[side];
+        const index = locations.push({path, side, line: number, lines, offset: lines.length - 1}) - 1;
         control = `<button type="button" data-review-line="${index}" aria-label="Review ${side} line ${number}"
           title="Review this line">+</button>`;
       }
@@ -570,7 +577,7 @@ function diffMarkup({diff, truncated}, panel) {
       <select id="diff-jump" aria-label="Jump to file"><option value="">Jump to file…</option>${options.join("")}</select>
       ${action("collapse-files", "Collapse all")}${action("expand-files", "Expand all")}
     </div>
-    ${locations.length ? '<p class="hint">Select + beside a line to ask the helper. On active tasks you can also open a blocking issue.</p>' : ""}
+    ${locations.length ? '<p class="hint">Select + on the first line to ask the helper about a line or range. On active tasks you can also review changes or open an issue.</p>' : ""}
     ${sections.join("")}`;
 }
 
@@ -605,10 +612,58 @@ function committedChanges(task) {
     ${taskDiff.html}`;
 }
 
+function reviewTarget(task) {
+  const {id, base, revision} = task;
+  if (task.state !== "active" || !view.repositories.includes(task.repository)) return null;
+  const job = task.turns.find(turn => turn.stage === "human_code_review" && turn.status === "waiting_input")?.id;
+  if (!job && (task.human_code_review || !base || base === revision)) return null;
+  return {task: id, base, revision, job};
+}
+
+function reviewKey(task) {
+  return "zavod.review." + JSON.stringify([view.config.instance, task.repository, task.id]);
+}
+
+function sameReview(saved, target) {
+  return target && saved.task === target.task && saved.base === target.base &&
+    saved.revision === target.revision && saved.job === target.job;
+}
+
+function reviewDraft(task) {
+  const key = reviewKey(task);
+  const target = reviewTarget(task);
+  const saved = JSON.parse(sessionStorage.getItem(key) ?? "null");
+  const stale = saved && !sameReview(saved, target);
+  return {key, target, stale, comments: saved?.comments ?? []};
+}
+
+function reviewComments(comments, removable) {
+  return comments.map(({path, side, line, end_line, message}, index) => {
+    const range = end_line ? `${line}–${end_line}` : line;
+    return `<article class="entry"><div class="item-head">
+      <strong class="mono">${escapeHTML(path)}:${escapeHTML(range)} · ${escapeHTML(side)}</strong>
+      ${removable ? `<button type="button" data-remove-comment="${index}">Remove</button>` : ""}
+      </div><p class="prose">${escapeHTML(message)}</p></article>`;
+  }).join("");
+}
+
+function reviewControls(task) {
+  const {key, target, stale, comments} = reviewDraft(task);
+  if (pendingReviews.has(key)) return '<p role="status">Submitting review…</p>';
+  if (stale) return `<p class="hint">These pending comments belong to an earlier review. Remove them before starting another.</p>
+    ${reviewComments(comments, true)}`;
+  if (!target) return "";
+  const hint = target.job ? "Waiting for your review. Approval starts automated review." :
+    "Automated work continues while you review.";
+  return `<div class="actions">${action("review-code", `Submit review (${comments.length})`, true)}
+    <span class="hint">${hint}</span></div>${reviewComments(comments, true)}`;
+}
+
 function codeReview(task) {
   if (task.state === "draft") return '<p class="hint">Submit the task to see the branch diff.</p>';
   return `<section class="branch-diff">
     <h3>Branch diff ${task.branch ? `<code>${escapeHTML(task.branch)}</code>` : ""}</h3>
+    <div class="review-draft">${reviewControls(task)}</div>
     ${committedChanges(task)}
   </section>`;
 }
@@ -682,6 +737,8 @@ function turnList(turns, {retries, compact = false} = {}) {
           <button type="button" class="primary" data-review-design="${id}" data-design-decision="approve">Approve design</button>
           <button type="button" data-review-design="${id}" data-design-decision="changes">Request design changes</button>
         </div>`;
+    } else if (turn.status === "waiting_input" && turn.stage === "human_code_review") {
+      html += `<a data-task-link="review-${turn.id}" href="${escapeHTML(taskUrl(turn.task, "code_review"))}">Review code</a>`;
     } else if (turn.status === "waiting_input") {
       const {question, options} = turn.input_request ?? {options: []};
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
@@ -837,9 +894,15 @@ function discussionPreview() {
   }).join("") || '<p class="hint">No messages yet.</p>';
 }
 
+function waitingQuestions(task) {
+  return task.turns.filter(turn => turn.status === "waiting_input" &&
+    !["human_design_review", "human_code_review"].includes(turn.stage)).map(({id, attempts}) => ({id, attempts}));
+}
+
 function replyHint(task) {
-  const waiting = task.turns.filter(turn => turn.status === "waiting_input" && turn.stage !== "human_design_review");
-  if (!waiting.length) return "";
+  const waiting = waitingQuestions(task);
+  if (!waiting.length) return view.repositories.includes(task.repository)
+    ? "The helper will reply." : "The helper will reply when the repository is added again.";
   if (waiting.length === 1) return `Sending resumes turn #${waiting[0].id}.`;
   return `Sending resumes all ${waiting.length} turns waiting for answers.`;
 }
@@ -963,6 +1026,8 @@ function taskBoard(content) {
     // Keep file disclosures, focus and text selection intact during unrelated live updates.
     content.querySelector(".detail-head").innerHTML = toolbar;
     content.querySelector(".tabs").innerHTML = taskTabs(task);
+    const draft = content.querySelector(".review-draft");
+    if (draft) draft.innerHTML = reviewControls(task);
     return;
   }
   const main = detail(task);
@@ -1402,6 +1467,10 @@ function taskFocusSelector(order, focused) {
   }
 }
 
+function draftSettings(task) {
+  return {id: task.id, autoMerge: Boolean(task.auto_merge), humanReview: Boolean(task.human_code_review)};
+}
+
 function paintTaskBoard(content, liveUpdate, focused) {
   const queue = content.querySelector(".queue");
   const sameScope = queue?.dataset.scope === selectedRepository;
@@ -1417,9 +1486,9 @@ function paintTaskBoard(content, liveUpdate, focused) {
   const focusSelector = order && taskFocusSelector(order, focused);
   const anchor = liveUpdate && discussion && discussionAnchor(discussion, focused);
   taskBoard(content);
-  // Live polls replace the draft on every tab, but only Overview and Edit draft show this setting.
+  // Live polls replace the draft on every tab, but only Overview and Edit draft show these settings.
   if (taskRoute?.tab === "overview" && view.detail?.state === "draft") {
-    displayedAutoMerge = {id: view.detail.id, enabled: Boolean(view.detail.auto_merge)};
+    displayedDraftSettings = draftSettings(view.detail);
   }
   if (queueOpen) content.querySelector("#task-queue").open = true;
   if (scrollTop) content.querySelector(".queue").scrollTop = scrollTop;
@@ -1587,6 +1656,7 @@ async function submitTask(task, settings) {
     const {warning} = await api("submit", {
       task,
       human_design_review: settings.human_design_review == null ? undefined : Boolean(settings.human_design_review),
+      human_code_review: settings.human_code_review == null ? undefined : Boolean(settings.human_code_review),
       expected_auto_merge: Boolean(settings.auto_merge),
     });
     if (warning) feedback = {warning};
@@ -1620,6 +1690,7 @@ function taskForm(edit) {
     '<p class="hint">Use area/component/feature, for example storage/disk/improve-trim-admission. Leave blank to generate a name.</p>' +
     `<label class="check"><input type="checkbox" name="design" ${task.design ? "checked" : ""}> Require a design review</label>
     <label class="check"><input type="checkbox" name="human_design_review" ${task.human_design_review ? "checked" : ""}> Require human approval after automated design review</label>
+    <label class="check"><input type="checkbox" name="human_code_review" ${task.human_code_review ? "checked" : ""}> Pause for human approval before automated code review</label>
     <label class="check"><input type="checkbox" name="experiments" ${task.experiments ? "checked" : ""}> Allow experiments</label>
     <label class="check"><input type="checkbox" name="auto_merge" ${task.auto_merge ? "checked" : ""}> Merge automatically after code approval</label>
     ${autoMergeWarning}`;
@@ -1627,13 +1698,15 @@ function taskForm(edit) {
     const submitNow = !edit && submitter === $("#submit-task");
     const values = {...Object.fromEntries(form), design: form.has("design"),
       human_design_review: form.has("human_design_review"),
+      human_code_review: form.has("human_code_review"),
       experiments: form.has("experiments"), auto_merge: form.has("auto_merge"),
       priority: Number(form.get("priority")), revision: form.get("revision").trim() || null,
       branch: form.get("branch").trim() || null};
     // Send only the fields the human edited so a helper can update other fields concurrently.
     if (edit) {
       const original = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
-        human_design_review: Boolean(task.human_design_review), branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
+        human_design_review: Boolean(task.human_design_review), human_code_review: Boolean(task.human_code_review),
+        branch: task.branch ?? null, auto_merge: Boolean(task.auto_merge)};
       for (const key of Object.keys(values)) {
         if (values[key] === original[key]) delete values[key];
       }
@@ -1642,12 +1715,14 @@ function taskForm(edit) {
       throw new Error("Enter a whole-number priority between −9007199254740991 and 9007199254740991.");
     }
     // The operator can dismiss the editor and review the draft again before the save returns.
-    if (edit && "auto_merge" in values) {
-      displayedAutoMerge = {id: task.id, enabled: values.auto_merge};
+    if (edit && ("auto_merge" in values || "human_code_review" in values)) {
+      displayedDraftSettings = draftSettings({...task, ...values});
     }
     const result = await api(edit ? "edit" : "draft", {...values, task: task.id});
-    if ("human_design_review" in values && Boolean(result.human_design_review) !== values.human_design_review) {
-      throw new Error("The server did not save the requested human design review setting.");
+    for (const setting of ["human_design_review", "human_code_review"]) {
+      if (setting in values && Boolean(result[setting]) !== values[setting]) {
+        throw new Error(`The server did not save the requested ${setting.replaceAll("_", " ")} setting.`);
+      }
     }
     if ("auto_merge" in values && ![values.auto_merge, Number(values.auto_merge)].includes(result.auto_merge)) {
       throw new Error("The server did not save the requested automatic merge setting. Refresh and review the draft.");
@@ -1662,7 +1737,7 @@ function taskForm(edit) {
     if (edit && !taskSubmissions.get(task.id)?.pending) taskSubmissions.delete(task.id);
     if (isCurrent()) selectTasks(edit ? repository : result.repository, result.id);
   }, {showSubmitTask: !edit});
-  if (edit) displayedAutoMerge = {id: task.id, enabled: Boolean(task.auto_merge)};
+  if (edit) displayedDraftSettings = draftSettings(task);
 }
 
 function clusterLabels(form) {
@@ -1757,18 +1832,65 @@ function hostForm(kind, host) {
 
 function reviewLine(index) {
   const {id, base, revision} = view.detail;
-  const {path, side, line, text} = taskDiff.locations[index];
+  const {path, side, line, lines, offset} = taskDiff.locations[index];
+  const {key, target, stale, comments} = reviewDraft(view.detail);
+  const canAdd = target && !stale && !pendingReviews.has(key);
   const repository = selectedRepository;
   const choice = hasApprovedRevision(view.detail) ? "" :
-    `<label>Action<select name="action"><option value="helper">Ask helper</option>
+    `<label>Action<select name="action">
+      ${canAdd ? '<option value="review">Add to pending review</option>' : ""}
+      <option value="helper">Ask helper</option>
       <option value="issue">Open issue (blocks approval)</option></select></label>`;
+  const last = line + lines.length - offset - 1;
   const fields = `<p class="mono prose">${escapeHTML(path)}:${line} · ${side} ${escapeHTML(view.detail[side].slice(0, 12))}</p>
-    <pre class="review-snippet">${escapeHTML(text)}</pre>
+    ${last > line ? `<label>Through line (${line}–${last})
+      <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${line}" required></label>` : ""}
+    <pre class="review-snippet">${escapeHTML(lines[offset])}</pre>
     ${field("message", "Comment", "", "textarea", true)}${choice}`;
-  modal("Review line", fields, choice ? "Send" : "Ask helper", async (form, submitter, isCurrent) => {
+  modal("Review line", fields, choice ? "Confirm" : "Ask helper", async (form, submitter, isCurrent) => {
     const action = form.get("action") || "helper";
-    await api("review-line", {task: id, base, revision, path, side, line, action, message: form.get("message")});
+    const comment = {path, side, line, message: form.get("message").trim()};
+    if (!comment.message) throw new Error("Enter a comment.");
+    const end = Number(form.get("end_line") ?? line);
+    if (!Number.isInteger(end) || end < line || end > last) throw new Error("Choose a line in this hunk.");
+    if (end > line) comment.end_line = end;
+    if (action === "review") {
+      if (!canAdd || !view.detail || key !== reviewKey(view.detail) || !sameReview(target, reviewTarget(view.detail))) {
+        throw new Error("The review changed. Reopen the current diff.");
+      }
+      sessionStorage.setItem(key, JSON.stringify({...target, comments: [...comments, comment]}));
+      return;
+    }
+    await api("review-line", {task: id, base, revision, ...comment, action});
     if (isCurrent()) selectTasks(repository, id, action === "issue" ? "issues" : "discussion");
+  });
+  $("#review-end")?.addEventListener("input", event => {
+    const count = event.target.valueAsNumber - line + 1;
+    $(".review-snippet").textContent = lines.slice(offset, offset + count).join("\n");
+  });
+}
+
+function submitReview() {
+  const {key, target, stale, comments} = reviewDraft(view.detail);
+  if (!target || stale || pendingReviews.has(key)) return;
+  const repository = selectedRepository;
+  const fields = `<p class="mono">${escapeHTML(target.base)} → ${escapeHTML(target.revision)}</p>
+    ${reviewComments(comments, false)}
+    ${field("message", "Review summary", "", "textarea")}
+    <label>Decision<select name="decision" required><option value="">Choose a decision…</option>
+      <option value="approve">Approve</option><option value="changes">Request changes</option></select></label>
+    <p class="hint">Requesting changes opens a blocking issue for each comment and any summary.
+      Approval shares your comments without opening issues. Automated review still applies.</p>`;
+  modal("Submit code review", fields, "Submit review", async (form, submitter, isCurrent) => {
+    pendingReviews.add(key);
+    try {
+      await api("review-code", {...target, comments, ...Object.fromEntries(form)});
+      sessionStorage.removeItem(key);
+      if (isCurrent()) selectTasks(repository, target.task, "discussion");
+    } finally {
+      pendingReviews.delete(key);
+      if (!isCurrent() && view) paint();
+    }
   });
 }
 
@@ -1777,12 +1899,22 @@ function messageForm(kind, task) {
     reply: ["Message the task thread", "Message", "Send message"]};
   const [title, name, submit] = names[kind];
   const draftHelp = kind === "helper" && task && view.detail?.state === "draft";
+  let waiting = kind === "reply" ? waitingQuestions(view.detail) : undefined;
   const repository = page === "turns" ? turnsRepository : selectedRepository;
   const fields = (kind === "helper" && !task ? repoField(repository) : "") +
+    (kind === "reply" ? `<p class="hint" id="reply-hint">${escapeHTML(replyHint(view.detail))}</p>` : "") +
     field("message", name, "", "textarea", true) +
     (draftHelp ? '<p class="hint">Ask for advice or request changes to the saved draft.</p>' : "");
   modal(title, fields, submit, async (form, submitter, isCurrent) => {
-    await api(kind, {task, ...Object.fromEntries(form)});
+    try {
+      await api(kind, {task, waiting, ...Object.fromEntries(form)});
+    } catch (error) {
+      if (kind === "reply" && isCurrent() && view.detail?.id === task) {
+        waiting = waitingQuestions(view.detail);
+        $("#reply-hint").textContent = replyHint(view.detail);
+      }
+      throw error;
+    }
     if (task && isCurrent()) selectTasks(repository, task, kind === "issue" ? "issues" : "discussion");
   });
 }
@@ -1996,6 +2128,7 @@ function handleAction(id) {
     taskDiff = null;
     return paint();
   }
+  if (id === "review-code") return submitReview();
   if (id === "close") return $("#dialog").close();
   if (id === "disconnect") return disconnect();
   if (id === "waiting") {
@@ -2180,8 +2313,13 @@ document.addEventListener("click", async event => {
     }
     else if (data.action === "submit") {
       const task = view.detail;
-      if (displayedAutoMerge?.id !== task.id || displayedAutoMerge.enabled !== Boolean(task.auto_merge)) {
+      if (displayedDraftSettings?.id !== task.id || displayedDraftSettings.autoMerge !== Boolean(task.auto_merge)) {
         taskSubmissions.set(task.id, {error: "Review the automatic merge setting on Overview before submitting this draft."});
+        paint();
+        return;
+      }
+      if (displayedDraftSettings.humanReview !== Boolean(task.human_code_review)) {
+        taskSubmissions.set(task.id, {error: "Check the code review setting on Overview before submitting this draft."});
         paint();
         return;
       }
@@ -2190,6 +2328,15 @@ document.addEventListener("click", async event => {
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
     else if (data.reviewLine !== undefined) reviewLine(Number(data.reviewLine));
+    else if (data.removeComment !== undefined) {
+      const key = reviewKey(view.detail);
+      if (pendingReviews.has(key)) return;
+      const draft = JSON.parse(sessionStorage.getItem(key));
+      draft.comments.splice(Number(data.removeComment), 1);
+      if (draft.comments.length) sessionStorage.setItem(key, JSON.stringify(draft));
+      else sessionStorage.removeItem(key);
+      paint();
+    }
     else if (data.action) handleAction(data.action);
     else if (data.answer) await answerTurn(control);
     else if (data.reviewDesign) await reviewDesign(control);
@@ -2257,7 +2404,7 @@ $("#content").addEventListener("submit", async event => {
   form.querySelector("button").disabled = true;
   form.querySelector(".error").textContent = "";
   try {
-    await api("reply", {task, message});
+    await api("reply", {task, message, waiting: waitingQuestions(view.detail)});
     draft.message = "";
   } catch (error) {
     draft.error = error.message;
