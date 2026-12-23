@@ -1,10 +1,14 @@
 from collections import Counter
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass
 import json
 import os
 import re
+import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
 from unicodedata import normalize
+from uuid import uuid4
 
 from .protocol import BRANCH_FEATURE_BYTES, BRANCH_SEGMENT_BYTES, Invalid
 
@@ -107,6 +111,129 @@ def alternate_task_branch(repository, title, branch, used):
     return generated_task_branch(repository, title, used)
 
 
+def registered_worktree(registration):
+    # Git can store the backlink relative to the worktree's admin directory.
+    target = os.fsdecode((registration / "gitdir").read_bytes().removesuffix(b"\n"))
+    gitfile = registration / target
+    if gitfile.name != ".git":
+        raise Invalid(f"Invalid worktree registration at {registration}.")
+    return gitfile.parent.resolve()
+
+
+@contextmanager
+def pinned_directory(path, *, dir_fd=None):
+    # Keep the inode alive even if Git removes the directory and reuses its name.
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def release_worktree_lock(path, stream):
+    # Publication consumes the file. A later lock may already be
+    # present, including in a replacement registration.
+    if path.exists() and os.path.samestat(path.lstat(), os.fstat(stream.fileno())):
+        path.unlink()
+
+
+@contextmanager
+def worktree_lock_file(path, contents):
+    with path.open("xb") as stream:
+        try:
+            stream.write(contents)
+            stream.flush()
+            yield stream
+        finally:
+            release_worktree_lock(path, stream)
+
+
+@contextmanager
+def worktree_ownership_lock(registration, reason, *, missing_message=None):
+    path = registration / "locked"
+    try:
+        lock = path.open("rb")
+    except FileNotFoundError as error:
+        raise Invalid(missing_message or f"Missing worktree creation lock at {registration}.") from error
+    with lock:
+        if (lock.read().removesuffix(b"\n") != reason.encode()
+                or not os.path.samestat(path.lstat(), os.fstat(lock.fileno()))):
+            raise Invalid(f"The worktree lock at {registration} does not match. Inspect it before retrying.")
+        try:
+            yield lock
+        finally:
+            release_worktree_lock(path, lock)
+
+
+@dataclass(frozen=True)
+class WorktreeOwner:
+    registration: str
+    device: int
+    inode: int
+    token: str
+
+    def retired_registration(self):
+        return Path(self.registration).parent.parent / f"zavod-removed-{self.token}"
+
+    def matches(self, registration):
+        marker = registration / "zavod-owner"
+        return (str(registration) == self.registration and not marker.is_symlink()
+                and marker.is_file() and marker.read_text() == self.token)
+
+    def check_registration(self, checkout, registration, lock=None):
+        if not self.matches(registration) or registered_worktree(registration) != checkout:
+            raise Invalid(f"The worktree at {checkout} does not have its original Zavod registration.")
+        locked = registration / "locked"
+        if lock is not None:
+            if not os.path.samestat(locked.lstat(), os.fstat(lock.fileno())):
+                raise Invalid(f"The worktree lock at {checkout} was replaced.")
+        elif locked.exists():
+            raise Invalid(f"The worktree at {checkout} is locked.")
+
+    def check_directory(self, checkout):
+        info = checkout.lstat()
+        if (info.st_dev, info.st_ino) != (self.device, self.inode):
+            raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
+
+    def check_checkout(self, checkout, registration, lock=None):
+        self.check_registration(checkout, registration, lock)
+        self.check_directory(checkout)
+
+    @contextmanager
+    def lock_checkout(self, checkout):
+        # Git's worktree lock excludes move, remove and prune. Claim it on
+        # the recorded registration, then recheck both ends under the lock.
+        registration = Path(self.registration)
+        self.check_checkout(checkout, registration)
+        with worktree_lock_file(registration / "locked", b"Zavod merged worktree cleanup\n") as lock:
+            self.check_checkout(checkout, registration, lock)
+            if (registration / "modules").exists():
+                raise Invalid(f"The worktree at {checkout} has submodule data.")
+            yield lock
+
+    def move_checkout(self, source, destination):
+        # Both names are siblings, so even a relative .git link stays valid.
+        # Publish the backlink only after capturing the expected directory.
+        registration = Path(self.registration)
+        with self.lock_checkout(source) as lock:
+            backlink = registration / "gitdir"
+            target = destination / ".git"
+            if not os.path.isabs(backlink.read_bytes()):
+                target = os.path.relpath(target, registration)
+            pending = registration / "gitdir.lock"
+            with worktree_lock_file(pending, os.fsencode(target) + b"\n"):
+                if destination.exists() or destination.is_symlink():
+                    raise Invalid(f"The worktree destination {destination} is occupied.")
+                source.rename(destination)
+                try:
+                    self.check_directory(destination)
+                    self.check_registration(source, registration, lock)
+                    pending.replace(backlink)
+                except Exception:
+                    destination.rename(source)
+                    raise
+
+
 def local_branches(repository, run_git=git):
     refs = run_git(repository, "for-each-ref", "--format=%(refname)", BRANCH_REF_PREFIX, preserve_output=True)
     return {ref.removeprefix(BRANCH_REF_PREFIX) for ref in refs.split("\n") if ref}
@@ -196,18 +323,158 @@ class Workspace:
     def task_worktree(self, task):
         return self.state / "worktrees" / str(task["id"])
 
+    def worktree_record(self, task):
+        return self.state / "worktree-owners" / str(task["id"])
+
+    def reserve_worktree(self, task):
+        # Only a missing record permits legacy adoption. Keep a previous
+        # owner's identity until a recreated checkout is verified.
+        record = self.worktree_record(task)
+        record.parent.mkdir(exist_ok=True)
+        record.touch()
+
+    def read_worktree_owner(self, task, *, allow_pending=False):
+        try:
+            record = self.worktree_record(task).read_text()
+        except FileNotFoundError:
+            return None
+        if not record:
+            if allow_pending:
+                return None
+            raise Invalid(f"Zavod could not verify ownership of the worktree at {self.task_worktree(task)}. "
+                          "Inspect the checkout and free the task path and branch before retrying.")
+        try:
+            return WorktreeOwner(**json.loads(record))
+        except TypeError as error:
+            raise Invalid("Invalid Zavod worktree ownership record.") from error
+
+    def record_worktree(self, task, path, registration, checkout_fd, registration_fd, *, creation_lock=None):
+        info = os.fstat(checkout_fd)
+        owner = WorktreeOwner(str(registration), info.st_dev, info.st_ino, uuid4().hex)
+
+        def check_identity():
+            owner.check_directory(path)
+            if (not os.path.samestat(os.fstat(registration_fd), registration.lstat())
+                    or registered_worktree(registration) != path):
+                raise Invalid(f"The original Git registration at {path} was replaced.")
+
+        check_identity()
+        lock_context = (nullcontext(creation_lock) if creation_lock is not None else
+                        worktree_lock_file(registration / "locked", b"Zavod recording worktree ownership\n"))
+        with lock_context as lock:
+            check_identity()
+            if not os.path.samestat((registration / "locked").lstat(), os.fstat(lock.fileno())):
+                raise Invalid(f"The worktree lock at {path} was replaced.")
+            record = self.worktree_record(task)
+            record.parent.mkdir(exist_ok=True)
+            # Never follow a reused registration name when publishing the token.
+            marker_fd = os.open("zavod-owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=registration_fd)
+            with os.fdopen(marker_fd, "w") as marker:
+                marker.write(owner.token)
+            owner.check_checkout(path, registration, lock)
+            temporary = record.with_suffix(".tmp")
+            temporary.write_text(json.dumps(asdict(owner)))
+            temporary.replace(record)
+        return owner
+
+    def has_legacy_checkpoint(self, task, path, registration, run_git):
+        # Before ownership records, checkpoint() left matching entries in
+        # the private HEAD and shared branch reflogs. A new checkout at the
+        # approved commit only has a checkout/reset entry in its HEAD log.
+        log = ("--git-dir", str(registration), "reflog", "show", "--no-show-signature", "--format=%H%x00%gs")
+        head = run_git(path, *log, "HEAD", "--", preserve_output=True).splitlines()
+        branch = run_git(path, *log, "-1", BRANCH_REF_PREFIX + task["branch"], "--", preserve_output=True)
+        checkpoint = f"{task['revision']}\0commit: Task {task['id']}: {task['title']}"
+        return (bool(head) and head[0] == checkpoint and branch == checkpoint + "\n"
+                and head[-1].partition("\0")[0] == task["base"])
+
+    def confirm_legacy_worktree(self, task, path, registration, checkout_fd, registration_fd, head, run_git):
+        # Bind the operator's confirmation to this checkout and its current HEAD.
+        common = Path(run_git(task["repository"], "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if (registration.parent != common / "worktrees" or registered_worktree(registration) != path
+                or (path / ".git").is_symlink() or (registration / "zavod-owner").exists()):
+            raise Invalid(f"Cannot confirm the legacy worktree at {path}.")
+        checkout = os.fstat(checkout_fd)
+        admin = os.fstat(registration_fd)
+        link = os.lstat(".git", dir_fd=checkout_fd)
+        reason = (f"Zavod adopt task {task['id']} {head} {checkout.st_dev}-{checkout.st_ino}-"
+                  f"{admin.st_dev}-{admin.st_ino}-{link.st_ctime_ns}")
+        command = shlex.join(["git", "-C", task["repository"], "worktree", "lock", "--reason", reason, str(path)])
+        message = (f"Inspect {path} and its edits. Only if this is task #{task['id']}'s original checkout, "
+                   "confirm Zavod may manage it and remove it after merge. Run this on the server, then retry the turn:\n"
+                   f"{command}")
+        with worktree_ownership_lock(registration, reason, missing_message=message) as lock:
+            if (Path(run_git(path, "rev-parse", "--absolute-git-dir")) != registration
+                    or run_git(path, "symbolic-ref", "HEAD") != BRANCH_REF_PREFIX + task["branch"]
+                    or run_git(path, "rev-parse", "HEAD") != head):
+                raise Invalid("The worktree changed during confirmation.")
+            return self.record_worktree(task, path, registration, checkout_fd, registration_fd, creation_lock=lock)
+
+    def worktree_owner(self, task, path, run_git, *, turn_head=None):
+        registration = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
+        owner = self.read_worktree_owner(task)
+        if owner is None:
+            with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
+                # Resolution can change the stored base, and an interrupted
+                # checkpoint can leave HEAD ahead of the stored revision.
+                active_turn = turn_head is not None and task["state"] == "active"
+                before_first_checkpoint = active_turn and task["revision"] == task["base"]
+                if not before_first_checkpoint and self.has_legacy_checkpoint(task, path, registration, run_git):
+                    owner = self.record_worktree(task, path, registration, checkout_fd, registration_fd)
+                elif active_turn:
+                    owner = self.confirm_legacy_worktree(task, path, registration, checkout_fd, registration_fd,
+                                                         turn_head, run_git)
+                else:
+                    raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
+        owner.check_checkout(path, registration)
+        return owner
+
+    def check_worktree_absent(self, task, repo, path, run_git):
+        # A failed move back can leave the directory, and a failed final
+        # deregistration can leave just the backlink to the isolated path.
+        def isolated(candidate):
+            return candidate.parent == path.parent and re.fullmatch(rf"\.{task['id']}-[0-9a-f]{{32}}", candidate.name)
+
+        owner = self.read_worktree_owner(task, allow_pending=True)
+        if owner and owner.retired_registration().exists():
+            raise Invalid(f"Worktree metadata remains at {owner.retired_registration()}. Inspect it before retrying.")
+        common = Path(run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        registrations = common / "worktrees"
+        if registrations.exists():
+            for registration in registrations.iterdir():
+                if not registration.is_dir():
+                    continue
+                candidate = registered_worktree(registration)
+                if candidate == path or isolated(candidate) or (owner and owner.matches(registration)):
+                    if (registration / "locked").exists():
+                        raise Invalid(f"The worktree registered at {candidate} is locked.")
+                    raise Invalid(f"Git still has a worktree registration for {candidate}. Inspect it before retrying.")
+        if path.parent.exists():
+            for candidate in path.parent.iterdir():
+                if isolated(candidate):
+                    raise Invalid(f"An isolated checkout remains at {candidate}. Inspect it before retrying cleanup.")
+
     def prepare(self, task, job, run_git):
         path = self.task_worktree(task)
         path.parent.mkdir(exist_ok=True)
         branch = task["branch"]
         repo = Path(task["repository"])
-        if not path.exists():
+        creating = not path.exists()
+        if creating:
+            self.reserve_worktree(task)
             existing = run_git(repo, "branch", "--list", branch)
-            if existing:
-                run_git(repo, "worktree", "add", str(path), branch)
-            else:
-                run_git(repo, "worktree", "add", "-b", branch, str(path), task["base"])
-        self.validate_worktree(repo, path, run_git)
+            # Git must lock the new registration before returning. A replacement
+            # can reuse both the checkout path and registration name before we pin them.
+            reason = f"Zavod creating worktree {uuid4().hex}"
+            target = (str(path), branch) if existing else ("-b", branch, str(path), task["base"])
+            run_git(repo, "worktree", "add", "--lock", "--reason", reason, *target)
+            registration = Path(run_git(path, "rev-parse", "--absolute-git-dir"))
+            with (pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd,
+                  worktree_ownership_lock(registration, reason) as lock):
+                self.validate_worktree(repo, path, run_git)
+                self.record_worktree(task, path, registration, checkout_fd, registration_fd, creation_lock=lock)
+        else:
+            self.validate_worktree(repo, path, run_git)
         self.check(path, task, job, run_git)
         if job["merge_target"]:
             self.prepare_merge(path, job["merge_target"], run_git)
@@ -287,6 +554,10 @@ class Workspace:
             run_git(path, "merge-base", "--is-ancestor", job["revision"], head)
         elif head != job["revision"] or run_git(path, "status", "--porcelain"):
             raise Invalid("Review requires the clean worktree at the assigned revision")
+        # Verify legacy evidence before a new checkpoint can manufacture it,
+        # and recheck the managed checkout when the author returns.
+        if path == self.task_worktree(task):
+            self.worktree_owner(task, path, run_git, turn_head=head)
         return head
 
     def checkpoint(self, path, task, job, run_git, *, resolved_conflicts=()):

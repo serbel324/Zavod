@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from time import time
 
-from . import clusters
+from . import clusters, prorab
 from .models import role_overrides
 from .protocol import (AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, allows_repository, cluster_request, draft_values,
                        integer, nonempty)
@@ -37,6 +37,7 @@ def load_model_info(record):
 def load_turn(record):
     # Task detail exposes just the matching report, not a copy of every prior check.
     record.pop("author_checks", None)
+    record.pop("pending_review", None)
     for key in ("cluster", "assignment"):
         if value := record.pop(key, None):
             record[key] = json.loads(value)
@@ -109,7 +110,8 @@ class Store:
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
                 auto_merge INTEGER NOT NULL DEFAULT 0,
-                human_design_review INTEGER NOT NULL DEFAULT 0
+                human_design_review INTEGER NOT NULL DEFAULT 0,
+                human_code_review INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -135,7 +137,7 @@ class Store:
                 decision_message INTEGER REFERENCES messages(id)
             );
         """)
-        self.db.executescript(clusters.SCHEMA)
+        self.db.executescript(clusters.SCHEMA + prorab.SCHEMA)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
@@ -153,6 +155,9 @@ class Store:
             for name in ("auto_resolve_conflicts", "allow_local_builds"):
                 if name not in setting_columns:
                     self.db.execute(f"ALTER TABLE settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
+            if "prorab_limit" not in setting_columns:
+                self.db.execute("ALTER TABLE settings ADD COLUMN prorab_limit INTEGER NOT NULL DEFAULT 1")
+                self.db.execute("ALTER TABLE settings ADD COLUMN prorab_cursor TEXT NOT NULL DEFAULT ''")
             repository_columns = {row["name"] for row in self.rows("PRAGMA table_info(repositories)")}
             if "registered" not in repository_columns:
                 self.db.execute("ALTER TABLE repositories ADD COLUMN registered INTEGER NOT NULL DEFAULT 1")
@@ -165,14 +170,29 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
                                WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "finding" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN finding INTEGER REFERENCES findings")
+                self.db.execute("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
-            if "human_design_review" not in task_columns:
-                self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
+            for setting in ("human_design_review", "human_code_review"):
+                if setting not in task_columns:
+                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {setting} INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
-            for column in ("cluster", "assignment", "author_checks"):
+            if "investigation" not in job_columns:
+                self.db.execute("ALTER TABLE jobs ADD COLUMN investigation INTEGER REFERENCES investigations")
+                self.db.execute("ALTER TABLE jobs ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE jobs ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0")
+            if "waiting_task" not in {row["name"] for row in self.rows("PRAGMA table_info(investigations)")}:
+                self.db.execute("ALTER TABLE investigations ADD COLUMN waiting_task INTEGER")
+                # Explicit planner waits are checkout-wide. Scheduling waits for the newest task it allocated.
+                self.db.execute("""UPDATE investigations SET waiting_task=(
+                                       SELECT max(task) FROM findings WHERE investigation=investigations.id)
+                                   WHERE status='task' AND NOT EXISTS (
+                                       SELECT 1 FROM jobs WHERE id=investigations.last_turn AND outcome='wait')""")
+            for column in ("cluster", "assignment", "author_checks", "pending_review"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
@@ -253,9 +273,14 @@ class Store:
                                 job["revision"])
                 elif job["status"] == "running":
                     self.interrupt_ydb(job)
+            # Planning has no external writes. Reconsider the still-ready investigation.
+            self.db.execute("UPDATE jobs SET status='done',outcome='interrupted' WHERE stage='prorab' AND status='running'")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+            prorab.cancel_obsolete_experiments(self)
 
     def interrupt_ydb(self, job):
+        if job["autonomous"]:
+            self.db.execute("UPDATE jobs SET uncertain=1 WHERE id=?", (job["id"],))
         self.finish(job, {"action": "inconclusive", "message":
                     "YDB run interrupted. Verify the installation and query outcome before scheduling another run."},
                     job["revision"])
@@ -416,7 +441,7 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,halted,auto_resolve_conflicts,allow_local_builds,
+        config = self.one("""SELECT id,instance,parallelism,prorab_limit,halted,auto_resolve_conflicts,allow_local_builds,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
         settings = {row["role"]: row for row in self.rows("SELECT * FROM agent_settings")}
@@ -619,7 +644,7 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments,auto_merge,human_design_review
+                                  experiments,auto_merge,human_design_review,human_code_review,finding,autonomous
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def list_tasks(self, selector, include_merged):
@@ -652,7 +677,7 @@ class Store:
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,conflict_pull,pull_pins,pr_commits,
+        columns = """id,title,state,branch,revision,autonomous,conflict_pull,pull_pins,pr_commits,
                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
         if include_publications:
             # The first message is written by enqueue and records the approved starting SHA.
@@ -686,7 +711,7 @@ class Store:
         return [task for task in self.delivered_tasks(repository) if (task["id"], task["revision"]) not in merging]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,conflict_pull,pull_pins,pr_commits,
+        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,autonomous,conflict_pull,pull_pins,pr_commits,
                                   publication_branch,upstream_publication_branch,legacy_publication_branch
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)
@@ -740,8 +765,11 @@ class Store:
         return merged
 
     def mark_task_merged(self, task_id, revision):
-        return self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
-                               (task_id, revision)).rowcount == 1
+        merged = self.db.execute("UPDATE tasks SET state='merged' WHERE id=? AND revision=? AND state='delivered'",
+                                 (task_id, revision)).rowcount == 1
+        if merged:
+            prorab.task_event(self, task_id, "merged", revision)
+        return merged
 
     def reserved_branches(self, repository):
         branches = self.rows("""SELECT branch,publication_branch,upstream_publication_branch,legacy_publication_branch FROM tasks
@@ -785,6 +813,8 @@ class Store:
                      task["revision"])
 
     def update_draft(self, task, values):
+        if task.get("finding") is not None:
+            raise Invalid("Managed drafts cannot be edited")
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
         values = draft_values(values)
@@ -811,11 +841,16 @@ class Store:
             return report
         return None
 
-    def turns(self, *, task=None, repository=None):
+    def turns(self, *, task=None, repository=None, generated=False):
+        scope = ""
+        order = "j.id"
+        if generated:
+            scope = "AND (j.investigation IS NOT NULL OR j.task IN (SELECT id FROM tasks WHERE finding IS NOT NULL))"
+            order = "(j.status='done'),j.id DESC LIMIT 100"
         turns = self.rows(f"""SELECT j.*, m.body AS proposal, ({SKIPPABLE_EXPERIMENT}) AS can_skip
                              FROM jobs j LEFT JOIN messages m
                                ON m.id=j.request_message AND j.stage='human_design_review' AND j.status='waiting_input'
-                             WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) ORDER BY j.id""",
+                             WHERE (? IS NULL OR j.task=?) AND (? IS NULL OR j.repository=?) {scope} ORDER BY {order}""",
                           task, task, repository, repository)
         for turn in turns:
             load_turn(turn)
@@ -858,6 +893,8 @@ class Store:
             return "not_found"
         if repository is not None and job["repository"] != repository:
             return "outside_repository"
+        if job["investigation"] is not None or job["uncertain"]:
+            return "managed_turn"
         if job["status"] != "failed":
             return "not_failed"
         # A retry keeps its turn ID. Only retry the failure observed at selection.
@@ -906,6 +943,10 @@ class Store:
         return [load_model_info(row) for row in rows] if include_model_info else rows
 
     def message(self, task_id, speaker, body, revision=None, job=None):
+        if task_id is None and job is not None:
+            owner = self.one("SELECT investigation FROM jobs WHERE id=?", job)["investigation"]
+            if owner is not None:
+                return prorab.event(self, owner, speaker, body, revision, job)
         # A resumed job can run with new settings. Keep the selection that produced each agent message.
         agent_job = job if speaker in AGENT_ROLES else None
         return self.db.execute("""INSERT INTO messages(task,job,speaker,body,revision,model_info)
@@ -917,23 +958,35 @@ class Store:
         return self.one("SELECT last_id FROM id_sequences WHERE name=?", name)["last_id"]
 
     def enqueue(self, task_id, stage, revision=None, request="", condition="", resume=None, *,
-                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None, cluster=None):
+                repository=None, merge_target=None, job_id=None, request_message=None, review_batch=None, cluster=None,
+                investigation=None, manual=False):
+        autonomous = investigation is not None
         if task_id is not None:
             task = self.task(task_id)
+            autonomous = task["autonomous"] and stage != "help" and not manual
+            if stage == "experiment" and autonomous:
+                prorab.check_permissions(prorab.state(self, task["repository"])["policy"], stage, cluster)
             if stage == "experiment" and not task["experiments"]:
                 raise Invalid("Experiments are disabled for this task")
             repository = task["repository"]
         if job_id is None:
             job_id = self.next_id("jobs")
-        human_review = stage == "human_design_review"
+        human_review = stage in ("human_design_review", "human_code_review")
         status = "waiting_input" if human_review else "queued"
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
                                             merge_target,request_message,review_batch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (job_id, task_id, stage, revision, request, condition, resume, repository, merge_target,
                          request_message, json.dumps(review_batch) if review_batch is not None else None, status))
+        if autonomous:
+            self.db.execute("UPDATE jobs SET investigation=?,autonomous=1 WHERE id=?", (investigation, job_id))
         if cluster is not None:
             self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
-        if human_review:
+        if stage == "human_code_review":
+            if not task["human_code_review"]:
+                # An unsolicited review is completed in this transaction without a scheduling pause.
+                return job_id
+            message = f"Waiting for human code review of revision {revision}."
+        elif human_review:
             message = f"Waiting for human review of design proposal in message #{request_message}."
         else:
             message = f"Queued {stage} turn #{job_id}."
@@ -947,9 +1000,12 @@ class Store:
         self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", revision, job)
         return issue
 
-    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None):
+    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None, skip_closed=False):
         row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
         if row["state"] != "open":
+            if skip_closed:
+                # Preserve a human decision made while publication was deferred.
+                return
             raise Invalid(f"Issue #{issue} is already {row['state']}")
         if state == "dismissed" and row["opener"] != speaker:
             raise Invalid(f"Only the {row['opener']} who opened issue #{issue} can dismiss it")
@@ -992,6 +1048,12 @@ class Store:
         return self.job(turn["id"])
 
     def delete_task(self, task_id):
+        prorab.task_event(self, task_id, "deleted")
+        self.db.execute("UPDATE findings SET status='deleted' WHERE task=?", (task_id,))
+        # A cancelled deployment may still be executing when its job disappears. The reservation
+        # is released only by confirmation of this exact run, even across a controller restart.
+        self.db.execute("""UPDATE reservations SET uncertain_repository=(SELECT repository FROM tasks WHERE id=?)
+                           WHERE job IN (SELECT id FROM jobs WHERE task=? AND autonomous=1)""", (task_id, task_id))
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
@@ -999,6 +1061,8 @@ class Store:
         return {"id": task_id}
 
     def command(self, cmd, data, workspace):
+        if cmd == "prorab":
+            return prorab.command(self, data)
         if cmd == "repos":
             return self.repositories()
         if cmd == "add-repo":
@@ -1008,9 +1072,17 @@ class Store:
             return self.register(workspace.repository_path(path))
         if cmd == "remove-repo":
             repository = self.select_repository(nonempty(data.get("repo"), "repo"))
+            current = prorab.state(self, repository)
+            if current["policy"]["enabled"]:
+                prorab.configure(self, current, {"enabled": False})
             self.db.execute("UPDATE repositories SET registered=0 WHERE path=?", (repository,))
             return {"repository": repository}
         if cmd == "config":
+            if "prorab_limit" in data:
+                limit = integer(data["prorab_limit"], "Prorab limit")
+                if limit < 0:
+                    raise Invalid("Prorab limit must be nonnegative")
+                self.db.execute("UPDATE settings SET prorab_limit=?", (limit,))
             if "limit" in data:
                 limit = integer(data["limit"], "limit")
                 if limit < 1:
@@ -1082,6 +1154,8 @@ class Store:
         if cmd in ("helper", "experiment", "cluster-experiment"):
             self.select_repository(task["repository"])
         if cmd == "helper":
+            if task["finding"] is not None and task["state"] == "draft":
+                raise Invalid("Managed drafts cannot be edited")
             return self.queue_helper(task_id, data)
         elif cmd == "priority":
             if task["state"] != "active":
@@ -1102,18 +1176,29 @@ class Store:
                 turn = self.job(turn_id)
                 # A resumed turn may ask again under the same ID. Only accept answers to this attempt.
                 if (turn["task"] != task_id or turn["status"] != "waiting_input" or turn["attempts"] != attempt
-                        or turn["stage"] == "human_design_review"):
+                        or turn["stage"] in ("human_design_review", "human_code_review")):
                     raise Invalid("This turn is no longer waiting for an answer to that question.")
                 revision = turn["revision"]
-            self.message(task_id, "user", body, revision, turn_id)
-            self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
-                               WHERE task=? AND status='waiting_input' AND stage!='human_design_review'
-                                 AND (? IS NULL OR id=?)""",
-                            (task_id, turn_id, turn_id))
+            elif "waiting" in data:
+                # A chat editor can stay open across a new question or a second attempt of the same turn.
+                waiting = self.rows("""SELECT id,attempts FROM jobs WHERE task=? AND status='waiting_input'
+                                       AND stage NOT IN ('human_design_review','human_code_review') ORDER BY id""", task_id)
+                if data["waiting"] != waiting:
+                    raise Invalid("The waiting questions changed. Check who will receive your message before resending.")
+            resumed = self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
+                                         WHERE task=? AND status='waiting_input'
+                                           AND stage NOT IN ('human_design_review','human_code_review')
+                                           AND (? IS NULL OR id=?)""", (task_id, turn_id, turn_id))
+            if resumed.rowcount:
+                self.message(task_id, "user", body, revision, turn_id)
+            else:
+                self.queue_helper(task_id, data, revision=revision)
         elif cmd == "review-design":
             return self.review_design(task, data)
         elif cmd == "review-line":
             return self.review_line(task, data)
+        elif cmd == "review-code":
+            return self.review_code(task, data)
         elif cmd == "issue":
             self.open_user_issue(task, data.get("message"))
         elif cmd in ("dismiss", "resolve"):
@@ -1131,7 +1216,7 @@ class Store:
                 raise Invalid("Follow-up experiments need a delivered revision")
             self.enqueue(task_id, "experiment", task["revision"],
                          nonempty(data.get("scenario"), "scenario"),
-                         nonempty(data.get("pass_condition"), "pass condition"), cluster=requirements)
+                         nonempty(data.get("pass_condition"), "pass condition"), cluster=requirements, manual=True)
         else:
             raise Invalid("Unknown command")
         return self.task(task_id)
@@ -1141,31 +1226,90 @@ class Store:
             raise Invalid("Open a new task for findings after delivery")
         return self.new_issue(task["id"], "user", body, revision=revision)
 
-    def review_line(self, task, data):
+    def check_comparison(self, task, data):
         # Check both ends of the displayed comparison in the same transaction as the write.
         self.select_repository(task["repository"])
-        if (task["state"] == "draft" or task["base"] == task["revision"]
+        if (task["state"] == "draft"
                 or data.get("base") != task["base"] or data.get("revision") != task["revision"]):
-            raise Invalid("The comparison changed. Reopen the line on the current diff.")
+            raise Invalid("The comparison changed. Review the current diff.")
+
+    def line_comment(self, task, data):
+        if not isinstance(data, dict) or task["base"] == task["revision"]:
+            raise Invalid("Choose a line on the current diff.")
         side = data.get("side")
         line = integer(data.get("line"), "line")
+        end = integer(data.get("end_line", line), "end_line")
         path = data.get("path")
         if not isinstance(path, str) or not path:
             raise Invalid("Choose a file in the diff.")
         if path != path.strip():
             path = json.dumps(path, ensure_ascii=False)
-        if side not in ("base", "revision") or line < 1:
-            raise Invalid("Choose a line on the base or revision side of the diff.")
+        if side not in ("base", "revision") or line < 1 or end < line:
+            raise Invalid("Choose a line or increasing range on one side of the diff.")
         message = nonempty(data.get("message"), "message")
         location = f"{side} {task[side]}"
         if side == "base":
             location += f", removed in {task['revision']}"
-        body = f"{path}:{line} ({location})\n{message}"
+        lines = str(line) if line == end else f"{line}-{end}"
+        return f"{path}:{lines} ({location})\n{message}"
+
+    def review_line(self, task, data):
+        self.check_comparison(task, data)
+        body = self.line_comment(task, data)
         if data.get("action") == "helper":
             return self.queue_helper(task["id"], {"message": body}, revision=task["revision"])
         if data.get("action") != "issue":
             raise Invalid("Choose whether to ask the helper or open an issue.")
         return {"issue": self.open_user_issue(task, body, revision=task["revision"])}
+
+    def review_code(self, task, data):
+        self.check_comparison(task, data)
+        task_id = task["id"]
+        revision = task["revision"]
+        if task["state"] != "active":
+            raise Invalid("Only active tasks can receive code reviews.")
+        turn_id = None
+        if task["human_code_review"]:
+            turn_id = integer(data.get("job"), "job")
+            turn = self.job(turn_id)
+            if (turn["task"] != task_id or turn["stage"] != "human_code_review"
+                    or turn["status"] != "waiting_input" or turn["revision"] != revision):
+                raise Invalid("This code review is no longer pending.")
+        elif data.get("job") is not None or task["base"] == revision:
+            raise Invalid("Review the current task diff.")
+
+        decision = data.get("decision")
+        comments = data.get("comments", [])
+        summary = data.get("message", "")
+        if decision not in ("approve", "changes") or not isinstance(comments, list) or not isinstance(summary, str):
+            raise Invalid("Choose approve or changes and provide a list of comments and a text summary.")
+        feedback = [self.line_comment(task, comment) for comment in comments]
+        if summary.strip():
+            feedback.insert(0, summary.strip())
+        if decision == "changes" and not feedback:
+            raise Invalid("Explain the requested changes in a comment or summary.")
+
+        if turn_id is None:
+            turn_id = self.enqueue(task_id, "human_code_review", revision)
+        comparison = f"revision {revision} against base {task['base']}"
+        issues = []
+        if decision == "changes":
+            issues = [self.new_issue(task_id, "user", body, turn_id, revision=revision) for body in feedback]
+            numbers = ", ".join(f"#{issue}" for issue in issues)
+            message = f"Requested changes to {comparison}. See issues {numbers}."
+        else:
+            message = "\n\n".join([f"Approved {comparison}.", *feedback])
+        self.message(task_id, "user", message, revision, turn_id)
+        self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=? WHERE id=?",
+                        (decision, revision, turn_id))
+        # An optional review during normal processing goes through the existing issue handoff.
+        # Only a paused workflow needs a new turn here.
+        if task["human_code_review"]:
+            if issues:
+                self.enqueue(task_id, "implement", revision, "Address the open issues from human code review.")
+            else:
+                self.enqueue(task_id, "code_review", revision)
+        return {"decision": decision, "revision": revision, "issues": issues}
 
     def queue_helper(self, task, data, *, revision=None):
         request = nonempty(data.get("message"), "message")
@@ -1177,7 +1321,10 @@ class Store:
         self.message(task, "user", request, revision, job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None):
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None,
+              submitting=()):
+        if config is None:
+            config = self.config()
         if active_stages is None:
             active_stages = [row["stage"] for row in self.rows(
                 "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
@@ -1186,7 +1333,7 @@ class Store:
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
                  active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
-            SELECT j.* FROM jobs j LEFT JOIN tasks t ON j.task=t.id
+            SELECT j.*,coalesce(t.priority,0) priority,t.auto_merge merge_requested FROM jobs j LEFT JOIN tasks t ON j.task=t.id
             JOIN repositories r ON r.path=j.repository
             WHERE j.status='queued' AND r.registered=1 AND j.retry_at<=?
               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
@@ -1201,7 +1348,7 @@ class Store:
         """, (*deleting, *active_ids, time(), "help" not in active_stages,
               active_stages.count("experiment") < build_slots))
         inventory = None
-        for row in candidates:
+        for row in prorab.candidates(self, (dict(item) for item in candidates), active_ids, config, submitting):
             if row["cluster"] is None:
                 break
             if inventory is None:
@@ -1213,29 +1360,41 @@ class Store:
         else:
             return None
         model_info = None
-        if row["stage"] != "auto_merge":
-            if config is None:
-                config = self.config()
+        if row["autonomous"]:
+            self.db.execute("UPDATE settings SET prorab_cursor=?", (row["repository"],))
+        if row["pending_review"]:
+            # Verification resumes without launching another agent.
+            model_info = row["model_info"]
+        elif row["stage"] not in ("auto_merge", "prorab_submit", "update_pull"):
             role = ROLES[row["stage"]]
             model_info = json.dumps({name: config[field][role] for field, name in MODEL_FIELDS.items()})
         self.db.execute("""UPDATE jobs SET status='running',attempts=attempts+1,retry_at=0,error=NULL,
                            model_info=? WHERE id=?""", (model_info, row["id"]))
-        return self.job(row["id"])
+        job = self.job(row["id"])
+        if row["pending_review"]:
+            job["pending_review"] = json.loads(row["pending_review"])
+        if job["autonomous"]:
+            job["policy_version"] = prorab.state(self, job["repository"])["version"]
+        if job["stage"] == "prorab":
+            job["investigation_version"] = prorab.investigation(self, job["repository"], job["investigation"])["version"]
+        return job
 
     def record_launch_settings(self, job, settings):
         info = {**job["model_info"], **settings}
         self.db.execute("""UPDATE jobs SET model_info=? WHERE id=? AND attempts=? AND status='running'""",
                         (json.dumps(info), job["id"], job["attempts"]))
 
-    def next_retry_at(self, *, deleting=(), active_ids=()):
+    def next_retry_at(self, *, deleting=(), active_ids=(), after=0):
         return self.one(f"""WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
                                  active(id) AS (VALUES (NULL){", (?)" * len(active_ids)})
                             SELECT min(j.retry_at) AS retry_at FROM jobs j JOIN repositories r ON r.path=j.repository
-                            WHERE j.status='queued' AND r.registered=1 AND j.retry_at>0
+                            WHERE j.status='queued' AND r.registered=1 AND j.retry_at>?
                               AND NOT EXISTS (SELECT 1 FROM deleting WHERE task=j.task)
-                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids)["retry_at"]
+                              AND NOT EXISTS (SELECT 1 FROM active WHERE id=j.id)""", *deleting, *active_ids, after)["retry_at"]
 
     def context(self, job):
+        if job.get("investigation") is not None:
+            return prorab.context(self, job)
         task_id = job["task"]
         history = self.chat(task_id, helper_turn=job["id"] if job["stage"] == "help" else None,
                             include_model_info=False)
@@ -1302,9 +1461,10 @@ class Store:
                          "someone retargeting the PR during the request.",
                          job["revision"], job["id"])
 
-    def defer_auto_merge(self, job, retry_at, reason):
-        self.db.execute("UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=? WHERE id=? AND status='running'",
-                        (retry_at, reason, job["id"]))
+    def defer_publication(self, job, retry_at, reason, pending_review=None):
+        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=?,pending_review=?
+                           WHERE id=? AND status='running'""",
+                        (retry_at, reason, json.dumps(pending_review) if pending_review else None, job["id"]))
 
     def has_open_issues(self, task, *, after_review=None):
         closing = set()
@@ -1326,6 +1486,8 @@ class Store:
     def finish(self, job, result, revision, *, draft_snapshot=None, delivery_conflict_target=None,
                reconciliation_job_id=None):
         """Record the result and return the queued job ID for delivery reconciliation."""
+        if job.get("investigation") is not None:
+            return prorab.finish_experiment(self, job, result)
         task = job["task"]
         turn = job["id"]
         stage = job["stage"]
@@ -1361,7 +1523,8 @@ class Store:
             thread_message += "\n\nSuggested answers\n" + "\n".join(f"- {option}" for option in options)
         message_id = self.message(task, role, f"[{action}] {thread_message}", revision, turn)
         checks = result.get("author_checks") if stage == "implement" and action == "submit" else None
-        self.db.execute("UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=? WHERE id=?",
+        self.db.execute("""UPDATE jobs SET status='done',error=NULL,outcome=?,result_revision=?,author_checks=?,
+                           pending_review=NULL WHERE id=?""",
                         (action, revision, json.dumps(checks) if checks else None, turn))
         if stage == "help":
             return
@@ -1381,7 +1544,7 @@ class Store:
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
-                                 turn, decision_message=message_id)
+                                 turn, decision_message=message_id, skip_closed="pending_review" in job)
         if action == "input":
             self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
                             (revision, request, turn))
@@ -1391,6 +1554,8 @@ class Store:
         elif action == "submit":
             if stage == "design":
                 self.enqueue(task, "design_review", revision, request_message=message_id)
+            elif self.task(task)["human_code_review"]:
+                self.enqueue(task, "human_code_review", revision)
             else:
                 self.enqueue(task, "code_review", revision)
         elif action == "propose_design":
@@ -1419,9 +1584,14 @@ class Store:
                                     merge_target=delivery_conflict_target, job_id=reconciliation_job_id)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
+                prorab.task_event(self, task, "delivered", revision, turn)
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)
                 if self.task(task)["auto_merge"]:
                     self.enqueue(task, "auto_merge", revision)
                 if result.get("followup_scenario"):
-                    self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"],
-                                 cluster=result.get("cluster"))
+                    try:
+                        self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"],
+                                     cluster=result.get("cluster"))
+                    except prorab.PermissionDenied as error:
+                        # The optional experiment has its own authority check, independent of delivery.
+                        self.message(task, "scheduler", f"Skipped follow-up experiment. {error}", revision, turn)

@@ -29,7 +29,7 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
 from zavod.runner import Control, Runner, prompt, reported_model_settings
 from zavod.service import Service
 from zavod.store import Store
-from zavod.workspace import Workspace, alternate_task_branch, git
+from zavod.workspace import Workspace, alternate_task_branch, git, registered_worktree
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
@@ -576,6 +576,110 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.store.chat(task_id)[-1]["revision"], revision)
         self.assertEqual(self.store.task(task_id)["revision"], "c" * 40)
 
+    def test_chat_routes_to_helper_or_the_displayed_questions_but_never_both(self):
+        task = self.submit("Route discussion")["id"]
+        self.cmd("reply", task=task, message="Explain this task", waiting=[])
+        author, helper = self.store.turns(task=task)
+        self.assertEqual((helper["stage"], helper["request"]), ("help", "Explain this task"))
+        with self.store.db:
+            question = self.store.claim(1)
+            self.store.finish(question, dict(action="input", message="Which?", input_options=["A", "B"]),
+                              question["revision"])
+        self.assertEqual(question["id"], author["id"])
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, message="Another helper request", waiting=[])
+        waiting = [dict(id=author["id"], attempts=1)]
+        self.cmd("reply", task=task, message="A", waiting=waiting)
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, message="A", waiting=waiting)
+        self.assertEqual([(turn["stage"], turn["status"]) for turn in self.store.turns(task=task)],
+                         [("implement", "queued"), ("help", "queued")])
+        self.assertEqual([msg["body"] for msg in self.store.chat(task) if msg["speaker"] == "user"],
+                         ["Explain this task", "A"])
+
+    def test_review_batch_during_automated_review_uses_the_existing_issue_handoff(self):
+        task = self.submit("Review during automation")
+        revision = "b" * 40
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+            review = self.store.claim(1)
+        comparison = dict(task=task["id"], base=task["base"], revision=revision)
+        comment = dict(path="file", side="revision", line=4, end_line=6, message="Check these together")
+        helper = self.cmd("review-line", **comparison, **comment, action="helper")
+        self.assertIn(f"file:4-6 (revision {revision})", helper["request"])
+        self.cmd("review-code", **comparison, decision="approve", comments=[comment])
+        self.assertFalse(self.store.issues(task["id"]))
+        self.assertIn(helper["request"], self.store.chat(task["id"])[-1]["body"])
+        self.cmd("review-code", **comparison, decision="changes", comments=[comment], message="Handle missing rows")
+        self.assertEqual(len(self.store.issues(task["id"])), 2)
+        self.assertEqual([turn["outcome"] for turn in self.store.turns() if turn["stage"] == "human_code_review"],
+                         ["approve", "changes"])
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Reviewed"), revision)
+        self.assertEqual([turn["stage"] for turn in self.store.turns() if turn["status"] == "queued"],
+                         ["help", "implement"])
+
+    def test_human_code_review_survives_restart_and_pins_an_atomic_batch_to_the_reviewed_turn(self):
+        task = self.cmd("draft", title="Check human feedback", human_code_review=True)["id"]
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task, human_code_review=False)
+        base = self.cmd("submit", task=task, human_code_review=True)["base"]
+        self.service.start()
+        self.wait_idle()
+        author, review = self.cmd("show", task=task)["turns"]
+        revision = author["result_revision"]
+        self.assertEqual((review["stage"], review["status"], review["revision"]),
+                         ("human_code_review", "waiting_input", revision))
+        self.close_store()
+        self.open_store()
+        self.cmd("reply", task=task, message="Explain this diff.")
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, job=review["id"], attempt=0, message="Approved")
+        helper = self.cmd("show", task=task)["turns"][-1]
+        self.assertEqual((helper["stage"], helper["request"], helper["revision"]),
+                         ("help", "Explain this diff.", revision))
+        self.assertEqual(self.store.job(review["id"])["status"], "waiting_input")
+        comments = [dict(path="feature", side="revision", line=1, message="Handle empty input"),
+                    dict(path="old", side="base", line=3, end_line=5, message="Keep the fallback")]
+        request = dict(task=task, base=base, revision=revision, job=review["id"], decision="changes", comments=comments)
+        before = self.cmd("show", task=task), self.store.chat(task)
+        for invalid in [dict(base="other"), dict(revision="other"), dict(job=helper["id"]), dict(comments=[]),
+                        dict(decision="other"), dict(comments=[comments[0], None]),
+                        *(dict(comments=[comments[0], dict(comments[1], end_line=end)]) for end in (2, True, "4"))]:
+            with self.assertRaises(Invalid):
+                self.cmd("review-code", **{**request, **invalid})
+        self.assertEqual((self.cmd("show", task=task), self.store.chat(task)), before)
+        result = self.cmd("review-code", **request)
+        issues = self.store.issues(task)
+        self.assertEqual(result["issues"], [issue["id"] for issue in issues])
+        self.assertEqual([issue["opener"] for issue in issues], ["user", "user"])
+        self.assertIn(f"old:3-5 (base {base}, removed in {revision})", issues[1]["body"])
+        self.assertEqual(self.store.job(review["id"])["outcome"], "changes")
+        with self.assertRaises(Invalid):
+            self.cmd("review-code", **request)
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task)
+        revised = detail["turns"][-1]
+        self.assertEqual((revised["stage"], revised["status"]), ("human_code_review", "waiting_input"))
+        self.assertNotEqual(revised["revision"], revision)
+        self.assertEqual(self.store.job(helper["id"])["outcome"], "reply")
+        self.assertEqual([msg["body"] for msg in self.store.chat(task)
+                          if msg["job"] == helper["id"] and msg["speaker"] == "user"], ["Explain this diff."])
+        with self.assertRaises(Invalid):
+            self.cmd("review-code", **dict(request, decision="approve", job=revised["id"]))
+        self.cmd("review-code", task=task, base=base, revision=revised["revision"], job=revised["id"],
+                 decision="approve", message="Looks good", comments=[comments[0]])
+        self.wait_idle()
+        detail = self.cmd("show", task=task)
+        self.assertEqual(detail["state"], "delivered")
+        self.assertEqual([turn["stage"] for turn in detail["turns"]][-3:],
+                         ["implement", "human_code_review", "code_review"])
+        self.assertEqual(self.store.job(revised["id"])["result_revision"], detail["revision"])
+        self.assertEqual([issue["state"] for issue in detail["issues"]], ["resolved", "resolved"])
+        self.assertIn("Looks good", next(msg["body"] for msg in self.store.chat(task)
+                                         if msg["job"] == revised["id"] and msg["speaker"] == "user"))
+
     def test_draft_title_is_generated_and_used_for_submission(self):
         description = "\n  Handle   empty input\nReturn an empty result."
         task = self.cmd("draft", description=description)
@@ -1116,6 +1220,668 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("merge-branch", **request)
 
+    def add_python_module(self):
+        (self.repo / "task_module.py").write_text("value = 1\n")
+        (self.repo / ".gitignore").write_text("__pycache__/\n*.pyc\nsettings.local\n")
+        git(self.repo, "add", ".gitignore", "task_module.py")
+        git(self.repo, "commit", "-qm", "Add Python module")
+
+    def test_manual_merge_cleans_up_after_python_checks(self):
+        self.check_python_worktree_cleanup(automatic=False)
+
+    def test_automatic_merge_cleans_up_after_python_checks(self):
+        self.check_python_worktree_cleanup(automatic=True)
+
+    def check_python_worktree_cleanup(self, *, automatic):
+        self.add_python_module()
+        hook = self.repo / ".git/hooks/pre-commit"
+        hook.write_text("#!/bin/sh\nexec python3 -c 'import task_module'\n")
+        hook.chmod(0o755)
+        draft = self.cmd("draft", title="Run Python checks", auto_merge=automatic)
+        task = self.cmd("submit", task=draft["id"])
+        with patch.dict(os.environ, PYTHONDONTWRITEBYTECODE="", PYTHONPYCACHEPREFIX=""):
+            self.service.start()
+            self.wait_idle()
+        if not automatic:
+            revision = self.store.task(task["id"])["revision"]
+            self.cmd("merge-branch", repo="source", task=task["id"], revision=revision, base="main", project=None)
+        merged = self.store.task(task["id"])
+        self.assertEqual(merged["state"], "merged", self.cmd("jobs"))
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), merged["revision"])
+        self.assertFalse(self.ws.task_worktree(task).exists())
+        registrations = git(self.repo, "worktree", "list", "--porcelain").splitlines()
+        self.assertNotIn(f"branch refs/heads/{task['branch']}", registrations)
+
+    def test_retry_merged_cleanup_preserves_old_bytecode_until_cleared(self):
+        self.add_python_module()
+        task = self.submit("Old Python checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        # Simulate a checkout from before Zavod recorded ownership.
+        self.ws.worktree_record(task).unlink()
+        (Path(git(worktree, "rev-parse", "--absolute-git-dir")) / "zavod-owner").unlink()
+        subprocess.run([sys.executable, "-E", "-c", "import task_module"], cwd=worktree, check=True)
+        cache, = (worktree / "__pycache__").glob("task_module.*.pyc")
+        contents = cache.read_bytes()
+        self.assertEqual(git(worktree, "status", "--porcelain"), "")
+        self.assertEqual(git(worktree, "ls-files", "--others"), str(cache.relative_to(worktree)))
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        with self.assertLogs("zavod.service", level="WARNING") as warnings:
+            self.cmd("repository-status", repo="source")
+            kept = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIn(cache.name, warnings.output[0])
+        self.assertEqual(kept["outcome"], "kept")
+        self.assertIn(cache.name, kept["reason"])
+        self.assertEqual(cache.read_bytes(), contents)
+        merged = self.cmd("show", task=task["id"])
+        self.assertEqual(merged["state"], "merged")
+        cache.unlink()
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "removed")
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "absent")
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), merged["revision"])
+
+    def test_cleanup_retry_rejects_unmerged_tasks_and_rechecks_after_waiting(self):
+        task = self.submit("Delete during retry")
+        worktree = self.ws.task_worktree(task)
+        with self.assertRaises(Invalid):
+            self.cmd("cleanup-worktree", task=task["id"])
+        self.service.start()
+        self.wait_idle()
+        with self.assertRaises(Invalid):
+            self.cmd("cleanup-worktree", task=task["id"])
+        git(self.repo, "worktree", "lock", str(worktree))
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        git(self.repo, "worktree", "unlock", str(worktree))
+
+        @contextmanager
+        def delete_before_lock():
+            self.cmd("delete", task=task["id"])
+            yield
+
+        with (patch.dict(self.service.repository_locks, {str(self.repo): delete_before_lock()}),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "kept")
+        with self.assertRaises(Invalid):
+            self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(git(worktree, "branch", "--show-current"), task["branch"])
+
+    def test_cleanup_retry_preserves_replaced_checkout_and_late_branch_switch(self):
+        task = self.submit("Keep another checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        blocker = worktree / "notes"
+        blocker.write_text("local")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        blocker.unlink()
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(worktree), str(saved))
+        git(self.repo, "clone", "-q", "--branch", task["branch"], str(self.repo), str(worktree))
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "kept")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), git(saved, "rev-parse", "HEAD"))
+        worktree.rename(self.root / "clone")
+        git(self.repo, "worktree", "move", str(saved), str(worktree))
+
+        def switch_after_check(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if checkout != worktree:
+                git(checkout, "switch", "-qc", "local")
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=switch_after_check),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "kept")
+        self.assertEqual(git(worktree, "branch", "--show-current"), "local")
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+
+    def test_cleanup_retry_preserves_a_replacement_on_the_same_branch_after_restart(self):
+        task = self.submit("Keep a replacement linked checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        (worktree / "notes").write_text("private")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        merged = self.cmd("show", task=task["id"])
+        self.close_store()
+        self.open_store()
+
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(worktree), str(saved))
+        git(saved, "switch", "--detach")
+        git(self.repo, "worktree", "add", str(worktree), task["branch"])
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn("original", result["reason"])
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), merged["revision"])
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual((saved / "notes").read_text(), "private")
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
+        # A legacy task has no token. The replacement's private HEAD log
+        # must not be mistaken for the original task's shared branch log.
+        self.ws.worktree_record(task).unlink()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn("Cannot verify", result["reason"])
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+
+    def test_first_author_rejects_an_occupied_path_until_the_checkout_is_moved(self):
+        task = self.submit("Occupied checkout")
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "worktree", "add", str(worktree), task["branch"])
+        self.service.start()
+        self.wait_idle()
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual(turn["status"], "failed")
+        self.assertNotIn("worktree lock --reason", turn["error"])
+        self.assertFalse((worktree / "feature").exists())
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), task["base"])
+
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(worktree), str(saved))
+        git(saved, "switch", "--detach")
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        self.cmd("repository-status", repo="source")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertFalse(worktree.exists())
+        self.assertEqual(git(saved, "rev-parse", "HEAD"), task["base"])
+
+    def test_legacy_design_approval_resumes_after_worktree_confirmation(self):
+        draft = self.cmd("draft", title="Upgrade during design review", human_design_review=True)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        proposal = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual(proposal["stage"], "human_design_review")
+        self.reopen_without_worktree_owner(task)
+        self.cmd("review-design", task=task["id"], job=proposal["id"], decision="approve")
+        self.service.start()
+        self.confirm_legacy_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        self.cmd("repository-status", repo="source")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertFalse(self.ws.task_worktree(task).exists())
+
+    def test_legacy_interrupted_author_resumes_with_partial_work_after_confirmation(self):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.reopen_without_worktree_owner(task)
+        self.service.start()
+        self.cmd("resume")
+        self.confirm_legacy_worktree(task)
+        self.assertEqual(git(self.repo, "show", f"{task['branch']}:partial"), "saved")
+
+    def claim_first_review(self, task):
+        with self.store.db:
+            author = self.store.claim(1)
+        result, revision = self.runner.run(self.store.context(author), Control())
+        with self.store.db:
+            self.store.finish(author, result, revision)
+            review = self.store.claim(1)
+        self.assertEqual((review["task"], review["stage"]), (task["id"], "code_review"))
+        return review
+
+    def test_legacy_review_after_conflict_resolution_resumes_after_confirmation(self):
+        task = self.submit("Upgrade after reconciliation")
+        review = self.claim_first_review(task)
+        (self.repo / "feature").write_text("incoming\n")
+        git(self.repo, "add", "feature")
+        git(self.repo, "commit", "-qm", "Conflicting main change")
+        target = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Ready"), review["revision"],
+                              delivery_conflict_target=target)
+            resolution = self.store.claim(1)
+        result, revision = self.runner.run(self.store.context(resolution), Control())
+        with self.store.db:
+            self.store.finish(resolution, result, revision)
+        self.assertEqual(self.store.task(task["id"])["base"], target)
+        self.reopen_without_worktree_owner(task, head=revision)
+        self.service.start()
+        self.confirm_legacy_worktree(task, stage="code_review")
+        self.assertEqual(self.store.task(task["id"])["revision"], revision)
+        self.assertEqual(git(self.repo, "show", f"{revision}:feature"), "implemented\nincoming")
+
+    def test_legacy_interrupted_second_checkpoint_resumes_after_confirmation(self):
+        task = self.submit("Upgrade during rework")
+        review = self.claim_first_review(task)
+        self.cmd("issue", task=task["id"], message="Revise feature")
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Ready"), review["revision"])
+            rework = self.store.claim(1)
+        _, revision = self.runner.run(self.store.context(rework), Control())
+        # Stop after the Git commit but before the database handoff.
+        self.assertNotEqual(revision, review["revision"])
+        self.assertEqual(self.store.task(task["id"])["revision"], review["revision"])
+        path = self.ws.task_worktree(task)
+        (path / "partial").write_text("saved")
+        self.reopen_without_worktree_owner(task, head=revision)
+        self.service.start()
+        self.confirm_legacy_worktree(task)
+        delivered = self.store.task(task["id"])["revision"]
+        self.assertEqual(self.store.job(rework["id"])["result_revision"], delivered)
+        self.assertEqual(git(path, "rev-parse", f"{delivered}^"), revision)
+        self.assertEqual(git(path, "show", f"{delivered}:feature"), "revised")
+        self.assertEqual(git(path, "show", f"{delivered}:partial"), "saved")
+
+    def test_legacy_confirmation_does_not_transfer_to_a_replacement(self):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.reopen_without_worktree_owner(task)
+        self.service.start()
+        self.cmd("resume")
+        turn, command = self.legacy_confirmation_request(task)
+        path = self.ws.task_worktree(task)
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(path), str(saved))
+        git(saved, "switch", "--detach")
+        git(self.repo, "worktree", "add", str(path), task["branch"])
+        subprocess.run(command, check=True)
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.job(turn["id"])["status"], "failed")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        self.assertFalse((path / "feature").exists())
+        self.assertEqual((saved / "partial").read_text(), "saved")
+
+    def reopen_without_worktree_owner(self, task, *, head=None):
+        self.close_store()
+        path = self.ws.task_worktree(task)
+        self.assertEqual(git(path, "rev-parse", "HEAD"), head or task["base"])
+        self.ws.worktree_record(task).unlink()
+        (Path(git(path, "rev-parse", "--absolute-git-dir")) / "zavod-owner").unlink()
+        self.open_store()
+
+    def legacy_confirmation_request(self, task, *, stage="implement"):
+        self.wait_idle()
+        turn = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((turn["stage"], turn["status"]), (stage, "failed"))
+        path = self.ws.task_worktree(task)
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        if git(path, "rev-parse", "HEAD") == task["base"]:
+            self.assertFalse((path / "feature").exists())
+        command = shlex.split(turn["error"].splitlines()[-1])
+        self.assertEqual(command[:6], ["git", "-C", str(self.repo), "worktree", "lock", "--reason"])
+        self.assertEqual(command[7:], [str(path)])
+        return turn, command
+
+    def confirm_legacy_worktree(self, task, *, stage="implement"):
+        turn, command = self.legacy_confirmation_request(task, stage=stage)
+        subprocess.run(command, check=True)
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.task(task["id"])["state"], "delivered", self.cmd("jobs"))
+        path = self.ws.task_worktree(task)
+        self.ws.read_worktree_owner(task).check_checkout(path, Path(git(path, "rev-parse", "--absolute-git-dir")))
+
+    def test_first_author_retry_does_not_claim_a_replacement_after_worktree_add(self):
+        task = self.submit("Keep the replacement checkout")
+        worktree = self.ws.task_worktree(task)
+
+        def replace_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                git(self.repo, "worktree", "unlock", str(worktree))
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+            return result
+
+        with patch("zavod.runner.git", replace_after_add):
+            self.service.start()
+            self.wait_idle()
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual(turn["status"], "failed")
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        self.close_store()
+        self.ws = Workspace(self.ws.state)
+        self.open_store()
+        self.cmd("retry", job=turn["id"])
+        with patch.object(self.runner, "invoke", wraps=self.runner.invoke) as invoke:
+            self.service.start()
+            self.wait_idle()
+            invoke.assert_not_called()
+        retried, = self.cmd("show", task=task["id"])["turns"]
+        self.assertEqual((retried["status"], retried["attempts"]), ("failed", 2))
+        self.assertFalse((worktree / "feature").exists())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+
+        # Even matching historical checkpoint evidence cannot undo the failed creation.
+        (worktree / "feature").write_text("private\n")
+        git(worktree, "add", "feature")
+        git(worktree, "commit", "-qm", f"Task {task['id']}: {task['title']}")
+        revision = git(worktree, "rev-parse", "HEAD")
+        self.assertTrue(self.ws.has_legacy_checkpoint(dict(task, revision=revision), worktree, registration, git))
+        with self.assertRaises(Invalid):
+            self.service.clean_task_checkout(dict(task, revision=revision), worktree, None)
+        self.assertFalse((registration / "zavod-owner").exists())
+        self.assertEqual(registered_worktree(registration), worktree)
+        self.assertEqual((worktree / "feature").read_text(), "private\n")
+
+    def test_review_does_not_claim_a_replacement_after_worktree_add(self):
+        self.check_replacement_after_worktree_add(locked=False)
+
+    def test_review_preserves_a_replacement_lock_after_worktree_add(self):
+        self.check_replacement_after_worktree_add(locked=True)
+
+    def check_replacement_after_worktree_add(self, *, locked):
+        task = self.submit("Recreate the review checkout")
+        self.service.start()
+        self.wait_idle()
+        task = self.store.task(task["id"])
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        owner = self.ws.read_worktree_owner(task)
+        git(self.repo, "worktree", "remove", str(worktree))
+        review = dict(stage="code_review", revision=task["revision"], merge_target=None)
+
+        def replace_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                # Replace even a locked checkout before prepare can pin either directory.
+                if (registration / "locked").exists():
+                    git(self.repo, "worktree", "unlock", str(worktree))
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+                if locked:
+                    git(self.repo, "worktree", "lock", "--reason", "private", str(worktree))
+            return result
+
+        with self.assertRaises(Invalid):
+            self.ws.prepare(task, review, replace_after_add)
+        self.assertEqual(self.ws.read_worktree_owner(task), owner)
+        self.assertEqual(Path(git(worktree, "rev-parse", "--absolute-git-dir")), registration)
+        self.assertFalse((registration / "zavod-owner").exists())
+        if locked:
+            self.assertEqual((registration / "locked").read_text().strip(), "private")
+            git(self.repo, "worktree", "unlock", str(worktree))
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), task["revision"])
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+
+    def test_legacy_cleanup_preserves_a_replacement_before_recording_ownership(self):
+        self.check_legacy_replacement(registration_only=False)
+
+    def test_legacy_cleanup_preserves_a_replaced_registration_for_the_same_directory(self):
+        self.check_legacy_replacement(registration_only=True)
+
+    def check_legacy_replacement(self, *, registration_only):
+        task = self.submit("Replace a legacy checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        self.ws.worktree_record(task).unlink()
+        (registration / "zavod-owner").unlink()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        blocker = worktree / "notes"
+        blocker.write_text("local")
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        blocker.unlink()
+        merged = self.cmd("show", task=task["id"])
+        self.assertEqual(merged["state"], "merged")
+        record = self.ws.record_worktree
+        registrations = None
+
+        def replace_before_record(*args, **kwargs):
+            nonlocal registrations
+            if registration_only:
+                saved = registration.rename(self.root / "saved")
+                shutil.copytree(saved, registration)
+            else:
+                git(self.repo, "worktree", "remove", str(worktree))
+                git(self.repo, "worktree", "add", str(worktree), task["branch"])
+            self.assertEqual(Path(git(worktree, "rev-parse", "--absolute-git-dir")), registration)
+            registrations = git(self.repo, "worktree", "list", "--porcelain")
+            return record(*args, **kwargs)
+
+        with (patch.object(self.ws, "record_worktree", replace_before_record),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(registrations)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        self.assertFalse((registration / "zavod-owner").exists())
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual((worktree / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(worktree, "rev-parse", "HEAD"), merged["revision"])
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
+    def test_cleanup_preserves_a_replacement_at_the_isolation_move(self):
+        self.check_cleanup_replacement(deregister=False)
+
+    def test_cleanup_preserves_a_replacement_at_deregistration(self):
+        self.check_cleanup_replacement(deregister=True)
+
+    def test_cleanup_preserves_a_replacement_at_gitfile_removal(self):
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/file").write_text("original")
+        git(self.repo, "add", "nested/file")
+        git(self.repo, "commit", "-qm", "Include a nested file")
+        task = self.submit("Replace the isolated directory at the last write")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        link = (worktree / ".git").read_bytes()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        blocker = worktree / "notes"
+        blocker.touch()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        blocker.unlink()
+        merged = self.cmd("show", task=task["id"])
+        other = self.root / "other"
+        git(self.repo, "worktree", "add", "--detach", str(other), task["base"])
+        (other / "nested/file").write_text("other edit")
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        (other / "settings.local").write_text("private")
+        other_registration = Path(git(other, "rev-parse", "--absolute-git-dir"))
+        saved = self.root / "saved"
+        isolated = None
+        other_link = None
+        rename = os.rename
+
+        def replace_at_gitfile(source, target, **kwargs):
+            nonlocal isolated, other_link
+            if Path(source).name == ".git" and isolated is None:
+                isolated = registered_worktree(registration)
+                isolated.rename(saved)
+                # A filesystem mover need not respect Git's worktree lock.
+                other.rename(isolated)
+                (other_registration / "gitdir").write_bytes(os.fsencode(isolated / ".git") + b"\n")
+                other_link = (isolated / ".git").read_bytes()
+            return rename(source, target, **kwargs)
+
+        with patch("os.rename", replace_at_gitfile), self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(isolated)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual((isolated / ".git").read_bytes(), other_link)
+        self.assertEqual(registered_worktree(other_registration), isolated)
+        self.assertEqual(git(isolated, "rev-parse", "HEAD"), task["base"])
+        self.assertEqual((isolated / "settings.local").read_text(), "private")
+        self.assertEqual((isolated / "nested/file").read_text(), "other edit")
+        self.assertFalse((isolated / "feature").exists())
+        self.assertEqual((saved / ".git").read_bytes(), link)
+        self.assertEqual((saved / "nested/file").read_text(), "original")
+        self.assertEqual((saved / "feature").read_text(), "implemented\n")
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
+    def check_cleanup_replacement(self, *, deregister):
+        task = self.submit("Replace a checkout during cleanup")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        git(self.repo, "worktree", "lock", str(worktree))
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        git(self.repo, "worktree", "unlock", str(worktree))
+        merged = self.cmd("show", task=task["id"])
+        saved = self.root / "saved"
+        rename = Path.rename
+        replacement = None
+        registrations = None
+
+        def replace_before_rename(source, destination):
+            nonlocal replacement, registrations
+            if replacement is None and source == (registration if deregister else worktree):
+                replacement = registered_worktree(registration)
+                # Simulate a competing mover already past Git's lock check.
+                git(self.repo, "worktree", "unlock", str(replacement))
+                if deregister:
+                    self.assertFalse(replacement.exists())
+                    git(self.repo, "worktree", "remove", str(replacement))
+                    # Reuse even the original administrative directory name.
+                    temporary = self.root / registration.name
+                    git(self.repo, "worktree", "add", str(temporary), task["branch"])
+                    git(self.repo, "worktree", "move", str(temporary), str(replacement))
+                    self.assertEqual(Path(git(replacement, "rev-parse", "--absolute-git-dir")), registration)
+                else:
+                    git(self.repo, "worktree", "move", str(worktree), str(saved))
+                    git(saved, "switch", "--detach")
+                    git(self.repo, "worktree", "add", str(worktree), task["branch"])
+                (replacement / "settings.local").write_text("private")
+                registrations = git(self.repo, "worktree", "list", "--porcelain")
+            return rename(source, destination)
+
+        with (patch.object(Path, "rename", replace_before_rename),
+              self.assertLogs("zavod.service", level="WARNING")):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(replacement)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertEqual((replacement / "settings.local").read_text(), "private")
+        self.assertEqual((replacement / "feature").read_text(), "implemented\n")
+        self.assertEqual(git(replacement, "rev-parse", "HEAD"), merged["revision"])
+        if not deregister:
+            self.assertEqual((saved / "feature").read_text(), "implemented\n")
+            self.assertEqual(list(worktree.parent.iterdir()), [worktree])
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
+
+    def test_cleanup_rechecks_ownership_after_isolation(self):
+        task = self.submit("Replace the checkout during cleanup")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        saved = self.root / "saved"
+        isolated = None
+
+        def replace_after_check(checkout, base, **kwargs):
+            nonlocal isolated
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if base == task["branch"] and checkout != worktree:
+                isolated = checkout
+                git(self.repo, "worktree", "move", str(checkout), str(saved))
+                git(saved, "switch", "--detach")
+                git(self.repo, "worktree", "add", str(checkout), task["branch"])
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=replace_after_check),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        self.assertIsNotNone(isolated)
+        self.assertFalse(worktree.exists())
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        for checkout in (saved, isolated):
+            self.assertIn(f"worktree {checkout}\n", registrations)
+            self.assertEqual((checkout / "feature").read_text(), "implemented\n")
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
+    def test_cleanup_retry_reports_failed_restoration(self):
+        task = self.submit("Lock the isolated checkout")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+
+        def lock_after_move(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if base == task["branch"] and checkout != worktree:
+                git(self.repo, "worktree", "lock", str(checkout))
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", side_effect=lock_after_move),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        isolated, = worktree.parent.iterdir()
+        self.assertFalse(worktree.exists())
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn(str(isolated), result["reason"])
+        self.assertIn("locked", result["reason"])
+        self.assertEqual((isolated / "feature").read_text(), "implemented\n")
+        self.assertIn("locked", git(self.repo, "worktree", "list", "--porcelain"))
+        git(self.repo, "worktree", "unlock", str(isolated))
+        git(self.repo, "worktree", "move", str(isolated), str(worktree))
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "removed")
+
+    def test_cleanup_retry_reports_failed_deregistration(self):
+        task = self.submit("Leave only a Git registration")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        isolated = None
+
+        def fail_remove(checkout, owner, worktree_lock):
+            nonlocal isolated
+            isolated = checkout
+            raise Invalid("Simulated deregistration failure")
+
+        with (patch("zavod.repositories.deregister_worktree", fail_remove),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.cmd("repository-status", repo="source")
+        self.assertIsNotNone(isolated)
+        self.assertFalse(worktree.exists())
+        self.assertFalse(isolated.exists())
+        self.close_store()
+        self.open_store()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(result["outcome"], "kept")
+        self.assertIn(str(isolated), result["reason"])
+        self.assertIn("registration", result["reason"])
+        self.assertIn(f"worktree {isolated}\n", git(self.repo, "worktree", "list", "--porcelain"))
+        git(self.repo, "worktree", "remove", "--", str(isolated))
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "absent")
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), result["revision"])
+        self.assertEqual(self.cmd("show", task=task["id"])["state"], "merged")
+
     def test_merge_preserves_a_task_worktree_advanced_during_integration(self):
         task = self.submit("Follow-up during merge")
         self.service.start()
@@ -1344,6 +2110,10 @@ class Harness(unittest.TestCase):
         settings.write_text("private")
         with self.assertLogs("zavod.service", level="WARNING"):
             self.cmd("repository-status", repo="source")
+            for task in (edited, locked, ignored):
+                result = self.cmd("cleanup-worktree", task=task["id"])
+                self.assertEqual(result["outcome"], "kept")
+                self.assertTrue(result["reason"])
         for task in (clean, edited, locked, ignored):
             self.assertEqual(self.store.task(task["id"])["state"], "merged")
         self.assertFalse(self.ws.task_worktree(clean).exists())
@@ -3232,10 +4002,9 @@ class Harness(unittest.TestCase):
         git(self.repo, "config", "includeIf.onbranch:main.path", "main-trust")
         git(self.repo, "config", "--file", str(metadata / "main-trust"), "gpg.ssh.revocationFile", ".git/revoked")
 
-        author = self.ws.state / "worktrees" / str(task["id"])
-        author.parent.mkdir()
         git(self.repo, "config", "extensions.worktreeConfig", "true")
-        git(self.repo, "worktree", "add", str(author), task["branch"])
+        turn, = self.cmd("show", task=task["id"])["turns"]
+        author = self.ws.prepare(task, turn, git)
         git(author, "config", "--worktree", "gpg.format", "ssh")
         git(author, "config", "--worktree", "user.signingKey", str(key))
         git(author, "config", "--worktree", "commit.gpgSign", "true")
@@ -9922,7 +10691,7 @@ signal.pause()
             self.assertIs(store.config()["auto_resolve_conflicts"], True)
             self.assertIs(store.config()["allow_local_builds"], True)
             self.assertEqual(store.config()["models"],
-                             dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper")))
+                             dict.fromkeys(("author", "reviewer", "sceptic", "experimenter", "helper", "prorab")))
             self.assertEqual(store.task(9)["repository"], str(self.repo))
             self.assertEqual(store.task(9)["branch"], "zavod/legacy/9")
             self.assertTrue(store.task(9)["experiments"])
@@ -10720,7 +11489,7 @@ signal.pause()
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})
         configured = self.cmd("config")
         self.assertEqual(configured["models"], {"author": "provider/author:v2", "reviewer": "review-test",
-                                                "sceptic": None, "experimenter": None, "helper": None})
+                                                "sceptic": None, "experimenter": None, "helper": None, "prorab": None})
         for invalid in (None, [], {"implement": "wrong-key"}, {"helper": 3}, {"helper": "two words"},
                         {"reviewer": "bad\0id"}, {"reviewer": "bad\ud800id"},
                         {"author": "changed", "reviewer": True}):

@@ -148,6 +148,16 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, _ = self.run_cli("--json", "list", responses=[[task]])
                 self.assertEqual((code, json.loads(stdout), stderr), (0, [task], ""))
 
+    def test_cleanup_worktree_reports_the_result_for_one_task(self):
+        for outcome in ("removed", "absent", "kept"):
+            result = {"task": 8, "outcome": outcome}
+            if outcome == "kept":
+                result["reason"] = "The worktree contains extra files."
+            code, stdout, stderr, bodies = self.run_cli("cleanup-worktree", "8", responses=[result],
+                                                       commands=["cleanup-worktree"])
+            self.assertEqual((code, stderr, bodies), (int(outcome == "kept"), "", [{"task": 8}]))
+            self.assertEqual(json.loads(stdout), result)
+
     def test_retry_one_turn_preserves_existing_request_and_response(self):
         queued = {"id": 8, "status": "queued", "attempts": 2}
         for options in ([], ["--json"]):
@@ -165,6 +175,17 @@ class CliTest(unittest.TestCase):
                                               responses=[{}], commands=["review-design"])
         self.assertEqual((code, stderr, bodies),
                          (0, "", [{"task": 5, "job": 12, "decision": "changes", "message": "Cover old inputs"}]))
+
+    def test_cli_enables_and_submits_human_code_review(self):
+        code, _, stderr, bodies = self.run_cli("edit", "5", "--human-code-review",
+                                              responses=[{"human_code_review": 1}], commands=["edit"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 5, "human_code_review": True}]))
+        comment = dict(path="file", side="base", line=3, end_line=6, message="Keep this")
+        code, _, stderr, bodies = self.run_cli("review-code", "5", "changes", "--job", "12", "--base", "a",
+                                              "--revision", "b", "--comment", json.dumps(comment),
+                                              responses=[{}], commands=["review-code"])
+        self.assertEqual((code, stderr, bodies), (0, "", [dict(task=5, job=12, base="a", revision="b",
+                                                              decision="changes", comments=[comment])]))
 
     def test_retry_selected_turns_returns_each_result_in_both_output_modes(self):
         turns = [{"id": 5, "attempts": 2, "status": "failed"},

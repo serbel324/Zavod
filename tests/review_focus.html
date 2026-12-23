@@ -157,7 +157,7 @@ async function exercise(markup, width) {
     check(visible(".quick-reply .hint")?.textContent.includes("#20"), "Show which turn a message will resume");
     tasks[0].turns[0].stage = "human_design_review";
     await refresh(4);
-    check(!visible(".quick-reply .hint"), "A message cannot approve a design");
+    check(visible(".quick-reply .hint")?.textContent.includes("helper"), "A message asks the helper during design review");
   } else {
     check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
     click(discussionTab);

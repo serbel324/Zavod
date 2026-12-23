@@ -47,6 +47,8 @@ def parser():
                          help="Require a design review before implementation")
         sub.add_argument("--human-design-review", action=argparse.BooleanOptionalAction, default=None,
                          help="Require a human to approve the design after automated review")
+        sub.add_argument("--human-code-review", action=argparse.BooleanOptionalAction, default=None,
+                         help="Pause for human approval before each automated code review")
         sub.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=None,
                          help="Allow scheduled experiments for this task (enabled by default)")
         sub.add_argument("--auto-merge", action=argparse.BooleanOptionalAction, default=None,
@@ -67,6 +69,7 @@ def parser():
     listing.add_argument("--needs-attention", action="store_true",
                          help="Show only tasks with failed turns or turns waiting for input")
     command("show", "Show a task, its issues and turns", True)
+    command("cleanup-worktree", "Retry safe worktree removal for a merged task, keeping its branch", True)
     command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
     command("chat", "Read the task thread or the global helper chat").add_argument("task", type=int, nargs="?")
@@ -74,11 +77,19 @@ def parser():
     helper.add_argument("message")
     helper.add_argument("--task", type=int, help="Include this task in the conversation")
     helper.add_argument("--repo", help=repo_help)
-    command("reply", "Add a message and wake a turn waiting for human input", True).add_argument("message")
+    command("reply", "Answer waiting agents or ask the helper", True).add_argument("message")
     review = command("review-design", "Decide a pending human design review", True)
     review.add_argument("job", metavar="TURN_ID", type=int)
     review.add_argument("decision", choices=("approve", "changes"))
     review.add_argument("--message", help="Feedback required when requesting changes")
+    review = command("review-code", "Submit a human review of a task comparison", True)
+    review.add_argument("decision", choices=("approve", "changes"))
+    review.add_argument("--job", type=int, help="Required for a pending human code review")
+    review.add_argument("--base", required=True, help="Full base commit ID")
+    review.add_argument("--revision", required=True, help="Full reviewed commit ID")
+    review.add_argument("--message", help="Review summary")
+    review.add_argument("--comment", dest="comments", action="append", type=json.loads,
+                        help="Repeatable JSON object with path, side, line, optional end_line and message")
     command("issue", "Open a blocking issue as the human", True).add_argument("message")
     for name in ("resolve", "dismiss"):
         sub = command(name, f"Record a human decision to {name} an issue", True)
@@ -99,6 +110,27 @@ def parser():
     command("model-catalog", "List Codex models, reasoning levels and fast mode support")
     config = command("config", "Identify the running server and view or update its shared settings")
     config.add_argument("--limit", type=int)
+    config.add_argument("--prorab-limit", type=int, help="Global autonomous worker limit (zero pauses new starts)")
+    prorab = command("prorab", "Inspect or direct a checkout's background investigations")
+    prorab.add_argument("action", nargs="?", default="show",
+                         choices=("show", "config", "enable", "disable", "pause", "resume", "run", "message", "open",
+                                  "advance", "memory", "investigate", "reject", "edit", "approve", "schedule"))
+    prorab.add_argument("--repo", required=True, help=repo_help)
+    prorab.add_argument("--version", type=int, help="Expected finding, memory or settings version from show")
+    prorab.add_argument("--investigation", type=int)
+    prorab.add_argument("--finding", type=int)
+    prorab.add_argument("--search", help="Filter event history")
+    prorab.add_argument("--before", type=int, help="Older events than this ID")
+    prorab.add_argument("--message", help="Direction, investigation subject or feedback")
+    prorab.add_argument("--memory", help="Replace shared Markdown at --version")
+    settings = prorab.add_argument_group("config")
+    settings.add_argument("--instructions")
+    settings.add_argument("--sources", nargs="*", help="GitHub owner/repo names. Pass an empty list to clear.")
+    for key in ("enabled", "paused", "code", "external", "local-experiments", "cluster-experiments", "submit", "auto-merge"):
+        settings.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
+    for key in ("cooldown", "exploration-cooldown", "max-tasks", "max-findings", "max-experiments"):
+        settings.add_argument("--" + key, type=int)
+    prorab.add_argument("--changes", type=json.loads, help="Finding edits as a JSON object for edit, approve or schedule")
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")
     config.add_argument("--allow-local-builds", action=argparse.BooleanOptionalAction, default=None,
@@ -198,6 +230,8 @@ def display(command, result, *, needs_attention=False):
         print(f"Parallel agent limit {result['parallelism']}, "
               f"scheduling {'halted' if result['halted'] else 'enabled'}")
         if command == "config":
+            if "prorab_limit" in result:
+                print(f"Prorab limit {result['prorab_limit']}")
             if "server_started_at" in result:
                 print(f"Server started: {result['server_started_at']}")
                 print(f"Server revision: {result.get('server_revision') or 'Unavailable'}")
@@ -256,6 +290,13 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "prorab":
+            settings = {key: body.pop(key) for key in list(body) if key not in
+                        ("action", "repo", "version", "investigation", "finding", "search", "before", "message", "memory", "changes")}
+            if settings:
+                if body["action"] != "config":
+                    raise ValueError("Use prorab config to change settings")
+                body["settings"] = settings
         if command == "experiment" and {"min_hosts", "label", "deployment", "slice"} & body.keys():
             if "deployment" not in body:
                 raise ValueError("--slice, --min-hosts and --label require --deployment ydb and a YQL scenario")
@@ -289,6 +330,8 @@ def main(argv=None):
                 if edits:
                     body[field] = edits
                     config_fields[field] = "agent model settings"
+            if "prorab_limit" in body:
+                config_fields["prorab_limit"] = "Prorab concurrency"
             if "auto_resolve_conflicts" in body:
                 config_fields["auto_resolve_conflicts"] = "automatic conflict resolution settings"
             if "allow_local_builds" in body:
@@ -307,9 +350,10 @@ def main(argv=None):
         if command in ("draft", "edit", "submit") and "auto_merge" in body:
             if result.get("auto_merge") != body["auto_merge"]:
                 raise ValueError("The server did not apply the requested automatic merge setting.")
-        if command in ("draft", "edit") and "human_design_review" in body:
-            if result.get("human_design_review") != body["human_design_review"]:
-                raise ValueError("The server did not save the requested human design review setting.")
+        if command in ("draft", "edit"):
+            for setting in ("human_design_review", "human_code_review"):
+                if setting in body and result.get(setting) != body[setting]:
+                    raise ValueError(f"The server did not save the requested {setting.replace('_', ' ')} setting.")
         if command in ("draft", "edit") and "experiments" in body:
             if "experiments" not in result:
                 raise ValueError("Upgrade or restart the Zavod server to enable task experiment settings.")
@@ -336,6 +380,8 @@ def main(argv=None):
         display(command, result, needs_attention=needs_attention)
     if command == "retry" and "results" in result:
         return int(any(row["outcome"] != "queued" for row in result["results"]))
+    if command == "cleanup-worktree":
+        return int(result["outcome"] == "kept")
     return 0
 
 

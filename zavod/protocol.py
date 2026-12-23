@@ -10,7 +10,7 @@ ROLES = {
     "design": "author", "implement": "author",
     "design_review": "reviewer", "code_review": "reviewer",
     "sceptic": "sceptic",
-    "experiment": "experimenter", "help": "helper",
+    "experiment": "experimenter", "help": "helper", "prorab": "prorab",
 }
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
 CHECK_OUTCOMES = ("passed", "failed", "blocked", "omitted")
@@ -26,6 +26,8 @@ ACTIONS = {
     "sceptic": ["assess"],
     "experiment": ["pass", "fail", "inconclusive"],
     "help": ["reply"],
+    "prorab": ["open", "inspect", "issues", "history", "experiment", "propose", "submit", "ask",
+               "continue", "wait", "done"],
 }
 
 
@@ -40,7 +42,8 @@ BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 def draft_values(data):
     values = {}
     # Draft helpers cannot change operator approval or merge settings.
-    for key, kind in (DRAFT_FIELDS | {"auto_merge": "boolean", "human_design_review": "boolean"}).items():
+    settings = {"auto_merge": "boolean", "human_design_review": "boolean", "human_code_review": "boolean"}
+    for key, kind in (DRAFT_FIELDS | settings).items():
         if key not in data:
             continue
         value = data[key]
@@ -117,6 +120,18 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
         "action": {"type": "string", "enum": actions},
         "message": {"type": "string"},
     }
+    if stage == "prorab":
+        def optional_object(fields):
+            return {"type": ["object", "null"], "properties": fields, "required": list(fields),
+                    "additionalProperties": False}
+
+        text = {"type": "string"}
+        fields.update(argument=text, memory={"type": ["string", "null"]},
+                      finding=optional_object({**{key: text for key in ("title", "description", "criteria", "impact", "evidence")},
+                                               "priority": {"type": "integer"},
+                                               **{key: {"type": "boolean"} for key in
+                                                  ("design", "human_design_review", "human_code_review",
+                                                   "experiments", "auto_merge")}}))
     if "input" in actions:
         fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if stage == "implement":
@@ -201,6 +216,26 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
     if result["action"] not in schema["properties"]["action"]["enum"]:
         raise Invalid("Invalid action for this role")
     nonempty(result["message"], "message")
+    if stage == "prorab":
+        action = result["action"]
+        if not isinstance(result["argument"], str) or (result["memory"] is not None and not isinstance(result["memory"], str)):
+            raise Invalid("Invalid Prorab argument or memory")
+        if action in ("open", "inspect", "issues", "history", "wait"):
+            nonempty(result["argument"], "argument")
+        elif result["argument"]:
+            raise Invalid("Unexpected argument")
+        if action in ("propose", "submit"):
+            fields = schema["properties"]["finding"]["properties"]
+            if not isinstance(result["finding"], dict) or result["finding"].keys() != fields.keys():
+                raise Invalid("Expected complete finding")
+            for key, field in fields.items():
+                if field["type"] == "string":
+                    nonempty(result["finding"][key], key)
+            draft_values(result["finding"])
+        elif result["finding"] is not None:
+            raise Invalid("Unexpected finding")
+        if action != "experiment" and result["pass_condition"]:
+            raise Invalid("Unexpected pass condition")
     if stage == "implement":
         validate_author_checks(result["author_checks"], result["action"])
     if "input_options" in result:

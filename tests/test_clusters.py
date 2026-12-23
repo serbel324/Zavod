@@ -715,6 +715,57 @@ class ClusterTest(unittest.TestCase):
         self.refresh()
         self.assertEqual(self.claim()["id"], next_job)
 
+    def test_deleted_autonomous_run_blocks_another_cluster_until_exact_recovery(self):
+        task = self.store.task(self.task())
+        repo = task["repository"]
+        revision = task["revision"]
+        self.service.command("prorab", dict(repo=repo, action="config", settings=dict(
+            enabled=True, instructions="Measure latency", code=True, cluster_experiments=True, max_experiments=2, cooldown=0)))
+        request = dict(action="experiment", message="SELECT 42 AS answer;", pass_condition="42",
+                       argument="", memory=None, cluster=REQUEST, finding=None)
+        with patch.object(self.runner, "run", return_value=(request, revision)):
+            self.service.plan(self.claim(), Control(), None)
+        queued = self.store.one("SELECT id FROM jobs WHERE stage='experiment'")["id"]
+        # A generated task's review follow-up has priority over the queued investigation.
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET autonomous=1 WHERE id=?", (task["id"],))
+            followup = self.store.enqueue(task["id"], "experiment", revision, request["message"],
+                                          request["pass_condition"], cluster=REQUEST)
+        first = self.create(1, 2)
+        self.create(3, 4, name="Spare")
+        interrupted = self.claim()
+        self.assertEqual(interrupted["id"], followup)
+        self.assertEqual(interrupted["assignment"]["name"], "Pair")
+        # Restart with an in-flight reservation from before the recovery marker migration.
+        with self.store.db:
+            self.store.db.execute("ALTER TABLE reservations DROP COLUMN uncertain_repository")
+        self.close()
+        self.open()
+        self.assertTrue(self.store.job(followup)["uncertain"])
+        self.service.command("delete", {"task": task["id"]})
+        self.close()
+        self.open()
+        self.refresh()
+        self.assertEqual(self.service.view({"page": "clusters"})["clusters"][1]["status"], "available")
+        with self.assertRaises(Invalid):
+            self.service.command("confirm-cluster-cleanup", {**first, "run": "stale"})
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.store.job(queued)["attempts"], 0)
+        snapshot = self.service.command("prorab", dict(repo=repo))
+        waiting = next(turn for turn in snapshot["turns"] if turn["id"] == queued)
+        self.assertIn("Reconcile", waiting["waiting"])
+        self.service.command("prorab", dict(repo=repo, action="open", message="Repeat the measurement"))
+        planner = self.claim()
+        control = Control()
+        self.service.active[planner["id"]] = (planner, control)
+        with patch.object(self.runner, "run", return_value=(request, revision)):
+            self.service.work(planner, control, self.store.config())
+        self.assertEqual(self.store.job(planner["id"])["status"], "failed")
+        self.assertEqual(self.store.rows("SELECT id FROM jobs WHERE stage='experiment'"), [{"id": queued}])
+        self.service.command("confirm-cluster-cleanup", {**first, "run": interrupted["assignment"]["run"]})
+        allowed = self.claim()
+        self.assertEqual((allowed["id"], allowed["revision"], allowed["request"]), (queued, revision, request["message"]))
+
     def test_old_dedicated_cluster_does_not_authorize_ydb_or_reinterpret_old_scenario(self):
         self.create(1, 2)
         task = self.task()
@@ -852,6 +903,46 @@ class ClusterTest(unittest.TestCase):
             self.assertEqual(len(self.calls.read_text().splitlines()), 1)
             self.close()
         self.open()
+
+    def test_prorab_collects_pinned_distributed_evidence_before_a_task_exists(self):
+        with self.store.db:
+            self.store.register("/other")
+        self.service.command("add-build-host", dict(name="Other", hostname="builder", repositories=["/other"]))
+        self.service.command("add-cluster", {**self.form(3, 4, name="Other"), "repositories": ["/other"]})
+        self.create(1, 2)
+        task = self.task()
+        repo = self.store.task(task)["repository"]
+        revision = self.store.task(task)["revision"]
+        self.service.command("delete", {"task": task})
+        self.stage(revision)
+        self.service.command("prorab", dict(repo=repo, action="config", settings=dict(
+            enabled=True, instructions="Measure query latency", code=True, cluster_experiments=True, cooldown=0)))
+        self.service.command("prorab", dict(repo=repo, action="open", message="Measure query latency"))
+        planner = self.claim()
+        request = dict(action="experiment", message="SELECT 42 AS answer;", pass_condition="42",
+                       argument="", memory=None, cluster=REQUEST, finding=None)
+        with patch.object(self.runner, "run", return_value=(request, revision)) as run:
+            self.service.plan(planner, Control(), None)
+        context = run.call_args.args[0]
+        self.assertEqual(context["build_hosts"], [])
+        self.assertEqual([cluster["name"] for cluster in context["clusters"]], ["Pair"])
+        job = self.claim()
+        self.assertEqual(job["assignment"]["name"], "Pair")
+        self.assertIsNone(job["task"])
+        self.assertEqual(job["investigation"], planner["investigation"])
+        self.assertEqual(job["assignment"]["revision"], revision)
+        self.assertIsNone(self.claim())
+        control = Control()
+        self.service.active[job["id"]] = (job, control)
+        self.service.work(job, control, self.store.config())
+        self.assertEqual(self.store.job(job["id"])["outcome"], "pass")
+        self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+        self.assertFalse(self.store.chat(None))
+        resumed = self.store.context(self.claim())
+        self.assertEqual(resumed["investigation"]["id"], planner["investigation"])
+        self.assertTrue(any("sha256" in entry["body"] for entry in resumed["thread"]))
+        self.assertTrue(any(entry["speaker"] == "experimenter" for entry in resumed["thread"]))
+        self.assertFalse(self.store.list_tasks(None, True))
 
     def test_pinned_dynamic_update_barriers_evaluation_and_release(self):
         self.create(1, 2)

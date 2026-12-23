@@ -26,7 +26,8 @@ from uuid import uuid4
 from .guard import guarded_command
 from .protocol import BRANCH_FEATURE_BYTES, Invalid
 from .runner import Control
-from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_overwrites, git, untracked_paths
+from .workspace import (BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_overwrites, git, pinned_directory,
+                        untracked_paths)
 
 
 GITHUB_TIMEOUT = 60
@@ -503,8 +504,10 @@ class BranchStatus:
 
 
 class Repository:
-    def __init__(self, path, *, run_git=git):
+    def __init__(self, path, *, run_git=git, defer_if_busy=False):
         self.path = path
+        # A linked checkout can acquire the shared lock between recovery, probing and publication.
+        self.defer_if_busy = defer_if_busy
         self.remotes = [name for name in run_git(path, "remote", preserve_output=True).split("\n") if name]
         self.remote = None
         self.remote_url = None
@@ -1855,8 +1858,9 @@ class Repository:
 
     @contextmanager
     def local_target(self, base, *, run_git, check=None, probe=False, control=None):
-        with local_target_lock(self.path, run_git, check) as (directory, lock_fd):
-            recover_target(self.path, directory, check, lock_fd)
+        timeout = 0 if self.defer_if_busy else LOCAL_GIT_TIMEOUT
+        with local_target_lock(self.path, run_git, check, timeout=timeout) as (directory, lock_fd):
+            recover_target(self.path, directory, check, lock_fd, defer_if_busy=self.defer_if_busy)
             with locked_local_target(self.path, base, run_git, directory, lock_fd,
                                      probe=probe, control=control) as target:
                 yield target
@@ -1904,7 +1908,8 @@ class Repository:
             if divergent or verify == "true" or self.has_merge_options(checkout, base, run_git):
                 revision = prepare_local_merge(checkout, base, head, revision, options, run_git)
             with publish() as check:
-                publish_checkout(checkout, base, head, revision, message, check, run_git)
+                publish_checkout(checkout, base, head, revision, message, check, run_git,
+                                 defer_if_busy=self.defer_if_busy)
             # Notification runs after the ref, index and worktree agree. A stopped
             # notification leaves a landed revision that the next turn can confirm.
             try:
@@ -2252,7 +2257,7 @@ class Repository:
 
 @contextmanager
 def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconciliations=(), check=None,
-                               reserve_reconciliation_ref=None):
+                               reserve_reconciliation_ref=None, defer_if_busy=False):
     """Keep the reviewed branch and local main stable through the approval handoff."""
     main = "refs/heads/main"
     task_ref = BRANCH_REF_PREFIX + branch
@@ -2276,7 +2281,8 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
         return main, ""
 
     is_ancestor = partial(run_git, checkout, "merge-base", "--is-ancestor", absent_status=1)
-    with local_target_lock(checkout, run_git, check, wait_for_owner=True) as (directory, lock_fd), ExitStack() as verified:
+    target_lock = local_target_lock(checkout, run_git, check, timeout=0 if defer_if_busy else None)
+    with target_lock as (directory, lock_fd), ExitStack() as verified:
         while True:
             ref, tip = target_ref()
             lookup = main + ref[len(main):]
@@ -2294,7 +2300,7 @@ def verified_delivery_conflict(checkout, branch, revision, run_git, *, reconcili
                 divergent = (lookup == main and tip and
                              is_ancestor(tip, revision) is None and is_ancestor(revision, tip) is None)
                 if divergent:
-                    recover_target(checkout, directory, check, lock_fd)
+                    recover_target(checkout, directory, check, lock_fd, defer_if_busy=defer_if_busy)
                     if run_git(checkout, "merge-base", tip, revision, absent_status=1) is None:
                         # Local integration requires a common base, even for disjoint trees.
                         conflict = tip
@@ -2778,7 +2784,21 @@ def check_captured_writers(path, probe):
         raise Invalid("Cannot check for open writers during worktree cleanup.")
 
 
-def discard_tracked_files(checkout, revision, run_git):
+def restore_captured_file(files, path, checkout_fd):
+    # Cleanup may already have removed empty parents. Never follow a
+    # replacement symlink or resolve the checkout's former name on rollback.
+    with ExitStack() as parents:
+        parent = checkout_fd
+        for name in path.parent.parts:
+            try:
+                os.mkdir(name, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parent = parents.enter_context(pinned_directory(name, dir_fd=parent))
+        os.link(files / path, Path(path.name), dst_dir_fd=parent, follow_symlinks=False)
+
+
+def remove_checkout_files(checkout, checkout_fd, revision, run_git, check_registration):
     # A writer can still reach the moved checkout through an open directory.
     # Capture each file by rename before comparing it with the approved tree.
     # Keep staging on the checkout filesystem and outside automatic cleanup
@@ -2786,6 +2806,7 @@ def discard_tracked_files(checkout, revision, run_git):
     staging = Path(tempfile.mkdtemp(dir=checkout.parent, prefix=f"{checkout.name}-files-"))
     captured = set()
     fingerprints = {}
+    validated = False
     try:
         files = staging / "files"
         files.mkdir()
@@ -2793,11 +2814,11 @@ def discard_tracked_files(checkout, revision, run_git):
         # A fresh index has no cached stat information from before the move.
         run_git(checkout, "read-tree", revision, env=env)
         tracked = set(run_git(checkout, "ls-files", "-z", preserve_output=True, env=env).split("\0"))
-        for root, directories, names, parent in os.fwalk(checkout):
-            relative = Path(root).relative_to(checkout)
+        for root, directories, names, parent in os.fwalk(".", dir_fd=checkout_fd):
+            relative = Path(root)
             # Mirror empty submodule directories too, but move symlinks as files.
             (files / relative).mkdir(exist_ok=True)
-            names.extend(name for name in directories if (Path(root) / name).is_symlink())
+            names.extend(name for name in directories if stat.S_ISLNK(os.lstat(name, dir_fd=parent).st_mode))
             for name in names:
                 path = relative / name
                 if str(path) not in tracked:
@@ -2823,12 +2844,27 @@ def discard_tracked_files(checkout, revision, run_git):
             with original.open("rb") as stream:
                 if file_digest(stream) != digest:
                     raise Invalid("Tracked files changed during worktree cleanup.")
+        validated = True
+        # Keep the originals for rollback until rmdir confirms there were no
+        # late saves. Even the final .git move must target the pinned checkout.
+        for _, directories, _, parent in os.fwalk(".", topdown=False, dir_fd=checkout_fd):
+            for name in directories:
+                os.rmdir(name, dir_fd=parent)
+        check_registration(checkout / ".git")
+        os.rename(".git", files / ".git", src_dir_fd=checkout_fd)
+        captured.add(Path(".git"))
+        check_registration(files / ".git")
+        checkout.rmdir()
     except Exception:
         restore_error = None
         for path in captured:
             try:
                 # Never replace a second save at the original name.
-                os.link(files / path, checkout / path, follow_symlinks=False)
+                restore_captured_file(files, path, checkout_fd)
+            except FileExistsError as error:
+                # Once validated, the captured version is already in Git.
+                if not validated or path == Path(".git"):
+                    restore_error = error
             except OSError as error:
                 restore_error = error
         if restore_error:
@@ -2838,38 +2874,67 @@ def discard_tracked_files(checkout, revision, run_git):
     shutil.rmtree(staging)
 
 
-def remove_isolated_worktree(repo, checkout, revision, run_git):
+def remove_isolated_worktree(checkout, branch, revision, run_git, owner):
+    with owner.lock_checkout(checkout) as worktree_lock:
+        remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_lock)
+        try:
+            deregister_worktree(checkout, owner, worktree_lock)
+        except (OSError, ValueError) as error:
+            raise Invalid(f"Could not deregister the removed worktree at {checkout}: {error}") from error
+
+
+def deregister_worktree(checkout, owner, worktree_lock):
+    # Never pass the vacated checkout path to Git: worktree remove would
+    # recursively delete a new occupant, including its ignored files.
+    registration = Path(owner.registration)
+    owner.check_registration(checkout, registration, worktree_lock)
+    if checkout.exists() or checkout.is_symlink():
+        raise Invalid(f"The isolated worktree path {checkout} is occupied again.")
+    retired = owner.retired_registration()
+    if retired.exists() or retired.is_symlink():
+        raise Invalid(f"The worktree metadata destination {retired} is occupied.")
+    original = registration.lstat()
+    registration.rename(retired)
+    try:
+        if (not os.path.samestat(original, retired.lstat())
+                or not os.path.samestat((retired / "locked").lstat(), os.fstat(worktree_lock.fileno()))):
+            raise Invalid("The worktree registration was replaced during cleanup.")
+    except Exception:
+        retired.rename(registration)
+        raise
+    shutil.rmtree(retired)
+
+
+def remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_lock):
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
-    # Finish recovery or deregistration even if the merge was cancelled.
-    cleanup_git = guarded_local_git()
-    with ExitStack() as cleanup:
+    with pinned_directory(checkout) as checkout_fd, ExitStack() as cleanup:
+        info = os.fstat(checkout_fd)
+        if (info.st_dev, info.st_ino) != (owner.device, owner.inode):
+            raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
         # Keep the real index available for recovery and exclude concurrent staging.
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+
+        def check_registration(candidate):
+            owner.check_checkout(checkout, index.parent, worktree_lock)
+            if candidate.is_symlink() or candidate.read_bytes() != link:
+                raise Invalid("The worktree registration changed during cleanup.")
+
+        check_registration(gitfile)
         lock = index_lock_path(index)
-        lock.touch(exist_ok=False)
+        handle = cleanup.enter_context(lock.open("xb"))
         cleanup.callback(lock.unlink)
+        # A retry can race an external ref update even after the checkout
+        # moved. Verify HEAD and hold Git's locks through the filesystem write.
+        cleanup.enter_context(prepared_ref_transaction(
+            checkout, "HEAD", PRIVATE_REF_UPDATE, f"verify HEAD {revision}\n", None, handle.fileno(), commit=False))
+        if run_git(checkout, "symbolic-ref", "--no-recurse", "HEAD") != BRANCH_REF_PREFIX + branch:
+            raise Invalid("The worktree branch changed during cleanup.")
         if run_git(checkout, "diff", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
                    revision, "--", absent_status=1) is None:
             raise Invalid("The worktree index changed during cleanup.")
-        discard_tracked_files(checkout, revision, run_git)
-        try:
-            # Remove only empty directories. Late creations must survive cleanup.
-            for _, directories, _, parent in os.fwalk(checkout, topdown=False):
-                for name in directories:
-                    os.rmdir(name, dir_fd=parent)
-            gitfile.unlink()
-            try:
-                checkout.rmdir()
-            except OSError:
-                with gitfile.open("xb") as stream:
-                    stream.write(link)
-                raise
-        except Exception:
-            cleanup_git(checkout, "checkout-index", "--all", "--quiet")
-            raise
-    # The directory is gone. Only its registration remains to be removed.
-    cleanup_git(repo, "worktree", "remove", "--", str(checkout))
+        check_registration(gitfile)
+        remove_checkout_files(checkout, checkout_fd, revision, run_git, check_registration)
 
 
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
@@ -2935,27 +3000,27 @@ def publication_directory(checkout, run_git):
     return Path(common_dir) / "zavod-publication"
 
 
-def target_publication_lock(directory, check, *, wait_for_owner=False):
-    return publication_lock(directory, check, name="target.lock", wait_for_owner=wait_for_owner)
+def target_publication_lock(directory, check, *, timeout=LOCAL_GIT_TIMEOUT):
+    return publication_lock(directory, check, name="target.lock", timeout=timeout)
 
 
 @contextmanager
-def local_target_lock(checkout, run_git, check=None, *, wait_for_owner=False):
+def local_target_lock(checkout, run_git, check=None, *, timeout=LOCAL_GIT_TIMEOUT):
     directory = publication_directory(checkout, run_git)
-    with target_publication_lock(directory, check, wait_for_owner=wait_for_owner) as lock_fd:
+    with target_publication_lock(directory, check, timeout=timeout) as lock_fd:
         yield directory, lock_fd
 
 
-def recover_local_publication(path, *, run_git, check=None, temporary_only=False):
+def recover_local_publication(path, *, run_git, check=None, temporary_only=False, defer_if_busy=False):
     directory = publication_directory(path, run_git)
     if temporary_only and not any((directory / name).exists() for name in (TEMPORARY_TARGET_RECORD, DELIVERY_SCRATCH)):
         return
     if directory.exists():
-        with target_publication_lock(directory, check) as lock_fd:
-            recover_target(path, directory, check, lock_fd)
+        with target_publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
+            recover_target(path, directory, check, lock_fd, defer_if_busy=defer_if_busy)
 
 
-def recover_target(path, directory, check, target_lock_fd):
+def recover_target(path, directory, check, target_lock_fd, *, defer_if_busy=False):
     # Delivery owns this slot for the lifetime of the target lock. Its Git
     # guards inherit the lock so recovery can discard the mirror after a crash.
     scratch = directory / DELIVERY_SCRATCH
@@ -2964,7 +3029,8 @@ def recover_target(path, directory, check, target_lock_fd):
     journal = directory / "transaction"
     record = directory / TEMPORARY_TARGET_RECORD
     if journal.exists():
-        with publication_lock(directory, check) as lock_fd:
+        # A Git child can outlive the owner of the outer target lock.
+        with publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
             if journal.exists():
                 if record.exists() and json.loads(record.read_text()) == json.loads(journal.read_text())["checkout"]:
                     # The ref is authoritative. Once its writer exits, an
@@ -3084,12 +3150,12 @@ def locked_local_target(path, base, run_git, directory, lock_fd, *, probe=False,
 
 
 @contextmanager
-def publication_lock(directory, check, *, name="lock", wait_for_owner=False):
+def publication_lock(directory, check, *, name="lock", timeout=LOCAL_GIT_TIMEOUT):
     directory.mkdir(exist_ok=True)
     with (directory / name).open("a") as lock:
         # A Git child can still be releasing locks after the parent dies. It
         # inherits this descriptor so recovery cannot race its final writes.
-        deadline = monotonic() + LOCAL_GIT_TIMEOUT
+        deadline = None if timeout is None else monotonic() + timeout
         while True:
             if check:
                 check()
@@ -3097,7 +3163,9 @@ def publication_lock(directory, check, *, name="lock", wait_for_owner=False):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError as error:
-                if not wait_for_owner and monotonic() >= deadline:
+                if timeout == 0:
+                    raise MergePending("Waiting for shared publication to finish") from error
+                if deadline is not None and monotonic() >= deadline:
                     raise Invalid("Timed out waiting for the interrupted local merge to stop.") from error
                 sleep(0.1)
         yield lock.fileno()
@@ -3168,10 +3236,10 @@ def reconcile_publication(directory, lock_fd):
     return False
 
 
-def publish_checkout(checkout, base, head, revision, message, check, run_git):
+def publish_checkout(checkout, base, head, revision, message, check, run_git, *, defer_if_busy=False):
     index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
     directory = publication_directory(checkout, run_git)
-    with publication_lock(directory, check) as lock_fd:
+    with publication_lock(directory, check, timeout=0 if defer_if_busy else LOCAL_GIT_TIMEOUT) as lock_fd:
         journal = directory / "transaction"
         if journal.exists():
             raise Invalid("An interrupted local merge needs recovery. Refresh the repository before merging.")
