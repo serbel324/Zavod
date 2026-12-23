@@ -138,7 +138,8 @@ class ProrabTest(unittest.TestCase):
             self.assertEqual(main(["config", "--prorab-limit", "0", "--prorab-model", "listed-fast",
                                    "--prorab-fast-mode", "on", "--prorab-reasoning-effort", "high"]), 0)
             self.assertEqual(main(["prorab", "config", "--repo", self.repo, "--enabled", "--instructions", "Look",
-                                   "--code", "--external", "--sources", "org/project", "--max-findings", "3"]), 0)
+                                   "--code", "--external", "--sources", "org/project", "--max-findings", "3",
+                                   "--release-size", "3", "--release-wait", "600"]), 0)
         self.close()
         self.start()
         view = self.service.view(dict(page="prorab", repo=self.repo))
@@ -148,6 +149,11 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(view["config"]["prorab_limit"], 0)
         self.assertEqual(view["prorab"]["policy"]["sources"], ["org/project"])
         self.assertEqual(view["prorab"]["policy"]["max_findings"], 3)
+        self.assertEqual(view["prorab"]["policy"]["release_size"], 3)
+        self.assertEqual(view["prorab"]["policy"]["release_wait"], 600)
+        for settings in (dict(release_size=0), dict(release_wait=-1)):
+            with self.assertRaises(Invalid):
+                self.command("config", settings=settings)
         self.assertIsNone(self.claim())
         with self.assertRaises(Invalid):
             self.service.command("config", {"prorab_limit": -1})
@@ -239,6 +245,195 @@ class ProrabTest(unittest.TestCase):
             self.service.command("config", {"prorab_limit": 1})
         self.assertEqual(self.store.task(1)["state"], "merged")
         self.assertTrue(any("merged" in entry["body"] for entry in self.command()["events"]))
+
+    def queue_release(self):
+        self.enable(submit=True, auto_merge=True, release_size=2)
+        first = FINDING | dict(auto_merge=True)
+        second = first | dict(title="Duplicates", description="Handle repeats", criteria="Keep one", priority=3)
+        self.plan(answer("submit", finding=first))
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.command("run")
+        self.plan(answer("submit", finding=second))
+        snapshot = self.command()
+        self.assertEqual([item["proposal"] for item in snapshot["findings"]], [second, first])
+        self.assertEqual([item["task"] for item in snapshot["findings"]], [1, 1])
+        self.assertEqual([item["waiting_task"] for item in snapshot["investigations"]], [None, 1, 1])
+        with self.assertRaises(Invalid):
+            self.command("message", investigation=2, finding=1, version=1, message="Hold this finding")
+        self.assertEqual(len(self.store.list_tasks(None, True)), 1)
+        task = self.store.task(1)
+        self.assertEqual(task["priority"], 3)
+        for finding in (first, second):
+            self.assertIn(finding["description"], task["description"])
+            self.assertIn(finding["criteria"], task["criteria"])
+
+    def assert_release_events(self, outcome, revision):
+        events = [entry for entry in self.command()["events"] if entry["body"] == f"Task #1 {outcome}"]
+        self.assertCountEqual([(entry["investigation"], entry["revision"]) for entry in events],
+                              [(2, revision), (3, revision)])
+
+    def test_release_retry_reuses_branch_and_reports_local_delivery_to_all_owners(self):
+        self.queue_release()
+        create = self.workspace.create_task_branch
+
+        def fail_after_creation(*args):
+            create(*args)
+            raise Invalid("interrupted")
+
+        with patch.object(self.workspace, "create_task_branch", side_effect=fail_after_creation):
+            failed = self.run_job(self.claim())
+        self.assertEqual(failed["status"], "failed")
+        self.assert_release_events(f"turn #{failed['id']} failed: interrupted", self.revision)
+        reserved = self.store.branch_reservation(1)
+        self.service.command("retry", dict(job=failed["id"]))
+        self.close()
+        self.start()
+        for stage in ("prorab_submit", "implement", "code_review", "auto_merge"):
+            job = self.claim()
+            self.assertTrue(job["autonomous"])
+            self.assertEqual(job["stage"], stage)
+            result = self.run_job(job)
+            self.assertEqual(result["status"], "done", result)
+        task = self.store.task(1)
+        self.assertEqual((task["branch"], task["state"]), (reserved["branch"], "merged"))
+        self.assertEqual(len(self.store.turns(task=1)), 4)
+        self.assert_release_events("submitted", self.revision)
+        self.assert_release_events("delivered", task["revision"])
+        self.assert_release_events("merged", task["revision"])
+        self.service.command("delete", dict(task=1))
+        self.assert_release_events("deleted", None)
+        self.assertEqual([item["status"] for item in self.command()["findings"]], ["deleted", "deleted"])
+
+    def test_release_opens_and_merges_one_github_pull_for_reviewed_revision(self):
+        self.queue_release()
+        for stage in ("prorab_submit", "implement", "code_review"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        task = self.store.task(1)
+        revision = task["revision"]
+
+        def destination(repository, *args):
+            repository.host = "github.com"
+            repository.project = repository.source_project = "github.com/owner/project"
+            repository.source_details = {"id": 9}
+
+        status = repositories.BranchStatus(ready=[repositories.ReadyBranch(task, (self.revision,))],
+                                           repository_id=9, tip=self.revision)
+        with (patch.object(Repository, "configure_destination", destination),
+              patch.object(Repository, "auto_merge_status", return_value=("main", status)),
+              patch.object(Repository, "pr_revision", return_value=revision),
+              patch.object(Repository, "create_pr", return_value={"number": 12}) as create,
+              patch.object(Repository, "merge_pull", return_value=({"revision": "landed"}, None)) as merge,
+              patch.object(self.service, "schedule_post_merge_conflicts", return_value={})):
+            result = self.run_job(self.claim())
+        self.assertEqual(result["outcome"], "merged", result)
+        create.assert_called_once()
+        self.assertEqual(create.call_args.args[2], revision)
+        merge.assert_called_once()
+        self.assertEqual(merge.call_args.args, (12, "main", revision))
+        self.assertEqual(json.loads(result["auto_merge_destination"])["number"], 12)
+        self.assert_release_events("merged", revision)
+
+    def test_partial_release_deadline_survives_restart_capacity_and_permission_changes(self):
+        self.enable(submit=True, auto_merge=True, release_size=3, release_wait=60)
+        self.plan(answer("submit", finding=FINDING | dict(auto_merge=True)))
+        self.command("run")
+        self.now += 30
+        self.plan(answer("submit", finding=FINDING | dict(auto_merge=True, title="Second")))
+        self.assertEqual(prorab.next_wake(self.store), 1060)
+        self.assertEqual(self.command()["usage"]["findings"], 2)
+        self.assertIsNone(self.claim())
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main")
+        self.close()
+        self.start()
+        self.assertEqual(prorab.next_wake(self.store), 1060)
+        self.command("config", settings=dict(max_tasks=0))
+        self.now = 1060
+        self.assertIsNone(self.claim())
+        self.command("config", settings=dict(max_tasks=1, submit=False))
+        self.assertIsNone(self.claim())
+        self.command("config", settings=dict(submit=True, auto_merge=False))
+        self.assertIsNone(self.claim())
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.command("config", settings=dict(auto_merge=True))
+        submit = self.claim()
+        self.assertEqual((submit["stage"], submit["revision"]), ("prorab_submit", self.revision))
+        self.close()
+        self.start()
+        result = self.run_job(self.claim())
+        self.assertEqual((result["id"], result["result_revision"]), (submit["id"], self.revision))
+        self.assertEqual(self.store.task(1)["base"], self.revision)
+        self.assert_release_events("submitted", self.revision)
+
+    def test_release_separates_checkouts_revisions_workflows_and_manual_decisions(self):
+        self.enable(submit=True, release_size=2, max_findings=10)
+        self.plan(answer("submit", finding=FINDING))
+        other = self.repo + "-other"
+        git(self.repo, "clone", "-q", self.repo, other)
+        self.store.register(other)
+        self.command("config", repo=other, settings=dict(enabled=True, instructions="Other", submit=True, release_size=2))
+        self.plan(answer("submit", finding=FINDING))
+        self.assertEqual(self.command(repo=other)["findings"][0]["status"], "batching")
+        for setting in ("design", "human_design_review", "human_code_review", "experiments"):
+            self.command("run")
+            self.plan(answer("submit", finding=FINDING | {setting: True}))
+        git(self.repo, "commit", "--allow-empty", "-qm", "advance main")
+        self.command("run")
+        self.plan(answer("submit", finding=FINDING))
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.command("schedule", finding=1, version=1)
+        self.assertFalse(self.store.task(1)["autonomous"])
+        self.assertEqual(self.store.task(1)["title"], FINDING["title"])
+        self.assertEqual(self.command()["usage"]["findings"], 5)
+        self.assertEqual(self.command(repo=other)["usage"]["findings"], 1)
+
+    def test_release_discussion_withdraws_finding_before_deadline(self):
+        self.enable(submit=True, release_size=2, release_wait=10)
+        self.plan(answer("submit", finding=FINDING))
+        self.command("message", investigation=2, finding=1, version=1, message="Check the impact first")
+        self.now += 10
+        result = self.plan(answer("submit", finding=FINDING))
+        self.assertEqual(result["outcome"], "reply")
+        self.assertFalse(self.store.list_tasks(None, True))
+        self.assertEqual(self.command()["findings"][0]["status"], "pending")
+        with self.assertRaises(Invalid):
+            self.command("schedule", finding=1, version=1)
+
+    def test_expired_release_progresses_on_task_deletion_without_planning(self):
+        self.enable(submit=True, release_size=2, release_wait=10)
+        self.plan(answer("propose", finding=FINDING))
+        self.command("run")
+        self.plan(answer("submit", finding=FINDING | dict(title="Separate")))
+        self.command("schedule", finding=1, version=1)
+        self.now += 10
+        self.assertFalse(self.claim()["autonomous"])
+        self.assertIsNone(self.claim())
+        self.assertEqual(self.command()["findings"][0]["status"], "batching")
+        self.service.command("delete", dict(task=1))
+        job = self.claim()
+        self.assertEqual((job["stage"], job["task"]), ("prorab_submit", 2))
+        self.assertEqual(self.store.task(2)["title"], "Separate")
+        self.assertEqual([item["waiting_task"] for item in self.command()["investigations"]], [None, None, 2])
+
+    def test_upgrade_preserves_existing_task_and_allows_shared_release(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING))
+        before = self.store.task(1)
+        with self.store.db:
+            self.store.db.execute("DROP INDEX pending_releases")
+            self.store.db.execute("ALTER TABLE findings DROP COLUMN release_due")
+            self.store.db.execute("CREATE UNIQUE INDEX old_task_link ON findings(task)")
+        self.close()
+        self.start()
+        self.assertEqual(self.store.task(1), before)
+        self.assertEqual(self.store.rows("PRAGMA foreign_key_check"), [])
+        self.assertEqual(self.run_job(self.claim())["outcome"], "submitted")
+        self.service.command("delete", dict(task=1))
+        self.command("config", settings=dict(release_size=2))
+        for title in ("First", "Second"):
+            self.command("run")
+            self.plan(answer("submit", finding=FINDING | dict(title=title)))
+        self.assertEqual([item["task"] for item in self.command()["findings"]], [2, 2, 1])
+        self.assertEqual(self.store.rows("PRAGMA foreign_key_check"), [])
 
     def queue_autonomous_review(self):
         self.enable(submit=True)
