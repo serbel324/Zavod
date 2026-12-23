@@ -455,7 +455,7 @@ class Store:
             host["repositories"] = json.loads(host["repositories"])
         return hosts
 
-    def allowed_build_hosts(self, repository):
+    def allowed_build_hosts(self, repository, *, cluster_hosts=()):
         hosts = self.build_hosts()
         if not hosts:
             return None
@@ -463,9 +463,15 @@ class Store:
         names = {host["id"]: host_key(host["hostname"]) for host in hosts}
         denied = {names[host["id"]] for host in hosts if not allows_repository(host, repository)}
         machines = {row["machine"] for row in self.rows("SELECT machine FROM cluster_members")}
-        for node in self.recovery_nodes():
-            # A re-registered connection may not have reported its machine yet.
+        # A builder may not have reported its machine yet. Keep reserved addresses
+        # excluded even if the latest cluster probe failed or changed addresses.
+        for host in cluster_hosts:
+            if host["cluster_id"] and host.get("identity"):
+                denied.add(host_key(host["identity"]["address"]))
+        for node in self.reservation_nodes():
             denied.add(host_key(node["hostname"]))
+            if address := node["identity"].get("address"):
+                denied.add(host_key(address))
             machines.add(node["identity"]["machine"])
         aliases = self.rows("SELECT host,machine FROM build_host_machines")
         machines.update(row["machine"] for row in aliases if names[row["host"]] in denied)
@@ -481,12 +487,12 @@ class Store:
 
     def excluded_machines(self):
         machines = {row["machine"] for row in self.rows("SELECT machine FROM build_host_machines")}
-        machines.update(node["identity"]["machine"] for node in self.recovery_nodes())
+        machines.update(node["identity"]["machine"] for node in self.reservation_nodes(recovery_only=True))
         return machines
 
-    def recovery_nodes(self):
+    def reservation_nodes(self, *, recovery_only=False):
         # A legacy reservation must outlive removal of its old SSH connections.
-        for row in self.rows("SELECT snapshot FROM reservations WHERE manual_cleanup=1"):
+        for row in self.rows("SELECT snapshot FROM reservations WHERE manual_cleanup=1 OR ?", not recovery_only):
             yield from json.loads(row["snapshot"])["nodes"]
 
     def configure_host(self, cmd, data):

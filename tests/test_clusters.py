@@ -203,6 +203,7 @@ class ClusterTest(unittest.TestCase):
         del legacy["cluster_id"]
         for node in legacy["nodes"]:
             del node["cluster_id"]
+            del node["identity"]["address"]
         with self.store.db:
             self.store.db.execute("UPDATE reservations SET snapshot=?", (json.dumps(legacy),))
         self.store.db.executescript("""
@@ -330,6 +331,7 @@ class ClusterTest(unittest.TestCase):
         self.service.command("add-build-host", dict(name="YDB", hostname="builder", repositories=["/ydb"]))
         self.service.command("add-cluster", {**self.form(1, 2), "repositories": ["/ydb"]})
         self.refresh()
+        self.service.command("add-build-host", dict(name="Node IP", hostname="10.0.0.2", repositories=["/zavod"]))
         alias = self.service.command("add-build-host", dict(name="Alias", hostname="alias", repositories=["/zavod"]))
         with self.service.changed:
             self.service.notify_build_hosts(alias["id"], self.probe({"id": 1})["identity"])
@@ -416,6 +418,27 @@ class ClusterTest(unittest.TestCase):
         self.assertIsNone(self.claim(8))
         self.refresh()
         self.assertEqual(self.claim()["assignment"]["name"], "Single")
+
+    def test_reserved_addresses_are_excluded_before_builder_probes_and_during_recovery(self):
+        cluster = self.create(1, 2)
+        self.request(self.task("/ydb", "a" * 40))
+        run = self.claim()["assignment"]["run"]
+        with self.store.db:
+            self.store.register("/zavod")
+        for hostname in ("10.0.0.1", "::ffff:10.0.0.2", "shared"):
+            self.service.command("add-build-host", dict(name=hostname, hostname=hostname, repositories=["/zavod"]))
+        # A later observation cannot release the address pinned by this run.
+        self.service.cluster_hosts.hosts[1].sample["identity"]["address"] = "10.0.1.1"
+        with self.subTest(state="reserved"):
+            hosts = self.service.cluster_snapshot()
+            self.assertEqual(self.store.allowed_build_hosts("/zavod", cluster_hosts=hosts.values()), ["shared"])
+        self.close()
+        self.open()
+        with self.subTest(state="manual recovery"):
+            self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
+        self.service.command("confirm-cluster-cleanup", {**cluster, "run": run})
+        self.service.command("remove-cluster", cluster)
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.1", "::ffff:10.0.0.2", "shared"])
 
     def test_new_build_alias_interrupts_deployment_and_holds_reservation(self):
         self.create(1, 2)

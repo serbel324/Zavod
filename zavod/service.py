@@ -1016,9 +1016,10 @@ class Service:
                 context = self.store.context(job)
                 context["build_slots"] = self.effective_build_slots(config)
                 context["allow_local_builds"] = config["allow_local_builds"]
-                inventory = clusters.inventory(self.store, self.cluster_snapshot())
+                cluster_hosts = self.cluster_snapshot()
+                inventory = clusters.inventory(self.store, cluster_hosts)
                 context["clusters"] = clusters.capabilities(inventory, job["repository"])
-                builders = self.store.allowed_build_hosts(job["repository"])
+                builders = self.store.allowed_build_hosts(job["repository"], cluster_hosts=cluster_hosts.values())
                 if builders is not None:
                     context["build_hosts"] = builders
             if job.get("cluster"):
