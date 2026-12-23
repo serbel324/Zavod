@@ -52,10 +52,21 @@ def initialize(store):
         cluster INTEGER NOT NULL REFERENCES clusters ON DELETE CASCADE,
         machine TEXT NOT NULL, address TEXT NOT NULL, PRIMARY KEY(cluster, machine, address)
     )""")
+    retain_observed_addresses(store)
     # On upgrade, the reservation may be the only remaining record of a member's IP.
     for node in store.reservation_nodes():
         if node["identity"].get("address"):
             remember_addresses(store, node["identity"]["machine"], node["hostname"], node["identity"]["address"])
+
+
+def retain_observed_addresses(store, cluster=None):
+    # A failed probe can hide a verified alias before dedication. Keep both
+    # endpoints with the member even if the observing connection is removed.
+    for field in ("hostname", "address"):
+        store.db.execute(f"""INSERT OR IGNORE INTO cluster_member_addresses(cluster,machine,address)
+                             SELECT m.cluster,m.machine,o.{field} FROM cluster_members m
+                             JOIN observed_addresses o ON o.machine=m.machine
+                             WHERE ? IS NULL OR m.cluster=?""", (cluster, cluster))
 
 
 def remember_addresses(store, machine, *addresses):
@@ -139,6 +150,7 @@ def configure(store, command, data, hosts):
         store.db.executemany("INSERT INTO cluster_members(cluster,host,machine,account) VALUES(?,?,?,?)",
                              [(cluster, *entry) for entry in selected])
         release_unowned_addresses(store, cluster)
+        retain_observed_addresses(store, cluster)
         # Other connections may already have observed more addresses for these machines.
         machines = {machine for _, machine, _ in selected}
         for host in hosts.values():

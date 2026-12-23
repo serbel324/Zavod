@@ -558,6 +558,31 @@ class ClusterTest(unittest.TestCase):
             self.service.notify_cluster_hosts(4, alternate)
         self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
 
+    def test_dedication_keeps_alternate_addresses_after_a_failed_probe(self):
+        task = self.task("/ydb", "a" * 40)
+        with self.store.db:
+            self.store.register("/zavod")
+        alternate = self.probe({"id": 3})
+        alternate["identity"]["machine"] = self.probe({"id": 1})["identity"]["machine"]
+        with self.service.changed:
+            for sample in (alternate, {"status": "ssh_failed"}):
+                self.service.cluster_hosts.hosts[3].sample = sample
+                self.service.notify_cluster_hosts(3, sample)
+
+        self.service.command("add-cluster", {**self.form(1, 2), "repositories": ["/ydb"]})
+        self.service.command("remove-cluster-host", {"host": 3})
+        self.refresh()
+        job = self.request(task)
+        for hostname in ("10.0.0.3", "NODE3."):
+            builder = self.service.command("add-build-host", dict(name="Alias", hostname=hostname,
+                                                                  repositories=["/zavod"]))
+            with self.subTest(hostname=hostname):
+                self.assertEqual(self.store.allowed_build_hosts("/zavod"), [])
+                self.assertIsNone(self.claim())
+            self.service.command("remove-build-host", {"host": builder["id"]})
+            self.refresh()
+        self.assertEqual(self.claim()["id"], job)
+
     def test_member_addresses_survive_failed_probes_and_restart_until_removed(self):
         cluster = self.create(1, 2)
         first_node = ("10.0.0.1", "10.0.1.1")
