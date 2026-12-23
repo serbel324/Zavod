@@ -190,6 +190,7 @@ class Store:
             if "finding" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN finding INTEGER REFERENCES findings")
                 self.db.execute("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+            prorab.initialize_findings(self)
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in task_columns:
@@ -1361,6 +1362,8 @@ class Store:
             active_stages = [row["stage"] for row in self.rows(
                 "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
         cluster_hosts = cluster_hosts or {}
+        if not config["halted"] and config["prorab_limit"]:
+            prorab.flush_releases(self)
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),

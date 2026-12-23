@@ -2167,6 +2167,8 @@ const prorabPermissions = {
 const prorabBounds = {
   cooldown: "Minimum seconds between planning turns", exploration_cooldown: "Exploration cooldown in seconds",
   max_tasks: "Outstanding tasks", max_findings: "Unresolved findings", max_experiments: "Investigation experiments",
+  release_size: "Autonomous findings per release (1 for individual tasks)",
+  release_wait: "Maximum seconds to collect a release",
 };
 const findingFields = {title: "Title", description: "Description", criteria: "Acceptance criteria",
   impact: "Impact", evidence: "Evidence", priority: "Priority", design: "Design review",
@@ -2199,9 +2201,9 @@ function findingCard(item) {
   const {id, proposal, status, task, task_state} = item;
   const decision = (name, title) => prorabButton(name, title, id, name === "schedule");
   let controls = status === "researching" ? decision("reject", "Reject") : "";
-  if (["approved", "pending"].includes(status)) controls =
+  if (["approved", "pending", "batching"].includes(status)) controls =
     decision("investigate", "Investigate further") + decision("reject", "Reject") + decision("edit", "Edit") +
-    (status === "pending" ? decision("approve", "Edit and approve") : "") +
+    (status !== "approved" ? decision("approve", "Edit and approve") : "") +
     decision("schedule", status === "approved" ? "Schedule" : "Approve and schedule");
   const workflow = Object.entries(findingFields).filter(([key]) => proposal[key] === true).map(([, title]) => title);
   const related = task && task_state ? `<a data-task-link="finding-${id}" href="${escapeHTML(taskUrl(task, "overview"))}">Task #${task} · ${escapeHTML(task_state)}</a>` : "";
@@ -2209,6 +2211,8 @@ function findingCard(item) {
     <h3>#${id} · ${escapeHTML(proposal.title)}</h3>${badge(status)}</div>
     <p class="meta">Investigation #${item.investigation} · ${escapeHTML(item.revision.slice(0, 12))} · Priority ${proposal.priority}
     ${workflow.join(" · ")}</p>
+    ${status === "batching" ? `<p class="hint">Release deadline ${new Date(item.release_due * 1000).toLocaleString()}.
+      Discussing or deciding on this finding removes it from the batch.</p>` : ""}
     ${["impact", "evidence", "description", "criteria"].map(key =>
       `<p><strong>${findingFields[key]}</strong> · ${escapeHTML(proposal[key])}</p>`).join("")}
     <div class="actions">${related}${prorabButton("message", "Discuss", item.investigation)}${controls}</div></article>`;
@@ -2273,7 +2277,7 @@ async function prorabAction(command, id) {
     const fields = {...prorabPermissions, ...prorabBounds};
     modal("Configure Prorab", field("instructions", "Standing instructions", policy.instructions, "textarea", policy.enabled) +
       field("sources", "GitHub issue sources · owner/repo, one per line", policy.sources.join("\n"), "textarea") +
-      '<p class="hint">Both experiment types require committed code access. Zero prevents new work of that kind.</p>' +
+      '<p class="hint">Both experiment types require committed code access. Zero outstanding tasks, findings or experiments prevents new work of that kind. A zero release wait schedules immediately.</p>' +
       prorabFields(fields, policy), "Save settings", form => send({version: current.version,
         settings: {...prorabValues(form, fields, policy), instructions: form.get("instructions"),
           sources: form.get("sources").trim().split(/\s+/).filter(Boolean)}}));
@@ -2306,8 +2310,10 @@ async function prorabAction(command, id) {
   }
   if (["message", "open"].includes(command)) {
     const title = command === "open" ? "New investigation" : id ? "Reply to investigation #" + id : "Add direction";
+    const pending = current.findings.find(row => row.investigation === id && row.status === "batching");
+    const withdrawal = pending ? {finding: pending.id, version: pending.version} : {};
     modal(title, field("message", command === "open" ? "Subject" : "Message", "", "textarea", true),
-      "Send", form => send({investigation: id, message: form.get("message")}));
+      "Send", form => send({investigation: id, message: form.get("message"), ...withdrawal}));
     return;
   }
   if (["edit", "approve", "schedule", "reject", "investigate"].includes(command)) {

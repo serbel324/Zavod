@@ -130,6 +130,8 @@ def parser():
         settings.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
     for key in ("cooldown", "exploration-cooldown", "max-tasks", "max-findings", "max-experiments"):
         settings.add_argument("--" + key, type=int)
+    settings.add_argument("--release-size", type=int, help="Compatible autonomous findings per task (default 1)")
+    settings.add_argument("--release-wait", type=int, help="Maximum seconds to collect a release (default 3600)")
     prorab.add_argument("--changes", type=json.loads, help="Finding edits as a JSON object for edit, approve or schedule")
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")

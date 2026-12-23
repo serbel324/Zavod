@@ -11,7 +11,8 @@ from .ssh_hosts import read_output
 
 
 PERMISSIONS = ("code", "external", "local_experiments", "cluster_experiments", "submit", "auto_merge")
-LIMITS = dict(cooldown=30, exploration_cooldown=900, max_tasks=1, max_findings=5, max_experiments=1)
+LIMITS = dict(cooldown=30, exploration_cooldown=900, max_tasks=1, max_findings=5, max_experiments=1,
+              release_size=1, release_wait=3600)
 DEFAULTS = dict(enabled=False, paused=False, instructions="", sources=[], **dict.fromkeys(PERMISSIONS, False), **LIMITS)
 WORKFLOW = dict(priority=0, design=False, human_design_review=False, human_code_review=False,
                 experiments=False, auto_merge=False)
@@ -30,17 +31,37 @@ CREATE TABLE IF NOT EXISTS investigations (
     version INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, waiting_task INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS exploration ON investigations(repository) WHERE exploration=1;
-CREATE TABLE IF NOT EXISTS findings (
-    id INTEGER PRIMARY KEY, investigation INTEGER NOT NULL REFERENCES investigations, revision TEXT NOT NULL,
-    proposal TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
-    task INTEGER UNIQUE, autonomous INTEGER NOT NULL DEFAULT 0
-);
 CREATE TABLE IF NOT EXISTS prorab_events (
     id INTEGER PRIMARY KEY, investigation INTEGER NOT NULL REFERENCES investigations, job INTEGER,
     revision TEXT, speaker TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS investigation_events ON prorab_events(investigation,id);
 """
+
+
+def initialize_findings(store):
+    columns = {row["name"] for row in store.rows("PRAGMA table_info(findings)")}
+    if "release_due" in columns:
+        return
+    if columns:
+        # SQLite cannot drop the UNIQUE constraint on task in place. Keep the
+        # reverse foreign keys valid throughout the transactional rebuild.
+        links = store.rows("SELECT id,finding FROM tasks WHERE finding IS NOT NULL")
+        store.db.execute("UPDATE tasks SET finding=NULL WHERE finding IS NOT NULL")
+    store.db.execute("""CREATE TABLE new_findings (
+        id INTEGER PRIMARY KEY, investigation INTEGER NOT NULL REFERENCES investigations, revision TEXT NOT NULL,
+        proposal TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
+        task INTEGER, autonomous INTEGER NOT NULL DEFAULT 0, release_due REAL
+    )""")
+    if columns:
+        store.db.execute("""INSERT INTO new_findings(id,investigation,revision,proposal,version,status,task,autonomous)
+                            SELECT id,investigation,revision,proposal,version,status,task,autonomous FROM findings""")
+        store.db.execute("DROP TABLE findings")
+    store.db.execute("ALTER TABLE new_findings RENAME TO findings")
+    store.db.execute("CREATE INDEX finding_tasks ON findings(task)")
+    store.db.execute("CREATE INDEX pending_releases ON findings(release_due) WHERE status='batching'")
+    if columns:
+        store.db.executemany("UPDATE tasks SET finding=:finding WHERE id=:id", links)
 
 
 def state(store, repo):
@@ -110,10 +131,9 @@ def last_task_event(store, repo):
 
 
 def task_event(store, task, outcome, revision=None, job=None):
-    rows = store.rows("""SELECT i.repository,i.id FROM findings f JOIN investigations i ON i.id=f.investigation
+    rows = store.rows("""SELECT DISTINCT i.repository,i.id FROM findings f JOIN investigations i ON i.id=f.investigation
                          WHERE f.task=?""", task)
-    if rows:
-        owner = rows[0]
+    for owner in rows:
         message = f"Task #{task} {outcome}"
         event(store, owner["id"], "scheduler" if outcome == "submitted" else "task", message, revision, job)
         if outcome != "submitted":
@@ -124,7 +144,7 @@ def usage(store, repo):
     return store.one("""SELECT
         (SELECT count(*) FROM tasks WHERE repository=? AND finding IS NOT NULL AND state NOT IN ('merged','delivered')) tasks,
         (SELECT count(*) FROM findings f JOIN investigations i ON f.investigation=i.id
-         WHERE i.repository=? AND f.status IN ('pending','researching','approved')) findings,
+         WHERE i.repository=? AND f.status IN ('pending','researching','approved','batching')) findings,
         (SELECT count(*) FROM jobs WHERE repository=? AND investigation IS NOT NULL AND stage='experiment'
          AND status IN ('queued','running')) experiments""", repo, repo, repo)
 
@@ -148,6 +168,8 @@ def policy_update(current, data):
             raise Invalid(f"Invalid {name}")
         if name in LIMITS and integer(value, name) < 0:
             raise Invalid(f"{name} must be nonnegative")
+    if not policy["release_size"]:
+        raise Invalid("Release size must be positive")
     for source in policy["sources"]:
         if not isinstance(source, str) or not SOURCE.fullmatch(source) or source.split("/")[1] in (".", ".."):
             raise Invalid("Use GitHub issue sources in owner/repository form")
@@ -198,6 +220,12 @@ def check_permissions(policy, stage, cluster=None):
         raise PermissionDenied("Autonomous submission permission required")
 
 
+def check_release_permissions(policy, values):
+    check_permissions(policy, "prorab_submit")
+    if values["auto_merge"]:
+        check_permissions(policy, "auto_merge")
+
+
 def check_submission(store, task, job):
     if task["finding"] is None:
         return
@@ -208,26 +236,85 @@ def check_submission(store, task, job):
         current = state(store, task["repository"])
         if current["version"] != job["policy_version"]:
             raise Invalid("Prorab settings changed during submission")
-        check_permissions(current["policy"], "prorab_submit")
-        if task["auto_merge"]:
-            check_permissions(current["policy"], "auto_merge")
+        check_release_permissions(current["policy"], task)
 
 
-def schedule(store, current, finding, values, autonomous):
+def release_values(batch):
+    first = batch[0]["proposal"]
+    if len(batch) == 1:
+        return first
+    descriptions = []
+    criteria = []
+    for finding in batch:
+        values = finding["proposal"]
+        heading = f"Finding #{finding['id']} · {values['title']}"
+        descriptions.append(f"{heading}\n{values['description']}\nImpact: {values['impact']}\nEvidence: {values['evidence']}")
+        criteria.append(f"{heading}\n{values['criteria']}")
+    return dict(first, title=f"Prorab release #{batch[0]['id']} ({len(batch)} findings)",
+                description="\n\n".join(descriptions), criteria="\n\n".join(criteria),
+                priority=max(item["proposal"]["priority"] for item in batch))
+
+
+def schedule(store, current, batch, autonomous):
     check_limit(store, current, "tasks")
+    values = release_values(batch)
     if autonomous:
-        check_permissions(current["policy"], "prorab_submit")
-        if values["auto_merge"]:
-            check_permissions(current["policy"], "auto_merge")
-    data = {**values, "repo": current["repository"], "revision": finding["revision"]}
+        check_release_permissions(current["policy"], values)
+    first = batch[0]
+    data = {**values, "repo": current["repository"], "revision": first["revision"]}
     task = store.command("draft", data, None)["id"]
-    store.db.execute("UPDATE tasks SET finding=?,autonomous=? WHERE id=?", (finding["id"], autonomous, task))
-    store.db.execute("""UPDATE findings SET task=?,autonomous=?,status='scheduled',version=version+1,proposal=?
-                        WHERE id=?""", (task, autonomous, json.dumps(values), finding["id"]))
-    job = store.enqueue(task, "prorab_submit", finding["revision"])
-    event(store, finding["investigation"], "scheduler", f"Finding #{finding['id']} scheduled as task #{task}",
-          finding["revision"], job)
-    transition(store, finding["investigation"], "task", f"Waiting for task #{task}", waiting_task=task)
+    # tasks.finding remains the managed-draft anchor. Each member keeps its own proposal.
+    store.db.execute("UPDATE tasks SET finding=?,autonomous=? WHERE id=?", (first["id"], autonomous, task))
+    job = store.enqueue(task, "prorab_submit", first["revision"])
+    for finding in batch:
+        store.db.execute("""UPDATE findings SET task=?,autonomous=?,status='scheduled',version=version+1,
+                            proposal=?,release_due=NULL WHERE id=?""",
+                         (task, autonomous, json.dumps(finding["proposal"]), finding["id"]))
+        event(store, finding["investigation"], "scheduler", f"Finding #{finding['id']} scheduled as task #{task}",
+              finding["revision"], job)
+        transition(store, finding["investigation"], "task", f"Waiting for task #{task}", waiting_task=task)
+
+
+def flush_releases(store, repository=None):
+    # Rebuild groups from still-pending findings on each wake. A human decision
+    # can withdraw a member, but a later arrival cannot postpone an older deadline.
+    rows = store.rows("""SELECT f.*,i.repository FROM findings f JOIN investigations i ON i.id=f.investigation
+                         JOIN repositories r ON r.path=i.repository WHERE f.status='batching' AND r.registered
+                         AND (? IS NULL OR i.repository=?) ORDER BY f.id""", repository, repository)
+    groups = {}
+    for finding in rows:
+        finding["proposal"] = json.loads(finding["proposal"])
+        workflow = tuple(finding["proposal"][key] for key in WORKFLOW if key != "priority")
+        key = (finding["repository"], finding["revision"], workflow)
+        groups.setdefault(key, []).append(finding)
+    for members in groups.values():
+        repo = members[0]["repository"]
+        current = state(store, repo)
+        policy = current["policy"]
+        try:
+            check_release_permissions(policy, members[0]["proposal"])
+        except PermissionDenied:
+            continue
+        size = policy["release_size"]
+        for offset in range(0, len(members), size):
+            batch = members[offset:offset + size]
+            if len(batch) < size and min(item["release_due"] for item in batch) > time():
+                break
+            if usage(store, repo)["tasks"] >= policy["max_tasks"]:
+                break
+            schedule(store, current, batch, True)
+
+
+def submit_finding(store, current, finding):
+    policy = current["policy"]
+    if policy["release_size"] == 1:
+        schedule(store, current, [finding], True)
+        return
+    check_release_permissions(policy, finding["proposal"])
+    store.db.execute("""UPDATE findings SET status='batching',autonomous=1,release_due=? WHERE id=?""",
+                     (time() + policy["release_wait"], finding["id"]))
+    transition(store, finding["investigation"], "finding", f"Waiting to release finding #{finding['id']}")
+    flush_releases(store, current["repository"])
 
 
 def decide(store, current, data):
@@ -243,7 +330,7 @@ def decide(store, current, data):
         if isinstance(changes, dict) and proposal(saved | changes) == saved:
             return
     can_reject = action == "reject" and item["status"] == "researching"
-    if item["version"] != version or (item["status"] not in ("pending", "approved") and not can_reject):
+    if item["version"] != version or (item["status"] not in ("pending", "approved", "batching") and not can_reject):
         raise Invalid("Finding changed. Refresh and review it again.")
     owner = item["investigation"]
     values = json.loads(item["proposal"])
@@ -257,10 +344,12 @@ def decide(store, current, data):
         if changes:
             raise Invalid("Edit the finding separately before giving feedback")
     if action == "schedule":
-        schedule(store, current, item, values, False)
+        item["proposal"] = values
+        schedule(store, current, [item], False)
     else:
         status = {"approve": "approved", "edit": "pending", "reject": "rejected", "investigate": "researching"}[action]
-        store.db.execute("UPDATE findings SET status=?,proposal=?,version=version+1 WHERE id=?",
+        store.db.execute("""UPDATE findings SET status=?,proposal=?,version=version+1,autonomous=0,release_due=NULL
+                            WHERE id=?""",
                          (status, json.dumps(values), item["id"]))
         if action in ("reject", "investigate"):
             transition(store, owner, "done" if action == "reject" else "ready", message)
@@ -305,6 +394,10 @@ def command(store, data):
         reason = "Run now"
         if action == "message":
             reason = nonempty(data.get("message"), "message")
+            if "finding" in data and not store.rows(
+                    "SELECT 1 FROM findings WHERE investigation=? AND id=? AND version=? AND status='batching'",
+                    owner, integer(data["finding"], "finding"), integer(data.get("version"), "version")):
+                raise Invalid("The release changed. Refresh before discussing the finding.")
             if item["exploration"]:
                 # Direction arriving after another investigation's launch belongs to its next turn.
                 store.db.execute("UPDATE investigations SET version=version+1 WHERE repository=? AND NOT exploration",
@@ -315,6 +408,9 @@ def command(store, data):
             store.db.execute("UPDATE investigations SET revision=NULL WHERE id=?", (owner,))
             reason = "Use current main"
         if item["status"] in ("finding", "discussion") and action == "message":
+            # A human discussion takes the finding out of automatic delivery.
+            store.db.execute("""UPDATE findings SET status='pending',autonomous=0,release_due=NULL,version=version+1
+                                WHERE investigation=? AND status='batching'""", (owner,))
             transition(store, owner, "discussion", reason)
         elif item["status"] not in ("experiment", "finding", "discussion") and (action != "run" or item["status"] != "human"):
             transition(store, owner, "ready", reason)
@@ -531,7 +627,8 @@ def finish_plan(store, job, context, result, evidence=None, unavailable=False):
             finding = store.one("SELECT * FROM findings WHERE id=?", identifier)
         message += f"\nFinding #{finding['id']}\n" + json.dumps(values, ensure_ascii=False)
         if action == "submit":
-            schedule(store, current, finding, values, True)
+            finding["proposal"] = values
+            submit_finding(store, current, finding)
         else:
             transition(store, owner, "finding", f"Waiting for finding #{finding['id']} decision")
     elif action == "open":
@@ -622,7 +719,14 @@ def due_plans(store):
 def next_wake(store, after=None):
     if after is None:
         after = time()
-    return min((item["wake"] for item in due_plans(store) if item["wake"] > after), default=None)
+    deadlines = [item["wake"] for item in due_plans(store) if item["wake"] > after]
+    releases = store.rows("""SELECT i.repository,min(f.release_due) due FROM findings f
+                             JOIN investigations i ON i.id=f.investigation
+                             WHERE f.status='batching' AND f.release_due>? GROUP BY i.repository""", after)
+    if releases:
+        paths = set(enabled(store))
+        deadlines.extend(row["due"] for row in releases if row["repository"] in paths)
+    return min(deadlines, default=None)
 
 
 def candidates(store, queued, active_ids, config, submitting):

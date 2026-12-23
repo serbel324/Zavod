@@ -3443,7 +3443,8 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     fast_modes: {prorab: null}};
   const policy = {enabled: true, paused: false, instructions: "Investigate", sources: [], code: true, external: false,
     local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false,
-    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1};
+    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1,
+    release_size: 1, release_wait: 3600};
   const proposal = {title: "Empty list", description: "Handle it", criteria: "No crash", evidence: "Experiment #4",
     impact: "Avoid crash", priority: 1, design: false, human_design_review: false, human_code_review: false,
     experiments: false, auto_merge: false};
@@ -3470,12 +3471,15 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
   assert.match(content.innerHTML, /Observed &lt;error&gt;/);
   assert.match(content.innerHTML, /Await decision/);
   await clickButton({prorab: "config"});
+  assert.match(element("#fields").innerHTML, /name="release_size" type="number" value="1"/);
+  assert.match(element("#fields").innerHTML, /name="release_wait" type="number" value="3600"/);
   await submitForm({instructions: "Measure latency", sources: "owner/repo", external: "on", code: "on",
-    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "1", max_experiments: "0"});
+    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "3", max_experiments: "0",
+    release_size: "3", release_wait: "600"});
   assert.deepEqual(prorabWrites[0], {action: "config", repo: repository, version: 1,
     settings: {instructions: "Measure latency", sources: ["owner/repo"], code: true, external: true,
       local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false, cooldown: 5,
-      exploration_cooldown: 300, max_tasks: 2, max_findings: 1, max_experiments: 0}});
+      exploration_cooldown: 300, max_tasks: 2, max_findings: 3, max_experiments: 0, release_size: 3, release_wait: 600}});
   await refresh();
   await clickButton({prorab: "memory"});
   await refresh({memory_version: 3, memory: "newer"});
@@ -3494,6 +3498,13 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     evidence: proposal.evidence, impact: proposal.impact, priority: "1", human_code_review: "on"});
   assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
     changes: {...proposal, title: task.title, human_code_review: true}});
+  await refresh({findings: [{...finding, release_due: 2000, status: "batching"}]});
+  assert.match(content.innerHTML, /Release deadline/);
+  await clickButton({prorab: "message", id: "2"});
+  await refresh({findings: [{...finding, version: 4, status: "scheduled"}]});
+  await submitForm({message: "Hold this finding"});
+  assert.deepEqual(prorabWrites[4], {repo: repository, action: "message", investigation: 2,
+    finding: 8, version: 3, message: "Hold this finding"});
   await refresh({findings: [{...finding, task: 5, task_state: "active", status: "scheduled"}]});
   await clickLink(workspace, taskLink(workspace, task.id));
   await refresh();
