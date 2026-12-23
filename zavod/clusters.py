@@ -55,14 +55,24 @@ def initialize(store):
     # On upgrade, the reservation may be the only remaining record of a member's IP.
     for node in store.reservation_nodes():
         if node["identity"].get("address"):
-            remember_address(store, node["id"], node["identity"])
+            remember_addresses(store, node["identity"]["machine"], node["hostname"], node["identity"]["address"])
 
 
-def remember_address(store, host, identity):
-    # A new address does not prove that the machine stopped using the old one.
-    store.db.execute("""INSERT OR IGNORE INTO cluster_member_addresses(cluster,machine,address)
-                        SELECT cluster,machine,? FROM cluster_members WHERE host=? AND machine=? AND account=?""",
-                     (host_key(identity["address"]), host, identity["machine"], identity["account"]))
+def remember_addresses(store, machine, *addresses):
+    # Ownership follows the machine across SSH accounts and connections. Resolve
+    # it when the probe returns, since membership or recovery may have ended.
+    owners = {row["cluster"] for row in store.rows("SELECT cluster FROM cluster_members WHERE machine=?", machine)}
+    if not owners:
+        # Legacy reservations have no corresponding cluster_members rows.
+        owners = {node["cluster_id"] for node in store.reservation_nodes(recovery_only=True)
+                  if node["identity"]["machine"] == machine}
+    store.db.executemany("INSERT OR IGNORE INTO cluster_member_addresses(cluster,machine,address) VALUES(?,?,?)",
+                         [(cluster, machine, host_key(address)) for cluster in owners for address in addresses])
+
+
+def release_unowned_addresses(store, cluster):
+    store.db.execute("""DELETE FROM cluster_member_addresses WHERE cluster=? AND machine NOT IN
+                        (SELECT machine FROM cluster_members WHERE cluster=?)""", (cluster, cluster))
 
 
 def member_key(host):
@@ -87,6 +97,7 @@ def configure(store, command, data, hosts):
                                        (cluster, run))
             if not deleted.rowcount:
                 raise Invalid("No matching run awaiting manual cleanup")
+            release_unowned_addresses(store, cluster)
             return {"id": cluster}
         current = store.one("SELECT version,repositories FROM clusters WHERE id=?", cluster)
         if current["version"] != integer(data.get("version"), "version"):
@@ -127,11 +138,12 @@ def configure(store, command, data, hosts):
             store.db.execute("DELETE FROM cluster_members WHERE cluster=?", (cluster,))
         store.db.executemany("INSERT INTO cluster_members(cluster,host,machine,account) VALUES(?,?,?,?)",
                              [(cluster, *entry) for entry in selected])
-        # An edit replaces the rows even for machines that remain dedicated.
-        store.db.execute("""DELETE FROM cluster_member_addresses WHERE cluster=? AND machine NOT IN
-                            (SELECT machine FROM cluster_members WHERE cluster=?)""", (cluster, cluster))
-        for host, _, _ in selected:
-            remember_address(store, host, hosts[host]["identity"])
+        release_unowned_addresses(store, cluster)
+        # Other connections may already have observed more addresses for these machines.
+        machines = {machine for _, machine, _ in selected}
+        for host in hosts.values():
+            if (identity := host.get("identity")) and identity["machine"] in machines:
+                remember_addresses(store, identity["machine"], host["hostname"], identity["address"])
     except sqlite3.IntegrityError:
         raise Invalid("Use a unique cluster name, YDB slice and distinct machines dedicated to this cluster") from None
     return store.one("SELECT id,version FROM clusters WHERE id=?", cluster)

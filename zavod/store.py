@@ -466,14 +466,15 @@ class Store:
         denied.update(row["address"] for row in self.rows("SELECT address FROM cluster_member_addresses"))
         # A builder may not have reported its machine yet. Keep reserved addresses
         # excluded even if the latest cluster probe failed or changed addresses.
-        for host in cluster_hosts:
-            if host["cluster_id"] and host.get("identity"):
-                denied.add(host_key(host["identity"]["address"]))
         for node in self.reservation_nodes():
             denied.add(host_key(node["hostname"]))
             if address := node["identity"].get("address"):
                 denied.add(host_key(address))
             machines.add(node["identity"]["machine"])
+        for host in cluster_hosts:
+            identity = host.get("identity")
+            if identity and (host["cluster_id"] or identity["machine"] in machines):
+                denied.add(host_key(identity["address"]))
         aliases = self.rows("SELECT host,machine FROM build_host_machines")
         machines.update(row["machine"] for row in aliases if names[row["host"]] in denied)
         denied.update(names[row["host"]] for row in aliases if row["machine"] in machines)
@@ -493,8 +494,15 @@ class Store:
 
     def reservation_nodes(self, *, recovery_only=False):
         # A legacy reservation must outlive removal of its old SSH connections.
-        for row in self.rows("SELECT snapshot FROM reservations WHERE manual_cleanup=1 OR ?", not recovery_only):
-            yield from json.loads(row["snapshot"])["nodes"]
+        for row in self.rows("SELECT cluster,snapshot FROM reservations WHERE manual_cleanup=1 OR ?", not recovery_only):
+            for node in json.loads(row["snapshot"])["nodes"]:
+                yield {**node, "cluster_id": row["cluster"]}
+
+    def forget_builder_machines(self, host):
+        # A builder rename or removal must not release a known cluster alias.
+        for row in self.rows("SELECT machine FROM build_host_machines WHERE host=?", host["id"]):
+            clusters.remember_addresses(self, row["machine"], host["hostname"])
+        self.db.execute("DELETE FROM build_host_machines WHERE host=?", (host["id"],))
 
     def configure_host(self, cmd, data):
         dedicated = cmd.endswith("-cluster-host")
@@ -510,6 +518,8 @@ class Store:
             if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
             if cmd.startswith("remove-"):
+                if not dedicated:
+                    self.forget_builder_machines(current)
                 self.db.execute(f"DELETE FROM {table} WHERE id=?", (host,))
                 return {"id": host}
         values = host_values({**current, **data})
@@ -518,7 +528,7 @@ class Store:
             raise Invalid("Build hosts and dedicated cluster hosts must be separate machines")
         if current:
             if not dedicated and host_key(current["hostname"]) != hostname:
-                self.db.execute("DELETE FROM build_host_machines WHERE host=?", (host,))
+                self.forget_builder_machines(current)
             self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?", (*values, host))
         else:
             host = self.db.execute(f"INSERT INTO {table}(name,hostname,ssh_user,port) VALUES(?,?,?,?)",

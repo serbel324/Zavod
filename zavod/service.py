@@ -862,8 +862,10 @@ class Service:
 
     def notify_cluster_hosts(self, host=None, sample=None):
         if sample and sample.get("identity"):
+            identity = sample["identity"]
+            hostname = self.cluster_hosts.hosts[host].config["hostname"]
             with self.store.db:
-                clusters.remember_address(self.store, host, sample["identity"])
+                clusters.remember_addresses(self.store, identity["machine"], hostname, identity["address"])
         if self.store.rows("SELECT 1 FROM jobs WHERE status='queued' AND cluster IS NOT NULL LIMIT 1"):
             self.notify()
         self.cluster_hosts_serial += 1

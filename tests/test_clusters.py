@@ -256,10 +256,22 @@ class ClusterTest(unittest.TestCase):
         self.refresh()
         with self.assertRaises(Invalid):
             self.create(1, 2, name="Other")
+        # Only the legacy reservation still owns this machine.
+        alternate = self.service.cluster_hosts.hosts[1].sample
+        alternate["identity"].update(account="other", address="10.0.1.1")
+        with self.service.changed:
+            self.service.notify_cluster_hosts(1, alternate)
+        self.service.command("add-build-host", dict(name="Alternate", hostname="10.0.1.1"))
+        self.close()
+        self.open()
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["node3", "node4"])
         self.service.command("confirm-cluster-cleanup", {"cluster": active["id"], "run": run})
         self.assertEqual(self.store.rows("SELECT * FROM reservations"), [])
+        with self.service.changed:
+            self.service.notify_cluster_hosts(1, alternate)
         self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
         self.assertIsNone(self.claim(8))
+        self.refresh()
         self.service.command("edit-cluster", {**self.form(1, 2), "cluster": active["id"], "version": active["version"]})
         self.refresh()
         self.assertIsNone(self.claim())
@@ -280,6 +292,9 @@ class ClusterTest(unittest.TestCase):
             self.create(2, 3, name="Overlap")
         # A second SSH account on the same machine is still part of the first cluster.
         self.service.cluster_hosts.hosts[3].sample["identity"]["machine"] = self.probe({"id": 1})["identity"]["machine"]
+        self.service.command("add-build-host", dict(name="Alternate", hostname="10.0.0.3"))
+        hosts = self.service.cluster_snapshot()
+        self.assertEqual(self.store.allowed_build_hosts("/zavod", cluster_hosts=hosts.values()), [])
         with self.assertRaises(Invalid):
             self.create(3, 4, name="Other account")
         self.refresh()
@@ -444,6 +459,30 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
         self.service.command("remove-cluster", cluster)
         self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["10.0.0.1", "::ffff:10.0.0.2", "shared"])
+
+    def test_alternate_addresses_observed_before_and_after_dedication_follow_the_machine(self):
+        machine = self.probe({"id": 1})["identity"]["machine"]
+        self.service.cluster_hosts.hosts[3].sample["identity"]["machine"] = machine
+        cluster = self.create(1, 2)
+        builder = self.service.command("add-build-host", dict(name="Alias", hostname="builder-alias"))
+        alternate = self.probe({"id": 4})
+        alternate["identity"]["machine"] = machine
+        with self.service.changed:
+            self.service.notify_build_hosts(builder["id"], {"machine": machine})
+            self.service.notify_cluster_hosts(4, alternate)
+            self.service.notify_cluster_hosts(4, {"status": "ssh_failed"})
+        self.service.command("remove-build-host", {"host": builder["id"]})
+        self.service.command("remove-cluster-host", {"host": 3})
+        self.close()
+        self.open()
+        for hostname in ("10.0.0.3", "::ffff:10.0.0.4", "NODE3.", "builder-alias", "shared"):
+            self.service.command("add-build-host", dict(name=hostname, hostname=hostname))
+        self.assertEqual(self.store.allowed_build_hosts("/zavod"), ["shared"])
+        self.refresh()
+        self.service.command("edit-cluster", {**cluster, **self.form(2)})
+        with self.service.changed:
+            self.service.notify_cluster_hosts(4, alternate)
+        self.assertIsNone(self.store.allowed_build_hosts("/zavod"))
 
     def test_member_addresses_survive_failed_probes_and_restart_until_removed(self):
         cluster = self.create(1, 2)
