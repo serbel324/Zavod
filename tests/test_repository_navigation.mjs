@@ -1441,7 +1441,7 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   await setImmediate();
   diffs[0].finish({diff: "+stale"});
   await setImmediate();
-  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
+  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">removed.*class="added">&lt;script&gt;/s);
   assert.doesNotMatch(main(), /stale|<script>/);
   await clickButton({tab: "discussion"});
   assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
@@ -1457,6 +1457,56 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.match(main(), /No committed changes/);
   await clickButton({tab: "overview"});
   assert.match(main(), /<aside class="discussion-panel"/);
+});
+
+test("Code review switches layouts without mixing source text, line actions or hunks", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = [
+    "diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -8,4 +10,3 @@",
+    "   start", "---old", "-\tmore", "+++new", "", "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
+    "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1,2 @@", "+", "+  <tag>",
+  ].join("\n");
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /id="diff-layout".*>Unified<.*>Split</s);
+  assert.doesNotMatch(content.innerHTML, /diff-split/);
+  const bodies = [element("#first"), element("#second")];
+  document.querySelectorAll = selector => selector === ".task-diff" ? bodies : [];
+  const layout = value => content.listeners.get("change")({target: {id: "diff-layout", value}});
+  const code = html => [...html.matchAll(/<span class="(?:context|added|removed)">([^<]*)<\/span>/g)].map(match => match[1]);
+  await layout("split");
+  const [first, second] = bodies[0].innerHTML.split('class="diff-split"').slice(1);
+  const [base, revision] = first.split('class="revision"');
+  assert.deepEqual(code(base), ["  start", "--old", "\tmore", ""]);
+  assert.deepEqual(code(revision), ["  start", "++new", ""]);
+  assert.match(revision, /<div><\/div><div class="diff-row context">/);
+  assert.match(base, /data-review-line="1" aria-label="Review base line 9"/);
+  assert.match(revision, /data-review-line="3" aria-label="Review revision line 11"/);
+  assert.match(second, /gone.*No newline at end of file.*class="revision".*last/s);
+  assert.match(bodies[1].innerHTML, /class="base"><\/div><div class="revision">/);
+  assert.deepEqual(code(bodies[1].innerHTML), ["", "  &lt;tag&gt;"]);
+  await clickButton({reviewLine: "3"});
+  assert.match(element("#fields").innerHTML, /x:11 · revision b.*max="12".*class="review-snippet">\+\+new</s);
+  element("#review-end").listeners.get("input")({target: {valueAsNumber: 12}});
+  assert.equal(element(".review-snippet").textContent, "++new\n");
+  await clickButton({action: "close"});
+  await layout("unified");
+  assert.deepEqual(code(bodies[0].innerHTML), ["  start", "--old", "\tmore", "++new", "", "gone", "last"]);
+  assert.doesNotMatch(bodies[0].innerHTML, /diff-split/);
+  assert.equal(diffs.length, 1);
+  await layout("split");
+  task.revision = "c";
+  await renderView();
+  diffs[1].reject("Unavailable");
+  await setImmediate();
+  await clickButton({action: "retry-diff"});
+  diffs[2].finish({diff});
+  await setImmediate();
+  assert.match(content.innerHTML, /value="split" selected.*diff-split/s);
 });
 
 test("Code review keeps collapsed files across live polls and opens a jump target", async () => {
@@ -1612,7 +1662,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.match(html, /class="gutter">8<.*class="gutter">10</s);
   assert.doesNotMatch(html, /<script>|<new>/);
   await clickButton({reviewLine: "1"});
-  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*--- old.*Open issue/s);
+  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*class="review-snippet">-- old.*Open issue/s);
   task.revision = "ccc";
   await renderView();
   diffs[1].finish({diff});
@@ -1624,7 +1674,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.equal(element("#form-error").textContent, "Comparison changed");
   await clickButton({action: "close"});
   await clickButton({reviewLine: "3"});
-  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*\+&lt;script&gt;/s);
+  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*class="review-snippet">&lt;script&gt;/s);
   await submitForm({action: "issue", message: "Escape this"});
   await renderView();
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "issues"));
