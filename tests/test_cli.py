@@ -3,11 +3,13 @@ from io import StringIO
 import json
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from zavod.__main__ import main
 
 
 LEGACY_CONFIG = {"parallelism": 1, "halted": 0}
+RETRY_CONFIG = {**LEGACY_CONFIG, "supports_retry_attempt": True}
 
 
 class CliTest(unittest.TestCase):
@@ -15,7 +17,8 @@ class CliTest(unittest.TestCase):
         stdout, stderr = StringIO(), StringIO()
         with (patch.dict("os.environ", {"ZAVOD_TOKEN": "test-token"}),
               patch("zavod.__main__.urllib.request.urlopen",
-                    side_effect=[StringIO(json.dumps(result)) for result in responses]) as urlopen,
+                    side_effect=[result if isinstance(result, HTTPError) else StringIO(json.dumps(result))
+                                 for result in responses]) as urlopen,
               redirect_stdout(stdout), redirect_stderr(stderr)):
             code = main(args)
         if commands is not None:
@@ -215,9 +218,48 @@ class CliTest(unittest.TestCase):
         queued = {"id": 8, "status": "queued", "attempts": 2}
         for options in ([], ["--json"]):
             with self.subTest(options=options):
-                code, stdout, stderr, bodies = self.run_cli(*options, "retry", "8", responses=[queued])
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "retry", "8", responses=[queued], commands=["retry"])
                 self.assertEqual((code, stderr, bodies), (0, "", [{"job": 8}]))
                 self.assertEqual(json.loads(stdout), queued)
+
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "retry", "8", "--attempt", "2", responses=[RETRY_CONFIG, queued],
+                    commands=["config", "retry"])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}, {"job": 8, "attempt": 2}]))
+                self.assertEqual(json.loads(stdout), queued)
+
+    def test_retry_attempt_requires_explicit_server_support_before_mutation(self):
+        for options in ([], ["--json"]):
+            for config in (LEGACY_CONFIG, {"supports_retry_attempt": False}, {"supports_retry_attempt": "true"}):
+                with self.subTest(options=options, config=config):
+                    code, stdout, stderr, bodies = self.run_cli(
+                        *options, "retry", "8", "--attempt", "1", responses=[config], commands=["config"])
+                    self.assertEqual((code, stdout, bodies), (1, "", [{}]))
+                    self.assertIn("Upgrade or restart", stderr)
+                    self.assertIn("--attempt", stderr)
+
+    def test_retry_stale_attempt_reports_error_without_fallback(self):
+        message = "The selected turn has since run again"
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                error = HTTPError("/api/retry", 400, "Bad Request", {}, StringIO(json.dumps({"error": message})))
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "retry", "8", "--attempt", "1", responses=[RETRY_CONFIG, error],
+                    commands=["config", "retry"])
+                self.assertEqual((code, stdout, bodies), (1, "", [{}, {"job": 8, "attempt": 1}]))
+                self.assertIn(message, stderr)
+
+    def test_retry_rejects_invalid_attempts_and_multiple_ids_before_requests(self):
+        for args in (("8", "--attempt", "0"), ("8", "--attempt", "-1"), ("8", "--attempt", str(2**63)),
+                     ("8", "9", "--attempt", "2"), ("8", "8", "--attempt", "2")):
+            with self.subTest(args=args):
+                code, stdout, stderr, _ = self.run_cli("retry", *args, responses=[], commands=[])
+                self.assertEqual((code, stdout), (1, ""))
+                self.assertIn("--attempt", stderr)
+        with self.assertRaises(SystemExit) as rejected:
+            self.run_cli("retry", "8", "--attempt", "1.5", responses=[])
+        self.assertEqual(rejected.exception.code, 2)
 
     def test_cli_enables_human_design_review_and_targets_a_pending_turn(self):
         code, _, stderr, bodies = self.run_cli("draft", "Update the parser", "--human-design-review",

@@ -11880,6 +11880,7 @@ signal.pause()
             snapshot = self.cmd("jobs", ids=[failed, pending])
             self.assertEqual([(turn["status"], turn["attempts"]) for turn in snapshot],
                              [("failed", 1), ("queued", 0)])
+            self.assertIs(self.cmd("config")["supports_retry_attempt"], True)
             selection = [dict(id=failed, attempt=1), dict(id=pending, attempt=None)]
             with ThreadPoolExecutor(max_workers=2) as pool:
                 requests = [pool.submit(self.cmd, "retry", jobs=selection) for _ in range(2)]
@@ -11895,13 +11896,21 @@ signal.pause()
             self.assertEqual(self.cmd("retry", jobs=[*selection, dict(id=eligible, attempt=1)])["results"],
                              [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed"),
                               dict(id=eligible, outcome="queued")])
+            newer_failure = self.store.job(failed)
             with self.assertRaises(Invalid):
                 self.cmd("retry", job=failed, attempt=1)
+            self.assertEqual(self.store.job(failed), newer_failure)
         retry_message, = self.cmd("chat")[len(history):]
         self.assertEqual((retry_message["job"], retry_message["speaker"]), (eligible, "user"))
         self.assertEqual([(turn["id"], turn["attempts"], turn["status"]) for turn in self.cmd("jobs")],
                          [(failed, 2, "failed"), (pending, 1, "failed"), (eligible, 1, "queued")])
         self.assertEqual(run.call_count, 4)
+
+        history = self.cmd("chat")
+        queued = self.cmd("retry", job=failed, attempt=2)
+        self.assertEqual(queued, dict(newer_failure, status="queued", error=None))
+        retry_message, = self.cmd("chat")[len(history):]
+        self.assertEqual((retry_message["job"], retry_message["speaker"]), (failed, "user"))
 
     def test_batch_retry_waits_for_failed_implementation_worker_to_release_its_control(self):
         task = self.submit("Implementation to retry")
