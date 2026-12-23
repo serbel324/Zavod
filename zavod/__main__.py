@@ -9,7 +9,7 @@ import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request
+from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer
 
 
 def parser():
@@ -145,8 +145,10 @@ def parser():
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
-    command("retry", "Retry selected failed turns").add_argument(
-        "jobs", metavar="TURN_ID", type=int, nargs="+", help="One or more turn IDs")
+    retry = command("retry", "Retry selected failed turns")
+    retry.add_argument("jobs", metavar="TURN_ID", type=int, nargs="+", help="One or more turn IDs")
+    retry.add_argument("--attempt", metavar="N", type=int,
+                       help="For a single turn, retry only if the failed attempt is still N (see jobs)")
     return cli
 
 
@@ -308,9 +310,18 @@ def main(argv=None):
                 cluster["slice"] = body.pop("slice")
             body["cluster"] = cluster_request(cluster)
         if command == "retry":
-            jobs = body["jobs"]
+            jobs = body.pop("jobs")
+            if "attempt" in body:
+                if len(jobs) != 1:
+                    raise ValueError("--attempt requires exactly one turn ID")
+                if integer(body["attempt"], "--attempt") < 1:
+                    raise ValueError("--attempt must be a positive integer")
+                # Older servers silently ignore attempt and retry the latest failure.
+                config = request_json(url, "config", token, {})
+                if not isinstance(config, dict) or config.get("supports_retry_attempt") is not True:
+                    raise ValueError("Upgrade or restart the Zavod server to use retry --attempt.")
             if len(jobs) == 1:
-                body = {"job": jobs[0]}
+                body["job"] = jobs[0]
             else:
                 ids = list(dict.fromkeys(jobs))
                 turns = request_json(url, "jobs", token, {"ids": ids})
