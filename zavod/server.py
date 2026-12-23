@@ -7,17 +7,19 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import sys
 
-from .protocol import Invalid
+from .protocol import DRAFT_FIELDS, Invalid
 from .runner import Runner
 from .service import Service, ShuttingDown
-from .store import Store
+from .store import DraftConflict, Store, draft_text_guard
 from .workspace import Workspace
 
 DEFAULT_STATE = Path.home() / ".local" / "state" / "zavod"
+JS_MAX_SAFE_INTEGER = 2**53 - 1
 
 
 def token_at(path):
@@ -32,6 +34,31 @@ def token_at(path):
 
 def private_open(path, flags):
     return os.open(path, flags, 0o600)
+
+
+def encode_draft_priority(fields):
+    # JSON numbers outside JavaScript's safe range can alias a different CLI priority.
+    if "priority" in fields and abs(fields["priority"]) > JS_MAX_SAFE_INTEGER:
+        return {**fields, "priority": str(fields["priority"])}
+    return fields
+
+
+def draft_guards(fields):
+    # Separate edits (or a helper) can accumulate more text than one request can carry.
+    # Even JSON-escaped, the remaining short originals fit in the extra MiB.
+    return {key: draft_text_guard(fields[key]) for key, kind in DRAFT_FIELDS.items()
+            if kind == "string" and isinstance(fields.get(key), str) and len(fields[key]) > 16 * 1024}
+
+
+def decode_draft_priority(fields):
+    if not isinstance(fields, dict):
+        return
+    priority = fields.get("priority")
+    if isinstance(priority, str) and re.fullmatch(r"-?[0-9]{1,19}", priority):
+        fields["priority"] = int(priority)  # draft_values checks the signed 64-bit range.
+    elif type(priority) is int and abs(priority) > JS_MAX_SAFE_INTEGER:
+        # A tab opened before a server upgrade may already have rounded the original.
+        raise Invalid("Cannot verify this priority. Reload the page and reopen the draft.")
 
 
 class ApiServer(ThreadingHTTPServer):
@@ -92,13 +119,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 1024 * 1024:
-                raise Invalid("Request must be between 1 byte and 1 MiB")
+            # A guarded save carries the replacements and bounded comparison values.
+            limit_mib = 2 if self.path == "/api/edit-draft" else 1
+            if not 0 < size <= limit_mib * 1024 * 1024:
+                raise Invalid(f"Request must be between 1 byte and {limit_mib} MiB")
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise Invalid("Request must be a JSON object")
             if self.path == "/api/view":
                 result = self.server.service.view(data)
+                if result.get("detail") and result["detail"]["state"] == "draft":
+                    detail = encode_draft_priority(result["detail"])
+                    result["detail"] = {**detail, "draft_guards": draft_guards(detail)}
+            elif self.path == "/api/edit-draft":
+                decode_draft_priority(data)
+                decode_draft_priority(data.get("expected"))
+                result = encode_draft_priority(self.server.service.command("edit-draft", data))
+            elif self.path == "/api/edit" and any(name in self.headers for name in
+                                                  ("Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode")):
+                # Tabs running the old client reconnect after a restart. The CLI
+                # uses this same route without browser-supplied fetch headers.
+                raise Invalid("This editor is out of date. Copy your unsaved changes, reload the page, "
+                              "then reopen the draft and compare before saving.")
             elif self.path == "/api/restart":
                 self.server.restart_requested = True
                 self.server.shutdown()
@@ -108,6 +150,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.service.command(self.path[5:], data)
         except ShuttingDown as error:
             self.respond(503, {"error": str(error)})
+        except DraftConflict as error:
+            self.respond(409, {"error": str(error), "conflicts": encode_draft_priority(error.conflicts),
+                               "draft_guards": draft_guards(error.conflicts)})
         except (ValueError, UnicodeError) as error:
             self.respond(400, {"error": str(error)})
         except Exception:

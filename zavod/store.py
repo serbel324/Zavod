@@ -1,4 +1,5 @@
 from collections import defaultdict
+import hashlib
 import json
 import re
 import sqlite3
@@ -45,6 +46,22 @@ def load_turn(record):
     if batch is not None:
         record["review_batch"] = json.loads(batch)
     return load_model_info(record)
+
+
+class DraftConflict(Invalid):
+    def __init__(self, conflicts):
+        super().__init__("The draft changed while you were editing. Nothing was saved.")
+        self.conflicts = conflicts
+
+
+def draft_text_guard(text):
+    return {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def draft_matches(current, expected):
+    if isinstance(expected, dict):
+        return isinstance(current, str) and draft_text_guard(current) == expected
+    return current == expected
 
 
 def title_from_description(description):
@@ -812,14 +829,25 @@ class Store:
         self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])
 
-    def update_draft(self, task, values):
+    def update_draft(self, task, data):
         if task.get("finding") is not None:
             raise Invalid("Managed drafts cannot be edited")
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
-        values = draft_values(values)
+        values = draft_values(data)
         if "title" in values and not values["title"].strip():
             values["title"] = title_from_description(values.get("description", task["description"]))
+        if "expected" in data:
+            expected = data["expected"]
+            if not isinstance(expected, dict) or expected.keys() != values.keys():
+                raise Invalid("Provide the original value of each edited draft field")
+            expected = draft_values(expected, comparison=True)
+            # Service.command holds the scheduler lock from the task read through commit.
+            # Compare the effective values (including generated titles) before any write.
+            conflicts = {key: task[key] for key, value in values.items()
+                         if task[key] != value and not draft_matches(task[key], expected[key])}
+            if conflicts:
+                raise DraftConflict(conflicts)
         for key, value in values.items():
             self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
 
@@ -1148,7 +1176,11 @@ class Store:
                     "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
-        if cmd == "edit":
+        # A server still running older code can serve new web assets. Its edit
+        # command would silently ignore the comparison, so use a distinct route.
+        if cmd in ("edit", "edit-draft"):
+            if cmd == "edit-draft" and "expected" not in data:
+                raise Invalid("Draft edits require original values")
             self.update_draft(task, data)
             return self.task(task_id)
         if cmd in ("helper", "experiment", "cluster-experiment"):

@@ -45,8 +45,16 @@ async function exercise(width, markup) {
   let respond;
   let viewRequest;
   let submittedTask;
+  const edits = [];
+  const savedCriteria = "Helper " + "x".repeat(300);
   win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/edit-draft") {
+      edits.push(JSON.parse(options.body));
+      return Promise.resolve({ok: false, status: 409, json: () => ({
+        error: "Draft changed", conflicts: {criteria: savedCriteria},
+      })});
+    }
     if (path === "/api/submit") {
       submittedTask = JSON.parse(options.body).task;
       return Promise.resolve({ok: true, json: () => ({})});
@@ -267,7 +275,8 @@ async function exercise(width, markup) {
     "Queue closed or lost focus or scroll position on refresh");
 
   const draftB = {id: 2, title: "Draft B", repository: task.repository, state: "draft", turns: []};
-  const draftA = {...draftB, id: 3, title: "Draft A"};
+  const draftA = {...draftB, id: 3, title: "Draft A", description: "\r\nFirst\r\nSecond", criteria: "Original",
+    priority: "9007199254740993", branch: "area/name/topic\uFEFF", revision: "\uFEFFmain"};
   const drafts = [draftB, draftA];
   const submitButton = () => doc.querySelector('#content [data-action="submit"]');
   await refresh([...drafts, task]);
@@ -279,6 +288,49 @@ async function exercise(width, markup) {
   draftA.title = "Updated draft A";
   await refresh(drafts, []);
   check(doc.activeElement === submitButton(), "Submit lost focus on the same draft");
+
+  doc.querySelector('[data-action="edit"]').click();
+  const dialog = doc.querySelector("#dialog");
+  const editor = doc.querySelector("#editor");
+  check(editor.elements.description.value === "\nFirst\nSecond", "Lost the first blank line");
+  check(editor.elements.priority.value === draftA.priority, "Rounded the saved priority");
+  editor.elements.criteria.value = "My criteria";
+  editor.elements.title.value = "My title";
+  drafts[1] = {...draftA, criteria: savedCriteria, branch: "area/name/other", revision: "other", priority: 7};
+  await refresh(drafts, []);
+  const save = doc.querySelector("#save");
+  save.focus();
+  if (keyboardCheck) await pressKey("Enter", "Press Enter to save the stale edit.");
+  else save.click();
+  await new Promise(resolve => win.requestAnimationFrame(resolve));
+  check(edits.length === 1 && edits[0].expected.criteria === "Original", "Wrong baseline or unexpected retry");
+  check(!("description" in edits[0]), "Normalizing line breaks should not edit the description");
+  check(!("branch" in edits[0] || "revision" in edits[0] || "priority" in edits[0]), "Sent untouched draft settings");
+  check(dialog.open && editor.elements.criteria.value === "My criteria" && editor.elements.title.value === "My title",
+    "Conflict discarded unsaved input");
+  const alert = doc.querySelector("#form-error");
+  check(doc.activeElement === alert && alert.getBoundingClientRect().top >= dialog.getBoundingClientRect().top &&
+    alert.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom,
+    "Conflict message should be focused and visible");
+  check(dialog.scrollWidth <= dialog.clientWidth, "Conflict caused horizontal overflow");
+  const saved = doc.querySelector("#draft-conflict textarea");
+  const confirm = doc.querySelector("#confirm-draft-edit");
+  check(saved.readOnly && saved.value === savedCriteria && !confirm.checked, "Expected unconfirmed saved criteria");
+  if (keyboardCheck) {
+    await pressKey("Tab", "Press Tab to inspect the saved text.");
+    check(doc.activeElement === saved, "Saved text unreachable");
+    await pressKey("Tab", "Press Tab to reach confirmation.");
+    check(doc.activeElement === confirm, "Confirmation unreachable");
+    await pressKey(" ", "Press Space to confirm.");
+    check(confirm.checked && edits.length === 1, "Confirmation should not save");
+    await pressKey("Escape", "Press Escape to cancel.");
+  } else doc.querySelector('.dialog-foot [data-action="close"]').click();
+  check(!dialog.open, "Cancel did not close the editor");
+  doc.querySelector('[data-action="edit"]').click();
+  check(!doc.querySelector("#confirm-draft-edit") && editor.elements.criteria.value === savedCriteria,
+    "Reopened editor retained a stale conflict");
+  doc.querySelector('.dialog-foot [data-action="close"]').click();
+  submitButton().focus();
 
   // Another client deletes A. Its permalink should stay selected even with draft B in the queue.
   await refresh([draftB], []);
