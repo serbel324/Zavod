@@ -46,7 +46,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi, modelCatalog,
+  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
 } = {}) {
   const elements = new Map();
@@ -99,6 +99,9 @@ function mockWorkspace(repositories, tasks = [], {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
+          if (selector === "#fields") {
+            for (const id of ["#history-query", "#history-search", "#history-results"]) elements.delete(id);
+          }
           if (selector === "#content") {
             const {activeElement} = document;
             if (activeElement?.dataset?.taskLink !== undefined || [...retryControls.values()].includes(activeElement)) {
@@ -113,6 +116,11 @@ function mockWorkspace(repositories, tasks = [], {
           }
         },
         querySelector(child) {
+          if (selector === "#fields" && child === "input,textarea,select,button" && html.includes('id="history-query"')) {
+            const query = element("#history-query");
+            query.value = "";
+            return query;
+          }
           if (child.startsWith("#") && html.includes(`id="${child.slice(1)}"`)) return element(`${selector} ${child}`);
           if (selector === "#content") return retryControls.get(child) ?? null;
           return null;
@@ -130,8 +138,12 @@ function mockWorkspace(repositories, tasks = [], {
         addEventListener(type, handler) { this.listeners.set(type, handler); },
         classList: {toggle() {}},
         showModal() { this.open = true; },
-        close() { this.open = false; },
-        focus() {},
+        close() {
+          this.open = false;
+          this.listeners.get("close")?.();
+          this.listeners.delete("close");
+        },
+        focus() { document.activeElement = this; },
       });
     }
     return elements.get(selector);
@@ -189,8 +201,9 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(response({}));
       }
       if (path === "/api/prorab") {
-        prorabWrites.push(JSON.parse(body));
-        return Promise.resolve(response({}));
+        const request = JSON.parse(body);
+        prorabWrites.push(request);
+        return Promise.resolve(prorabApi?.(request) ?? {}).then(response);
       }
       if (path === "/api/config") {
         const request = JSON.parse(body);
@@ -3482,6 +3495,110 @@ test("closing a pending submission lets the user inspect and retry the saved dra
   await renderView();
   assert.deepEqual(submissions.map(request => request.task), [draft.id, draft.id]);
   assert.match(content.innerHTML, /class="badge active"/);
+});
+
+function investigationWorkspace(prorabApi) {
+  const repository = "/checkouts/second";
+  const repositories = ["/checkouts/first", repository];
+  const jobs = [1, 2, 3].map(id => ({id, investigation: id, stage: "prorab", status: "failed",
+    repository: id === 1 ? repositories[0] : repository}));
+  const workspace = mockWorkspace(repositories, [], {jobs, prorabApi});
+  const prorab = {repository, policy: {}, usage: {}, findings: [], turns: [], events: [],
+    investigations: [2, 3].map(id => ({id, subject: `Subject ${id}`, status: "idle"}))};
+  const snapshot = (changes = {}, poll) => workspace.renderView(poll, repositories, {prorab: {...prorab, ...changes}});
+  return {...workspace, repository, snapshot};
+}
+
+test("keyboard activation from all Turns opens just the named investigation in its checkout", async () => {
+  const event = {id: 42, speaker: "user", created: "2026-01-01 01:00:00", investigation: 3, body: "Evidence for three"};
+  const {repository, renderView, clickButton, element, views, click, document, snapshot, prorabWrites, history} =
+    investigationWorkspace(() => ({events: [event]}));
+  await renderView();
+  await clickButton({page: "turns"});
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Investigation #1/);
+  const attributes = content.innerHTML.match(/<button\b([^>]*)>Investigation #3<\/button>/)?.[1];
+  assert.match(attributes, /type="button"/);
+  const control = {tagName: "BUTTON", dataset: {
+    prorabRepo: attributes.match(/data-prorab-repo="([^"]+)"/)[1],
+    investigation: attributes.match(/data-investigation="(\d+)"/)[1],
+  }};
+  // Native keyboard activation dispatches a click with no pointer clicks.
+  await click({detail: 0, target: {closest: () => control}});
+  assert.equal(views.at(-1).request.page, "prorab");
+  assert.equal(views.at(-1).request.repo, repository);
+  assert.deepEqual(prorabWrites, []);
+  await snapshot();
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(document.activeElement, element("#history-query"));
+  assert.match(element("#history-results").innerHTML, /Evidence for three/);
+  assert.deepEqual(prorabWrites, [{repo: repository, action: "show", investigation: 3, search: ""}]);
+  await snapshot();
+  const historyButton = element('[data-prorab="history"][data-id="3"]');
+  content.querySelector = selector => selector === '[data-prorab="history"][data-id="3"]' ? historyButton : null;
+  await clickButton({action: "close"});
+  assert.equal(document.activeElement, historyButton);
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  history.back();
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  await clickButton({prorabRepo: repository});
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  assert.equal(prorabWrites.length, 1);
+});
+
+test("missing or superseded investigation targets never open another history", async () => {
+  const {repository, renderView, clickButton, element, views, snapshot, prorabWrites} = investigationWorkspace();
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  const superseded = views.at(-1);
+  await clickButton({page: "turns"});
+  await renderView();
+  await snapshot({}, superseded);
+  assert.ok(!element("#dialog").open);
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  await snapshot({investigations: [{id: 2, subject: "Other", status: "idle"}]});
+  assert.match(element("#notice").textContent, /Investigation #3 is unavailable/);
+  await snapshot();
+  assert.ok(!element("#dialog").open);
+  assert.deepEqual(prorabWrites, []);
+});
+
+test("a failed investigation history request can be retried without losing its scope", async () => {
+  let rejectSearch;
+  const {repository, renderView, clickButton, element, snapshot, prorabWrites} = investigationWorkspace(() => {
+    if (prorabWrites.length === 1) return Promise.reject(new Error("Connection interrupted"));
+    if (prorabWrites.length === 3) return new Promise((resolve, reject) => { rejectSearch = reject; });
+    return {events: []};
+  });
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "2"});
+  await snapshot();
+  assert.equal(element("#dialog-title").textContent, "Investigation #2");
+  assert.match(element("#form-error").textContent, /Could not load history.*Connection interrupted/);
+  element("#history-query").value = "retry";
+  await element("#history-search").onclick();
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#history-results").innerHTML, /No messages yet/);
+  assert.deepEqual(prorabWrites, ["", "retry"].map(search => ({repo: repository, action: "show", investigation: 2, search})));
+  const delayed = element("#history-search").onclick();
+  await clickButton({action: "close"});
+  await clickButton({prorab: "history", id: "3"});
+  rejectSearch(new Error("Old search failed"));
+  await delayed;
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(element("#form-error").textContent, "");
 });
 
 test("Prorab configuration, direction, evidence and approvals keep their checkout and displayed versions", async () => {
