@@ -107,17 +107,40 @@ class GitHubTimeoutTests(unittest.TestCase):
         for request, operation, pending in self.write_requests():
             self.check_timeout(request, operation, 60, write=True, pending=pending)
 
-    def test_ambiguous_write_responses_keep_status_and_warn_without_retrying(self):
+    def test_forbidden_reads_identify_the_operation_without_request_details(self):
+        unknown = partial(self.repository.github_api, "SENTINEL-resource", "--include", "-H", "SENTINEL-header",
+                          "-f", "body=SENTINEL-payload")
+        denied = subprocess.CompletedProcess([], 1, stdout="HTTP/2 403 Forbidden\n\nSENTINEL-body",
+                                             stderr="gh: Resource not accessible (HTTP 403)")
+        for request, operation in ((self.repository.open_pulls, "open PR listing"), (unknown, "API request")):
+            with self.subTest(operation=operation), patch("zavod.repositories.subprocess.run", return_value=denied):
+                with self.assertRaises(GitHubError) as raised, retry_github_reads():
+                    request()
+                self.assertEqual(str(raised.exception), f"GitHub {operation} failed: {denied.stderr}")
+                self.assertEqual(raised.exception.status, 403)
+                self.assertIsNone(raised.exception.rate_limit_retry_at())
+
+    def test_rate_limited_listing_keeps_the_operation_and_retry_deadline(self):
+        limited = subprocess.CompletedProcess([], 1, stdout="HTTP/2 403 Forbidden\nRetry-After: 80\n\n{}",
+                                              stderr="gh: Rate limit exceeded (HTTP 403)")
+        with (patch("zavod.repositories.time", return_value=1000),
+              patch("zavod.repositories.subprocess.run", return_value=limited),
+              self.assertRaises(MergePending) as raised, retry_github_reads()):
+            self.repository.open_pulls()
+        self.assertIn(f"GitHub open PR listing failed: {limited.stderr}", str(raised.exception))
+        self.assertEqual(raised.exception.retry_at, 1080)
+
+    def test_write_errors_identify_the_operation_and_warn_only_for_ambiguous_responses(self):
         for request, operation, pending in self.write_requests():
-            for status in (None, 408, 504, 422):
+            for status in (None, 408, 504, 403, 422):
                 with self.subTest(operation=operation, pending=pending, status=status):
                     self.check_write_error(request, operation, pending, status)
 
     def check_write_error(self, request, operation, pending, status):
         headers = f"HTTP/2 {status} Error\nX-Test: SENTINEL-header\n\n" if status else ""
-        ambiguous = status != 422
+        ambiguous = status not in (403, 422)
         result = subprocess.CompletedProcess([], 1, stdout=headers + "SENTINEL-body",
-                                             stderr="SENTINEL-error" if ambiguous else "Rejected")
+                                             stderr="SENTINEL-error" if ambiguous else f"gh: Rejected (HTTP {status})")
         wrapped = pending and (ambiguous or operation == "PR auto-merge request")
         with (patch("zavod.repositories.subprocess.run", return_value=result) as run,
               self.assertRaises(MergePending if wrapped else GitHubError) as raised):
@@ -137,10 +160,10 @@ class GitHubTimeoutTests(unittest.TestCase):
         self.assertNotIn("SENTINEL", message)
         self.assertEqual("may have succeeded" in message, ambiguous)
         self.assertEqual("Check the PR on GitHub before retrying" in message, ambiguous)
-        if ambiguous:
-            self.assertIn(operation, message)
-        else:
-            self.assertIn("Rejected", message)
+        self.assertIn(operation, message)
+        if not ambiguous:
+            self.assertIn(result.stderr, message)
+            self.assertIsNone(error.rate_limit_retry_at())
 
     def test_merge_confirmation_timeout_keeps_the_reported_result(self):
         repo = self.repository
