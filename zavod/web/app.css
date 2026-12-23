@@ -366,6 +366,7 @@ label.check { display: flex; align-items: center; gap: 9px }
 .task-diff .hunk { color: var(--blue); background: var(--sky) }
 .diff-row.added { color: var(--green); background: var(--sage) }
 .diff-row.removed { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--paper)) }
+.diff-row.review-selected { background: var(--mark); box-shadow: inset 3px 0 var(--brand) }
 @media (max-width: 700px) {
   .diff-tools { position: static; gap: 6px }
   .diff-tools select { flex-basis: 100%; order: 1; max-width: none }

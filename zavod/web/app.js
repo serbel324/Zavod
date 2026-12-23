@@ -496,9 +496,14 @@ function diffFile(lines, locations) {
       let control = "";
       if (path && path !== "/dev/null") {
         const lines = hunkLines[side];
-        const index = locations.push({path, side, line: number, lines, offset: lines.length - 1}) - 1;
+        const location = {path, side, line: number, lines, offset: lines.length - 1};
+        // Context defaults to the revision, but can also bound a range of removed lines.
+        if (!added && !removed && before && before !== "/dev/null") {
+          location.base = {path: before, side: "base", line: left, lines: hunkLines.base, offset: hunkLines.base.length - 1};
+        }
+        const index = locations.push(location) - 1;
         control = `<button type="button" data-review-line="${index}" aria-label="Review ${side} line ${number}"
-          title="Review this line">+</button>`;
+          title="Review this line or drag to select a range">+</button>`;
       }
       let kind = "context";
       if (added) kind = "added";
@@ -578,7 +583,7 @@ function diffMarkup({diff, truncated}, panel) {
       <select id="diff-jump" aria-label="Jump to file"><option value="">Jump to file…</option>${options.join("")}</select>
       ${action("collapse-files", "Collapse all")}${action("expand-files", "Expand all")}
     </div>
-    ${locations.length ? '<p class="hint">Select + on the first line to ask the helper about a line or range. On active tasks you can also review changes or open an issue.</p>' : ""}
+    ${locations.length ? '<p class="hint">Click + for one line or drag from + to select a range on one side of a hunk. Ask the helper, or on active tasks, review changes or open an issue.</p>' : ""}
     ${sections.join("")}`;
 }
 
@@ -1860,9 +1865,75 @@ function hostForm(kind, host) {
   });
 }
 
-function reviewLine(index) {
+function startReviewSelection(event) {
+  if (event.button !== 0 || event.pointerType !== "mouse") return;
+  const button = event.target.closest("[data-review-line]");
+  if (!button) return;
+  const panel = taskDiff;
+  const anchor = panel.locations[button.dataset.reviewLine];
+  const start = button.closest(".diff-row");
+  const file = button.closest(".task-diff");
+  const drag = new AbortController();
+  const options = {signal: drag.signal};
+  const highlighted = [];
+  let endpoint;
+  let range;
+
+  function clear() {
+    for (const row of highlighted) row.classList.remove("review-selected");
+    highlighted.length = 0;
+  }
+
+  function update(pointer) {
+    const row = document.elementFromPoint(pointer.clientX, pointer.clientY)?.closest(".diff-row");
+    if (row === endpoint) return;
+    endpoint = row;
+    clear();
+    range = null;
+    const control = row?.querySelector("[data-review-line]");
+    if (!control) return;
+    let first = anchor;
+    let last = panel.locations[control.dataset.reviewLine];
+    if (first.side === "base") last = last.base ?? last;
+    if (last.side === "base") first = first.base ?? first;
+    // Each side of each hunk has its own array, even across files with identical paths.
+    if (first.lines !== last.lines) return;
+    const backwards = first.line > last.line;
+    if (backwards) [first, last] = [last, first];
+    range = {first, last};
+    const end = backwards ? start : row;
+    const selector = first.side === "base" ? ".context, .removed" : ".context, .added";
+    for (let current = backwards ? row : start; current; current = current.nextElementSibling) {
+      if (current.matches(selector)) {
+        current.classList.add("review-selected");
+        highlighted.push(current);
+      }
+      if (current === end) break;
+    }
+  }
+
+  function finish(pointer) {
+    if (pointer.pointerId !== event.pointerId) return;
+    drag.abort();
+    const released = pointer.type === "pointerup" && panel === taskDiff && !$("#content").inert;
+    if (released) update(pointer);
+    clear();
+    if (released && range) reviewLine(range.first, range.last.line);
+  }
+
+  // Capture on the file so the click following release cannot reopen the starting line.
+  file.setPointerCapture(event.pointerId);
+  file.addEventListener("pointermove", pointer => {
+    if (pointer.pointerId === event.pointerId && panel === taskDiff) update(pointer);
+  }, options);
+  file.addEventListener("pointerup", finish, options);
+  file.addEventListener("pointercancel", finish, options);
+  file.addEventListener("lostpointercapture", finish, options);
+  update(event);
+}
+
+function reviewLine({path, side, line, lines, offset}, through = line) {
   const {id, base, revision} = view.detail;
-  const {path, side, line, lines, offset} = taskDiff.locations[index];
   const {key, target, stale, comments} = reviewDraft(view.detail);
   const canAdd = target && !stale && !pendingReviews.has(key);
   const repository = selectedRepository;
@@ -1872,10 +1943,11 @@ function reviewLine(index) {
       <option value="helper">Ask helper</option>
       <option value="issue">Open issue (blocks approval)</option></select></label>`;
   const last = line + lines.length - offset - 1;
+  const snippet = end => lines.slice(offset, offset + (end - line + 1)).join("\n");
   const fields = `<p class="mono prose">${escapeHTML(path)}:${line} · ${side} ${escapeHTML(view.detail[side].slice(0, 12))}</p>
     ${last > line ? `<label>Through line (${line}–${last})
-      <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${line}" required></label>` : ""}
-    <pre class="review-snippet">${escapeHTML(lines[offset])}</pre>
+      <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${through}" required></label>` : ""}
+    <pre class="review-snippet">${escapeHTML(snippet(through))}</pre>
     ${field("message", "Comment", "", "textarea", true)}${choice}`;
   modal("Review line", fields, choice ? "Confirm" : "Ask helper", async (form, submitter, isCurrent) => {
     const action = form.get("action") || "helper";
@@ -1895,9 +1967,9 @@ function reviewLine(index) {
     if (isCurrent()) selectTasks(repository, id, action === "issue" ? "issues" : "discussion");
   });
   $("#review-end")?.addEventListener("input", event => {
-    const count = event.target.valueAsNumber - line + 1;
-    $(".review-snippet").textContent = lines.slice(offset, offset + count).join("\n");
+    $(".review-snippet").textContent = snippet(event.target.valueAsNumber);
   });
+  if (through > line) $('#fields textarea[name="message"]').focus();
 }
 
 function submitReview() {
@@ -2543,7 +2615,7 @@ document.addEventListener("click", async event => {
       if (await submitTask(task.id, task)) refreshView();
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
-    else if (data.reviewLine !== undefined) reviewLine(Number(data.reviewLine));
+    else if (data.reviewLine !== undefined) reviewLine(taskDiff.locations[data.reviewLine]);
     else if (data.removeComment !== undefined) {
       const key = reviewKey(view.detail);
       if (pendingReviews.has(key)) return;
@@ -2598,6 +2670,8 @@ $("#repo-filter").addEventListener("change", event => {
   turnsRepository = event.target.value;
   watch();
 });
+
+$("#content").addEventListener("pointerdown", startReviewSelection);
 
 $("#content").addEventListener("input", event => {
   const task = event.target.form?.dataset.replyTask;
