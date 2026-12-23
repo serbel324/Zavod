@@ -233,10 +233,12 @@ class Service:
             self.deleting.remove(task_id)
             self.notify()
 
-    def submit(self, data, *, managed=None, control=None):
+    def submit(self, data, *, managed=None, worker=None):
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if worker is not None:
+                worker.check()
             task = self.store.draft_for_submission(data)
             prorab.check_submission(self.store, task, managed)
             path, task_id = task["repository"], task["id"]
@@ -262,7 +264,9 @@ class Service:
             })
             saved = self.store.branch_reservation(task_id)
             upstream_id, fork_identity = self.store.pr_target(path)
-            control = control or Control()
+            # Halt and deletion cancel both controls under this lock. The submission deadline
+            # cancels only Git, so a timeout fails the turn instead of requeuing it as interrupted.
+            control = Control()
             self.submissions[path] = (task_id, control)
 
         timer = threading.Timer(SUBMISSION_TIMEOUT, control.cancel)
@@ -333,6 +337,8 @@ class Service:
                 with self.changed:
                     if self.closing:
                         raise ShuttingDown("Server is shutting down") from error
+                    if worker is not None and not worker.stopped:
+                        raise Invalid("Submission timed out. Retry the submission turn.") from error
                 raise Invalid("Submission interrupted or timed out. Retry the draft.") from error
             raise
         finally:
@@ -990,8 +996,7 @@ class Service:
                     prorab.check_permissions(policy, turn["stage"], turn.get("cluster"))
                     if turn["stage"] == "prorab_submit" and self.store.task(turn["task"])["auto_merge"]:
                         prorab.check_permissions(policy, "auto_merge")
-                    if turn.get("cluster") and self.store.rows(
-                            "SELECT 1 FROM jobs WHERE repository=? AND uncertain=1", snapshot["repository"]):
+                    if turn.get("cluster") and prorab.uncertain_ydb(self.store, snapshot["repository"]):
                         turn["waiting"] = "Reconcile the uncertain run in Clusters"
                 except Invalid as error:
                     turn["waiting"] = str(error)
@@ -1148,7 +1153,7 @@ class Service:
                 self.plan(job, control, record_model_settings)
                 return
             if job["stage"] == "prorab_submit":
-                self.submit({"task": job["task"]}, managed=job, control=control)
+                self.submit({"task": job["task"]}, managed=job, worker=control)
                 return
             if job["stage"] == "update_pull":
                 self.check_pulls(job["repository"], update=job, worker=control)

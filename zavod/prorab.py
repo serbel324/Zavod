@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS investigations (
     id INTEGER PRIMARY KEY, repository TEXT NOT NULL REFERENCES prorab(repository), subject TEXT NOT NULL,
     exploration INTEGER NOT NULL DEFAULT 0, revision TEXT, status TEXT NOT NULL DEFAULT 'ready',
     next_action TEXT NOT NULL DEFAULT '', due REAL NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
-    version INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0
+    version INTEGER NOT NULL DEFAULT 0, last_turn INTEGER NOT NULL DEFAULT 0, waiting_task INTEGER
 );
 CREATE UNIQUE INDEX IF NOT EXISTS exploration ON investigations(repository) WHERE exploration=1;
 CREATE TABLE IF NOT EXISTS findings (
@@ -71,16 +71,18 @@ def begin(store, repo, subject, revision=None):
                             (repo, nonempty(subject, "subject"), revision)).lastrowid
 
 
-def transition(store, identifier, status, reason, due=0, failures=0):
-    store.db.execute("""UPDATE investigations SET status=?,next_action=?,due=?,failures=?,version=version+1
-                        WHERE id=?""", (status, reason, due, failures, identifier))
+def transition(store, identifier, status, reason, due=0, failures=0, *, waiting_task=None):
+    store.db.execute("""UPDATE investigations SET status=?,next_action=?,due=?,failures=?,waiting_task=?,version=version+1
+                        WHERE id=?""", (status, reason, due, failures, waiting_task, identifier))
 
 
-def wake(store, repo, reason, trigger, owner=None):
+def wake(store, repo, reason, trigger, owner=None, task=None):
     # Event notifications never shorten an explicit sleep or supersede an outstanding decision.
-    store.db.execute("""UPDATE investigations SET status='ready',next_action=?,due=0,failures=0,version=version+1
-                        WHERE repository=? AND (status=? OR (exploration AND status='idle')
-                        OR (id=? AND status='done'))""", (reason, repo, trigger, owner))
+    store.db.execute("""UPDATE investigations SET status='ready',next_action=?,due=0,failures=0,
+                        waiting_task=NULL,version=version+1 WHERE repository=? AND (
+                            (status=? AND (waiting_task IS NULL OR waiting_task=?))
+                            OR (exploration AND status='idle') OR (id=? AND status='done'))""",
+                     (reason, repo, trigger, task, owner))
 
 
 def observe_head(store, repo, revision):
@@ -95,7 +97,7 @@ def observe_head(store, repo, revision):
 
 
 def last_task_event(store, repo):
-    return store.one("""SELECT max(e.id) id FROM prorab_events e JOIN investigations i ON i.id=e.investigation
+    return store.one("""SELECT coalesce(max(e.id),0) id FROM prorab_events e JOIN investigations i ON i.id=e.investigation
                         WHERE i.repository=? AND e.speaker='task'""", repo)["id"]
 
 
@@ -107,7 +109,7 @@ def task_event(store, task, outcome, revision=None, job=None):
         message = f"Task #{task} {outcome}"
         event(store, owner["id"], "scheduler" if outcome == "submitted" else "task", message, revision, job)
         if outcome != "submitted":
-            wake(store, owner["repository"], message, "task", owner["id"])
+            wake(store, owner["repository"], message, "task", owner["id"], task)
 
 
 def usage(store, repo):
@@ -122,6 +124,11 @@ def usage(store, repo):
 def check_limit(store, current, kind):
     if usage(store, current["repository"])[kind] >= current["policy"]["max_" + kind]:
         raise Invalid(f"Outstanding {kind} limit reached")
+
+
+def uncertain_ydb(store, repo):
+    return bool(store.rows("""SELECT 1 FROM jobs WHERE repository=? AND uncertain=1
+                              UNION ALL SELECT 1 FROM reservations WHERE uncertain_repository=? LIMIT 1""", repo, repo))
 
 
 def policy_update(current, data):
@@ -146,7 +153,7 @@ def configure(store, current, patch):
     repo = current["repository"]
     store.db.execute("UPDATE prorab SET policy=?,version=version+1 WHERE repository=?", (json.dumps(policy), repo))
     if policy["instructions"] != current["policy"]["instructions"]:
-        store.db.execute("""UPDATE investigations SET status='ready',due=0,next_action='Instructions changed',
+        store.db.execute("""UPDATE investigations SET status='ready',due=0,waiting_task=NULL,next_action='Instructions changed',
                             version=version+1 WHERE repository=? AND status IN ('idle','commit','task','human')""", (repo,))
     if policy["enabled"] and not current["policy"]["enabled"]:
         wake(store, repo, "Enabled", "idle")
@@ -166,17 +173,21 @@ def proposal(values):
     return {**WORKFLOW, **draft_values(values), **{key: nonempty(values.get(key), key) for key in PROPOSAL}}
 
 
+class PermissionDenied(Invalid):
+    pass
+
+
 def check_permissions(policy, stage, cluster=None):
     if not policy["enabled"] or policy["paused"]:
-        raise Invalid("Prorab disabled or paused")
+        raise PermissionDenied("Prorab disabled or paused")
     if stage == "experiment":
         permission = "cluster_experiments" if cluster else "local_experiments"
         if not policy["code"] or not policy[permission]:
-            raise Invalid(f"Requires code and {permission} permission")
+            raise PermissionDenied(f"Requires code and {permission} permission")
     if stage in ("auto_merge", "update_pull") and not policy["auto_merge"]:
-        raise Invalid("Automatic merge permission required")
+        raise PermissionDenied("Automatic merge permission required")
     if stage == "prorab_submit" and not policy["submit"]:
-        raise Invalid("Autonomous submission permission required")
+        raise PermissionDenied("Autonomous submission permission required")
 
 
 def check_submission(store, task, job):
@@ -208,7 +219,7 @@ def schedule(store, current, finding, values, autonomous):
     job = store.enqueue(task, "prorab_submit", finding["revision"])
     event(store, finding["investigation"], "scheduler", f"Finding #{finding['id']} scheduled as task #{task}",
           finding["revision"], job)
-    transition(store, finding["investigation"], "task", f"Waiting for task #{task}")
+    transition(store, finding["investigation"], "task", f"Waiting for task #{task}", waiting_task=task)
 
 
 def decide(store, current, data):
@@ -431,6 +442,22 @@ def backoff(store, item, reason, minimum=30):
     transition(store, item["id"], "idle", reason, time() + delay, failures)
 
 
+def event_arrived(store, current, context, action, argument):
+    # Match the events that would have woken the new state had they arrived just after handoff.
+    item = context["investigation"]
+    if action == "wait":
+        if argument == "commit":
+            return current["head"] != context["main"]
+        if argument == "task":
+            return last_task_event(store, current["repository"]) != context["task_event"]
+    if action != "done":
+        return False
+    if not item["exploration"]:
+        return bool(store.rows("""SELECT 1 FROM prorab_events WHERE investigation=? AND speaker='task'
+                                  AND id>? LIMIT 1""", item["id"], context["task_event"]))
+    return current["head"] != context["main"] or last_task_event(store, current["repository"]) != context["task_event"]
+
+
 def finish_plan(store, job, context, result, evidence=None, unavailable=False):
     validate_result("prorab", result, clusters=True)
     item = context["investigation"]
@@ -450,21 +477,15 @@ def finish_plan(store, job, context, result, evidence=None, unavailable=False):
             event(store, owner, "evidence", f"{argument}\n{evidence}", revision, job["id"])
     elif result["memory"] is not None and not write_memory(store, repo, context["memory_version"], result["memory"]):
         event(store, owner, "scheduler", "Memory changed. Unapplied replacement:\n" + result["memory"], revision, job["id"])
-    if action == "wait" and argument in ("commit", "task"):
-        # The event may have arrived after context capture, before the wait existed.
-        if argument == "commit":
-            changed = current["head"] != context["main"]
-        else:
-            changed = last_task_event(store, repo) != context["task_event"]
-        if changed:
-            action = "continue"
-            message = "Requested event already arrived. Reconsider with current evidence."
-            if item["exploration"] and argument == "commit":
-                store.db.execute("UPDATE investigations SET revision=NULL WHERE id=?", (owner,))
     if action != "stale" and item["status"] == "discussion":
         # Discussing a pending proposal grants no new authority, even in autonomous mode.
         action = "reply"
         transition(store, owner, "finding", "Waiting for a finding decision")
+    if event_arrived(store, current, context, action, argument):
+        if item["exploration"] and (action == "done" or argument == "commit"):
+            store.db.execute("UPDATE investigations SET revision=NULL WHERE id=?", (owner,))
+        message = f"New evidence arrived during planning. Reconsider the proposed [{action}] decision.\n{message}"
+        action = "continue"
     if action in ("experiment", "propose", "submit") and item["exploration"]:
         # Waiting for the new subject must leave discovery available to other subjects.
         owner = begin(store, repo, (result["finding"] or {}).get("title", message[:120]), revision)
@@ -472,7 +493,7 @@ def finish_plan(store, job, context, result, evidence=None, unavailable=False):
     if action == "experiment":
         check_permissions(policy, "experiment", result["cluster"])
         check_limit(store, current, "experiments")
-        if result["cluster"] and store.rows("SELECT 1 FROM jobs WHERE repository=? AND uncertain=1", repo):
+        if result["cluster"] and uncertain_ydb(store, repo):
             raise Invalid("Reconcile the uncertain YDB run before requesting another")
         turn = store.enqueue(None, "experiment", revision, message, result["pass_condition"], repository=repo,
                              investigation=owner, cluster=result["cluster"])
@@ -619,7 +640,7 @@ def candidates(store, queued, active_ids, config, submitting):
                 check_permissions(policies[repo], "auto_merge")
         except Invalid:
             continue
-        if job["cluster"] and store.rows("SELECT 1 FROM jobs WHERE repository=? AND uncertain=1", repo):
+        if job["cluster"] and uncertain_ydb(store, repo):
             continue
         followup = job["stage"] == "experiment" and not job["resume_stage"]
         rank = (2 if job["investigation"] else 1, followup, -job["priority"], repo <= cursor, repo)

@@ -170,6 +170,13 @@ class Store:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN investigation INTEGER REFERENCES investigations")
                 self.db.execute("ALTER TABLE jobs ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
                 self.db.execute("ALTER TABLE jobs ADD COLUMN uncertain INTEGER NOT NULL DEFAULT 0")
+            if "waiting_task" not in {row["name"] for row in self.rows("PRAGMA table_info(investigations)")}:
+                self.db.execute("ALTER TABLE investigations ADD COLUMN waiting_task INTEGER")
+                # Explicit planner waits are checkout-wide. Scheduling waits for the newest task it allocated.
+                self.db.execute("""UPDATE investigations SET waiting_task=(
+                                       SELECT max(task) FROM findings WHERE investigation=investigations.id)
+                                   WHERE status='task' AND NOT EXISTS (
+                                       SELECT 1 FROM jobs WHERE id=investigations.last_turn AND outcome='wait')""")
             for column in ("cluster", "assignment", "author_checks"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
@@ -902,6 +909,10 @@ class Store:
     def delete_task(self, task_id):
         prorab.task_event(self, task_id, "deleted")
         self.db.execute("UPDATE findings SET status='deleted' WHERE task=?", (task_id,))
+        # A cancelled deployment may still be executing when its job disappears. The reservation
+        # is released only by confirmation of this exact run, even across a controller restart.
+        self.db.execute("""UPDATE reservations SET uncertain_repository=(SELECT repository FROM tasks WHERE id=?)
+                           WHERE job IN (SELECT id FROM jobs WHERE task=? AND autonomous=1)""", (task_id, task_id))
         self.db.execute("DELETE FROM issues WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM messages WHERE task=?", (task_id,))
         self.db.execute("DELETE FROM jobs WHERE task=?", (task_id,))
@@ -1358,5 +1369,9 @@ class Store:
                 if self.task(task)["auto_merge"]:
                     self.enqueue(task, "auto_merge", revision)
                 if result.get("followup_scenario"):
-                    self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"],
-                                 cluster=result.get("cluster"))
+                    try:
+                        self.enqueue(task, "experiment", revision, result["followup_scenario"], result["pass_condition"],
+                                     cluster=result.get("cluster"))
+                    except prorab.PermissionDenied as error:
+                        # The optional experiment has its own authority check, independent of delivery.
+                        self.message(task, "scheduler", f"Skipped follow-up experiment. {error}", revision, turn)

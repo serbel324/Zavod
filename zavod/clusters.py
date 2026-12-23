@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS cluster_hosts (
 CREATE TABLE IF NOT EXISTS reservations (
     cluster INTEGER PRIMARY KEY REFERENCES clusters, job INTEGER UNIQUE NOT NULL,
     run TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL, cleaning INTEGER NOT NULL DEFAULT 0,
-    error TEXT, retry REAL NOT NULL DEFAULT 0, manual_cleanup INTEGER NOT NULL DEFAULT 0
+    error TEXT, retry REAL NOT NULL DEFAULT 0, manual_cleanup INTEGER NOT NULL DEFAULT 0,
+    uncertain_repository TEXT
 );
 """
 
@@ -37,8 +38,11 @@ def initialize(store):
     # Earlier versions selected deployment targets from the shared builder
     # list. Keep the connections and cluster definitions, but never infer
     # permission to run on those machines, even for a pending cleanup.
-    if "manual_cleanup" not in {row["name"] for row in store.rows("PRAGMA table_info(reservations)")}:
+    reservation_columns = {row["name"] for row in store.rows("PRAGMA table_info(reservations)")}
+    if "manual_cleanup" not in reservation_columns:
         store.db.execute("ALTER TABLE reservations ADD COLUMN manual_cleanup INTEGER NOT NULL DEFAULT 0")
+    if "uncertain_repository" not in reservation_columns:
+        store.db.execute("ALTER TABLE reservations ADD COLUMN uncertain_repository TEXT")
     if any(row["table"] == "build_hosts" for row in store.rows("PRAGMA foreign_key_list(cluster_members)")):
         store.db.execute("INSERT OR IGNORE INTO build_host_machines SELECT host,machine FROM cluster_members")
         store.db.execute("UPDATE clusters SET version=version+1")

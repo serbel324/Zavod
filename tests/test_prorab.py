@@ -186,6 +186,140 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(self.store.task(1)["state"], "merged")
         self.assertTrue(any("merged" in entry["body"] for entry in self.command()["events"]))
 
+    def test_scheduled_task_waits_are_independent_of_general_task_notifications(self):
+        self.enable(max_tasks=2)
+        for subject in ("First", "Second", "Watch all"):
+            self.command("open", message=subject)
+        for title in ("First", "Second"):
+            self.plan(answer("propose", finding=FINDING | {"title": title}))
+        self.plan(answer("wait", "task"))
+        for finding in (1, 2):
+            self.command("schedule", finding=finding, version=1)
+        scheduled = self.command()["investigations"]
+        self.assertEqual([item["waiting_task"] for item in scheduled], [None, 1, 2, None])
+        # Upgrade a database where both kinds of wait were stored as status='task'.
+        with self.store.db:
+            self.store.db.execute("ALTER TABLE investigations DROP COLUMN waiting_task")
+        self.close()
+        self.start()
+        self.assertEqual(self.command()["investigations"], scheduled)
+        self.service.command("delete", {"task": 1})
+        _, first, unchanged, watcher = self.command()["investigations"]
+        self.assertEqual(unchanged, scheduled[2])
+        self.assertEqual((first["status"], watcher["status"]), ("ready", "ready"))
+        self.assertIsNone(first["waiting_task"])
+        self.service.command("delete", {"task": 2})
+        self.assertEqual(self.command()["investigations"][2]["status"], "ready")
+
+    def test_done_reconsiders_concurrent_merge_only_for_its_investigation(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING))
+        for stage in ("prorab_submit", "implement", "code_review"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        revision = self.store.task(1)["revision"]
+
+        def merge(context):
+            with self.store.db:
+                self.store.mark_task_merged(1, revision)
+
+        interrupted = self.plan(answer("done"), merge)
+        self.assertEqual(interrupted["outcome"], "continue")
+        self.close()
+        self.start()
+        observed = []
+        result = self.plan(answer("done"), observed.append)
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(result["investigation"], interrupted["investigation"])
+        self.assertTrue(any(entry["speaker"] == "task" and entry["revision"] == revision and "merged" in entry["body"]
+                            for entry in observed[0]["thread"]))
+        self.command("open", message="Unrelated")
+        result = self.plan(answer("done"), lambda context: self.service.command("delete", {"task": 1}))
+        self.assertEqual(result["outcome"], "done")
+        self.assertEqual(self.command()["investigations"][1]["status"], "ready")
+
+    def test_commit_during_exploration_done_skips_idle_backoff_but_keeps_cooldown(self):
+        self.enable(cooldown=10)
+
+        def advance(context):
+            git(self.repo, "commit", "--allow-empty", "-qm", "advance")
+            with self.store.db:
+                prorab.observe_head(self.store, self.repo, git(self.repo, "rev-parse", "HEAD"))
+
+        result = self.plan(answer("done"), advance)
+        self.assertEqual(result["revision"], self.revision)
+        self.assertEqual(prorab.next_wake(self.store), self.now + 10)
+        self.assertIsNone(self.claim())
+        self.now += 10
+        result = self.plan(answer("done"))
+        self.assertEqual(result["revision"], git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(prorab.next_wake(self.store), self.now + 900)
+
+    def test_submission_timeout_releases_single_slot_and_retry_reuses_branch(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING))
+        self.command("open", message="Independent")
+        create = self.workspace.create_task_branch
+
+        def expire(*args):
+            create(*args)
+            timer.Timer.call_args.args[1]()
+
+        with (patch("zavod.service.threading") as timer,
+              patch.object(self.workspace, "create_task_branch", side_effect=expire)):
+            failed = self.run_job(self.claim())
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(self.store.task(1)["state"], "draft")
+        reservation = self.store.branch_reservation(1)
+        # The failure first wakes the submission's own investigation.
+        owner = self.command()["findings"][0]["investigation"]
+        self.assertEqual(self.plan(answer("done"))["investigation"], owner)
+        independent = self.plan(answer("done"))
+        self.assertEqual(prorab.investigation(self.store, self.repo, independent["investigation"])["subject"], "Independent")
+        self.service.command("retry", {"job": failed["id"]})
+        with patch.object(self.workspace, "create_task_branch", wraps=create) as recreate:
+            submitted = self.run_job(self.claim())
+        recreate.assert_not_called()
+        self.assertEqual(submitted["outcome"], "submitted")
+        self.assertEqual(submitted["result_revision"], reservation["revision"])
+        self.assertEqual(self.store.task(1)["branch"], reservation["branch"])
+        self.assertEqual([job["stage"] for job in self.store.turns(task=1)], ["prorab_submit", "implement"])
+
+    def test_halt_during_managed_submission_still_requeues(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING))
+
+        def halt(*args, **kwargs):
+            self.service.command("halt", {})
+            return {}
+
+        with patch.object(Repository, "submission_heads", side_effect=halt):
+            interrupted = self.run_job(self.claim())
+        self.assertEqual(interrupted["status"], "queued")
+        self.assertIsNone(self.store.branch_reservation(1))
+        self.service.command("resume", {})
+        self.assertEqual(self.run_job(self.claim())["outcome"], "submitted")
+
+    def test_pause_during_review_preserves_delivery_without_optional_experiment(self):
+        self.enable(submit=True, code=True, local_experiments=True, auto_merge=True)
+        self.plan(answer("submit", finding=FINDING | dict(experiments=True, auto_merge=True)))
+        self.run_job(self.claim())
+        revision = self.run_job(self.claim())["result_revision"]
+
+        def approve(context, control, report):
+            self.command("pause")
+            return dict(action="approve", message="Ready", followup_scenario="Measure", pass_condition="OK"), revision
+
+        with patch.object(self.service.runner, "run", approve):
+            review = self.run_job(self.claim())
+        self.assertEqual((review["outcome"], review["result_revision"]), ("approve", revision))
+        self.assertEqual(self.store.task(1)["state"], "delivered")
+        self.assertTrue(any(message["job"] == review["id"] and message["revision"] == revision
+                            and "Skipped follow-up" in message["body"] for message in self.store.chat(1)))
+        self.assertIsNone(self.claim())
+        self.command("resume")
+        self.assertFalse(any(job["stage"] == "experiment" for job in self.store.turns(task=1)))
+        self.assertEqual(self.claim()["stage"], "auto_merge")
+
     def test_memory_conflict_and_policy_change_during_turn(self):
         self.enable(submit=True)
         def edit(context):
