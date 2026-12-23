@@ -1389,8 +1389,12 @@ class Service:
             lock = self.repository_locks[path]
         # Serialize with manual integration and post-merge conflict scheduling.
         with ExitStack() as fetch_refs:
-            while not lock.acquire(timeout=0.1):
-                control.check()
+            if job["autonomous"]:
+                if not lock.acquire(blocking=False):
+                    raise MergePending("Waiting for checkout publication to finish")
+            else:
+                while not lock.acquire(timeout=0.1):
+                    control.check()
             fetch_refs.callback(lock.release)
             with self.changed:
                 control.check()

@@ -50,9 +50,12 @@ def state(store, repo):
 
 
 def enabled(store):
-    return [row["repository"] for row in store.rows("""
-        SELECT repository FROM prorab JOIN repositories ON path=repository
-        WHERE registered AND json_extract(policy,'$.enabled') AND NOT json_extract(policy,'$.paused')""")]
+    paths = []
+    for row in store.rows("SELECT repository,policy FROM prorab JOIN repositories ON path=repository WHERE registered"):
+        policy = json.loads(row["policy"])
+        if policy.get("enabled") and not policy.get("paused"):
+            paths.append(row["repository"])
+    return paths
 
 
 def event(store, investigation, speaker, body, revision=None, job=None):
@@ -91,6 +94,10 @@ def observe_head(store, repo, revision):
         return False
     store.db.execute("UPDATE prorab SET head=? WHERE repository=?", (revision, repo))
     if current["head"]:
+        # A timer-started idle turn may already have pinned the previous head. Its
+        # decision becomes stale on wake, so release that pin here, leaving ready inspection chains intact.
+        store.db.execute("UPDATE investigations SET revision=NULL WHERE repository=? AND exploration AND status='idle'",
+                         (repo,))
         wake(store, repo, "New commit on main", "commit")
         event(store, investigation(store, repo)["id"], "scheduler", "New commit on main", revision)
     return True
@@ -364,8 +371,10 @@ def context(store, job):
             break
     tasks = store.rows("""SELECT id,substr(title,1,240) title,state,revision FROM tasks
                           WHERE repository=? ORDER BY id DESC LIMIT 40""", repo)
-    prior = store.rows("""SELECT f.id,f.status,f.task,substr(json_extract(f.proposal,'$.title'),1,240) title FROM findings f
+    prior = store.rows("""SELECT f.id,f.status,f.task,f.proposal FROM findings f
                           JOIN investigations i ON i.id=f.investigation WHERE i.repository=? ORDER BY f.id DESC LIMIT 50""", repo)
+    for finding in prior:
+        finding["title"] = json.loads(finding.pop("proposal"))["title"][:240]
     others = store.rows("""SELECT id,substr(subject,1,240) subject,status FROM investigations WHERE repository=? AND status!='done'
                            ORDER BY id DESC LIMIT 40""", repo)
     if item["status"] == "discussion":
@@ -595,10 +604,13 @@ def fail(store, job, reason):
 
 
 def due_plans(store):
-    return store.rows("""SELECT i.*,max(i.due,p.available) AS wake FROM investigations i
-        JOIN prorab p ON p.repository=i.repository JOIN repositories r ON r.path=i.repository
-        WHERE r.registered AND json_extract(p.policy,'$.enabled') AND NOT json_extract(p.policy,'$.paused')
-          AND i.status IN ('ready','idle','sleep','discussion') ORDER BY i.last_turn,i.id""")
+    paths = set(enabled(store))
+    if not paths:
+        return []
+    plans = store.rows("""SELECT i.*,max(i.due,p.available) AS wake FROM investigations i
+        JOIN prorab p ON p.repository=i.repository
+        WHERE i.status IN ('ready','idle','sleep','discussion') ORDER BY i.last_turn,i.id""")
+    return [item for item in plans if item["repository"] in paths]
 
 
 def next_wake(store, after=None):

@@ -2,6 +2,7 @@ from contextlib import ExitStack
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
+import sqlite3
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -86,6 +87,29 @@ class ProrabTest(unittest.TestCase):
             job = self.claim()
             self.assertEqual(job["stage"], "prorab")
             return self.run_job(job)
+
+    def test_scheduling_and_finding_context_without_sqlite_json_functions(self):
+        def deny_json(action, name, function, database, source):
+            if action == sqlite3.SQLITE_FUNCTION and function.startswith("json"):
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.store.db.set_authorizer(deny_json)
+        self.command("disable")
+        self.assertIsNone(self.claim())
+        self.assertIsNone(prorab.next_wake(self.store))
+        self.service.command("helper", dict(repo=self.repo, message="Human request"))
+        self.assertEqual(self.run_job(self.claim())["outcome"], "reply")
+        self.enable()
+        self.assertEqual(prorab.enabled(self.store), [self.repo])
+        self.plan(answer("propose", finding=FINDING))
+        self.command("run")
+        observed = []
+        self.plan(answer("done"), observed.append)
+        self.assertEqual(observed[0]["findings"], [dict(id=1, status="pending", task=None, title=FINDING["title"])])
+        self.command("pause")
+        self.assertFalse(prorab.enabled(self.store))
+        self.assertIsNone(prorab.next_wake(self.store))
 
     def test_cli_gui_persist_disabled_defaults_and_settings(self):
         self.assertFalse(self.command()["policy"]["enabled"])
@@ -186,6 +210,39 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(self.store.task(1)["state"], "merged")
         self.assertTrue(any("merged" in entry["body"] for entry in self.command()["events"]))
 
+    def test_busy_checkout_defers_autonomous_merge_and_releases_only_slot(self):
+        self.enable(submit=True, auto_merge=True)
+        for stage in ("prorab", "prorab_submit", "implement", "code_review"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        approved = self.store.task(1)["revision"]
+        merge = self.store.turns(task=1)[-1]
+        self.assertEqual(merge["stage"], "auto_merge")
+        self.command("open", message="Independent")
+        with (patch("zavod.store.time", side_effect=lambda: self.now),
+              patch("zavod.service.time", side_effect=lambda: self.now)):
+            with self.service.repository_locks[self.repo]:
+                self.service.start()
+                with self.service.changed:
+                    self.assertTrue(self.service.changed.wait_for(lambda: self.store.rows(
+                        "SELECT 1 FROM investigations WHERE subject='Independent' AND status='commit'"), 10))
+                    deferred = self.store.job(merge["id"])
+                    self.assertEqual(deferred["status"], "queued")
+                    self.assertGreater(deferred["retry_at"], self.now)
+                    self.service.command("helper", dict(repo=self.repo, message="Human request"))
+                    self.assertTrue(self.service.changed.wait_for(lambda: self.store.rows(
+                        "SELECT 1 FROM jobs WHERE stage='help' AND outcome='reply'"), 10))
+                self.assertEqual(git(self.repo, "rev-parse", "main"), self.revision)
+                git(self.repo, "commit", "--allow-empty", "-qm", "Manual update")
+                manual = git(self.repo, "rev-parse", "main")
+            with self.service.changed:
+                self.now = deferred["retry_at"]
+                self.service.notify()
+                self.assertTrue(self.service.changed.wait_for(
+                    lambda: self.store.job(merge["id"])["outcome"] == "merged", 10))
+                self.assertEqual(self.store.job(merge["id"])["result_revision"], approved)
+                self.assertEqual(self.store.task(1)["state"], "merged")
+            self.assertEqual(git(self.repo, "rev-parse", "main^1", "main^2").splitlines(), [manual, approved])
+
     def test_scheduled_task_waits_are_independent_of_general_task_notifications(self):
         self.enable(max_tasks=2)
         for subject in ("First", "Second", "Watch all"):
@@ -253,6 +310,16 @@ class ProrabTest(unittest.TestCase):
         result = self.plan(answer("done"))
         self.assertEqual(result["revision"], git(self.repo, "rev-parse", "HEAD"))
         self.assertEqual(prorab.next_wake(self.store), self.now + 900)
+
+        # A timer starts the next turn while the persisted status is still idle.
+        self.now += 900
+        interrupted = self.plan(answer("done"), advance)
+        self.assertEqual(interrupted["result_revision"], result["revision"])
+        self.assertEqual(prorab.next_wake(self.store), self.now + 10)
+        self.assertIsNone(self.claim())
+        self.now += 10
+        resumed = self.plan(answer("done"))
+        self.assertEqual(resumed["revision"], git(self.repo, "rev-parse", "HEAD"))
 
     def test_submission_timeout_releases_single_slot_and_retry_reuses_branch(self):
         self.enable(submit=True)
@@ -571,6 +638,8 @@ class ProrabTest(unittest.TestCase):
         self.plan(answer("inspect", "file sample"))
         self.file.write_text("changed")
         git(self.repo, "commit", "-qam", "advance main")
+        with self.store.db:
+            prorab.observe_head(self.store, self.repo, git(self.repo, "rev-parse", "HEAD"))
         result = self.plan(answer("propose", finding=FINDING))
         self.assertEqual(result["revision"], self.revision)
         self.command("schedule", finding=1, version=1)
