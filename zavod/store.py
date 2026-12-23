@@ -104,7 +104,8 @@ class Store:
                 repository TEXT NOT NULL REFERENCES repositories(path),
                 experiments INTEGER NOT NULL DEFAULT 1,
                 auto_merge INTEGER NOT NULL DEFAULT 0,
-                human_design_review INTEGER NOT NULL DEFAULT 0
+                human_design_review INTEGER NOT NULL DEFAULT 0,
+                human_code_review INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
@@ -164,8 +165,9 @@ class Store:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN auto_merge INTEGER NOT NULL DEFAULT 0")
-            if "human_design_review" not in task_columns:
-                self.db.execute("ALTER TABLE tasks ADD COLUMN human_design_review INTEGER NOT NULL DEFAULT 0")
+            for setting in ("human_design_review", "human_code_review"):
+                if setting not in task_columns:
+                    self.db.execute(f"ALTER TABLE tasks ADD COLUMN {setting} INTEGER NOT NULL DEFAULT 0")
             job_columns = {row["name"] for row in self.rows("PRAGMA table_info(jobs)")}
             if "investigation" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN investigation INTEGER REFERENCES investigations")
@@ -512,7 +514,7 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments,auto_merge,human_design_review,finding,autonomous
+                                  experiments,auto_merge,human_design_review,human_code_review,finding,autonomous
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def list_tasks(self, selector, include_merged):
@@ -839,7 +841,7 @@ class Store:
             repository = task["repository"]
         if job_id is None:
             job_id = self.next_id("jobs")
-        human_review = stage == "human_design_review"
+        human_review = stage in ("human_design_review", "human_code_review")
         status = "waiting_input" if human_review else "queued"
         self.db.execute("""INSERT INTO jobs(id,task,stage,revision,request,pass_condition,resume_stage,repository,
                                             merge_target,request_message,review_batch,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -849,7 +851,12 @@ class Store:
             self.db.execute("UPDATE jobs SET investigation=?,autonomous=1 WHERE id=?", (investigation, job_id))
         if cluster is not None:
             self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
-        if human_review:
+        if stage == "human_code_review":
+            if not task["human_code_review"]:
+                # An unsolicited review is completed in this transaction without a scheduling pause.
+                return job_id
+            message = f"Waiting for human code review of revision {revision}."
+        elif human_review:
             message = f"Waiting for human review of design proposal in message #{request_message}."
         else:
             message = f"Queued {stage} turn #{job_id}."
@@ -1039,18 +1046,29 @@ class Store:
                 turn = self.job(turn_id)
                 # A resumed turn may ask again under the same ID. Only accept answers to this attempt.
                 if (turn["task"] != task_id or turn["status"] != "waiting_input" or turn["attempts"] != attempt
-                        or turn["stage"] == "human_design_review"):
+                        or turn["stage"] in ("human_design_review", "human_code_review")):
                     raise Invalid("This turn is no longer waiting for an answer to that question.")
                 revision = turn["revision"]
-            self.message(task_id, "user", body, revision, turn_id)
-            self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
-                               WHERE task=? AND status='waiting_input' AND stage!='human_design_review'
-                                 AND (? IS NULL OR id=?)""",
-                            (task_id, turn_id, turn_id))
+            elif "waiting" in data:
+                # A chat editor can stay open across a new question or a second attempt of the same turn.
+                waiting = self.rows("""SELECT id,attempts FROM jobs WHERE task=? AND status='waiting_input'
+                                       AND stage NOT IN ('human_design_review','human_code_review') ORDER BY id""", task_id)
+                if data["waiting"] != waiting:
+                    raise Invalid("The waiting questions changed. Check who will receive your message before resending.")
+            resumed = self.db.execute("""UPDATE jobs SET status='queued',input_request=NULL
+                                         WHERE task=? AND status='waiting_input'
+                                           AND stage NOT IN ('human_design_review','human_code_review')
+                                           AND (? IS NULL OR id=?)""", (task_id, turn_id, turn_id))
+            if resumed.rowcount:
+                self.message(task_id, "user", body, revision, turn_id)
+            else:
+                self.queue_helper(task_id, data, revision=revision)
         elif cmd == "review-design":
             return self.review_design(task, data)
         elif cmd == "review-line":
             return self.review_line(task, data)
+        elif cmd == "review-code":
+            return self.review_code(task, data)
         elif cmd == "issue":
             self.open_user_issue(task, data.get("message"))
         elif cmd in ("dismiss", "resolve"):
@@ -1078,31 +1096,90 @@ class Store:
             raise Invalid("Open a new task for findings after delivery")
         return self.new_issue(task["id"], "user", body, revision=revision)
 
-    def review_line(self, task, data):
+    def check_comparison(self, task, data):
         # Check both ends of the displayed comparison in the same transaction as the write.
         self.select_repository(task["repository"])
-        if (task["state"] == "draft" or task["base"] == task["revision"]
+        if (task["state"] == "draft"
                 or data.get("base") != task["base"] or data.get("revision") != task["revision"]):
-            raise Invalid("The comparison changed. Reopen the line on the current diff.")
+            raise Invalid("The comparison changed. Review the current diff.")
+
+    def line_comment(self, task, data):
+        if not isinstance(data, dict) or task["base"] == task["revision"]:
+            raise Invalid("Choose a line on the current diff.")
         side = data.get("side")
         line = integer(data.get("line"), "line")
+        end = integer(data.get("end_line", line), "end_line")
         path = data.get("path")
         if not isinstance(path, str) or not path:
             raise Invalid("Choose a file in the diff.")
         if path != path.strip():
             path = json.dumps(path, ensure_ascii=False)
-        if side not in ("base", "revision") or line < 1:
-            raise Invalid("Choose a line on the base or revision side of the diff.")
+        if side not in ("base", "revision") or line < 1 or end < line:
+            raise Invalid("Choose a line or increasing range on one side of the diff.")
         message = nonempty(data.get("message"), "message")
         location = f"{side} {task[side]}"
         if side == "base":
             location += f", removed in {task['revision']}"
-        body = f"{path}:{line} ({location})\n{message}"
+        lines = str(line) if line == end else f"{line}-{end}"
+        return f"{path}:{lines} ({location})\n{message}"
+
+    def review_line(self, task, data):
+        self.check_comparison(task, data)
+        body = self.line_comment(task, data)
         if data.get("action") == "helper":
             return self.queue_helper(task["id"], {"message": body}, revision=task["revision"])
         if data.get("action") != "issue":
             raise Invalid("Choose whether to ask the helper or open an issue.")
         return {"issue": self.open_user_issue(task, body, revision=task["revision"])}
+
+    def review_code(self, task, data):
+        self.check_comparison(task, data)
+        task_id = task["id"]
+        revision = task["revision"]
+        if task["state"] != "active":
+            raise Invalid("Only active tasks can receive code reviews.")
+        turn_id = None
+        if task["human_code_review"]:
+            turn_id = integer(data.get("job"), "job")
+            turn = self.job(turn_id)
+            if (turn["task"] != task_id or turn["stage"] != "human_code_review"
+                    or turn["status"] != "waiting_input" or turn["revision"] != revision):
+                raise Invalid("This code review is no longer pending.")
+        elif data.get("job") is not None or task["base"] == revision:
+            raise Invalid("Review the current task diff.")
+
+        decision = data.get("decision")
+        comments = data.get("comments", [])
+        summary = data.get("message", "")
+        if decision not in ("approve", "changes") or not isinstance(comments, list) or not isinstance(summary, str):
+            raise Invalid("Choose approve or changes and provide a list of comments and a text summary.")
+        feedback = [self.line_comment(task, comment) for comment in comments]
+        if summary.strip():
+            feedback.insert(0, summary.strip())
+        if decision == "changes" and not feedback:
+            raise Invalid("Explain the requested changes in a comment or summary.")
+
+        if turn_id is None:
+            turn_id = self.enqueue(task_id, "human_code_review", revision)
+        comparison = f"revision {revision} against base {task['base']}"
+        issues = []
+        if decision == "changes":
+            issues = [self.new_issue(task_id, "user", body, turn_id, revision=revision) for body in feedback]
+            numbers = ", ".join(f"#{issue}" for issue in issues)
+            message = f"Requested changes to {comparison}. See issues {numbers}."
+        else:
+            message = "\n\n".join([f"Approved {comparison}.", *feedback])
+        self.message(task_id, "user", message, revision, turn_id)
+        self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=? WHERE id=?",
+                        (decision, revision, turn_id))
+        # An optional review during normal processing goes through the existing issue handoff.
+        # Only a paused workflow needs a new turn here.
+        if task["human_code_review"]:
+            if issues:
+                self.enqueue(task_id, "implement", revision, "Address the open issues from human code review.")
+            else:
+                self.enqueue(task_id, "code_review", revision)
+        return {"decision": decision, "revision": revision, "issues": issues}
 
     def queue_helper(self, task, data, *, revision=None):
         request = nonempty(data.get("message"), "message")
@@ -1347,6 +1424,8 @@ class Store:
         elif action == "submit":
             if stage == "design":
                 self.enqueue(task, "design_review", revision, request_message=message_id)
+            elif self.task(task)["human_code_review"]:
+                self.enqueue(task, "human_code_review", revision)
             else:
                 self.enqueue(task, "code_review", revision)
         elif action == "propose_design":

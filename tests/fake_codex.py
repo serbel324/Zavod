@@ -211,7 +211,8 @@ def main():
             action, message = ("submit" if policy["submit"] else "propose"), "Handle empty input"
             result["finding"] = dict(title="Empty input", description="Handle an empty list", criteria="Return an empty list",
                                      evidence="Empty input case", impact="Avoid a crash", design=False,
-                                     human_design_review=False, priority=0, experiments=False, auto_merge=policy["auto_merge"])
+                                     human_design_review=False, human_code_review=False, priority=0,
+                                     experiments=False, auto_merge=policy["auto_merge"])
     elif stage == "help":
         assert Path.cwd() == Path(job["repository"])
         action, message = "reply", f"Suggested criteria for {title or 'the instance'}"

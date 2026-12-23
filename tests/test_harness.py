@@ -576,6 +576,110 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.store.chat(task_id)[-1]["revision"], revision)
         self.assertEqual(self.store.task(task_id)["revision"], "c" * 40)
 
+    def test_chat_routes_to_helper_or_the_displayed_questions_but_never_both(self):
+        task = self.submit("Route discussion")["id"]
+        self.cmd("reply", task=task, message="Explain this task", waiting=[])
+        author, helper = self.store.turns(task=task)
+        self.assertEqual((helper["stage"], helper["request"]), ("help", "Explain this task"))
+        with self.store.db:
+            question = self.store.claim(1)
+            self.store.finish(question, dict(action="input", message="Which?", input_options=["A", "B"]),
+                              question["revision"])
+        self.assertEqual(question["id"], author["id"])
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, message="Another helper request", waiting=[])
+        waiting = [dict(id=author["id"], attempts=1)]
+        self.cmd("reply", task=task, message="A", waiting=waiting)
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, message="A", waiting=waiting)
+        self.assertEqual([(turn["stage"], turn["status"]) for turn in self.store.turns(task=task)],
+                         [("implement", "queued"), ("help", "queued")])
+        self.assertEqual([msg["body"] for msg in self.store.chat(task) if msg["speaker"] == "user"],
+                         ["Explain this task", "A"])
+
+    def test_review_batch_during_automated_review_uses_the_existing_issue_handoff(self):
+        task = self.submit("Review during automation")
+        revision = "b" * 40
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+            review = self.store.claim(1)
+        comparison = dict(task=task["id"], base=task["base"], revision=revision)
+        comment = dict(path="file", side="revision", line=4, end_line=6, message="Check these together")
+        helper = self.cmd("review-line", **comparison, **comment, action="helper")
+        self.assertIn(f"file:4-6 (revision {revision})", helper["request"])
+        self.cmd("review-code", **comparison, decision="approve", comments=[comment])
+        self.assertFalse(self.store.issues(task["id"]))
+        self.assertIn(helper["request"], self.store.chat(task["id"])[-1]["body"])
+        self.cmd("review-code", **comparison, decision="changes", comments=[comment], message="Handle missing rows")
+        self.assertEqual(len(self.store.issues(task["id"])), 2)
+        self.assertEqual([turn["outcome"] for turn in self.store.turns() if turn["stage"] == "human_code_review"],
+                         ["approve", "changes"])
+        with self.store.db:
+            self.store.finish(review, dict(action="approve", message="Reviewed"), revision)
+        self.assertEqual([turn["stage"] for turn in self.store.turns() if turn["status"] == "queued"],
+                         ["help", "implement"])
+
+    def test_human_code_review_survives_restart_and_pins_an_atomic_batch_to_the_reviewed_turn(self):
+        task = self.cmd("draft", title="Check human feedback", human_code_review=True)["id"]
+        with self.assertRaises(Invalid):
+            self.cmd("submit", task=task, human_code_review=False)
+        base = self.cmd("submit", task=task, human_code_review=True)["base"]
+        self.service.start()
+        self.wait_idle()
+        author, review = self.cmd("show", task=task)["turns"]
+        revision = author["result_revision"]
+        self.assertEqual((review["stage"], review["status"], review["revision"]),
+                         ("human_code_review", "waiting_input", revision))
+        self.close_store()
+        self.open_store()
+        self.cmd("reply", task=task, message="Explain this diff.")
+        with self.assertRaises(Invalid):
+            self.cmd("reply", task=task, job=review["id"], attempt=0, message="Approved")
+        helper = self.cmd("show", task=task)["turns"][-1]
+        self.assertEqual((helper["stage"], helper["request"], helper["revision"]),
+                         ("help", "Explain this diff.", revision))
+        self.assertEqual(self.store.job(review["id"])["status"], "waiting_input")
+        comments = [dict(path="feature", side="revision", line=1, message="Handle empty input"),
+                    dict(path="old", side="base", line=3, end_line=5, message="Keep the fallback")]
+        request = dict(task=task, base=base, revision=revision, job=review["id"], decision="changes", comments=comments)
+        before = self.cmd("show", task=task), self.store.chat(task)
+        for invalid in [dict(base="other"), dict(revision="other"), dict(job=helper["id"]), dict(comments=[]),
+                        dict(decision="other"), dict(comments=[comments[0], None]),
+                        *(dict(comments=[comments[0], dict(comments[1], end_line=end)]) for end in (2, True, "4"))]:
+            with self.assertRaises(Invalid):
+                self.cmd("review-code", **{**request, **invalid})
+        self.assertEqual((self.cmd("show", task=task), self.store.chat(task)), before)
+        result = self.cmd("review-code", **request)
+        issues = self.store.issues(task)
+        self.assertEqual(result["issues"], [issue["id"] for issue in issues])
+        self.assertEqual([issue["opener"] for issue in issues], ["user", "user"])
+        self.assertIn(f"old:3-5 (base {base}, removed in {revision})", issues[1]["body"])
+        self.assertEqual(self.store.job(review["id"])["outcome"], "changes")
+        with self.assertRaises(Invalid):
+            self.cmd("review-code", **request)
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task)
+        revised = detail["turns"][-1]
+        self.assertEqual((revised["stage"], revised["status"]), ("human_code_review", "waiting_input"))
+        self.assertNotEqual(revised["revision"], revision)
+        self.assertEqual(self.store.job(helper["id"])["outcome"], "reply")
+        self.assertEqual([msg["body"] for msg in self.store.chat(task)
+                          if msg["job"] == helper["id"] and msg["speaker"] == "user"], ["Explain this diff."])
+        with self.assertRaises(Invalid):
+            self.cmd("review-code", **dict(request, decision="approve", job=revised["id"]))
+        self.cmd("review-code", task=task, base=base, revision=revised["revision"], job=revised["id"],
+                 decision="approve", message="Looks good", comments=[comments[0]])
+        self.wait_idle()
+        detail = self.cmd("show", task=task)
+        self.assertEqual(detail["state"], "delivered")
+        self.assertEqual([turn["stage"] for turn in detail["turns"]][-3:],
+                         ["implement", "human_code_review", "code_review"])
+        self.assertEqual(self.store.job(revised["id"])["result_revision"], detail["revision"])
+        self.assertEqual([issue["state"] for issue in detail["issues"]], ["resolved", "resolved"])
+        self.assertIn("Looks good", next(msg["body"] for msg in self.store.chat(task)
+                                         if msg["job"] == revised["id"] and msg["speaker"] == "user"))
+
     def test_draft_title_is_generated_and_used_for_submission(self):
         description = "\n  Handle   empty input\nReturn an empty result."
         task = self.cmd("draft", description=description)

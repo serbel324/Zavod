@@ -195,6 +195,36 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(self.command("schedule", **decision)["findings"][0]["status"], "deleted")
         self.assertFalse(self.store.list_tasks(None, True))
 
+    def test_managed_draft_discussion_and_human_code_review_preserve_autonomous_limits(self):
+        self.enable(submit=True)
+        self.plan(answer("submit", finding=FINDING | dict(human_code_review=True)))
+        self.service.command("config", {"prorab_limit": 0})
+        draft = self.store.task(1)
+        self.service.command("reply", dict(task=1, message="Add an empty-input criterion", waiting=[]))
+        self.assertEqual(self.run_job(self.claim())["outcome"], "reply")
+        self.assertEqual(self.store.task(1), draft)
+        self.assertIsNone(self.claim())
+
+        self.service.command("config", {"prorab_limit": 1})
+        for stage in ("prorab_submit", "implement"):
+            self.assertEqual(self.run_job(self.claim())["stage"], stage)
+        review = self.store.turns(task=1)[-1]
+        self.assertEqual((review["stage"], review["status"]), ("human_code_review", "waiting_input"))
+        self.assertIsNone(self.claim())
+        self.service.command("config", {"prorab_limit": 0})
+        decision = dict(task=1, job=review["id"], base=self.revision, revision=review["revision"], decision="approve")
+        self.service.command("review-code", decision)
+        with self.assertRaises(Invalid):
+            self.service.command("review-code", decision)
+        self.assertEqual(self.store.job(review["id"])["result_revision"], review["revision"])
+        self.assertIsNone(self.claim())
+        self.service.command("config", {"prorab_limit": 1})
+        automated = self.claim()
+        self.assertEqual((automated["stage"], automated["revision"]), ("code_review", review["revision"]))
+        self.assertTrue(automated["autonomous"])
+        self.assertEqual(self.run_job(automated)["outcome"], "approve")
+        self.assertEqual(self.store.task(1)["state"], "delivered")
+
     def test_autonomous_policy_uses_normal_review_and_merge_chain(self):
         self.enable(code=True, submit=True, auto_merge=True)
         for stage in ("prorab", "prorab_submit", "implement", "code_review", "auto_merge"):

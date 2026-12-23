@@ -13,7 +13,8 @@ from .ssh_hosts import read_output
 PERMISSIONS = ("code", "external", "local_experiments", "cluster_experiments", "submit", "auto_merge")
 LIMITS = dict(cooldown=30, exploration_cooldown=900, max_tasks=1, max_findings=5, max_experiments=1)
 DEFAULTS = dict(enabled=False, paused=False, instructions="", sources=[], **dict.fromkeys(PERMISSIONS, False), **LIMITS)
-WORKFLOW = dict(priority=0, design=False, human_design_review=False, experiments=False, auto_merge=False)
+WORKFLOW = dict(priority=0, design=False, human_design_review=False, human_code_review=False,
+                experiments=False, auto_merge=False)
 PROPOSAL = ("title", "description", "criteria", "impact", "evidence")
 SOURCE = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+")
 SCHEMA = """
@@ -237,7 +238,7 @@ def decide(store, current, data):
     version = integer(data.get("version"), "version")
     if item["task"] is not None and action == "schedule" and not item["autonomous"] and version + 1 == item["version"]:
         # A lost response can be replayed, but a conflicting edit never silently succeeds.
-        saved = json.loads(item["proposal"])
+        saved = WORKFLOW | json.loads(item["proposal"])
         changes = data.get("changes", {})
         if isinstance(changes, dict) and proposal(saved | changes) == saved:
             return
@@ -342,7 +343,7 @@ def findings(store, repo):
     rows = store.rows("""SELECT f.*,t.state AS task_state FROM findings f JOIN investigations i ON i.id=f.investigation
                          LEFT JOIN tasks t ON t.id=f.task WHERE i.repository=? ORDER BY f.id DESC""", repo)
     for row in rows:
-        row["proposal"] = json.loads(row["proposal"])
+        row["proposal"] = WORKFLOW | json.loads(row["proposal"])
     return rows
 
 
@@ -385,7 +386,7 @@ def context(store, job):
     if item["status"] == "discussion":
         pending = store.one("""SELECT proposal FROM findings WHERE investigation=? AND status IN ('approved','pending')""",
                             item["id"])
-        base["discussion"] = json.loads(pending["proposal"])
+        base["discussion"] = WORKFLOW | json.loads(pending["proposal"])
     return dict(**base, investigation=item, policy=current["policy"], memory=current["memory"],
                 main=current["head"], task_event=last_task_event(store, repo),
                 memory_version=current["memory_version"], policy_version=current["version"], tasks=tasks,

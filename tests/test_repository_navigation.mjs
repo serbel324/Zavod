@@ -57,6 +57,7 @@ function mockWorkspace(repositories, tasks = [], {
   const submissions = [];
   const diffs = [];
   const lineReviews = [];
+  const codeReviews = [];
   const replies = [];
   const designDecisions = [];
   const retries = [];
@@ -168,9 +169,9 @@ function mockWorkspace(repositories, tasks = [], {
         return new Promise(resolve => diffs.push({request: JSON.parse(body),
           finish: result => resolve(response(result)), reject: error => resolve(failure(error))}));
       }
-      if (path === "/api/review-line") {
+      if (path === "/api/review-line" || path === "/api/review-code") {
         const request = JSON.parse(body);
-        lineReviews.push(request);
+        (path === "/api/review-code" ? codeReviews : lineReviews).push(request);
         const task = tasks.find(candidate => candidate.id === request.task);
         return Promise.resolve(task.base === request.base && task.revision === request.revision
           ? response({}) : failure("Comparison changed"));
@@ -255,6 +256,10 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         replies.push(request);
         const task = tasks.find(candidate => candidate.id === request.task);
+        if (!request.job) {
+          const waiting = task.turns.filter(turn => turn.stage === "implement" && turn.status === "waiting_input");
+          return Promise.resolve(request.waiting.length === waiting.length ? response(task) : failure("Question changed"));
+        }
         const turn = task.turns.find(candidate => candidate.id === request.job);
         turn.status = "queued";
         turn.input_request = null;
@@ -318,7 +323,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
-    lineReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
+    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -1607,6 +1612,81 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
 });
 
+test("Discussion asks the helper during human review and pins the questions shown in the editor", async () => {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", issues: [],
+    turns: [{id: 11, task: 4, stage: "human_code_review", repository: "/source", status: "waiting_input"}]};
+  const {renderView, clickButton, submitForm, element, replies} = mockWorkspace(["/source"], [task]);
+  await renderView();
+  assert.match(element("#content").innerHTML, /tab=code_review.*Review code/);
+  assert.doesNotMatch(element("#content").innerHTML, /Write a custom answer/);
+  await clickButton({action: "reply"});
+  assert.match(element("#fields").innerHTML, /helper/);
+  task.turns = [{...task.turns[0], stage: "implement", attempts: 2}];
+  await renderView();
+  await submitForm({message: "Explain the change"});
+  assert.deepEqual(replies, [{task: 4, message: "Explain the change", waiting: []}]);
+  assert.equal(element("#dialog").open, true);
+  assert.match(element("#reply-hint").textContent, /resumes turn #11/);
+  await submitForm({message: "Continue"});
+  assert.deepEqual(replies[1].waiting, [{id: 11, attempts: 2}]);
+});
+
+test("Human review batches same-side ranges and keeps stale comments off a newer comparison", async () => {
+  const repository = "/source";
+  const turn = {id: 20, task: 4, stage: "human_code_review", repository, status: "waiting_input"};
+  const task = {id: 4, title: "Changes", repository, state: "active", base: "aaa", revision: "bbb",
+    turns: [turn], human_code_review: 1, issues: []};
+  const {renderView, clickButton, submitForm, diffs, element, lineReviews, codeReviews} =
+    mockWorkspace([repository], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  await renderView();
+  const diff = ["diff --git a/old b/new", "--- a/old", "+++ b/new", "@@ -8,2 +10,2 @@",
+    "-first", "-second", "+one", "+two", "@@ -40 +50 @@", "-old", "+new"].join("\n");
+  diffs[0].finish({diff});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Waiting for your review/);
+  const first = {action: "review", message: "Restore <fallback>", end_line: "9"};
+  await clickButton({reviewLine: "0"});
+  assert.match(element("#fields").innerHTML, /min="8" max="9".*Add to pending review/s);
+  await submitForm({...first, end_line: "40"});
+  assert.equal(element("#dialog").open, true);
+  await submitForm(first);
+  await renderView();
+  await clickButton({reviewLine: "2"});
+  await submitForm({action: "review", message: "Review both", end_line: "11"});
+  await renderView();
+  assert.match(content.innerHTML, /Submit review \(2\).*old:8–9.*Restore &lt;fallback&gt;.*new:10–11/s);
+  assert.deepEqual(lineReviews, []);
+  assert.deepEqual(codeReviews, []);
+  await clickButton({action: "review-code"});
+  task.revision = "ccc";
+  await renderView();
+  await submitForm({decision: "changes", message: "Please revise"});
+  assert.deepEqual(codeReviews, [{task: 4, base: "aaa", revision: "bbb", job: 20, decision: "changes",
+    message: "Please revise", comments: [
+      {path: "old", side: "base", line: 8, end_line: 9, message: first.message},
+      {path: "new", side: "revision", line: 10, end_line: 11, message: "Review both"},
+    ]}]);
+  assert.equal(element("#dialog").open, true);
+  assert.match(content.innerHTML, /earlier review.*Restore &lt;fallback&gt;/s);
+  await clickButton({action: "close"});
+  await clickButton({removeComment: "1"});
+  await clickButton({removeComment: "0"});
+  diffs[1].finish({diff});
+  await setImmediate();
+  await clickButton({reviewLine: "2"});
+  await submitForm({action: "review", message: "Nice"});
+  await renderView();
+  await clickButton({action: "review-code"});
+  await submitForm({decision: "approve", message: ""});
+  await renderView();
+  assert.deepEqual(codeReviews[1].comments, [{path: "new", side: "revision", line: 10, message: "Nice"}]);
+  assert.equal(codeReviews[1].revision, "ccc");
+  assert.ok(isTaskTabSelected(content.innerHTML, "discussion"));
+  await clickButton({tab: "code_review"});
+  assert.match(content.innerHTML, /Submit review \(0\)/);
+});
+
 test("Code review bookmarks handle drafts, unchanged revisions and removed checkouts without Git requests", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "New task", repository, state: "draft", revision: "main", turns: []};
@@ -2759,7 +2839,7 @@ test("submitting a new task with a generated title queues it in the chosen check
 
   const fields = {title: "", repo: second, description: "Submit immediately\nImplement the change",
     criteria: "A turn is queued", priority: "7", revision: " main ", branch: "", design: "on", experiments: "on",
-    auto_merge: "on", human_design_review: "on"};
+    auto_merge: "on", human_design_review: "on", human_code_review: "on"};
   const queued = submitForm(fields, element("#submit-task"));
   assert.equal(element("#fields").inert, true);
   assert.equal(element("#save").disabled, true);
@@ -2771,10 +2851,10 @@ test("submitting a new task with a generated title queues it in the chosen check
   assert.equal(drafts.length, 1);
   assert.deepEqual(submissions, []);
   assert.deepEqual(drafts[0].request, {...fields, priority: 7, revision: "main", branch: null,
-    design: true, experiments: true, auto_merge: true, human_design_review: true});
+    design: true, experiments: true, auto_merge: true, human_design_review: true, human_code_review: true});
   const draft = drafts[0].save("Submit immediately");
   await setImmediate();
-  assert.deepEqual(submissions, [{task: draft.id, human_design_review: true, expected_auto_merge: true}]);
+  assert.deepEqual(submissions, [{task: draft.id, human_design_review: true, human_code_review: true, expected_auto_merge: true}]);
   assert.equal(element("#fields").inert, true);
   finishSubmission();
   await queued;
@@ -2870,13 +2950,13 @@ test("immediate and saved draft submissions guard the displayed automatic merge 
   await pending;
   await renderView();
   const content = element("#content");
-  assert.deepEqual(submissions[0], {task: draft.id, human_design_review: false, expected_auto_merge: false});
+  assert.deepEqual(submissions[0], {task: draft.id, human_design_review: false, human_code_review: false, expected_auto_merge: false});
   assert.match(content.innerHTML, /role="alert">Automatic merge changed/);
   assert.match(content.innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
 
   tasks[0] = {...draft, auto_merge: 0};
   await clickButton({action: "submit"});
-  assert.deepEqual(submissions[1], {task: draft.id, human_design_review: false, expected_auto_merge: true});
+  assert.deepEqual(submissions[1], {task: draft.id, human_design_review: false, human_code_review: false, expected_auto_merge: true});
   assert.match(content.innerHTML, /role="alert">Automatic merge changed/);
   assert.equal(tasks[0].state, "draft");
   await renderView();
@@ -2884,6 +2964,18 @@ test("immediate and saved draft submissions guard the displayed automatic merge 
   await clickButton({action: "submit"});
   assert.deepEqual(submissions[2], submissions[0]);
   assert.equal(tasks[0].state, "active");
+});
+
+test("a draft cannot silently lose human code review while Discussion is open", async () => {
+  const task = {id: 1, title: "Check review", repository: "/source", state: "draft", turns: [], human_code_review: 1};
+  const {element, submissions, clickButton, renderView} = mockWorkspace(["/source"], [task]);
+  await renderView();
+  await clickButton({tab: "discussion"});
+  task.human_code_review = 0;
+  await renderView();
+  await clickButton({action: "submit"});
+  assert.deepEqual(submissions, []);
+  assert.match(element("#content").innerHTML, /code review setting on Overview/);
 });
 
 test("a live update on Discussion requires review of a changed automatic merge setting", async () => {
@@ -3125,7 +3217,8 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false,
     cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1};
   const proposal = {title: "Empty list", description: "Handle it", criteria: "No crash", evidence: "Experiment #4",
-    impact: "Avoid crash", priority: 1, design: false, human_design_review: false, experiments: false, auto_merge: false};
+    impact: "Avoid crash", priority: 1, design: false, human_design_review: false, human_code_review: false,
+    experiments: false, auto_merge: false};
   const finding = {id: 8, investigation: 2, version: 3, revision: "a".repeat(40), proposal, status: "pending"};
   const prorab = {repository, policy, usage: {tasks: 0}, active: 0, version: 1, memory: "old", memory_version: 2,
     investigations: [{id: 2, subject: "Parser", status: "finding", next_action: "Await decision"}],
@@ -3167,11 +3260,12 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
   assert.deepEqual(prorabWrites[2], {repo: repository, action: "message", investigation: 2, message: "Measure again"});
   await refresh();
   await clickButton({prorab: "schedule", id: "8"});
+  assert.match(element("#fields").innerHTML, /type="checkbox" name="human_code_review"/);
   await refresh({findings: [{...finding, version: 4}]});
   await submitForm({title: task.title, description: proposal.description, criteria: proposal.criteria,
-    evidence: proposal.evidence, impact: proposal.impact, priority: "1"});
+    evidence: proposal.evidence, impact: proposal.impact, priority: "1", human_code_review: "on"});
   assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
-    changes: {...proposal, title: task.title}});
+    changes: {...proposal, title: task.title, human_code_review: true}});
   await refresh({findings: [{...finding, task: 5, task_state: "active", status: "scheduled"}]});
   await clickLink(workspace, taskLink(workspace, task.id));
   await refresh();

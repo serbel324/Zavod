@@ -372,6 +372,11 @@ class Control:
         return result
 
 
+def editable_draft(stage, task):
+    # Discussion can reach Helper while a finding is awaiting submission.
+    return stage == "help" and task is not None and task["state"] == "draft" and task.get("finding") is None
+
+
 def prompt(context):
     stage = context["turn"]["stage"]
     task = context["task"]
@@ -398,7 +403,7 @@ def prompt(context):
             "to keep. Leave Git staging and the merge commit to the harness. For input, use an empty "
             "resolved_conflicts array and ask for the decision you need."
         )
-    if stage == "help" and task is not None and task["state"] == "draft":
+    if editable_draft(stage, task):
         instructions += (
             " The task object contains the saved draft. When the current request asks you to change it, "
             "choose edit_draft and put replacements for the requested fields in draft_changes. "
@@ -532,7 +537,7 @@ class Runner:
         request = temp / "prompt"
         output = temp / "answer.json"
         task = context["task"]
-        editable = stage == "help" and task is not None and task["state"] == "draft"
+        editable = editable_draft(stage, task)
         experiments = task is None or bool(task["experiments"])
         resolving = stage == "implement" and bool(job["merge_target"])
         clusters = "clusters" in context

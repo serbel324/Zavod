@@ -42,7 +42,8 @@ BRANCH_FEATURE_BYTES = BRANCH_SEGMENT_BYTES - len(".lock")
 def draft_values(data):
     values = {}
     # Draft helpers cannot change operator approval or merge settings.
-    for key, kind in (DRAFT_FIELDS | {"auto_merge": "boolean", "human_design_review": "boolean"}).items():
+    settings = {"auto_merge": "boolean", "human_design_review": "boolean", "human_code_review": "boolean"}
+    for key, kind in (DRAFT_FIELDS | settings).items():
         if key not in data:
             continue
         value = data[key]
@@ -125,7 +126,8 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
                       finding=optional_object({**{key: text for key in ("title", "description", "criteria", "impact", "evidence")},
                                                "priority": {"type": "integer"},
                                                **{key: {"type": "boolean"} for key in
-                                                  ("design", "human_design_review", "experiments", "auto_merge")}}))
+                                                  ("design", "human_design_review", "human_code_review",
+                                                   "experiments", "auto_merge")}}))
     if "input" in actions:
         fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if stage == "implement":
