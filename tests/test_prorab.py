@@ -500,6 +500,7 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(submitted["outcome"], "submitted")
         self.assertEqual(submitted["result_revision"], reservation["revision"])
         self.assertEqual(self.store.task(1)["branch"], reservation["branch"])
+        self.assertEqual(self.workspace.worktree_record(self.store.task(1)).read_bytes(), b"")
         self.assertEqual([job["stage"] for job in self.store.turns(task=1)], ["prorab_submit", "implement"])
 
     def test_halt_during_managed_submission_still_requeues(self):

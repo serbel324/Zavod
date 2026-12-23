@@ -3,6 +3,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 import json
 import logging
+from pathlib import Path
 import subprocess
 import tempfile
 import threading
@@ -118,6 +119,18 @@ class Service:
             return self.submit(data)
         if name == "task-diff":
             return self.task_diff(data)
+        if name == "cleanup-worktree":
+            with self.changed:
+                task = self.store.command_task(data)
+                if task["state"] != "merged":
+                    raise Invalid("Only merged tasks are eligible for worktree cleanup.")
+                lock = self.repository_locks[task["repository"]]
+            with lock:
+                with self.changed:
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down")
+                    self.store.select_repository(task["repository"])
+                return self.remove_merged_worktree(task)
         if name in ("repository-status", "set-pr-target", "sync-fork", "merge-branch", "create-pr", "merge-pr",
                     "resolve-conflicts", "update-pr"):
             return self.repository_command(name, data)
@@ -321,6 +334,8 @@ class Service:
             with self.changed, self.store.db:
                 control.check()
                 self.check_submission(data, task, managed)
+                # An occupied path on a new task's first turn is never a legacy checkout.
+                self.workspace.reserve_worktree(task)
                 result = self.store.queue_submission(task, options["priority"], branch, revision,
                                                      auto_merge=options["auto_merge"])
                 if managed:
@@ -535,47 +550,75 @@ class Service:
             return result
 
     def remove_merged_worktree(self, task, control=None):
-        # Cleanup runs after the merge transaction, outside the scheduler lock.
+        # All callers hold the repository lock. Revalidate after the merge
+        # transaction or a retry's wait, then keep deletion behind this write.
         path = self.workspace.task_worktree(task)
-        logger = logging.getLogger(__name__)
-        isolated = None
+        task_id = task["id"]
+        result = {"task": task_id, "revision": task["revision"], "path": str(path)}
+        try:
+            with self.changed:
+                current = self.store.task(task_id)
+                if (task_id in self.deleting or current["state"] != "merged"
+                        or any(current[key] != task[key] for key in ("repository", "branch", "revision"))):
+                    raise Invalid("The task is no longer eligible for worktree cleanup.")
+                self.publishing_local.add(task_id)
+            try:
+                result["outcome"] = self.clean_task_checkout(current, path, control)
+            finally:
+                with self.changed:
+                    self.publishing_local.remove(task_id)
+                    self.changed.notify_all()
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).warning("Could not remove merged task worktree %s: %s", path, error)
+            result.update(outcome="kept", reason=str(error))
+        return result
+
+    def clean_task_checkout(self, task, path, control):
+        if path.is_symlink() or (path / ".git").is_symlink():
+            raise Invalid("The managed worktree path is a symbolic link.")
+        run_git = guarded_local_git(control)
+        repo = self.workspace.checkout(task["repository"], run_git)
+        if not path.exists():
+            self.workspace.check_worktree_absent(task, repo, path, run_git)
+            return "absent"
 
         def check_checkout(checkout):
             self.workspace.validate_worktree(repo, checkout, run_git)
-            head, untracked = repositories.check_merge_checkout(checkout, task["branch"], run_git=run_git)
+            try:
+                head, untracked = repositories.check_merge_checkout(checkout, task["branch"], run_git=run_git)
+            except repositories.DirtyMergeCheckout as error:
+                raise Invalid("The worktree has local changes or untracked files.") from error
             if head != task["revision"]:
                 raise Invalid("The worktree changed since approval.")
             if untracked:
-                raise Invalid("The worktree contains extra files.")
+                raise Invalid(f"The worktree contains extra files, including {min(untracked)!r}.")
             # Status can hide edits to assume-unchanged and skip-worktree entries.
             entries = run_git(checkout, "ls-files", "-v", "-z", preserve_output=True)
             if any(not entry.startswith("H ") for entry in entries.split("\0") if entry):
                 raise Invalid("The worktree index may hide local edits.")
 
+        check_checkout(path)
+        owner = self.workspace.worktree_owner(task, path, run_git)
+        common = Path(run_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        if Path(owner.registration).parent != common / "worktrees":
+            raise Invalid("The task is not a linked worktree of the registered repository.")
+        # Git removes ignored files even without --force. Separate the checkout
+        # from saves to its original path before checking it one last time.
+        isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
         try:
-            if not path.exists():
-                return
-            run_git = guarded_local_git(control)
-            repo = self.workspace.checkout(task["repository"], run_git)
-            check_checkout(path)
-            # Git removes ignored files even without --force. Separate the checkout
-            # from saves to its original path before checking it one last time.
-            isolated = path.with_name(f".{path.name}-{uuid.uuid4().hex}")
-            run_git(repo, "worktree", "move", "--", str(path), str(isolated))
+            owner.move_checkout(path, isolated)
             check_checkout(isolated)
-            repositories.remove_isolated_worktree(repo, isolated, task["revision"], run_git)
-        except (OSError, ValueError) as error:
-            logger.warning("Could not remove merged task worktree %s: %s", path, error)
+            repositories.remove_isolated_worktree(isolated, task["branch"], task["revision"], run_git, owner)
+            return "removed"
         finally:
             try:
-                if isolated is not None and isolated.exists():
-                    if path.exists() or path.is_symlink():
-                        raise Invalid("The original path is occupied.")
+                if isolated.exists():
                     # The automatic merge's control may already be cancelled.
                     restore_git = guarded_local_git()
-                    restore_git(repo, "worktree", "move", "--", str(isolated), str(path))
+                    owner.check_checkout(isolated, Path(restore_git(isolated, "rev-parse", "--absolute-git-dir")))
+                    owner.move_checkout(isolated, path)
             except (OSError, ValueError) as error:
-                logger.warning("Could not restore %s from %s: %s", path, isolated, error)
+                raise Invalid(f"Could not restore {path} from {isolated}: {error}") from error
 
     def monitor_heads(self):
         while True:

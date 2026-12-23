@@ -67,6 +67,7 @@ def parser():
     listing.add_argument("--needs-attention", action="store_true",
                          help="Show only tasks with failed turns or turns waiting for input")
     command("show", "Show a task, its issues and turns", True)
+    command("cleanup-worktree", "Retry safe worktree removal for a merged task, keeping its branch", True)
     command("delete", "Delete a task and its history, interrupting its turns", True)
     command("jobs", "List turns and outcomes").add_argument("--repo", help=repo_help)
     command("chat", "Read the task thread or the global helper chat").add_argument("task", type=int, nargs="?")
@@ -368,6 +369,8 @@ def main(argv=None):
         display(command, result, needs_attention=needs_attention)
     if command == "retry" and "results" in result:
         return int(any(row["outcome"] != "queued" for row in result["results"]))
+    if command == "cleanup-worktree":
+        return int(result["outcome"] == "kept")
     return 0
 
 

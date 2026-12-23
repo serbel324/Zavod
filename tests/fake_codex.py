@@ -246,6 +246,8 @@ def main():
             Path("experiment-artifact").write_text("only in build checkout")
         action, message = "pass", f"Verified {job['pass_condition']} at {revision}"
     elif stage == "implement":
+        if title == "Run Python checks":
+            subprocess.check_call([sys.executable, "-c", "import task_module"])
         if title == "pause" and job["attempts"] == 1:
             Path("partial").write_text("saved")
             Path(os.environ["ZAVOD_TEST_PIPE"]).write_text("started\n")

@@ -148,6 +148,16 @@ class CliTest(unittest.TestCase):
                 code, stdout, stderr, _ = self.run_cli("--json", "list", responses=[[task]])
                 self.assertEqual((code, json.loads(stdout), stderr), (0, [task], ""))
 
+    def test_cleanup_worktree_reports_the_result_for_one_task(self):
+        for outcome in ("removed", "absent", "kept"):
+            result = {"task": 8, "outcome": outcome}
+            if outcome == "kept":
+                result["reason"] = "The worktree contains extra files."
+            code, stdout, stderr, bodies = self.run_cli("cleanup-worktree", "8", responses=[result],
+                                                       commands=["cleanup-worktree"])
+            self.assertEqual((code, stderr, bodies), (int(outcome == "kept"), "", [{"task": 8}]))
+            self.assertEqual(json.loads(stdout), result)
+
     def test_retry_one_turn_preserves_existing_request_and_response(self):
         queued = {"id": 8, "status": "queued", "attempts": 2}
         for options in ([], ["--json"]):

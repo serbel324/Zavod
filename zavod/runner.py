@@ -17,6 +17,10 @@ from .protocol import (ACTIONS, MAX_CHECK_DETAIL, MAX_CHECK_NAME, MAX_CHECKS, RO
 from .workspace import git
 
 
+# Agent checks and Git hooks can both import modules from the task checkout.
+TURN_ENV = {"PYTHONDONTWRITEBYTECODE": "1"}
+
+
 DIRECTIONS = {
     "prorab": (
         "Follow policy.instructions and human direction within policy permissions. Work on this investigation. "
@@ -485,7 +489,7 @@ class Runner:
         with (lock_dir / str(job["id"])).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             control.check()
-            run_git = partial(git, run=partial(control.run, "git"), pass_fds=(lock.fileno(),))
+            run_git = partial(git, run=partial(control.run, "git"), pass_fds=(lock.fileno(),), env=TURN_ENV)
             temp = state / "scratch" / str(job["id"])
             if temp.exists():
                 # This same turn was interrupted during a previous server lifetime.
@@ -558,6 +562,7 @@ class Runner:
         command.extend(model_overrides(model_info, profile))
         command.append("-")
         env = {k: v for k, v in os.environ.items() if k != "ZAVOD_TOKEN"}
+        env.update(TURN_ENV)
         env["RUST_LOG"] = (env.get("RUST_LOG") or "error,opentelemetry_sdk=off,opentelemetry_otlp=off") + ",codex_exec=info"
         with (
             request.open("rb") as prompt_file,
