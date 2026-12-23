@@ -35,6 +35,7 @@ let selectedRepository = "";
 let repositoryPanel = null;
 const pendingRepositoryStatuses = new Map();
 let taskDiff = null;
+let diffLayout = "unified";
 let hostsMarkup = null;
 let quotaRequest = null;
 let quotaRefreshAt = 0;
@@ -460,13 +461,12 @@ function diffFile(lines, locations) {
   let hunkLines;
   const rows = [];
   for (const line of lines) {
-    const text = escapeHTML(line);
     const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
     if (hunk) {
       oldLine = Number(hunk[1]);
       newLine = Number(hunk[2]);
       hunkLines = {base: [], revision: []};
-      rows.push(`<div class="hunk">${text}</div>`);
+      rows.push(`<div class="hunk">${escapeHTML(line)}</div>`);
       continue;
     }
     if (oldLine === undefined) {
@@ -491,8 +491,9 @@ function diffFile(lines, locations) {
       const side = removed ? "base" : "revision";
       const number = removed ? left : right;
       const path = removed ? before : after;
-      if (!added) hunkLines.base.push(line);
-      if (!removed) hunkLines.revision.push(line);
+      const source = line.slice(1);
+      if (!added) hunkLines.base.push(source);
+      if (!removed) hunkLines.revision.push(source);
       let control = "";
       if (path && path !== "/dev/null") {
         const lines = hunkLines[side];
@@ -503,21 +504,64 @@ function diffFile(lines, locations) {
       let kind = "context";
       if (added) kind = "added";
       if (removed) kind = "removed";
-      rows.push(`<div class="diff-row ${kind}"><span class="gutter">${left}</span><span class="gutter">${right}</span>
-        <span class="line-action">${control}</span><span class="${kind}">${text}</span></div>`);
+      rows.push({kind, left, right, control, text: escapeHTML(source)});
       continue;
     }
-    rows.push(`<div class="diff-meta">${text}</div>`);
+    const meta = `<div class="diff-meta">${escapeHTML(line)}</div>`;
+    // Keep Git's no-newline annotation with its line when pairing replacements.
+    if (line.startsWith("\\ ") && rows.at(-1)?.kind) rows.at(-1).note = meta;
+    else rows.push(meta);
   }
   const fallback = header.replace(/^diff --git a\/(.*) b\/\1$/, "$1");
   file.name = after && after !== "/dev/null" ? after : before || fallback;
   if (before && after && before !== after && before !== "/dev/null" && after !== "/dev/null") {
     file.name = `${before} → ${after}`;
   }
-  file.rows = rows.join("");
+  file.rows = rows;
   file.headers = headers.join("\n");
   file.version = metadata.join("\n");
   return file;
+}
+
+function diffRow({kind, left, right, control, text, note = ""}, side) {
+  const gutter = number => `<span class="gutter">${number}</span>`;
+  let numbers = "";
+  if (side !== "revision") numbers += gutter(left);
+  if (side !== "base") numbers += gutter(right);
+  // Unchanged lines have one review action, on the revision as in unified view.
+  if (side === "base" && kind === "context") control = "";
+  return `<div class="diff-row ${kind}">${numbers}<span class="line-action">${control}</span><span class="${kind}">${text}</span>${note}</div>`;
+}
+
+function diffRows(rows) {
+  if (diffLayout === "unified") return rows.map(row => row.kind ? diffRow(row) : row).join("");
+
+  // Keep each side contiguous in the DOM so copying multiple lines stays on that side.
+  const parts = [];
+  const base = [];
+  const revision = [];
+  function flush() {
+    if (!base.length && !revision.length) return;
+    parts.push(`<div class="diff-split"><div class="base">${base.join("")}</div><div class="revision">${revision.join("")}</div></div>`);
+    base.length = 0;
+    revision.length = 0;
+  }
+  for (const row of rows) {
+    if (!row.kind) {
+      flush();
+      parts.push(row);
+      continue;
+    }
+    if (row.kind === "context") {
+      // Pair changes in order, then resume both sides at the same context line.
+      while (base.length < revision.length) base.push("<div></div>");
+      while (revision.length < base.length) revision.push("<div></div>");
+    }
+    if (row.left !== "") base.push(diffRow(row, "base"));
+    if (row.right !== "") revision.push(diffRow(row, "revision"));
+  }
+  flush();
+  return parts.join("");
 }
 
 function diffStats({added, removed}) {
@@ -545,6 +589,7 @@ function diffMarkup({diff, truncated}, panel) {
     groups.at(-1).push(line);
   }
   const files = groups.map(group => diffFile(group, locations));
+  panel.files = files;
   const totals = {added: 0, removed: 0};
   const sections = files.map((file, index) => {
     totals.added += file.added;
@@ -565,7 +610,7 @@ function diffMarkup({diff, truncated}, panel) {
       <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
         <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${escapeHTML(file.name)}"${viewed ? " checked" : ""}>Viewed</label>
       </summary>
-      <div class="task-diff">${file.rows}</div></details>`;
+      <div class="task-diff">${diffRows(file.rows)}</div></details>`;
   });
   // Only a complete comparison proves that an omitted file is no longer changed.
   if (!partial) forgetAbsentViewedFiles(panel.viewPrefix, viewFiles);
@@ -576,6 +621,9 @@ function diffMarkup({diff, truncated}, panel) {
     <div class="diff-tools">
       <strong>${files.length} ${files.length === 1 ? "file" : "files"}${partial ? " shown" : ""}</strong>${diffStats(totals)}
       <select id="diff-jump" aria-label="Jump to file"><option value="">Jump to file…</option>${options.join("")}</select>
+      <select id="diff-layout" aria-label="Diff view">
+        <option value="unified">Unified</option><option value="split"${diffLayout === "split" ? " selected" : ""}>Split</option>
+      </select>
       ${action("collapse-files", "Collapse all")}${action("expand-files", "Expand all")}
     </div>
     ${locations.length ? '<p class="hint">Select + on the first line to ask the helper about a line or range. On active tasks you can also review changes or open an issue.</p>' : ""}
@@ -2648,6 +2696,13 @@ $("#content").addEventListener("change", async event => {
     } catch {
       notice("Could not save viewed files in this browser.");
     }
+    return;
+  }
+  if (target.id === "diff-layout") {
+    diffLayout = target.value;
+    document.querySelectorAll(".task-diff").forEach((body, index) => {
+      body.innerHTML = diffRows(taskDiff.files[index].rows);
+    });
     return;
   }
   if (target.id === "diff-jump" && target.value) {
