@@ -1284,6 +1284,7 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         turn, = self.cmd("show", task=task["id"])["turns"]
         self.assertEqual(turn["status"], "failed")
+        self.assertNotIn("worktree lock --reason", turn["error"])
         self.assertFalse((worktree / "feature").exists())
         self.assertEqual(git(worktree, "rev-parse", "HEAD"), task["base"])
 
@@ -1297,6 +1298,83 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.store.task(task["id"])["state"], "merged")
         self.assertFalse(worktree.exists())
         self.assertEqual(git(saved, "rev-parse", "HEAD"), task["base"])
+
+    def test_legacy_design_approval_resumes_after_worktree_confirmation(self):
+        draft = self.cmd("draft", title="Upgrade during design review", human_design_review=True)
+        task = self.cmd("submit", task=draft["id"])
+        self.service.start()
+        self.wait_idle()
+        proposal = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual(proposal["stage"], "human_design_review")
+        self.reopen_without_worktree_owner(task)
+        self.cmd("review-design", task=task["id"], job=proposal["id"], decision="approve")
+        self.service.start()
+        self.confirm_legacy_worktree(task)
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        self.cmd("repository-status", repo="source")
+        self.assertEqual(self.store.task(task["id"])["state"], "merged")
+        self.assertFalse(self.ws.task_worktree(task).exists())
+
+    def test_legacy_interrupted_author_resumes_with_partial_work_after_confirmation(self):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.reopen_without_worktree_owner(task)
+        self.service.start()
+        self.cmd("resume")
+        self.confirm_legacy_worktree(task)
+        self.assertEqual(git(self.repo, "show", f"{task['branch']}:partial"), "saved")
+
+    def test_legacy_confirmation_does_not_transfer_to_a_replacement(self):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.reopen_without_worktree_owner(task)
+        self.service.start()
+        self.cmd("resume")
+        turn, command = self.legacy_confirmation_request(task)
+        path = self.ws.task_worktree(task)
+        saved = self.root / "saved"
+        git(self.repo, "worktree", "move", str(path), str(saved))
+        git(saved, "switch", "--detach")
+        git(self.repo, "worktree", "add", str(path), task["branch"])
+        subprocess.run(command, check=True)
+        registrations = git(self.repo, "worktree", "list", "--porcelain")
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.job(turn["id"])["status"], "failed")
+        self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), registrations)
+        self.assertFalse(self.ws.worktree_record(task).exists())
+        self.assertFalse((path / "feature").exists())
+        self.assertEqual((saved / "partial").read_text(), "saved")
+
+    def reopen_without_worktree_owner(self, task):
+        self.close_store()
+        path = self.ws.task_worktree(task)
+        self.assertEqual(git(path, "rev-parse", "HEAD"), task["base"])
+        self.ws.worktree_record(task).unlink()
+        (Path(git(path, "rev-parse", "--absolute-git-dir")) / "zavod-owner").unlink()
+        self.open_store()
+
+    def legacy_confirmation_request(self, task):
+        self.wait_idle()
+        turn = self.cmd("show", task=task["id"])["turns"][-1]
+        self.assertEqual((turn["stage"], turn["status"]), ("implement", "failed"))
+        path = self.ws.task_worktree(task)
+        self.assertFalse((path / "feature").exists())
+        command = shlex.split(turn["error"].splitlines()[-1])
+        self.assertEqual(command[:6], ["git", "-C", str(self.repo), "worktree", "lock", "--reason"])
+        self.assertEqual(command[7:], [str(path)])
+        return turn, command
+
+    def confirm_legacy_worktree(self, task):
+        turn, command = self.legacy_confirmation_request(task)
+        subprocess.run(command, check=True)
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.task(task["id"])["state"], "delivered", self.cmd("jobs"))
+        path = self.ws.task_worktree(task)
+        self.ws.read_worktree_owner(task).check_checkout(path, Path(git(path, "rev-parse", "--absolute-git-dir")))
 
     def test_first_author_retry_does_not_claim_a_replacement_after_worktree_add(self):
         task = self.submit("Keep the replacement checkout")
@@ -1444,6 +1522,61 @@ class Harness(unittest.TestCase):
 
     def test_cleanup_preserves_a_replacement_at_deregistration(self):
         self.check_cleanup_replacement(deregister=True)
+
+    def test_cleanup_preserves_a_replacement_at_gitfile_removal(self):
+        (self.repo / "nested").mkdir()
+        (self.repo / "nested/file").write_text("original")
+        git(self.repo, "add", "nested/file")
+        git(self.repo, "commit", "-qm", "Include a nested file")
+        task = self.submit("Replace the isolated directory at the last write")
+        self.service.start()
+        self.wait_idle()
+        worktree = self.ws.task_worktree(task)
+        registration = Path(git(worktree, "rev-parse", "--absolute-git-dir"))
+        link = (worktree / ".git").read_bytes()
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        blocker = worktree / "notes"
+        blocker.touch()
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+        blocker.unlink()
+        merged = self.cmd("show", task=task["id"])
+        other = self.root / "other"
+        git(self.repo, "worktree", "add", "--detach", str(other), task["base"])
+        (other / "nested/file").write_text("other edit")
+        (self.repo / ".git/info/exclude").write_text("settings.local\n")
+        (other / "settings.local").write_text("private")
+        other_registration = Path(git(other, "rev-parse", "--absolute-git-dir"))
+        saved = self.root / "saved"
+        isolated = None
+        other_link = None
+        rename = os.rename
+
+        def replace_at_gitfile(source, target, **kwargs):
+            nonlocal isolated, other_link
+            if Path(source).name == ".git" and isolated is None:
+                isolated = registered_worktree(registration)
+                isolated.rename(saved)
+                # A filesystem mover need not respect Git's worktree lock.
+                other.rename(isolated)
+                (other_registration / "gitdir").write_bytes(os.fsencode(isolated / ".git") + b"\n")
+                other_link = (isolated / ".git").read_bytes()
+            return rename(source, target, **kwargs)
+
+        with patch("os.rename", replace_at_gitfile), self.assertLogs("zavod.service", level="WARNING"):
+            result = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertIsNotNone(isolated)
+        self.assertEqual(result["outcome"], "kept")
+        self.assertEqual((isolated / ".git").read_bytes(), other_link)
+        self.assertEqual(registered_worktree(other_registration), isolated)
+        self.assertEqual(git(isolated, "rev-parse", "HEAD"), task["base"])
+        self.assertEqual((isolated / "settings.local").read_text(), "private")
+        self.assertEqual((isolated / "nested/file").read_text(), "other edit")
+        self.assertFalse((isolated / "feature").exists())
+        self.assertEqual((saved / ".git").read_bytes(), link)
+        self.assertEqual((saved / "nested/file").read_text(), "original")
+        self.assertEqual((saved / "feature").read_text(), "implemented\n")
+        self.assertEqual(self.cmd("show", task=task["id"]), merged)
 
     def check_cleanup_replacement(self, *, deregister):
         task = self.submit("Replace a checkout during cleanup")

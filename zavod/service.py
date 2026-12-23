@@ -321,6 +321,8 @@ class Service:
             with self.changed, self.store.db:
                 control.check()
                 self.check_submission(data, task)
+                # An occupied path on a new task's first turn is never a legacy checkout.
+                self.workspace.reserve_worktree(task)
                 result = self.store.queue_submission(task, options["priority"], branch, revision,
                                                      auto_merge=options["auto_merge"])
                 if warning:

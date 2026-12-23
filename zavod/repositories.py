@@ -26,7 +26,8 @@ from uuid import uuid4
 from .guard import guarded_command
 from .protocol import BRANCH_FEATURE_BYTES, Invalid
 from .runner import Control
-from .workspace import BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_overwrites, git, untracked_paths
+from .workspace import (BRANCH_REF_PREFIX, branch_paths_conflict, check_tree_overwrites, git, pinned_directory,
+                        untracked_paths)
 
 
 GITHUB_TIMEOUT = 60
@@ -2778,7 +2779,21 @@ def check_captured_writers(path, probe):
         raise Invalid("Cannot check for open writers during worktree cleanup.")
 
 
-def discard_tracked_files(checkout, revision, run_git):
+def restore_captured_file(files, path, checkout_fd):
+    # Cleanup may already have removed empty parents. Never follow a
+    # replacement symlink or resolve the checkout's former name on rollback.
+    with ExitStack() as parents:
+        parent = checkout_fd
+        for name in path.parent.parts:
+            try:
+                os.mkdir(name, dir_fd=parent)
+            except FileExistsError:
+                pass
+            parent = parents.enter_context(pinned_directory(name, dir_fd=parent))
+        os.link(files / path, Path(path.name), dst_dir_fd=parent, follow_symlinks=False)
+
+
+def remove_checkout_files(checkout, checkout_fd, revision, run_git, check_registration):
     # A writer can still reach the moved checkout through an open directory.
     # Capture each file by rename before comparing it with the approved tree.
     # Keep staging on the checkout filesystem and outside automatic cleanup
@@ -2786,6 +2801,7 @@ def discard_tracked_files(checkout, revision, run_git):
     staging = Path(tempfile.mkdtemp(dir=checkout.parent, prefix=f"{checkout.name}-files-"))
     captured = set()
     fingerprints = {}
+    validated = False
     try:
         files = staging / "files"
         files.mkdir()
@@ -2793,11 +2809,11 @@ def discard_tracked_files(checkout, revision, run_git):
         # A fresh index has no cached stat information from before the move.
         run_git(checkout, "read-tree", revision, env=env)
         tracked = set(run_git(checkout, "ls-files", "-z", preserve_output=True, env=env).split("\0"))
-        for root, directories, names, parent in os.fwalk(checkout):
-            relative = Path(root).relative_to(checkout)
+        for root, directories, names, parent in os.fwalk(".", dir_fd=checkout_fd):
+            relative = Path(root)
             # Mirror empty submodule directories too, but move symlinks as files.
             (files / relative).mkdir(exist_ok=True)
-            names.extend(name for name in directories if (Path(root) / name).is_symlink())
+            names.extend(name for name in directories if stat.S_ISLNK(os.lstat(name, dir_fd=parent).st_mode))
             for name in names:
                 path = relative / name
                 if str(path) not in tracked:
@@ -2823,12 +2839,27 @@ def discard_tracked_files(checkout, revision, run_git):
             with original.open("rb") as stream:
                 if file_digest(stream) != digest:
                     raise Invalid("Tracked files changed during worktree cleanup.")
+        validated = True
+        # Keep the originals for rollback until rmdir confirms there were no
+        # late saves. Even the final .git move must target the pinned checkout.
+        for _, directories, _, parent in os.fwalk(".", topdown=False, dir_fd=checkout_fd):
+            for name in directories:
+                os.rmdir(name, dir_fd=parent)
+        check_registration(checkout / ".git")
+        os.rename(".git", files / ".git", src_dir_fd=checkout_fd)
+        captured.add(Path(".git"))
+        check_registration(files / ".git")
+        checkout.rmdir()
     except Exception:
         restore_error = None
         for path in captured:
             try:
                 # Never replace a second save at the original name.
-                os.link(files / path, checkout / path, follow_symlinks=False)
+                restore_captured_file(files, path, checkout_fd)
+            except FileExistsError as error:
+                # Once validated, the captured version is already in Git.
+                if not validated or path == Path(".git"):
+                    restore_error = error
             except OSError as error:
                 restore_error = error
         if restore_error:
@@ -2872,18 +2903,19 @@ def deregister_worktree(checkout, owner, worktree_lock):
 def remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_lock):
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
-    # Finish recovery or deregistration even if the merge was cancelled.
-    cleanup_git = guarded_local_git()
-    with ExitStack() as cleanup:
+    with pinned_directory(checkout) as checkout_fd, ExitStack() as cleanup:
+        info = os.fstat(checkout_fd)
+        if (info.st_dev, info.st_ino) != (owner.device, owner.inode):
+            raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
         # Keep the real index available for recovery and exclude concurrent staging.
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
 
-        def check_registration():
+        def check_registration(candidate):
             owner.check_checkout(checkout, index.parent, worktree_lock)
-            if gitfile.is_symlink() or gitfile.read_bytes() != link:
+            if candidate.is_symlink() or candidate.read_bytes() != link:
                 raise Invalid("The worktree registration changed during cleanup.")
 
-        check_registration()
+        check_registration(gitfile)
         lock = index_lock_path(index)
         handle = cleanup.enter_context(lock.open("xb"))
         cleanup.callback(lock.unlink)
@@ -2896,24 +2928,8 @@ def remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_l
         if run_git(checkout, "diff", "--cached", "--quiet", "--no-ext-diff", "--ignore-submodules=none",
                    revision, "--", absent_status=1) is None:
             raise Invalid("The worktree index changed during cleanup.")
-        check_registration()
-        discard_tracked_files(checkout, revision, run_git)
-        try:
-            # Remove only empty directories. Late creations must survive cleanup.
-            for _, directories, _, parent in os.fwalk(checkout, topdown=False):
-                for name in directories:
-                    os.rmdir(name, dir_fd=parent)
-            check_registration()
-            gitfile.unlink()
-            try:
-                checkout.rmdir()
-            except OSError:
-                with gitfile.open("xb") as stream:
-                    stream.write(link)
-                raise
-        except Exception:
-            cleanup_git(checkout, "checkout-index", "--all", "--quiet")
-            raise
+        check_registration(gitfile)
+        remove_checkout_files(checkout, checkout_fd, revision, run_git, check_registration)
 
 
 def prepare_ref_update(checkout, ref, head, revision, message, check, lock_fd):
