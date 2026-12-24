@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Automatic merge retry regression</title>
+<h1>Automatic merge retry regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/merge_retry.html</code>.</p>
+<p>For native keyboard activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts.</p>
+<pre id="result">Running…</pre>
+<script>
+const keyboard = new URLSearchParams(location.search).has("keyboard");
+
+async function exercise(markup, width) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 640;
+  frame.title = `Turns at ${width} px`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  async function activate(control, prompt) {
+    control.focus();
+    if (!keyboard) return control.click();
+    result.textContent = `${width} px: ${prompt}`;
+    result.scrollIntoView();
+    await new Promise(resolve => doc.addEventListener("keyup", () => setTimeout(resolve, 0), {once: true}));
+  }
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  let now = Date.UTC(2026, 11, 24, 23, 55);
+  win.Date.now = () => now;
+  const timers = new Map();
+  let timer = 0;
+  win.setTimeout = (callback, delay) => {
+    timers.set(++timer, {callback, at: now + delay});
+    return timer;
+  };
+  win.clearTimeout = id => timers.delete(id);
+  function advance(seconds) {
+    now = seconds * 1000;
+    for (const [id, {callback, at}] of [...timers]) {
+      if (at > now) continue;
+      timers.delete(id);
+      callback();
+    }
+  }
+
+  const reason = 'GitHub rate-limited the merge of PR #42. <b>HTTP 403</b> & "retry"\n' + "x".repeat(500);
+  const merge = {id: 6, task: 1, repository: "/repo", stage: "auto_merge", status: "queued",
+    attempts: 1, error: reason, retry_at: now / 1000 + 600};
+  const turns = [{...merge, id: 1, stage: "implement"}, {...merge, id: 2, retry_at: 0},
+    {...merge, id: 3, retry_at: undefined}, {...merge, id: 4, retry_at: now / 1000 - 1},
+    {...merge, id: 5, status: "failed"}, merge];
+  const task = {id: 1, title: "Merge changes", repository: "/repo", state: "delivered", turns, issues: []};
+  let version = 0;
+  let poll = Promise.withResolvers();
+  let respond;
+  win.fetch = (path, options) => {
+    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    check(path === "/api/view", `Unexpected request ${path}`);
+    const {page} = JSON.parse(options.body);
+    const response = Promise.withResolvers();
+    respond = repositories => response.resolve({ok: true, json: () => ({version: String(++version), repositories,
+      tasks: [task], detail: page === "tasks" ? task : null, jobs: page === "turns" ? turns : [],
+      thread: [], counts: {queued: 5, waiting: 0}, config: {parallelism: 1}})});
+    poll.resolve();
+    return response.promise;
+  };
+  doc.write(markup);
+  doc.close();
+  async function refresh(repositories = ["/repo"]) {
+    await poll.promise;
+    poll = Promise.withResolvers();
+    respond(repositories);
+    await poll.promise;
+  }
+  const find = selector => doc.querySelector(selector);
+  function checkDelay() {
+    const time = find("#turn-6 time");
+    const retry = new Date(merge.retry_at * 1000);
+    check(time?.dateTime === retry.toISOString() && time.innerText === retry.toLocaleString(),
+      "Expected the current retry deadline in local time");
+    const row = find("#turn-6");
+    check(row.innerText.includes("Earliest automatic retry") && row.innerText.includes(reason),
+      "Expected visible retry label and literal reason");
+    check(!row.querySelector("b, [data-retry]") && !row.querySelector("details").open,
+      "Unexpected markup, manual retry or expanded diagnostics");
+    check(row.scrollWidth <= row.clientWidth && doc.documentElement.scrollWidth <= width, "Reason overflowed the view");
+    check(doc.querySelectorAll(".entry time").length === 1, "Unrelated or elapsed turn shows a retry");
+  }
+
+  await refresh();
+  await doc.fonts.ready;
+  find('[data-tab="turns"]').click();
+  checkDelay();
+  find('[data-page="turns"]').click();
+  await refresh();
+  checkDelay();
+  const choice = () => find('[data-select-turn="5"]');
+  await activate(choice(), "Press Space to select the failed turn.");
+  const first = merge.retry_at;
+  merge.retry_at += 1800;
+  await refresh([]);
+  advance(first);
+  checkDelay();
+  check(find("#turn-6").innerText.includes("Paused until the repository is added again."), "Missing repository pause");
+  check(doc.activeElement === choice() && choice().checked && !find('[data-action="retry-selected"]').disabled,
+    "Failed-turn selection or focus lost");
+  const summary = find("#turn-6 summary");
+  await activate(summary, "Press Enter to open Error details.");
+  advance(merge.retry_at);
+  check(!find("#turn-6 time") && doc.activeElement === summary && summary.parentElement.open &&
+    find("#turn-6 .error").innerText === reason, "Expiry should preserve keyboard focus and open diagnostics");
+
+  merge.retry_at += 60;
+  merge.error = null;
+  await refresh();
+  check(find("#turn-6 time") && !find("#turn-6 details"), "Expected time without a reason");
+  for (const status of ["running", "done", "failed"]) {
+    merge.status = status;
+    await refresh();
+    check(find(`#turn-6 .badge.${status}`) && !find("#turn-6 time"), `Stale retry on ${status}`);
+  }
+  check(find('#turn-6 [data-retry="6"][data-attempt="1"]'), "Missing failed-turn retry");
+  frame.remove();
+}
+
+const result = document.getElementById("result");
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, keyboard ? 120000 : 15000);
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  await exercise(markup, 1280);
+  await exercise(markup, 360);
+  result.textContent = "PASS Automatic merge retry, diagnostics, focus and layout";
+}
+run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timer));
+</script>
+</html>
