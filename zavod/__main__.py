@@ -1,6 +1,6 @@
 """Command-line client for the Zavod agent harness."""
 import argparse
-from http.client import IncompleteRead
+import http.client
 import json
 import os
 from pathlib import Path
@@ -17,8 +17,7 @@ from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, i
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765"))
-    cli.add_argument("--token-file", type=Path, default=Path(os.environ.get(
-        "ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser())
+    cli.add_argument("--token-file", type=Path)
     cli.add_argument("--json", action="store_true", help="Machine-readable output")
     commands = cli.add_subparsers(dest="command", required=True)
 
@@ -313,24 +312,92 @@ def display(command, result, *, needs_attention=False):
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def request_json(url, command, token, body):
+def experiment_response(response, task, revision):
+    def reject_constant(value):
+        # A later duplicate key could hide this value before validation.
+        raise ValueError(f"Invalid numeric constant {value}")
+
+    try:
+        result = json.loads(response.read().decode("utf-8"), parse_constant=reject_constant)
+        # Reject overflowing floats and escaped lone surrogates before either output mode prints.
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as error:
+        raise http.client.HTTPException(f"Invalid JSON in experiment response: {error}") from error
+    if not isinstance(result, dict):
+        raise http.client.HTTPException("Expected a JSON object in the experiment response")
+    if type(result.get("id")) is not int:
+        raise http.client.HTTPException("Missing or invalid task ID in experiment response")
+    if result["id"] != task:
+        raise http.client.HTTPException(f"Received experiment response for task #{result['id']}")
+    if revision is not None and "revision" in result and result["revision"] != revision:
+        raise http.client.HTTPException(
+            f"Experiment response reported revision {result['revision']!r}, expected {revision!r}")
+    if "state" in result and result["state"] not in ("delivered", "merged"):
+        raise http.client.HTTPException(
+            f"Experiment response reported task state {result['state']!r}, expected 'delivered' or 'merged'")
+    if "experiments" in result and result["experiments"] != 1:
+        raise http.client.HTTPException(
+            f"Experiment response reported experiments={result['experiments']!r}, expected experiments to be enabled")
+    return result
+
+
+def http_error_detail(error):
+    try:
+        return json.load(error)["error"]
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError, OSError, http.client.HTTPException):
+        return str(error)
+    finally:
+        error.close()
+
+
+def request_json(url, command, token, body, *, token_file=None):
+    experiment = command in ("experiment", "cluster-experiment")
+    if experiment:
+        server = urllib.parse.urlsplit(url)
+        if server.scheme not in ("http", "https") or not server.hostname or server.port == 0:
+            raise ValueError("Invalid server URL: expected an HTTP or HTTPS URL with a host and valid port")
     request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
+            if experiment:
+                return experiment_response(response, body["task"], body.get("revision"))
             return json.load(response)
-    except (TimeoutError, IncompleteRead, urllib.error.URLError) as error:
-        cause = error.reason if isinstance(error, urllib.error.URLError) else error
-        if command != "draft" or not isinstance(cause, (TimeoutError, IncompleteRead)):
+    except (OSError, OverflowError, http.client.HTTPException) as error:
+        if command == "draft":
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(cause, (TimeoutError, http.client.IncompleteRead)):
+                raise
+            reason = "the request timed out" if isinstance(cause, TimeoutError) else "the response was interrupted"
+            listing = "python3 -m zavod list"
+            if repo := body.get("repo"):
+                separator = "=" if repo.startswith("-") else " "
+                listing += f" --repo{separator}{shlex.quote(repo)}"
+            raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
+                             f"Before retrying, check the same server with `{listing}` and inspect any match with "
+                             "`python3 -m zavod show TASK_ID`.") from error
+        if not experiment or isinstance(error, http.client.InvalidURL):
             raise
-        reason = "the request timed out" if isinstance(cause, TimeoutError) else "the response was interrupted"
-        listing = "python3 -m zavod list"
-        if repo := body.get("repo"):
-            separator = "=" if repo.startswith("-") else " "
-            listing += f" --repo{separator}{shlex.quote(repo)}"
-        raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
-                         f"Before retrying, check the same server with `{listing}` and inspect any match with "
-                         "`python3 -m zavod show TASK_ID`.") from error
+        detail = str(error) or type(error).__name__
+        if isinstance(error, urllib.error.HTTPError):
+            # A gateway can lose the response or time out after Zavod commits the experiment.
+            if error.code not in (502, 504):
+                raise
+            reason = http_error_detail(error)
+            if reason != detail:
+                detail += f" ({reason})"
+        task = body["task"]
+        show = f"python3 -m zavod --url {shlex.quote(url)}"
+        if token_file is not None:
+            separator = "=" if str(token_file).startswith("-") else " "
+            show += f" --token-file{separator}{shlex.quote(str(token_file))}"
+        message = (f"Could not confirm experiment submission for task #{task}: {detail}\n"
+                   "The server may already have scheduled the run. "
+                   "Check the experiment turns before submitting again.\n"
+                   f"{show} show {task}")
+        if command == "cluster-experiment":
+            message += "\nRepeating the YDB query can change persistent data again."
+        raise ValueError(message) from error
 
 
 def require_config_fields(config, fields):
@@ -347,7 +414,10 @@ def main(argv=None):
     raw = args.pop("json")
     needs_attention = args.pop("needs_attention", False)
     try:
-        token = os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
+        token = os.environ.get("ZAVOD_TOKEN")
+        if not token:
+            path = token_file or Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
+            token = path.read_text().strip()
         if command == "ui":
             if not webbrowser.open(f"{url}/#" + urllib.parse.urlencode({"token": token})):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
@@ -431,7 +501,7 @@ def main(argv=None):
         if command == "cluster-recovery":
             result = cluster_recovery(request_json(url, "view", token, {"page": "clusters"}))
         else:
-            result = request_json(url, command, token, body)
+            result = request_json(url, command, token, body, token_file=token_file)
         if needs_attention:
             result = [row for row in result if attention_groups(row)]
         require_config_fields(result, config_fields)
@@ -451,15 +521,9 @@ def main(argv=None):
             if "branch" not in result or result["branch"] != (body["branch"].strip() or None):
                 raise ValueError("The server did not save the requested branch name.")
     except urllib.error.HTTPError as error:
-        try:
-            detail = json.load(error)["error"]
-        except (ValueError, KeyError, OSError, IncompleteRead):
-            detail = str(error)
-        finally:
-            error.close()
-        print(f"zavod: {detail}", file=sys.stderr)
+        print(f"zavod: {http_error_detail(error)}", file=sys.stderr)
         return 1
-    except (OSError, ValueError, IncompleteRead) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         print(f"zavod: {error}", file=sys.stderr)
         return 1
     if raw:

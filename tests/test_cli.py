@@ -1,7 +1,10 @@
 from contextlib import redirect_stderr, redirect_stdout
 from http.client import IncompleteRead
-from io import BytesIO, StringIO
+from io import BytesIO, StringIO, TextIOWrapper
 import json
+from pathlib import Path
+import shlex
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
@@ -22,23 +25,25 @@ def interrupted_response(error):
 
 class CliTest(unittest.TestCase):
     def run_cli(self, *args, responses, commands=None):
-        responses = [result if isinstance(result, HTTPError) else StringIO(json.dumps(result))
-                     for result in responses]
-        return self.run_http(*args, responses=responses, commands=commands)
+        replies = [result if isinstance(result, (Exception, BytesIO)) else BytesIO(json.dumps(result).encode())
+                   for result in responses]
+        return self.run_http(*args, responses=replies, commands=commands)
 
-    def run_http(self, *args, responses, commands=None):
-        stdout, stderr = StringIO(), StringIO()
-        with (patch.dict("os.environ", {"ZAVOD_TOKEN": "test-token"}),
+    def run_http(self, *args, responses, commands=None, env=None):
+        stdout, stderr = BytesIO(), StringIO()
+        with (patch.dict("os.environ", env or {"ZAVOD_TOKEN": "test-token"}),
               patch("zavod.__main__.urllib.request.urlopen", side_effect=responses) as urlopen,
-              redirect_stdout(stdout), redirect_stderr(stderr)):
+              TextIOWrapper(stdout, encoding="utf-8", write_through=True) as output,
+              redirect_stdout(output), redirect_stderr(stderr)):
             code = main(args)
+            text = stdout.getvalue().decode()
         if commands is not None:
             self.assertEqual([call.args[0].selector for call in urlopen.call_args_list],
                              [f"/api/{name}" for name in commands])
             for call in urlopen.call_args_list:
                 self.assertEqual(call.args[0].get_header("Authorization"), "Bearer test-token")
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
-        return code, stdout.getvalue(), stderr.getvalue(), bodies
+        return code, text, stderr.getvalue(), bodies
 
     def test_draft_lost_confirmation_guides_recovery_without_replaying(self):
         for options in ([], ["--json"]):
@@ -140,10 +145,129 @@ class CliTest(unittest.TestCase):
             (query, ["--deployment", "ydb", "--min-hosts", "3", "--label", "ssd", "--label", "test"],
              "cluster-experiment", {"cluster": {"min_hosts": 3, "labels": ["ssd", "test"], "deployment": "ydb"}}),
         ]:
-            code, _, stderr, bodies = self.run_cli("experiment", "8", scenario, "--pass-condition", "passes",
-                                                  *options, responses=[{}], commands=[endpoint])
-            self.assertEqual((code, stderr), (0, ""))
-            self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
+            result = {"id": 8, "state": "delivered", "title": "Проверка", "revision": "a" * 40}
+            for mode in ([], ["--json"]):
+                with self.subTest(endpoint=endpoint, mode=mode, options=options):
+                    code, stdout, stderr, bodies = self.run_cli(
+                        *mode, "experiment", "8", scenario, "--pass-condition", "passes",
+                        *options, responses=[result], commands=[endpoint])
+                    self.assertEqual((code, stderr), (0, ""))
+                    self.assertEqual(stdout, json.dumps(result, indent=None if mode else 2, ensure_ascii=False) + "\n")
+                    self.assertEqual(bodies, [{"task": 8, "scenario": scenario, "pass_condition": "passes", **extra}])
+
+    def test_experiment_accepts_merged_and_minimal_task_responses(self):
+        for result in ({"id": 8, "state": "merged", "experiments": 1}, {"id": 8}):
+            with self.subTest(result=result):
+                code, stdout, stderr, _ = self.run_cli(
+                    "experiment", "8", "run", "--pass-condition", "passes", responses=[result], commands=["experiment"])
+                self.assertEqual((code, stderr), (0, ""))
+                self.assertEqual(json.loads(stdout), result)
+
+    def test_uncertain_experiment_submission_directs_user_to_turns_without_retrying(self):
+        for mode in ([], ["--json"]):
+            for endpoint, options in (("experiment", []), ("cluster-experiment", ["--deployment", "ydb"])):
+                for response, detail in (
+                    (TimeoutError("timed out"), "timed out"),
+                    (ConnectionResetError(), "ConnectionResetError"),
+                    (URLError("connection lost"), "connection lost"),
+                    (HTTPError("https://example.test:9876", 502, "Bad Gateway", {},
+                               BytesIO(b"<html>Bad Gateway</html>")), "502: Bad Gateway"),
+                    (HTTPError("https://example.test:9876", 504, "Gateway Timeout", {},
+                               BytesIO(b"<html>Gateway Timeout</html>")), "504: Gateway Timeout"),
+                    (HTTPError("https://example.test:9876", 504, "Gateway Timeout", {},
+                               BytesIO(b'{"error":"Upstream timed out"}')), "Upstream timed out"),
+                    (HTTPError("https://example.test:9876", 502, "Bad Gateway", {},
+                               interrupted_response(OverflowError())), "HTTP Error 502: Bad Gateway"),
+                    (interrupted_response(IncompleteRead(b'{"id":', 2)), "IncompleteRead"),
+                    (interrupted_response(OverflowError("response length too large")), "response length too large"),
+                    (BytesIO(b'{"id":'), "Expecting value"),
+                    (BytesIO(b'{"id":NaN,"id":8}'), "NaN"),
+                    (BytesIO(b'{"id":8,"priority":NaN}'), "Invalid JSON"),
+                    (BytesIO(b'{"id":8,"priority":Infinity}'), "Invalid JSON"),
+                    (BytesIO(b'{"id":8,"priority":-Infinity}'), "Invalid JSON"),
+                    (BytesIO(b'\xff'), "decode"),
+                    (BytesIO(b'{"id":8,"title":"\xed\xa0\x80"}'), "utf-8"),
+                    (BytesIO(b'{"id":8,"title":"\\ud800"}'), "surrogates"),
+                    (BytesIO(b'null'), "object"),
+                    ({"id": 9, "state": "delivered"}, "task #9"),
+                    ({"id": 8, "revision": "b" * 40}, "revision"),
+                    ({"id": 8, "state": "draft"}, "state 'draft'"),
+                    ({"id": 8, "experiments": 0}, "experiments=0"),
+                    ({}, "task ID"),
+                    ({"id": 8.0}, "task ID"),
+                ):
+                    with self.subTest(mode=mode, endpoint=endpoint, detail=detail):
+                        code, stdout, stderr, bodies = self.run_cli(
+                            *mode, "--url", "https://example.test:9876/", "experiment", "8", "SELECT 1;",
+                            "--pass-condition", "one row", "--revision", "a" * 40, *options,
+                            responses=[response], commands=[endpoint])
+                        self.assertEqual(bodies[0]["revision"], "a" * 40)
+                        self.assertEqual((code, stdout), (1, ""))
+                        self.assertIn(detail, stderr)
+                        self.assertIn("task #8", stderr)
+                        self.assertIn("may already have scheduled", stderr)
+                        self.assertIn("experiment turns before submitting again", stderr)
+                        self.assertIn("python3 -m zavod --url https://example.test:9876 show 8", stderr)
+                        self.assertEqual("Repeating the YDB query can change persistent data again" in stderr,
+                                         endpoint == "cluster-experiment")
+
+    def test_experiment_recovery_reuses_custom_token_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "server's token"
+            token_file.write_text("test-token\n")
+            env = {"ZAVOD_TOKEN": "", "ZAVOD_TOKEN_FILE": str(Path(directory) / "missing")}
+            url = "https://example.test:9876"
+            for mode in ([], ["--json"]):
+                for endpoint, options in (("experiment", []), ("cluster-experiment", ["--deployment", "ydb"])):
+                    with self.subTest(mode=mode, endpoint=endpoint):
+                        code, stdout, stderr, _ = self.run_http(
+                            *mode, "--url", url, "--token-file", str(token_file), "experiment", "8", "SELECT 1;",
+                            "--pass-condition", "one row", "--revision", "a" * 40, *options,
+                            responses=[TimeoutError()], commands=[endpoint], env=env)
+                        self.assertEqual((code, stdout), (1, ""))
+                        self.assertNotIn("test-token", stderr)
+                        command = next(line for line in stderr.splitlines() if line.startswith("python3 -m zavod "))
+                        args = shlex.split(command)[3:]
+                        self.assertEqual(args, ["--url", url, "--token-file", str(token_file), "show", "8"])
+                        task = {"id": 8, "revision": "b" * 40,
+                                "turns": [{"stage": "experiment", "revision": "a" * 40}]}
+                        code, stdout, stderr, bodies = self.run_http(
+                            *args, responses=[BytesIO(json.dumps(task).encode())], commands=["show"], env=env)
+                        self.assertEqual((code, stderr, bodies), (0, "", [{"task": 8}]))
+                        self.assertEqual(json.loads(stdout), task)
+
+    def test_invalid_experiment_url_fails_before_submission(self):
+        for mode in ([], ["--json"]):
+            for options in ([], ["--deployment", "ydb"]):
+                for url in ("http:///host", "https://:8765", "ftp://example.test", "http://example.test:99999"):
+                    with self.subTest(mode=mode, options=options, url=url):
+                        code, stdout, stderr, _ = self.run_cli(
+                            *mode, "--url", url, "experiment", "8", "SELECT 1;", "--pass-condition", "one row",
+                            *options, responses=[], commands=[])
+                        self.assertEqual((code, stdout), (1, ""))
+                        self.assertTrue(stderr.startswith("zavod: "))
+                        self.assertNotIn("scheduled", stderr)
+                        self.assertNotIn("show", stderr)
+                        self.assertNotIn("Repeating", stderr)
+
+    def test_experiment_rejection_preserves_server_message(self):
+        for mode in ([], ["--json"]):
+            for endpoint, options in (("experiment", []), ("cluster-experiment", ["--deployment", "ydb"])):
+                with self.subTest(mode=mode, endpoint=endpoint):
+                    error = HTTPError("http://localhost", 400, "Bad Request", {},
+                                      BytesIO(b'{"error":"The delivered revision changed."}'))
+                    code, stdout, stderr, _ = self.run_cli(
+                        *mode, "experiment", "8", "SELECT 1;", "--pass-condition", "one row",
+                        *options, responses=[error], commands=[endpoint])
+                    self.assertEqual((code, stdout, stderr), (1, "", "zavod: The delivered revision changed.\n"))
+
+    def test_truncated_rejection_still_reports_http_status(self):
+        for failure in (IncompleteRead(b'{"error":', 20), OverflowError()):
+            with self.subTest(failure=failure):
+                error = HTTPError("http://localhost", 400, "Bad Request", {}, interrupted_response(failure))
+                code, stdout, stderr, _ = self.run_cli(
+                    "experiment", "8", "run", "--pass-condition", "passes", responses=[error], commands=["experiment"])
+                self.assertEqual((code, stdout, stderr), (1, "", f"zavod: {error}\n"))
 
     def test_cluster_recovery_lists_only_snapshot_details_even_after_task_deletion(self):
         recovery = {"id": 7, "name": "Pair", "status": "manual recovery required", "job": 42,
@@ -211,9 +335,13 @@ class CliTest(unittest.TestCase):
     def test_cluster_options_require_explicit_ydb_and_positive_host_count(self):
         args = ("experiment", "8", "SELECT 1;", "--pass-condition", "one row")
         for options in (("--label", "ssd"), ("--min-hosts", "3"), ("--deployment", "ydb", "--min-hosts", "0")):
-            with self.subTest(options=options):
-                code, _, _, _ = self.run_cli(*args, *options, responses=[], commands=[])
-                self.assertEqual(code, 1)
+            for mode in ([], ["--json"]):
+                with self.subTest(options=options, mode=mode):
+                    code, stdout, stderr, _ = self.run_cli(*mode, *args, *options, responses=[], commands=[])
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn("at least one host" if "--deployment" in options else "require --deployment", stderr)
+                    self.assertNotIn("show", stderr)
+                    self.assertNotIn("scheduled", stderr)
         for mode in ("podman", "bare-metal"):
             with self.subTest(mode=mode), self.assertRaises(SystemExit) as rejected:
                 self.run_cli(*args, "--deployment", mode, responses=[])
