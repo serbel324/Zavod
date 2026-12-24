@@ -1,9 +1,10 @@
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from http.client import IncompleteRead
+from io import BytesIO, StringIO
 import json
 import unittest
-from unittest.mock import patch
-from urllib.error import HTTPError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from zavod.__main__ import main
 
@@ -13,13 +14,22 @@ REPLY_CONFIG = {**LEGACY_CONFIG, "supports_targeted_reply": True}
 RETRY_CONFIG = {**LEGACY_CONFIG, "supports_retry_attempt": True}
 
 
+def interrupted_response(error):
+    response = BytesIO()
+    response.read = Mock(side_effect=error)
+    return response
+
+
 class CliTest(unittest.TestCase):
     def run_cli(self, *args, responses, commands=None):
+        responses = [result if isinstance(result, HTTPError) else StringIO(json.dumps(result))
+                     for result in responses]
+        return self.run_http(*args, responses=responses, commands=commands)
+
+    def run_http(self, *args, responses, commands=None):
         stdout, stderr = StringIO(), StringIO()
         with (patch.dict("os.environ", {"ZAVOD_TOKEN": "test-token"}),
-              patch("zavod.__main__.urllib.request.urlopen",
-                    side_effect=[result if isinstance(result, HTTPError) else StringIO(json.dumps(result))
-                                 for result in responses]) as urlopen,
+              patch("zavod.__main__.urllib.request.urlopen", side_effect=responses) as urlopen,
               redirect_stdout(stdout), redirect_stderr(stderr)):
             code = main(args)
         if commands is not None:
@@ -29,6 +39,45 @@ class CliTest(unittest.TestCase):
                 self.assertEqual(call.args[0].get_header("Authorization"), "Bearer test-token")
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, stdout.getvalue(), stderr.getvalue(), bodies
+
+    def test_draft_lost_confirmation_guides_recovery_without_replaying(self):
+        for options in ([], ["--json"]):
+            for response, repo, listing in [
+                (TimeoutError(), [], "list"),
+                (URLError(TimeoutError()), ["--repo", "api"], "list --repo api"),
+                (interrupted_response(TimeoutError()), [], "list"),
+                (interrupted_response(IncompleteRead(b'{"id":')), ["--repo", "/my repo"], "list --repo '/my repo'"),
+            ]:
+                with self.subTest(options=options, response=response):
+                    code, stdout, stderr, _ = self.run_http(
+                        *options, "draft", "Fix", *repo, responses=[response], commands=["draft"])
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn("Draft creation is unconfirmed", stderr)
+                    self.assertIn("draft may already exist", stderr)
+                    self.assertIn("before retrying", stderr.lower())
+                    self.assertIn(f"`python3 -m zavod {listing}`", stderr)
+                    self.assertIn("python3 -m zavod show TASK_ID", stderr)
+
+    def test_draft_success_and_rejection_preserve_output(self):
+        task = {"id": 8, "title": "Fix", "state": "draft"}
+        for options in ([], ["--json"]):
+            with self.subTest(options=options):
+                code, stdout, stderr, bodies = self.run_cli(
+                    *options, "draft", "Fix", responses=[task], commands=["draft"])
+                self.assertEqual((code, stderr, bodies), (0, "", [{"title": "Fix"}]))
+                self.assertEqual(stdout, json.dumps(task, indent=None if options else 2) + "\n")
+
+                error = HTTPError("http://localhost/api/draft", 400, "Bad Request", {},
+                                  BytesIO(b'{"error": "Register a repository first"}'))
+                code, stdout, stderr, _ = self.run_http(
+                    *options, "draft", "Fix", responses=[error], commands=["draft"])
+                self.assertEqual((code, stdout, stderr), (1, "", "zavod: Register a repository first\n"))
+
+    def test_interrupted_rejection_still_reports_http_status(self):
+        error = HTTPError("http://localhost/api/draft", 400, "Bad Request", {},
+                          interrupted_response(IncompleteRead(b'{"error":')))
+        code, stdout, stderr, _ = self.run_http("draft", "Fix", responses=[error], commands=["draft"])
+        self.assertEqual((code, stdout, stderr), (1, "", "zavod: HTTP Error 400: Bad Request\n"))
 
     def test_show_preserves_author_report_and_older_task_detail(self):
         task = {"id": 8, "revision": "a" * 40, "turns": []}

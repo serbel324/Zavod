@@ -1,8 +1,10 @@
 """Command-line client for the Zavod agent harness."""
 import argparse
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import urllib.error
 import urllib.request
@@ -314,8 +316,21 @@ def display(command, result, *, needs_attention=False):
 def request_json(url, command, token, body):
     request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except (TimeoutError, IncompleteRead, urllib.error.URLError) as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if command != "draft" or not isinstance(cause, (TimeoutError, IncompleteRead)):
+            raise
+        reason = "the request timed out" if isinstance(cause, TimeoutError) else "the response was interrupted"
+        listing = "python3 -m zavod list"
+        if repo := body.get("repo"):
+            separator = "=" if repo.startswith("-") else " "
+            listing += f" --repo{separator}{shlex.quote(repo)}"
+        raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
+                         f"Before retrying, check the same server with `{listing}` and inspect any match with "
+                         "`python3 -m zavod show TASK_ID`.") from error
 
 
 def require_config_fields(config, fields):
@@ -438,13 +453,13 @@ def main(argv=None):
     except urllib.error.HTTPError as error:
         try:
             detail = json.load(error)["error"]
-        except (ValueError, KeyError):
+        except (ValueError, KeyError, OSError, IncompleteRead):
             detail = str(error)
         finally:
             error.close()
         print(f"zavod: {detail}", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, IncompleteRead) as error:
         print(f"zavod: {error}", file=sys.stderr)
         return 1
     if raw:
