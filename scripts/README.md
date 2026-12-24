@@ -10,21 +10,22 @@ The deployment unit is one existing YDB installation. Every run updates the bina
 
 ## 1. Prepare the controller
 
-Use the single-file, bare-metal developer slice format from `ydb/tools/ydbd_slice`. The controller needs Python 3.10+, OpenSSH, rsync, and a private executable temporary filesystem with room for a copy of `ydbd`. Set `ZAVOD_YDB_ROOT` to an absolute, operator-controlled directory outside repositories and agent worktrees. The service must be able to read it. Keep the inputs immutable while jobs run. A checksum detects corruption, and the operator is responsible for authenticating the build and its source.
+Use the single-file, bare-metal developer slice format from `ydb/tools/ydbd_slice`. The controller needs Python 3.10+, OpenSSH, rsync, and a private executable temporary filesystem with room for a copy of `ydbd`. Choose an operator-controlled directory outside repositories and agent worktrees. The service must be able to read it. Keep the inputs immutable while jobs run. A checksum detects corruption, and the operator is responsible for authenticating the build and its source.
 
 Build the controller tools from a **trusted** YDB checkout for the controller's OS and architecture. The SSH adapter targets the command forms in YDB commit `ba947c643979` (`ydb/tools/ydbd_slice/nodes.py` and `handlers.py`). Check compatibility before upgrading that tool independently of the server binary. The following example uses a Linux controller. Run the build in your private checkout or build environment.
 
 ```sh
-export ZAVOD_YDB_ROOT="$HOME/zavod-ydb"
 umask 077
-mkdir -p "$ZAVOD_YDB_ROOT/bin" "$ZAVOD_YDB_ROOT/slices" "$ZAVOD_YDB_ROOT/revisions"
+mkdir -p "$HOME/zavod-ydb/bin" "$HOME/zavod-ydb/slices" "$HOME/zavod-ydb/revisions"
 cd /path/to/trusted/ydb
 ./ya make -r ydb/tools/ydbd_slice/bin ydb/apps/ydb
-install -m 755 ydb/tools/ydbd_slice/bin/ydbd_slice "$ZAVOD_YDB_ROOT/bin/ydbd_slice"
-install -m 755 ydb/apps/ydb/ydb "$ZAVOD_YDB_ROOT/bin/ydb"
+install -m 755 ydb/tools/ydbd_slice/bin/ydbd_slice "$HOME/zavod-ydb/bin/ydbd_slice"
+install -m 755 ydb/apps/ydb/ydb "$HOME/zavod-ydb/bin/ydb"
 ```
 
-Start `python3 -m zavod.server` from the Zavod checkout with that environment variable. For Compose, mount the controller directory read-only into the container, for example at `/opt/ydb`, set `ZAVOD_YDB_ROOT=/opt/ydb` on the service and provide Linux tools readable and executable by the container's `node` user. The Docker image includes SSH and rsync. The YDB tools come from the operator.
+Start `python3 -m zavod.server` from the Zavod checkout. Open **Clusters → Controller settings** and enter the absolute server path, for example `/home/operator/zavod-ydb`. Zavod saves this directory for all clusters and uses it for new deployments. Active deployments keep their original path. Clear the field to remove the setting. If upgrading, save the previous controller path here once.
+
+For Compose, mount the controller directory read-only into the container, for example at `/opt/ydb`, enter that container path in **Controller settings** and provide Linux tools readable and executable by the container's `node` user. The Docker image includes SSH and rsync. The YDB tools come from the operator.
 
 ## 2. Check the installation and record its topology
 
@@ -32,13 +33,13 @@ Use **one** domain, up to one database, and a storage service on every selected 
 
 For an existing slice use its **actual** installation YAML. For new infrastructure, see [initial provisioning](#initial-provisioning) first. Use the real DNS names as SSH destinations. Each entry must match exactly one registered hostname. Avoid raw IPv6 literals in slice hostnames. A DNS name can resolve to IPv6.
 
-From the Zavod checkout, convert the reviewed YAML into the controller's JSON copy. JSON is a YAML subset. Only the conversion workstation needs PyYAML, and a `.json` source needs no additional packages.
+From the Zavod checkout on the controller, convert the reviewed YAML into the controller's JSON copy. The script reads the directory from the running Zavod server and writes to that path locally. For a read-only container mount, run it where the same path is writable or prepare the file on a separate controller and copy it into the mounted directory. JSON is a YAML subset. Only the conversion workstation needs PyYAML, and a `.json` source needs no additional packages.
 
 ```sh
 scripts/prepare-ydb-slice.py pair /path/to/pair.yaml node1.example.test node2.example.test
 ```
 
-This checks the supplied host list, prints the database, port and components, and writes `$ZAVOD_YDB_ROOT/slices/pair.json`. It refuses to overwrite a file. To change topology, retire the old definition while idle, review the new description, and use a new slice name.
+This checks the supplied host list, prints the database, port and components, and writes `slices/pair.json` under the configured directory. It refuses to overwrite a file. To change topology, retire the old definition while idle, review the new description, and use a new slice name.
 
 1. Give each dedicated machine a distinct `/etc/machine-id`, Python 3.8+, rsync and a non-root SSH account. Provision the YDB service units and a readable, executable regular file at `/Berkanavt/kikimr/bin/kikimr`. The account needs noninteractive sudo for the slice's rsync receiver, service management, and dynamic slot configuration. Treat this account as privileged.
 2. On each **dedicated** host, as that SSH user, run `mkdir -m 700 ~/.zavod-cluster-hosts`. For network homes, provision a private directory on local storage and set `ZAVOD_CLUSTER_HOST_LOCK_DIR` to its absolute path in every remote SSH session. Keep the account identity file intact. Never create this directory on a build server.
@@ -58,14 +59,14 @@ scripts/build-ydbd.sh /absolute/path/to/ydb "$revision" "$HOME/private-ydb-build
 
 The script uses a private detached checkout, runs `./ya make -r ydb/apps/ydbd`, and publishes `$HOME/private-ydb-builds/$revision/{ydbd,revision,sha256}`. The output parent must be private (mode 0700). The script uses the user's YA cache. It never deploys to the cluster or changes the original checkout.
 
-Transfer the reviewed bundle through your trusted artifact channel. Publish the entire directory on the controller as `$ZAVOD_YDB_ROOT/revisions/$revision/`. The following Linux example assumes a private incoming directory on the same filesystem.
+Transfer the reviewed bundle through your trusted artifact channel. Publish the entire directory under the configured directory as `revisions/$revision/`. The following Linux example assumes a private incoming directory on the same filesystem.
 
 ```sh
 revision=FULL_COMMIT_ID
-incoming="$ZAVOD_YDB_ROOT/incoming/$revision"
+incoming="$HOME/zavod-ydb/incoming/$revision"
 test "$(cat "$incoming/revision")" = "$revision" &&
-  test ! -e "$ZAVOD_YDB_ROOT/revisions/$revision" &&
-  mv -Tn "$incoming" "$ZAVOD_YDB_ROOT/revisions/$revision"
+  test ! -e "$HOME/zavod-ydb/revisions/$revision" &&
+  mv -Tn "$incoming" "$HOME/zavod-ydb/revisions/$revision"
 ```
 
 Stage the artifact **before** requesting a run. A missing build, mismatched digest, or host list mismatch ends the experiment as inconclusive before any deployment command. An agent request also needs a build for its pinned revision.

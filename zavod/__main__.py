@@ -12,11 +12,21 @@ import webbrowser
 from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request
 
 
+def default_connection():
+    url = os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765")
+    token_file = Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
+    return url, token_file
+
+
+def read_token(token_file):
+    return os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765"))
-    cli.add_argument("--token-file", type=Path, default=Path(os.environ.get(
-        "ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser())
+    url, token_file = default_connection()
+    cli.add_argument("--url", default=url)
+    cli.add_argument("--token-file", type=Path, default=token_file)
     cli.add_argument("--json", action="store_true", help="Machine-readable output")
     commands = cli.add_subparsers(dest="command", required=True)
 
@@ -284,7 +294,7 @@ def main(argv=None):
     raw = args.pop("json")
     needs_attention = args.pop("needs_attention", False)
     try:
-        token = os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
+        token = read_token(token_file)
         if command == "ui":
             if not webbrowser.open(f"{url}/#" + urllib.parse.urlencode({"token": token})):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")

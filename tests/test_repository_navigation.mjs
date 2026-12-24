@@ -1112,6 +1112,27 @@ test("cluster editing pins the displayed version and host identities across refr
     labels: ["ssd", "linux"], members: [{host: 1, key: "k1"}, {host: 2, key: "k2"}]}]]);
 });
 
+test("Clusters edits and clears the server-wide YDB controller directory across live refreshes", async () => {
+  const {element, clickButton, submitForm, renderView, configWrites} = mockWorkspace([]);
+  const renderRoot = ydb_root => renderView(undefined, [], {config: {ydb_root}});
+  await renderView();
+  await clickButton({page: "clusters"});
+  await renderRoot("");
+  assert.match(element("#content").innerHTML, /Not configured.*Controller settings/s);
+  await clickButton({action: "ydb-settings"});
+  await submitForm({ydb_root: "  /srv/YDB <lab>  "}, element("#save"));
+  await renderRoot("/srv/YDB <lab>");
+  assert.match(element("#content").innerHTML, /\/srv\/YDB &lt;lab&gt;/);
+  await clickButton({action: "ydb-settings"});
+  assert.match(element("#fields").innerHTML, /value="\/srv\/YDB &lt;lab&gt;"/);
+  await renderRoot("/other");
+  await submitForm({ydb_root: "/srv/YDB <lab>"}, element("#save"));
+  assert.deepEqual(configWrites, [{ydb_root: "/srv/YDB <lab>"}]);
+  await clickButton({action: "ydb-settings"});
+  await submitForm({ydb_root: ""}, element("#save"));
+  assert.deepEqual(configWrites.at(-1), {ydb_root: ""});
+});
+
 test("YDB clusters accept one dedicated machine and a provisioned slice name", async () => {
   const {element, clickButton, submitForm, renderView, clusterWrites} = mockWorkspace([]);
   await renderView();

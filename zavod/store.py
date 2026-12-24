@@ -81,7 +81,8 @@ class Store:
                 id INTEGER PRIMARY KEY CHECK(id=1),
                 instance TEXT NOT NULL, parallelism INTEGER NOT NULL, halted INTEGER NOT NULL,
                 auto_resolve_conflicts INTEGER NOT NULL DEFAULT 1,
-                allow_local_builds INTEGER NOT NULL DEFAULT 1
+                allow_local_builds INTEGER NOT NULL DEFAULT 1,
+                ydb_root TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS agent_settings (
                 role TEXT PRIMARY KEY NOT NULL, model TEXT, reasoning_effort TEXT, fast_mode INTEGER
@@ -152,6 +153,8 @@ class Store:
                 self.db.execute("INSERT INTO agent_settings(role,model) SELECT role,model FROM agent_models")
                 self.db.execute("DROP TABLE agent_models")
             setting_columns = {row["name"] for row in self.rows("PRAGMA table_info(settings)")}
+            if "ydb_root" not in setting_columns:
+                self.db.execute("ALTER TABLE settings ADD COLUMN ydb_root TEXT NOT NULL DEFAULT ''")
             for name in ("auto_resolve_conflicts", "allow_local_builds"):
                 if name not in setting_columns:
                     self.db.execute(f"ALTER TABLE settings ADD COLUMN {name} INTEGER NOT NULL DEFAULT 1")
@@ -441,7 +444,8 @@ class Store:
         return dict(row)
 
     def config(self):
-        config = self.one("""SELECT id,instance,parallelism,prorab_limit,halted,auto_resolve_conflicts,allow_local_builds,
+        config = self.one("""SELECT id,instance,parallelism,prorab_limit,halted,auto_resolve_conflicts,
+                             allow_local_builds,ydb_root,
                              (SELECT path FROM repositories WHERE registered=1 ORDER BY rowid LIMIT 1) AS repository
                              FROM settings WHERE id=1""")
         settings = {row["role"]: row for row in self.rows("SELECT * FROM agent_settings")}
@@ -452,6 +456,25 @@ class Store:
         config["auto_resolve_conflicts"] = bool(config["auto_resolve_conflicts"])
         config["allow_local_builds"] = bool(config["allow_local_builds"])
         return config
+
+    def controller_directory(self, value, workspace):
+        if not isinstance(value, str) or not value.isprintable():
+            raise Invalid("Enter a YDB controller directory or leave it blank")
+        value = value.strip()
+        if not value:
+            return ""
+        path = Path(value)
+        if not path.is_absolute():
+            raise Invalid("Enter an absolute YDB controller directory on the server")
+        try:
+            path = path.resolve()
+        except (OSError, RuntimeError) as error:
+            raise Invalid(f"Cannot resolve the YDB controller directory: {error}") from None
+        # The controller executes tools from this directory with the server's privileges.
+        managed = [workspace.state / "worktrees", workspace.state / "scratch", *self.repositories()]
+        if any(path.is_relative_to(directory) for directory in managed):
+            raise Invalid("Choose a YDB controller directory outside repositories and agent worktrees")
+        return str(path)
 
     def register(self, repository):
         self.db.execute("""INSERT INTO repositories(path) VALUES(?)
@@ -1078,6 +1101,9 @@ class Store:
             self.db.execute("UPDATE repositories SET registered=0 WHERE path=?", (repository,))
             return {"repository": repository}
         if cmd == "config":
+            if "ydb_root" in data:
+                root = self.controller_directory(data["ydb_root"], workspace)
+                self.db.execute("UPDATE settings SET ydb_root=?", (root,))
             if "prorab_limit" in data:
                 limit = integer(data["prorab_limit"], "Prorab limit")
                 if limit < 0:
