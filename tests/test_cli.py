@@ -9,6 +9,7 @@ from zavod.__main__ import main
 
 
 LEGACY_CONFIG = {"parallelism": 1, "halted": 0}
+REPLY_CONFIG = {**LEGACY_CONFIG, "supports_targeted_reply": True}
 RETRY_CONFIG = {**LEGACY_CONFIG, "supports_retry_attempt": True}
 
 
@@ -37,6 +38,49 @@ class CliTest(unittest.TestCase):
             code, stdout, stderr, _ = self.run_cli("show", "8", responses=[detail], commands=["show"])
             self.assertEqual((code, stderr), (0, ""))
             self.assertEqual(json.loads(stdout), detail)
+
+    def test_reply_sends_only_the_supplied_target_and_preserves_output(self):
+        task = {"id": 8, "state": "active"}
+        reply = {"task": 8, "message": "Use CSV"}
+        for output in ([], ["--json"]):
+            with self.subTest(output=output):
+                code, stdout, stderr, bodies = self.run_cli(
+                    *output, "reply", "8", "Use CSV", responses=[task], commands=["reply"])
+                self.assertEqual((code, stderr, bodies), (0, "", [reply]))
+                self.assertEqual(json.loads(stdout), task)
+
+                code, stdout, stderr, bodies = self.run_cli(
+                    *output, "reply", "8", "Use CSV", "--job", "17", "--attempt", "3",
+                    responses=[REPLY_CONFIG, task], commands=["config", "reply"])
+                self.assertEqual((code, stderr, bodies), (0, "", [{}, dict(reply, job=17, attempt=3)]))
+                self.assertEqual(json.loads(stdout), task)
+
+    def test_targeted_reply_requires_explicit_server_support_before_mutation(self):
+        for output in ([], ["--json"]):
+            for config in (LEGACY_CONFIG, RETRY_CONFIG, {"supports_targeted_reply": False},
+                           {"supports_targeted_reply": "true"}, {"supports_targeted_reply": 1}, None):
+                with self.subTest(output=output, config=config):
+                    code, stdout, stderr, bodies = self.run_cli(
+                        *output, "reply", "8", "Use CSV", "--job", "17", "--attempt", "3",
+                        responses=[config], commands=["config"])
+                    self.assertEqual((code, stdout, bodies), (1, "", [{}]))
+                    self.assertIn("Upgrade or restart", stderr)
+                    self.assertIn("--job", stderr)
+                    self.assertIn("--attempt", stderr)
+
+    def test_reply_rejects_incomplete_or_malformed_targets_before_sending(self):
+        for options in (["--job", "17"], ["--attempt", "3"], ["--job", "17", "--job", "18", "--attempt", "3"],
+                        ["--job", "17", "--attempt", "2", "--attempt", "3"]):
+            with self.subTest(options=options):
+                code, _, stderr, _ = self.run_cli("reply", "8", "Use CSV", *options, responses=[], commands=[])
+                self.assertEqual(code, 1)
+                self.assertIn("--job and --attempt", stderr)
+        for invalid in ("0", "-1", "abc", "1.5", str(2**63)):
+            for job, attempt in ((invalid, "3"), ("17", invalid)):
+                with self.subTest(job=job, attempt=attempt):
+                    code, _, _, _ = self.run_cli("reply", "8", "Use CSV", "--job", job, "--attempt", attempt,
+                                                 responses=[], commands=[])
+                    self.assertEqual(code, 1)
 
     def test_distributed_experiment_uses_distinct_command_for_legacy_servers(self):
         query = 'SELECT "literal $value";\nSELECT 2;'
