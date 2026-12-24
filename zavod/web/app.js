@@ -23,6 +23,7 @@ let page = "tasks";
 let taskRoute = null;
 let turnsRepository = "";
 let turnRetries = null;
+let mergeRetryTimer;
 let view = null;
 let watching = null;
 let submitEditor = null;
@@ -771,6 +772,29 @@ function retryCheckbox(id, title, {selected, pending}) {
     aria-label="Select turn #${id} for retry"${checked}${disabled}>${title}</label>`;
 }
 
+function mergeRetryNotice(turn) {
+  if (turn.stage !== "auto_merge" || turn.status !== "queued" || !Number.isFinite(turn.retry_at)) return "";
+  const retry = new Date(turn.retry_at * 1000);
+  if (!(retry.getTime() > Date.now())) return "";
+  const time = `<time datetime="${retry.toISOString()}">${escapeHTML(retry.toLocaleString())}</time>`;
+  const reason = turn.error ? `<p>${escapeHTML(turn.error)}</p>` : "";
+  return `<div class="merge-retry"><p><strong>Earliest automatic retry</strong> · ${time}</p>${reason}</div>`;
+}
+
+// A paused queue can outlast the deadline without a new snapshot. Leave focus and disclosures intact.
+function expireMergeRetries() {
+  if (mergeRetryTimer) clearTimeout(mergeRetryTimer);
+  let next = Infinity;
+  const now = Date.now();
+  for (const time of document.querySelectorAll(".merge-retry time")) {
+    const deadline = Date.parse(time.dateTime);
+    if (deadline <= now) time.closest(".merge-retry").remove();
+    else next = Math.min(next, deadline);
+  }
+  // Browser timers accept a signed 32-bit delay in milliseconds.
+  if (next < Infinity) mergeRetryTimer = setTimeout(expireMergeRetries, Math.min(next - now, 2_147_483_647));
+}
+
 function turnList(turns, {retries, compact = false} = {}) {
   if (!turns.length) return '<p class="hint">No turns scheduled.</p>';
   const experimentInstructions = [];
@@ -843,6 +867,7 @@ function turnList(turns, {retries, compact = false} = {}) {
     } else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
+    html += mergeRetryNotice(turn);
     if (turn.error) html += `<details><summary>Error details</summary><p class="error">${escapeHTML(turn.error)}</p></details>`;
     if (turn.status === "failed" && !turn.investigation) {
       const disabled = retries?.pending ? " disabled" : "";
@@ -1697,6 +1722,7 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
   if (page === "turns") content.innerHTML = turnsPage();
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
+  expireMergeRetries();
   if (focusedTaskLink) {
     const link = [...content.querySelectorAll("a[data-task-link]")]
       .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
