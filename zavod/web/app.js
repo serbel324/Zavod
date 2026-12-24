@@ -26,9 +26,12 @@ let turnRetries = null;
 let view = null;
 let watching = null;
 let submitEditor = null;
+let reviewMessageKey = null;
 let displayedDraftSettings = null;
 const taskSubmissions = new Map();
 const replyDrafts = new Map();
+const reviewMessagePrefix = "zavod.reviewMessage.";
+const unsavedReviewMessages = new Map();
 const pendingReviews = new Set();
 let discussionHidden = false;
 let selectedRepository = "";
@@ -63,6 +66,7 @@ function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
   if (handoffToken && handoffToken !== token) {
     pendingRepositoryStatuses.clear();
+    clearReviewMessages();
     token = handoffToken;
   }
   if ($("#dialog").open) $("#dialog").close();
@@ -125,6 +129,7 @@ function disconnect(message = "") {
   displayedDraftSettings = null;
   taskSubmissions.clear();
   replyDrafts.clear();
+  clearReviewMessages();
   discussionHidden = false;
   selectedRepository = "";
   repositoryPanel = null;
@@ -1737,6 +1742,7 @@ function modal(title, fields, submitText, callback, {showSubmitTask = false} = {
   $("#form-error").textContent = "";
   $("#draft-conflict").innerHTML = "";
   submitEditor = callback;
+  reviewMessageKey = null;
   $("#dialog").showModal();
   ($("#fields").querySelector("input,textarea,select,button") ?? $(".dialog-foot [data-action=close]")).focus();
 }
@@ -1992,6 +1998,95 @@ function hostForm(kind, host) {
   });
 }
 
+function readReviewMessage(key) {
+  return sessionStorage.getItem(key) ?? unsavedReviewMessages.get(key);
+}
+
+function updateReviewStorageWarning() {
+  window.onbeforeunload = unsavedReviewMessages.size ? beforeReviewUnload : null;
+  if (reviewMessageKey) {
+    $("#review-storage-warning").hidden = !unsavedReviewMessages.has(reviewMessageKey);
+  }
+}
+
+function saveReviewMessage(key, draft) {
+  try {
+    sessionStorage.setItem(key, draft);
+    unsavedReviewMessages.delete(key);
+  } catch {
+    // Never restore an older edit if the latest one is too large for this tab.
+    sessionStorage.removeItem(key);
+    unsavedReviewMessages.set(key, draft);
+  }
+}
+
+function retryReviewMessages() {
+  for (const [key, draft] of unsavedReviewMessages) {
+    // A failed save left the key empty. Don't overwrite a newer edit from another document.
+    if (sessionStorage.getItem(key) === null) saveReviewMessage(key, draft);
+    else unsavedReviewMessages.delete(key);
+  }
+  updateReviewStorageWarning();
+}
+
+function beforeReviewUnload(event) {
+  retryReviewMessages();
+  if (unsavedReviewMessages.size) event.preventDefault();
+}
+
+function discardReviewMessage(key) {
+  if (!key) return;
+  unsavedReviewMessages.delete(key);
+  sessionStorage.removeItem(key);
+  if (key === reviewMessageKey) $("#fields textarea").value = "";
+  retryReviewMessages();
+}
+
+function clearReviewMessages() {
+  unsavedReviewMessages.clear();
+  if (reviewMessageKey) $("#fields textarea").value = "";
+  updateReviewStorageWarning();
+  const keys = Array.from({length: sessionStorage.length}, (_, index) => sessionStorage.key(index));
+  for (const key of keys) {
+    if (key.startsWith(reviewMessagePrefix)) sessionStorage.removeItem(key);
+  }
+}
+
+function reviewModal(locationKey, title, fields, submitText, submit) {
+  let key;
+  let draft;
+  fields += `<p id="review-storage-warning" class="error" role="alert" hidden>` +
+    `This draft could not be saved in this tab. Copy the text before leaving the page.</p>`;
+  modal(title, fields, submitText, async (...args) => {
+    // Both the selected range and its text can change while the request is pending.
+    const sentKey = key;
+    const sent = draft;
+    await submit(...args);
+    if (sent && readReviewMessage(sentKey) === sent) discardReviewMessage(sentKey);
+  });
+  const field = $("#fields textarea");
+  function selectDraft(nextLocationKey) {
+    key = reviewMessagePrefix + nextLocationKey;
+    draft = readReviewMessage(key);
+    field.value = draft ? JSON.parse(draft).message : "";
+    reviewMessageKey = key;
+    updateReviewStorageWarning();
+  }
+  selectDraft(locationKey);
+  field.addEventListener("input", () => {
+    if (!field.value) {
+      draft = null;
+      return discardReviewMessage(key);
+    }
+    // Keep edits distinct even if another document in this tab retypes the same text.
+    const edit = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    draft = JSON.stringify({edit, message: field.value});
+    saveReviewMessage(key, draft);
+    updateReviewStorageWarning();
+  });
+  return selectDraft;
+}
+
 function startReviewSelection(event) {
   if (event.button !== 0 || event.pointerType !== "mouse") return;
   const button = event.target.closest("[data-review-line]");
@@ -2076,12 +2171,14 @@ function reviewLine({path, side, line, lines, offset}, through = line) {
       <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${through}" required></label>` : ""}
     <pre class="review-snippet">${escapeHTML(snippet(through))}</pre>
     ${field("message", "Comment", "", "textarea", true)}${choice}`;
-  modal("Review line", fields, choice ? "Confirm" : "Ask helper", async (form, submitter, isCurrent) => {
+  const messageKey = end => JSON.stringify([key, base, revision, target?.job, path, side, line, end]);
+  const validEnd = end => Number.isInteger(end) && end >= line && end <= last;
+  async function submitLine(form, submitter, isCurrent) {
     const action = form.get("action") || "helper";
     const comment = {path, side, line, message: form.get("message").trim()};
     if (!comment.message) throw new Error("Enter a comment.");
     const end = Number(form.get("end_line") ?? line);
-    if (!Number.isInteger(end) || end < line || end > last) throw new Error("Choose a line in this hunk.");
+    if (!validEnd(end)) throw new Error("Choose a line in this hunk.");
     if (end > line) comment.end_line = end;
     if (action === "review") {
       if (!canAdd || !view.detail || key !== reviewKey(view.detail) || !sameReview(target, reviewTarget(view.detail))) {
@@ -2092,9 +2189,13 @@ function reviewLine({path, side, line, lines, offset}, through = line) {
     }
     await api("review-line", {task: id, base, revision, ...comment, action});
     if (isCurrent()) selectTasks(repository, id, action === "issue" ? "issues" : "discussion");
-  });
+  }
+  const selectDraft = reviewModal(messageKey(through), "Review line", fields, choice ? "Confirm" : "Ask helper", submitLine);
   $("#review-end")?.addEventListener("input", event => {
-    $(".review-snippet").textContent = snippet(event.target.valueAsNumber);
+    const end = event.target.valueAsNumber;
+    if (!validEnd(end)) return;
+    $(".review-snippet").textContent = snippet(end);
+    selectDraft(messageKey(end));
   });
   if (through > line) $('#fields textarea[name="message"]').focus();
 }
@@ -2110,7 +2211,8 @@ function submitReview() {
       <option value="approve">Approve</option><option value="changes">Request changes</option></select></label>
     <p class="hint">Requesting changes opens a blocking issue for each comment and any summary.
       Approval shares your comments without opening issues. Automated review still applies.</p>`;
-  modal("Submit code review", fields, "Submit review", async (form, submitter, isCurrent) => {
+  const messageKey = JSON.stringify([key, target.base, target.revision, target.job]);
+  reviewModal(messageKey, "Submit code review", fields, "Submit review", async (form, submitter, isCurrent) => {
     pendingReviews.add(key);
     try {
       await api("review-code", {...target, comments, ...Object.fromEntries(form)});
@@ -2573,7 +2675,10 @@ function handleAction(id) {
     return paint();
   }
   if (id === "review-code") return submitReview();
-  if (id === "close") return $("#dialog").close();
+  if (id === "close") {
+    discardReviewMessage(reviewMessageKey);
+    return $("#dialog").close();
+  }
   if (id === "disconnect") return disconnect();
   if (id === "waiting") {
     const target = view.tasks.find(item => item.waiting_input);
@@ -2942,6 +3047,8 @@ $("#merged-filter").addEventListener("change", () => {
   watch();
 });
 
+$("#dialog").addEventListener("cancel", () => discardReviewMessage(reviewMessageKey));
+
 $("#editor").addEventListener("submit", async event => {
   event.preventDefault();
   const dialog = $("#dialog");
@@ -2983,6 +3090,17 @@ $("#login").addEventListener("submit", event => {
   openLocation();
 });
 window.addEventListener("popstate", openLocation);
+window.addEventListener("pagehide", () => {
+  // Some browsers skip beforeunload. Use any space freed since the last edit.
+  retryReviewMessages();
+  // A cached document may return after another page has submitted or discarded the draft.
+  unsavedReviewMessages.clear();
+  updateReviewStorageWarning();
+  if (reviewMessageKey) {
+    $("#fields textarea").value = "";
+    if ($("#dialog").open) $("#dialog").close();
+  }
+});
 window.addEventListener("hashchange", () => {
   if (location.hash) openLocation();
 });

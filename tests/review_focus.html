@@ -21,11 +21,17 @@ async function exercise(markup, width) {
   const win = frame.contentWindow;
   const doc = win.document;
   doc.open();
-  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  const session = new Map([["zavod.token", "fixture"]]);
+  Object.defineProperty(win, "sessionStorage", {value: {
+    getItem: key => session.get(key) ?? null,
+    setItem: (key, value) => session.set(key, value),
+    removeItem: key => session.delete(key),
+  }});
   const tasks = [4, 11, 45].map(id => ({id, title: `Task ${id}`, repository: "/repo",
     state: "active", turns: [], issues: [], waiting_input: Number(id === 4), description: `Description for ${id}`}));
   tasks[0].turns.push({id: 20, stage: "implement", status: "waiting_input",
     input_request: {question: "Which behavior should we use?", options: []}});
+  Object.assign(tasks[1], {base: "a".repeat(40), revision: "b".repeat(40)});
   let version = 0;
   let poll = Promise.withResolvers();
   let request;
@@ -33,6 +39,10 @@ async function exercise(markup, width) {
   const replies = [];
   win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/task-diff") {
+      const diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new";
+      return Promise.resolve({ok: true, json: () => ({diff})});
+    }
     if (path === "/api/reply") {
       const response = Promise.withResolvers();
       replies.push({request: JSON.parse(options.body), resolve: response.resolve});
@@ -81,6 +91,39 @@ async function exercise(markup, width) {
   await refresh(11);
   check(!doc.querySelector("#task-queue").open, "Picking a task should close the queue");
   check(visible('[data-tab="overview"][aria-current="true"]'), "Expected task overview after selection");
+
+  click('[data-tab="code_review"]');
+  const dialog = doc.querySelector("#dialog");
+  for (const selector of ['[data-review-line="1"]', '[data-action="review-code"]']) {
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    click(selector);
+    const text = "\nReview <this>\n" + "x".repeat(100);
+    const field = visible("#fields textarea");
+    check(field && doc.activeElement === field, `Expected text focus in ${selector}`);
+    field.value = text;
+    field.dispatchEvent(new win.Event("input", {bubbles: true}));
+    for (const direction of ["back", "forward"]) {
+      const moved = new Promise(resolve => win.addEventListener("popstate", resolve, {once: true}));
+      win.history[direction]();
+      await moved;
+      check(!dialog.open, "History should dismiss the editor");
+      await refresh(11);
+    }
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    const opener = visible(selector);
+    opener.focus();
+    opener.click();
+    const restored = visible("#fields textarea");
+    check(restored?.value === text && doc.activeElement === restored, `Lost text or focus in ${selector}`);
+    check(dialog.scrollWidth <= dialog.clientWidth && dialog.offsetWidth <= doc.documentElement.clientWidth,
+      `Editor overflows in ${selector}`);
+    dialog.requestClose(); // Follow the same cancel path as Escape.
+    check(!dialog.open && doc.activeElement === opener, "Cancel should return focus to the opener");
+    click(selector);
+    check(visible("#fields textarea").value === "", "Cancel should discard the text");
+    click(".dialog-foot [data-action=close]");
+  }
+  click('[data-tab="overview"]');
 
   if (width === 1024) {
     const panel = visible(".discussion-panel");

@@ -540,6 +540,20 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("task-diff", **request)
 
+    def test_task_diff_keeps_non_utf8_review_paths_distinct(self):
+        task = self.submit("Review filenames")
+        # Build the tree directly so the host filesystem need not support these names.
+        blob = git(self.repo, "hash-object", "-w", "--stdin", input_text="content\n")
+        names = [r'"file\376"', r'"file\377"', r'"file\\xfe"', "file\ufffd"]
+        tree = git(self.repo, "mktree", input_text="".join(f"100644 blob {blob}\t{name}\n" for name in names))
+        revision = git(self.repo, "commit-tree", tree, "-p", task["base"], "-m", "Add files")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+
+        diff = self.cmd("task-diff", task=task["id"], base=task["base"], revision=revision)["diff"]
+        paths = [line[4:] for line in diff.split("\n") if line.startswith("+++ ")]
+        self.assertCountEqual(paths, [r"b/file\xfe", r"b/file\xff", r'"b/file\\xfe"', "b/file\ufffd"])
+
     def test_review_line_records_the_selected_side_and_rejects_an_outdated_comparison(self):
         task = self.submit("Review a line")
         task_id = task["id"]
