@@ -75,7 +75,10 @@ function mockWorkspace(repositories, tasks = [], {
   const retryControls = new Map();
   const focusable = (dataset, {textContent = "", disabled = false} = {}) => ({
     dataset, disabled, textContent,
-    focus() { if (!this.disabled) document.activeElement = this; },
+    focus(options) {
+      this.focusOptions = options;
+      if (!this.disabled) document.activeElement = this;
+    },
   });
   const browser = browserHistory(url);
   const storage = new Map([["zavod.token", storedToken]]);
@@ -101,7 +104,8 @@ function mockWorkspace(repositories, tasks = [], {
           }
           if (selector === "#content") {
             const {activeElement} = document;
-            if (activeElement?.dataset?.taskLink !== undefined || [...retryControls.values()].includes(activeElement)) {
+            if (activeElement?.dataset?.taskLink !== undefined || activeElement?.dataset?.answer ||
+                [...retryControls.values()].includes(activeElement)) {
               document.activeElement = document.body;
             }
             retryControls.clear();
@@ -118,6 +122,20 @@ function mockWorkspace(repositories, tasks = [], {
           return null;
         },
         querySelectorAll(query) {
+          const answer = query.match(/^\[data-answer="(\d+)"\]$/)?.[1];
+          if (selector === "#content" && answer) {
+            const entry = html.match(new RegExp(`id="turn-${answer}">(.*?)</article>`, "s"))?.[1];
+            const group = entry?.match(/data-answer-task="([^"]*)" data-attempt="([^"]*)"/);
+            if (!group) return [];
+            const question = entry.match(/<p class="turn-question">(.*?)<\/p>/s)?.[1];
+            const buttons = entry.matchAll(/<button type="button" data-answer="\d+"(?: data-choice="(\d+)")?>(.*?)<\/button>/gs);
+            return Array.from(buttons, ([, choice, textContent]) => ({
+              ...focusable({answer, choice}, {textContent}),
+              closest: parent => parent === ".input-answers"
+                ? {dataset: {answerTask: group[1], attempt: group[2]}}
+                : {querySelector: () => question && {textContent: question}},
+            }));
+          }
           if (selector !== "#content" || query !== "a[data-task-link]") return [];
           return taskAnchors(html, browser.location).map(anchor => ({
             ...anchor, focus(options) {
@@ -2091,6 +2109,58 @@ test("the task details show a deferred remote branch check after submission", as
   await renderView();
   assert.ok(element("#content").innerHTML.includes(`<p class="hint" role="status">${warning}</p>`));
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
+});
+
+test("live refresh keeps only the same pending answer across reordered turns", async () => {
+  const repository = "/checkouts/source";
+  const turns = [7, 8].map(id => ({id, task: 4, attempts: 2, repository, stage: "implement", status: "waiting_input",
+    input_request: {question: "Which format?", options: ["Text", "JSON"]}}));
+  const task = {id: 4, title: "Pick a format", repository, state: "active", turns};
+  const {element, document, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: turns});
+  const content = element("#content");
+  const target = turns[0];
+  const button = choice => content.querySelectorAll('[data-answer="7"]').find(item => item.dataset.choice === choice);
+  await renderView();
+  for (const route of [null, {tab: "turns"}, {page: "turns"}]) {
+    if (route) await clickButton(route);
+    if (route?.page) await renderView();
+    for (const choice of ["1", "0", undefined]) {
+      const previous = button(choice);
+      previous.focus();
+      turns.reverse();
+      await renderView();
+      assert.notEqual(document.activeElement, previous);
+      assert.deepEqual(document.activeElement.dataset, {answer: "7", choice});
+      assert.equal(document.activeElement.focusOptions.preventScroll, true);
+    }
+  }
+
+  // A new poll can make the old view inert while the user moves focus elsewhere.
+  button("1").focus();
+  await clickButton({page: "turns"});
+  document.activeElement = element("#waiting-count");
+  await renderView();
+  assert.equal(document.activeElement, element("#waiting-count"));
+
+  button(undefined).focus();
+  await clickButton({page: "turns"});
+  document.activeElement = document.body;
+  element("#dialog").showModal();
+  await renderView();
+  assert.equal(document.activeElement, document.body);
+  element("#dialog").close();
+
+  async function changed(choice, update) {
+    button(choice).focus();
+    update();
+    await renderView();
+    assert.equal(document.activeElement, document.body);
+  }
+  await changed("1", () => target.input_request.options.reverse());
+  await changed("1", () => target.input_request.options.pop());
+  await changed("0", () => target.input_request.question = "Which fallback?");
+  await changed(undefined, () => target.attempts++);
+  await changed(undefined, () => target.status = "queued");
 });
 
 test("the work order targets each blocked turn and Turns also accepts custom answers", async () => {

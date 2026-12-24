@@ -748,7 +748,8 @@ function turnList(turns, {retries, compact = false} = {}) {
       if (question) html += `<p class="turn-question">${escapeHTML(question)}</p>`;
       const choices = options.map((option, index) =>
         `<button type="button" data-answer="${turn.id}" data-choice="${index}">${escapeHTML(option)}</button>`).join("");
-      html += `<div class="input-answers" role="group" aria-label="Answer the agent">
+      html += `<div class="input-answers" role="group" aria-label="Answer the agent"
+        data-answer-task="${turn.task}" data-attempt="${turn.attempts}">
         ${choices ? `<div class="answer-options">${choices}</div>` : ""}
         <button type="button" data-answer="${turn.id}">Write a custom answer</button></div>`;
     }
@@ -1523,6 +1524,22 @@ function paintTaskBoard(content, liveUpdate, focused) {
   if (row) window.scrollBy(0, row.getBoundingClientRect().top - anchor.top);
 }
 
+function restoreAnswerFocus(content, focused) {
+  if ($("#dialog").open || document.activeElement !== document.body) return;
+  const {answer, choice} = focused.dataset;
+  const button = [...content.querySelectorAll(`[data-answer="${Number(answer)}"]`)]
+    .find(candidate => candidate.dataset.choice === choice);
+  if (!button || button.textContent !== focused.textContent) return;
+
+  // A resumed turn can ask again under the same ID, even with identical suggestions.
+  const before = focused.closest(".input-answers").dataset;
+  const after = button.closest(".input-answers").dataset;
+  const question = control => control.closest(".entry").querySelector(".turn-question")?.textContent;
+  if (before.answerTask === after.answerTask && before.attempt === after.attempt && question(focused) === question(button)) {
+    button.focus({preventScroll: true});
+  }
+}
+
 function paint({liveUpdate = false, pendingFocus} = {}) {
   if ($("#content").inert) return;
   if (page !== "tasks" || taskRoute?.tab !== "code_review" || !view.repositories.includes(view.detail?.repository)) {
@@ -1615,7 +1632,9 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
       .find(anchor => anchor.dataset.taskLink === focusedTaskLink);
     link?.focus({preventScroll: true});
   }
-  if (focusedControl?.sortOrder) {
+  if (focusedControl?.answer) {
+    restoreAnswerFocus(content, focused);
+  } else if (focusedControl?.sortOrder) {
     const sort = content.querySelector("[data-sort-order]");
     if (sort?.dataset.sortOrder === focusedControl.sortOrder) sort.focus({preventScroll: true});
   } else if (focusedControl?.selectTurn) {

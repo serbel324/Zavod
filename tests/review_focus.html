@@ -4,8 +4,11 @@
 <title>Review focus regression</title>
 <h1>Review focus regression</h1>
 <p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/review_focus.html</code>.</p>
+<p>For native answer activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts.</p>
 <pre id="result">Running…</pre>
 <script>
+const keyboardCheck = new URLSearchParams(location.search).has("keyboard");
+
 async function exercise(markup, width) {
   function check(condition, message) {
     if (!condition) throw Error(`${width} px: ${message}`);
@@ -49,14 +52,16 @@ async function exercise(markup, width) {
   async function refresh(id, thread) {
     await poll.promise;
     poll = Promise.withResolvers();
-    const detail = request.exact_task ? tasks.find(task => task.id === request.task) : tasks.at(-1);
-    check(detail?.id === id, `Expected task #${id}, requested #${request.task}`);
+    let detail = null;
+    if (request.page === "tasks") detail = request.exact_task ? tasks.find(task => task.id === request.task) : tasks.at(-1);
+    check((detail?.id ?? null) === id, `Expected task #${id}, requested #${request.task}`);
     version++;
     const message = {id: version, speaker: "user", created: "2026-12-10 10:00:00", body: `Note ${version}`};
     respond({ok: true, json: () => ({version: String(version), repositories: ["/repo"], tasks, detail,
-      thread: thread ?? [message], active: 0, counts: {queued: 0, waiting: 1}, config: {parallelism: 1}})});
+      jobs: tasks[0].turns, thread: thread ?? [message], active: 0, counts: {queued: 0, waiting: 1}, config: {parallelism: 1}})});
     await poll.promise;
-    check(new URLSearchParams(win.location.search).get("task") === String(id), "Task URL did not follow navigation");
+    check(new URLSearchParams(win.location.search).get("task") === (id === null ? null : String(id)),
+      "Task URL did not follow navigation");
   }
   const visible = selector => [...doc.querySelectorAll(selector)].find(node => node.getClientRects().length);
   function click(selector) {
@@ -165,6 +170,67 @@ async function exercise(markup, width) {
       "Mobile discussion should open the selected task's thread and update its link");
   }
   check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
+
+  async function press(key, prompt) {
+    result.textContent = `${width} px: ${prompt}`;
+    result.scrollIntoView();
+    win.focus();
+    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
+      if (!event.isTrusted || event.key !== key) return;
+      doc.removeEventListener("keyup", onKey);
+      resolve();
+    }));
+    await new Promise(resolve => win.setTimeout(resolve, 0));
+  }
+  const turns = Array.from({length: 12}, (_, index) => ({
+    id: 20 + index, task: 4, repository: "/repo", attempts: 2, stage: "implement", status: "waiting_input",
+    input_request: {question: "Which format should we use?", options: ["Plain text", "JSON"]},
+  }));
+  tasks[0].turns = turns;
+  click("#task-queue > summary");
+  click('.queue [data-task="4"]');
+  await refresh(4);
+  for (const [view, choice] of [["Overview", 1], ["Task Turns", 0], ["Turns", 2]]) {
+    if (view === "Task Turns") click('[data-tab="turns"]');
+    if (view === "Turns") {
+      if (!visible('[data-page="turns"]')) click("#workspace-menu > summary");
+      click('[data-page="turns"]');
+      await refresh(null);
+    }
+    const buttons = () => doc.querySelectorAll('[data-answer="25"]');
+    const target = buttons()[choice];
+    target.scrollIntoView({block: "center"});
+    if (keyboardCheck && choice > 0) {
+      buttons()[choice - 1].focus();
+      await press("Tab", `${view} — press Tab to focus ${target.textContent}.`);
+    } else target.focus();
+    check(doc.activeElement === target, `${view} did not focus the intended answer`);
+    const scroll = win.scrollY;
+    turns.reverse();
+    const taskId = view === "Turns" ? null : 4;
+    await refresh(taskId);
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    check(doc.activeElement === buttons()[choice] && !target.isConnected, `${view} lost answer focus`);
+    check(scroll > 0 && Math.abs(win.scrollY - scroll) <= 1, `${view} jumped during refresh`);
+    check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${view} overflowed horizontally`);
+    const count = replies.length;
+    if (keyboardCheck) await press("Enter", `${view} — press Enter to activate ${target.textContent}.`);
+    else doc.activeElement.click();
+    let message = target.textContent;
+    if (!target.hasAttribute("data-choice")) {
+      const field = visible("#dialog textarea");
+      check(field && doc.activeElement === field && replies.length === count, "Expected the custom answer editor");
+      message = "Use CSV";
+      field.value = message;
+      await refresh(taskId);
+      check(doc.activeElement === field && field.value === message, "Refresh interrupted the custom answer editor");
+      click("#save");
+    }
+    const sent = replies.at(-1)?.request;
+    check(replies.length === count + 1 && sent.task === 4 && sent.job === 25 && sent.attempt === 2 &&
+      sent.message === message, `${view} sent the wrong answer`);
+    replies.at(-1).resolve({ok: true, json: () => ({})});
+  }
   frame.remove();
 }
 
@@ -178,7 +244,7 @@ async function run() {
   result.textContent = "PASS Review focus at 1024 and 390 px";
 }
 const result = document.getElementById("result");
-const timeout = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, 15000);
+const timeout = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, keyboardCheck ? 120000 : 15000);
 run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timeout));
 </script>
 </html>
