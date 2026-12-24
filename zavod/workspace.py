@@ -333,7 +333,7 @@ class Workspace:
         record.parent.mkdir(exist_ok=True)
         record.touch()
 
-    def read_worktree_owner(self, task, *, allow_pending=False):
+    def read_worktree_owner(self, task, *, allow_pending=False, head=None, required_revision=None):
         try:
             record = self.worktree_record(task).read_text()
         except FileNotFoundError:
@@ -341,8 +341,32 @@ class Workspace:
         if not record:
             if allow_pending:
                 return None
-            raise Invalid(f"Zavod could not verify ownership of the worktree at {self.task_worktree(task)}. "
-                          "Inspect the checkout and free the task path and branch before retrying.")
+            repo = shlex.quote(task["repository"])
+            path = shlex.quote(str(self.task_worktree(task)))
+            restore = ""
+            if head and required_revision and head != required_revision:
+                command = shlex.join(["git", "-C", task["repository"], "update-ref", "--no-deref",
+                                      BRANCH_REF_PREFIX + task["branch"], required_revision, head])
+                restore = (
+                    f"This turn requires the task branch at the assigned revision {required_revision}. "
+                    f"Verify that the backup contains {head} and no worktree uses the branch. "
+                    "Only then run this command to restore the branch. "
+                    "If it fails, stop and inspect the branch again.\n"
+                    f"{command}\n"
+                )
+            raise Invalid(
+                f"Zavod could not verify ownership of {path} on task branch {task['branch']!r}. "
+                "The ownership record is empty. Worktree creation may have been interrupted. "
+                "Inspect the lock, commits and edits on the server.\n"
+                f"git -C {repo} worktree list --porcelain\n"
+                f"git -C {path} log --oneline\n"
+                f"git -C {path} status --ignored\n"
+                "Back up commits on a separate branch and copy local edits, untracked and ignored files to safety. "
+                "If locked, use git worktree unlock only after confirming the 'Zavod creating worktree' lock is stale. "
+                "From the source repository, use git worktree move to save the checkout elsewhere. "
+                "Run git switch --detach in the moved checkout to release the branch. "
+                f"{restore}Retry the turn. Do not delete the task branch."
+            )
         try:
             return WorktreeOwner(**json.loads(record))
         except TypeError as error:
@@ -549,14 +573,20 @@ class Workspace:
         if run_git(path, "symbolic-ref", "HEAD") != BRANCH_REF_PREFIX + task["branch"]:
             raise Invalid("The task worktree is on a different branch")
         head = run_git(path, "rev-parse", "HEAD")
+        managed = path == self.task_worktree(task)
         if job["stage"] == "implement":
             # A stopped author may already have made a commit in its private branch.
             run_git(path, "merge-base", "--is-ancestor", job["revision"], head)
-        elif head != job["revision"] or run_git(path, "status", "--porcelain"):
-            raise Invalid("Review requires the clean worktree at the assigned revision")
+        else:
+            if managed:
+                # Report interrupted creation before local edits mask it. Legacy adoption
+                # must still wait until the revision and cleanliness checks pass.
+                self.read_worktree_owner(task, head=head, required_revision=job["revision"])
+            if head != job["revision"] or run_git(path, "status", "--porcelain"):
+                raise Invalid("Review requires the clean worktree at the assigned revision")
         # Verify legacy evidence before a new checkpoint can manufacture it,
         # and recheck the managed checkout when the author returns.
-        if path == self.task_worktree(task):
+        if managed:
             self.worktree_owner(task, path, run_git, turn_head=head)
         return head
 

@@ -1403,6 +1403,101 @@ class Harness(unittest.TestCase):
         self.assertFalse(worktree.exists())
         self.assertEqual(git(saved, "rev-parse", "HEAD"), task["base"])
 
+    def test_interrupted_worktree_creation_preserves_work_until_checkout_is_released(self):
+        self.check_interrupted_worktree_creation(design=False, extra_commit=True)
+
+    def test_interrupted_design_worktree_creation_reports_recovery_with_untracked_work(self):
+        self.check_interrupted_worktree_creation(design=True, extra_commit=False)
+
+    def test_interrupted_design_worktree_creation_restores_assigned_revision_after_backup(self):
+        self.check_interrupted_worktree_creation(design=True, extra_commit=True)
+
+    def check_interrupted_worktree_creation(self, *, design, extra_commit):
+        task = self.submit("Interrupted checkout", design=design)
+        path = self.ws.task_worktree(task)
+        with self.store.db:
+            turn = self.store.claim(1)
+        self.assertEqual(turn["stage"], "design" if design else "implement")
+
+        def stop_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                raise InterruptedError
+            return result
+
+        with self.assertRaises(InterruptedError):
+            self.ws.prepare(task, turn, stop_after_add)
+        self.close_store()
+        self.assertEqual(self.ws.worktree_record(task).read_bytes(), b"")
+        registration = Path(git(path, "rev-parse", "--absolute-git-dir"))
+        lock = (registration / "locked").read_bytes()
+        self.assertTrue(lock.startswith(b"Zavod creating worktree "))
+        if extra_commit:
+            (path / "notes").write_text("committed")
+            git(path, "add", "notes")
+            git(path, "commit", "-qm", "Save work before restart")
+            (path / "notes").write_text("edited")
+        revision = git(path, "rev-parse", "HEAD")
+        (path / "draft").write_text("untracked")
+        if not extra_commit:
+            self.assertEqual(revision, turn["revision"])
+            self.assertEqual(git(path, "status", "--porcelain"), "?? draft")
+        refs = git(self.repo, "show-ref")
+        worktrees = git(self.repo, "worktree", "list", "--porcelain")
+        restore = None
+        if design and extra_commit:
+            restore = ["git", "-C", str(self.repo), "update-ref", "--no-deref",
+                       "refs/heads/" + task["branch"], turn["revision"], revision]
+        self.open_store()
+        self.service.start()
+        for attempt in (2, 3):
+            if attempt == 3:
+                self.cmd("retry", job=turn["id"])
+            self.wait_idle()
+            failed = self.store.job(turn["id"])
+            self.assertEqual((failed["status"], failed["attempts"]), ("failed", attempt))
+            message = failed["error"]
+            for hint in (task["branch"], shlex.join(["git", "-C", str(self.repo), "worktree", "list", "--porcelain"]),
+                         shlex.join(["git", "-C", str(path), "log", "--oneline"]),
+                         shlex.join(["git", "-C", str(path), "status", "--ignored"]),
+                         "Zavod creating worktree", "worktree unlock", "Back up commits", "edits", "worktree move",
+                         "switch --detach", "Do not delete the task branch"):
+                self.assertIn(hint, message)
+            self.assertNotIn("worktree lock --reason", message)
+            if restore:
+                self.assertIn(f"assigned revision {turn['revision']}", message)
+                self.assertIn(f"backup contains {revision}", message)
+                self.assertIn(shlex.join(restore), message.splitlines())
+            else:
+                self.assertNotIn("update-ref", message)
+            self.assertEqual(git(self.repo, "show-ref"), refs)
+            self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), worktrees)
+            self.assertEqual((registration / "locked").read_bytes(), lock)
+            self.assertEqual(self.ws.worktree_record(task).read_bytes(), b"")
+            self.assertFalse((registration / "zavod-owner").exists())
+            if extra_commit:
+                self.assertEqual((path / "notes").read_text(), "edited")
+            self.assertEqual((path / "draft").read_text(), "untracked")
+            self.assertFalse((path / "feature").exists())
+
+        saved = self.root / "saved"
+        git(self.repo, "branch", "backup", revision)
+        git(self.repo, "worktree", "unlock", str(path))
+        git(self.repo, "worktree", "move", str(path), str(saved))
+        git(saved, "switch", "--detach")
+        if restore:
+            subprocess.run(restore, check=True)
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.task(task["id"])["state"], "delivered", self.cmd("jobs"))
+        self.ws.read_worktree_owner(task).check_checkout(path, Path(git(path, "rev-parse", "--absolute-git-dir")))
+        self.assertEqual(git(path, "rev-parse", "HEAD^"), turn["revision"] if design else revision)
+        self.assertEqual(git(self.repo, "rev-parse", "backup"), revision)
+        self.assertEqual(git(saved, "rev-parse", "HEAD"), revision)
+        if extra_commit:
+            self.assertEqual((saved / "notes").read_text(), "edited")
+        self.assertEqual((saved / "draft").read_text(), "untracked")
+
     def test_legacy_design_approval_resumes_after_worktree_confirmation(self):
         draft = self.cmd("draft", title="Upgrade during design review", human_design_review=True)
         task = self.cmd("submit", task=draft["id"])
