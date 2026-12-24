@@ -34,6 +34,16 @@ class ShuttingDown(Invalid):
     pass
 
 
+def decode_task_diff(patch):
+    # Git escapes literal backslashes even with quotePath=false, so \xNN escapes
+    # distinguish invalid filename bytes without changing UTF-8 paths or hunk text.
+    files = []
+    for change in patch.split(b"\ndiff --git "):
+        header, marker, hunks = change.partition(b"\n@@ ")
+        files.append(header.decode(errors="backslashreplace") + (marker + hunks).decode(errors="replace"))
+    return "\ndiff --git ".join(files)
+
+
 def merge_ref_git(checkout, *args, **options):
     run = partial(Control().run, "git", timeout=MERGE_REF_TIMEOUT)
     try:
@@ -219,7 +229,7 @@ class Service:
                     "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
                     task["base"], task["revision"], "--")
             patch = output.read(TASK_DIFF_LIMIT + 1)
-        return {"diff": patch[:TASK_DIFF_LIMIT].decode(errors="replace"), "truncated": len(patch) > TASK_DIFF_LIMIT}
+        return {"diff": decode_task_diff(patch[:TASK_DIFF_LIMIT]), "truncated": len(patch) > TASK_DIFF_LIMIT}
 
     def delete_task(self, task_id):
         if task_id in self.deleting:

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {webcrypto as crypto} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {setImmediate} from "node:timers/promises";
 import test from "node:test";
@@ -34,7 +35,11 @@ function browserHistory(initialUrl) {
     history.pushState(null, "", hash);
     listeners.get("hashchange")?.();
   }
-  return {location, history, followFragment, addEventListener: (type, handler) => listeners.set(type, handler)};
+  function unload() {
+    listeners.get("pagehide")?.({persisted: false});
+    listeners.clear();
+  }
+  return {location, history, followFragment, unload, addEventListener: (type, handler) => listeners.set(type, handler)};
 }
 
 function taskRow(html, id) {
@@ -44,10 +49,11 @@ function taskRow(html, id) {
 }
 
 function mockWorkspace(repositories, tasks = [], {
-  deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
+  deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate, reviewGate,
   overview = {connection: "local", remotes: [], branches: []},
   mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
+  browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]),
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -80,8 +86,6 @@ function mockWorkspace(repositories, tasks = [], {
       if (!this.disabled) document.activeElement = this;
     },
   });
-  const browser = browserHistory(url);
-  const storage = new Map([["zavod.token", storedToken]]);
   let click;
   const element = selector => {
     if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
@@ -180,7 +184,8 @@ function mockWorkspace(repositories, tasks = [], {
   document.activeElement = document.body;
   runInNewContext(source, {
     document,
-    sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    sessionStorage: {get length() { return storage.size; }, key: index => [...storage.keys()][index],
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
     localStorage: {
       getItem(key) { return this[key] ?? null; },
@@ -188,7 +193,7 @@ function mockWorkspace(repositories, tasks = [], {
       removeItem(key) { delete this[key]; },
     },
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
+    AbortController, URL, URLSearchParams, crypto, performance, setTimeout: callback => timers.push(callback),
     FormData: function (form) {
       assert.equal(element("#fields").inert, false);
       return form;
@@ -203,7 +208,7 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         (path === "/api/review-code" ? codeReviews : lineReviews).push(request);
         const task = tasks.find(candidate => candidate.id === request.task);
-        return Promise.resolve(task.base === request.base && task.revision === request.revision
+        return Promise.resolve(reviewGate).then(() => task.base === request.base && task.revision === request.revision
           ? response({}) : failure("Comparison changed"));
       }
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
@@ -1671,6 +1676,392 @@ test("Viewed marks expire when a complete comparison omits a file", async t => {
   }
 });
 
+async function reviewWorkspace({paths = ["one", "two"], ...options} = {}) {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb", turns: []};
+  const workspace = mockWorkspace([task.repository], [{...task, id: 3}, task], options);
+  const {renderView, clickButton, diffs, element, history} = workspace;
+  async function loadDiff() {
+    const diff = paths.map(path =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-old\n+new\n+next`).join("\n");
+    diffs.at(-1).finish({diff});
+    await setImmediate();
+  }
+  async function roundTrip() {
+    history.back();
+    assert.equal(element("#dialog").open, false);
+    await renderView();
+    history.forward();
+    await renderView();
+    await loadDiff();
+  }
+  async function open(control, expected = "") {
+    await clickButton(control);
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#fields textarea").value ?? "", expected);
+  }
+  function type(message) {
+    const field = element("#fields textarea");
+    field.value = message;
+    field.listeners.get("input")?.({target: field});
+  }
+  function through(valueAsNumber) {
+    element("#review-end").listeners.get("input")({target: {valueAsNumber}});
+  }
+  await renderView();
+  if (workspace.location.searchParams.get("tab") !== "code_review") await clickButton({tab: "code_review"});
+  await loadDiff();
+  return {...workspace, task, loadDiff, roundTrip, open, type, through};
+}
+
+test("bookmarked review editors survive Back and Forward with fresh documents in the same tab", async () => {
+  const browser = browserHistory("http://localhost/?task=4&tab=overview");
+  browser.history.pushState(null, "", "/?task=4&tab=code_review");
+  let review = await reviewWorkspace({browser});
+  const {storage} = review;
+  async function traverse() {
+    browser.unload();
+    assert.equal(review.element("#dialog").open, false);
+    browser.history.back();
+    const back = mockWorkspace(["/source"], [review.task], {browser, storage});
+    await back.renderView();
+    assertTaskDetail(back, review.task.title, "overview");
+    browser.unload();
+    browser.history.forward();
+    review = await reviewWorkspace({browser, storage});
+    assertTaskDetail(review, review.task.title, "code_review");
+  }
+
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  const comment = "\nCheck\nthis path  ";
+  const message = "Overall\nlooks good";
+  await review.open(line);
+  review.type(comment);
+  const {lineReviews} = review;
+  await traverse();
+  assert.deepEqual(lineReviews, []);
+  await review.open({reviewLine: "4"});
+  await review.clickButton({action: "close"});
+  await review.open(summary);
+  review.type(message);
+  const {codeReviews} = review;
+  await traverse();
+  assert.deepEqual(codeReviews, []);
+  await review.open(line, comment);
+  await review.clickButton({action: "close"});
+  await review.open(summary, message);
+  review.task.revision = "changed";
+  await review.submitForm({decision: "approve", message});
+  assert.equal(review.element("#dialog").open, true);
+  await traverse();
+  await review.open(line);
+  await review.clickButton({action: "close"});
+  await review.open(summary, message);
+  await review.submitForm({decision: "approve", message});
+  assert.deepEqual(review.codeReviews, [{task: 4, base: "aaa", revision: "bbb", decision: "approve", comments: [], message}]);
+  browser.unload();
+  const reopened = await reviewWorkspace({storage, url: "http://localhost/?task=4&tab=code_review"});
+  await reopened.open(summary);
+});
+
+class LimitedReviewStorage extends Map {
+  constructor() {
+    super([["zavod.token", "test-token"]]);
+  }
+
+  set(key, value) {
+    let size = key.length + value.length;
+    for (const [other, saved] of this) {
+      if (other !== key) size += other.length + saved.length;
+    }
+    if (size > 1800) throw new DOMException("Storage full", "QuotaExceededError");
+    return super.set(key, value);
+  }
+}
+
+test("freeing space before cross-document Back and Forward saves the latest review edit", async () => {
+  for (const control of [{reviewLine: "1"}, {action: "review-code"}]) {
+    const browser = browserHistory("http://localhost/?task=4&tab=overview");
+    browser.history.pushState(null, "", "/?task=4&tab=code_review");
+    const storage = new LimitedReviewStorage();
+    const review = await reviewWorkspace({browser, storage});
+    const other = {reviewLine: "4"};
+    const filler = "x".repeat(1000);
+    const message = "Latest edit\n" + "y".repeat(1000);
+    await review.open(other);
+    review.type(filler);
+    await review.roundTrip();
+    await review.open(control);
+    review.type("Older edit");
+    review.type(message);
+    assert.equal(review.element("#review-storage-warning").hidden, false);
+    await review.roundTrip();
+    await review.open(other, filler);
+    await review.clickButton({action: "close"});
+    assert.equal(browser.onbeforeunload, null);
+    browser.unload();
+    browser.history.back();
+    const back = mockWorkspace(["/source"], [review.task], {browser, storage});
+    await back.renderView();
+    browser.unload();
+    browser.history.forward();
+    const reopened = await reviewWorkspace({browser, storage});
+    await reopened.open(control, message);
+    assert.deepEqual(review.lineReviews, []);
+    assert.deepEqual(review.codeReviews, []);
+  }
+});
+
+test("a full tab warns before leaving and retries review drafts even on pagehide alone", async () => {
+  const browser = browserHistory("http://localhost/?task=4&tab=code_review");
+  const storage = new LimitedReviewStorage();
+  storage.set("other", "x".repeat(1000));
+  const review = await reviewWorkspace({browser, storage});
+  const summary = {action: "review-code"};
+  const message = "Summary\n" + "y".repeat(1000);
+  await review.open(summary);
+  review.type(message);
+  assert.equal(review.element("#review-storage-warning").hidden, false);
+  const leave = new Event("beforeunload", {cancelable: true});
+  browser.onbeforeunload(leave);
+  assert.equal(leave.defaultPrevented, true);
+  storage.delete("other");
+  browser.unload();
+  const reopened = await reviewWorkspace({browser, storage});
+  await reopened.open(summary, message);
+  assert.equal(reopened.element("#review-storage-warning").hidden, true);
+});
+
+test("a late submission preserves a newer line edit saved on retry", async () => {
+  const browser = browserHistory("http://localhost/");
+  const storage = new LimitedReviewStorage();
+  storage.set("other", "x".repeat(1000));
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const review = await reviewWorkspace({browser, storage, reviewGate});
+  const line = {reviewLine: "1"};
+  const message = "Follow up\n" + "y".repeat(1000);
+  await review.open(line);
+  review.type("First");
+  const pending = review.submitForm({action: "helper", message: "First"});
+  await review.roundTrip();
+  await review.open(line, "First");
+  review.type(message);
+  storage.delete("other");
+  const leave = new Event("beforeunload", {cancelable: true});
+  browser.onbeforeunload(leave);
+  assert.equal(leave.defaultPrevented, false);
+  assert.equal(review.element("#review-storage-warning").hidden, true);
+  finish();
+  await pending;
+  assert.deepEqual(review.lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, message: "First"}]);
+  browser.unload();
+  const reopened = await reviewWorkspace({browser, storage});
+  await reopened.open(line, message);
+});
+
+test("a late line submission leaves an identical new edit from another document intact", async () => {
+  const url = "http://localhost/?task=4&tab=code_review";
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const first = await reviewWorkspace({url, reviewGate});
+  const line = {reviewLine: "1"};
+  const message = "Check\nagain";
+  await first.open(line);
+  first.type(message);
+  const pending = first.submitForm({action: "helper", message});
+  const second = await reviewWorkspace({url, storage: first.storage});
+  await second.open(line, message);
+  second.type("");
+  second.type(message);
+  finish();
+  await pending;
+  assert.deepEqual(first.lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, message}]);
+  const reopened = await reviewWorkspace({url, storage: first.storage});
+  await reopened.open(line, message);
+});
+
+test("Back and Forward restore only the matching line or summary without submitting", async () => {
+  const {open, type, roundTrip, clickButton, task, renderView, loadDiff, lineReviews, codeReviews, storage} =
+    await reviewWorkspace();
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  const comment = "\n  First line\n</textarea> & more  ";
+  const message = "Overall\nlooks good";
+  await open(line);
+  type(comment);
+  await roundTrip();
+  for (const reviewLine of ["0", "2", "4"]) { // Other side, line, file.
+    await open({reviewLine});
+    await clickButton({action: "close"});
+  }
+  await open(summary);
+  type(message);
+  await roundTrip();
+  await open(line, comment);
+  await roundTrip();
+  await open(summary, message);
+  await roundTrip();
+  assert.deepEqual(lineReviews, []);
+  assert.deepEqual(codeReviews, []);
+  assert.ok(![...storage.keys()].some(key => key.startsWith("zavod.review.")));
+
+  for (const change of [{base: "other"}, {revision: "other"},
+    {turns: [{id: 12, stage: "human_code_review", status: "waiting_input"}]}]) {
+    const original = {...task};
+    Object.assign(task, change);
+    await renderView();
+    await loadDiff();
+    for (const control of [line, summary]) {
+      await open(control);
+      await clickButton({action: "close"});
+    }
+    Object.assign(task, original);
+  }
+  await clickButton({task: "3"});
+  await renderView();
+  await clickButton({tab: "code_review"});
+  await loadDiff();
+  for (const control of [line, summary]) {
+    await open(control);
+    await clickButton({action: "close"});
+  }
+});
+
+test("cancelling a draft on another escaped Git path leaves the original comment intact", async () => {
+  const paths = ["file\\xfe", "file\\xff"];
+  const {open, type, roundTrip, clickButton, submitForm, lineReviews} = await reviewWorkspace({paths});
+  const first = {reviewLine: "1"};
+  const second = {reviewLine: "4"};
+  const message = "First file\nonly";
+  await open(first);
+  type(message);
+  await roundTrip();
+  await open(second);
+  type("Discard this");
+  await clickButton({action: "close"});
+  await open(first, message);
+  await submitForm({action: "helper", message});
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: paths[0], side: "revision", line: 1, message}]);
+});
+
+test("review drafts survive rejection and clear separately on adding a comment and submitting the review", async () => {
+  const {task, open, type, through, roundTrip, submitForm, renderView, clickButton, loadDiff, codeReviews, element} =
+    await reviewWorkspace();
+  const comment = "Check\nthis";
+  const message = "Please\nrevise";
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  await open(line);
+  through(2);
+  type(comment);
+  through(3);
+  await submitForm({action: "review", message: comment, end_line: "3"});
+  await roundTrip();
+  await open(line);
+  through(2);
+  assert.equal(element("#fields textarea").value, comment);
+  await submitForm({action: "review", message: comment, end_line: "2"});
+  await renderView();
+  await open(line);
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
+  await open(summary);
+  type(message);
+  task.revision = "ccc";
+  await submitForm({decision: "changes", message});
+  assert.equal(element("#dialog").open, true);
+  task.revision = "bbb";
+  await roundTrip();
+  await open(summary, message);
+  await submitForm({decision: "changes", message});
+  assert.deepEqual(codeReviews[1], {task: 4, base: "aaa", revision: "bbb", decision: "changes", message,
+    comments: [{path: "one", side: "revision", line: 1, end_line: 2, message: comment}]});
+  await renderView();
+  await clickButton({tab: "code_review"});
+  await loadDiff();
+  await open(summary);
+  type("Discard this");
+  element("#dialog").listeners.get("cancel")();
+  element("#dialog").close();
+  await open(summary);
+});
+
+test("a late line submission clears only the range selected when sending", async () => {
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const {open, type, through, roundTrip, submitForm, lineReviews, element} = await reviewWorkspace({reviewGate});
+  const line = {reviewLine: "1"};
+  await open(line);
+  type("Only line one");
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+  const message = "Both\nlines";
+  type(message);
+  const pending = submitForm({action: "helper", message, end_line: "2"});
+  through(1);
+  assert.equal(element("#fields textarea").value, "Only line one");
+  type("Updated line one");
+  await roundTrip();
+  finish();
+  await pending;
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, end_line: 2, message}]);
+  await open(line, "Updated line one");
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+});
+
+test("a late line submission clears only the submitted text in a reopened editor", async () => {
+  for (const action of ["helper", "issue"]) {
+    let finish;
+    const reviewGate = new Promise(resolve => { finish = resolve; });
+    const {open, type, roundTrip, submitForm, lineReviews, clickButton, element} = await reviewWorkspace({reviewGate});
+    const line = {reviewLine: "1"};
+    await open(line);
+    type("First");
+    const pending = submitForm({action, message: "First"});
+    await roundTrip();
+    await open(line, "First");
+    const replacement = action === "helper" ? "Second" : "";
+    if (replacement) type(replacement);
+    finish();
+    await pending;
+    assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action,
+      path: "one", side: "revision", line: 1, message: "First"}]);
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#fields textarea").value, replacement);
+    await roundTrip();
+    await open(line, replacement);
+    await clickButton({action: "close"});
+    await open(line);
+  }
+});
+
+test("disconnect forgets interrupted review editors", async () => {
+  const {open, type, roundTrip, clickButton, element, renderView, loadDiff} = await reviewWorkspace();
+  const controls = [{reviewLine: "1"}, {action: "review-code"}];
+  for (const control of controls) {
+    await open(control);
+    type("Private\nnotes");
+    await roundTrip();
+  }
+  await clickButton({action: "disconnect"});
+  const login = element("#login");
+  login.elements.token.value = "test-token";
+  login.listeners.get("submit")({preventDefault() {}, currentTarget: login});
+  await renderView();
+  await loadDiff();
+  for (const control of controls) {
+    await open(control);
+    await clickButton({action: "close"});
+  }
+});
+
 test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {
   const repository = "/source";
   const task = {id: 4, title: "Changes", repository, state: "active", base: "aaa", revision: "bbb", turns: [], issues: []};
@@ -1725,12 +2116,13 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
 test("Dragging + previews and submits only the selected side of the displayed hunk", async () => {
   const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb",
     turns: [], issues: []};
-  const {renderView, clickButton, submitForm, diffs, element, document, lineReviews} =
-    mockWorkspace([task.repository], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const {renderView, clickButton, submitForm, diffs, element, document, lineReviews, history} =
+    mockWorkspace([task.repository], [task], {url: "http://localhost/?task=4&tab=overview"});
   const diff = ["diff --git a/old b/new", "--- a/old", "+++ b/new", "@@ -8,3 +10,4 @@",
     " before", "-gone", "+<one>", "+two", " after", "@@ -40,0 +50 @@", "+next",
     "diff --git a/file b/file", "--- a/file", "+++ b/file", "@@ -0,0 +1 @@", "+other"].join("\n");
   await renderView();
+  await clickButton({tab: "code_review"});
   diffs[0].finish({diff});
   await setImmediate();
 
@@ -1759,11 +2151,12 @@ test("Dragging + previews and submits only the selected side of the displayed hu
   const send = (type, index) => file.dispatchEvent(Object.assign(new Event(type), {pointerId: 1, clientY: index}));
   const fields = () => element("#fields").innerHTML;
   const end = () => fields().match(/name="end_line"[^>]+value="(\d+)"/)[1];
+  const through = valueAsNumber => element("#review-end").listeners.get("input")({target: {valueAsNumber}});
 
   press(2);
   send("pointerup", 2);
   assert.equal(end(), "11");
-  assert.match(fields(), />\+&lt;one&gt;<\/pre>/);
+  assert.match(fields(), />&lt;one&gt;<\/pre>/);
   await clickButton({action: "close"});
 
   press(3);
@@ -1771,11 +2164,44 @@ test("Dragging + previews and submits only the selected side of the displayed hu
   assert.deepEqual([...selected], [0, 2, 3]);
   send("pointerup", 0);
   assert.equal(selected.size, 0);
-  assert.match(fields(), /new:10 · revision bbb.*> before\n\+&lt;one&gt;\n\+two<\/pre>/s);
+  assert.match(fields(), /new:10 · revision bbb.*>before\n&lt;one&gt;\ntwo<\/pre>/s);
+  await clickButton({action: "close"});
+
+  press(0);
+  send("pointerup", 2);
+  assert.equal(end(), "11");
+  through(12);
+  assert.equal(element(".review-snippet").textContent, "before\n<one>\ntwo");
+  const message = "Check\nthis range";
+  const field = element("#fields textarea");
+  field.value = message;
+  field.listeners.get("input")({target: field});
+  history.back();
+  assert.equal(element("#dialog").open, false);
+  await renderView();
+  history.forward();
+  await renderView();
+  diffs.at(-1).finish({diff});
+  await setImmediate();
+  press(0);
+  send("pointerup", 2);
+  assert.equal(element("#fields textarea").value, "");
+  through(12);
+  assert.equal(element("#fields textarea").value, message);
+  through(11);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
+  press(0);
+  send("pointerup", 3);
+  assert.equal(element("#fields textarea").value, message);
   assert.equal(end(), "12");
-  await submitForm({action: "review", message: "Check this", end_line: end()});
+  await submitForm({action: "review", message, end_line: end()});
   await renderView();
   assert.match(content.innerHTML, /new:10–12 · revision/);
+  press(0);
+  send("pointerup", 3);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
 
   for (const index of [1, 5, 6, 99]) {
     press(2);
@@ -1795,7 +2221,7 @@ test("Dragging + previews and submits only the selected side of the displayed hu
   press(1);
   task.revision = "ccc";
   await renderView();
-  diffs[1].finish({diff});
+  diffs.at(-1).finish({diff});
   await setImmediate();
   send("pointerup", 4);
   assert.equal(element("#dialog").open, false);
@@ -1803,7 +2229,7 @@ test("Dragging + previews and submits only the selected side of the displayed hu
 
   press(1);
   send("pointerup", 4);
-  assert.match(fields(), /old:9 · base aaa.*>-gone\n after<\/pre>/s);
+  assert.match(fields(), /old:9 · base aaa.*>gone\nafter<\/pre>/s);
   assert.equal(end(), "10");
   await submitForm({action: "helper", message: "Why?", end_line: end()});
   assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "ccc", path: "old",
