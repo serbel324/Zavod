@@ -101,15 +101,18 @@ async function api(command, data, signal) {
     headers: {"Authorization": `Bearer ${token}`, "Content-Type": "application/json"},
     body: JSON.stringify(data),
   });
-  const result = await response.json();
-  if (!response.ok) {
-    const error = new Error(result.error ?? response.statusText);
-    error.status = response.status;
-    error.conflicts = result.conflicts;
-    error.draftGuards = result.draft_guards;
-    throw error;
+  if (response.ok) return response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    // An empty or non-JSON error page must not mask an HTTP authentication rejection.
   }
-  return result;
+  const error = new Error(result?.error ?? (response.statusText || `HTTP ${response.status}`));
+  error.status = response.status;
+  error.conflicts = result?.conflicts;
+  error.draftGuards = result?.draft_guards;
+  throw error;
 }
 
 function notice(message = "") {
@@ -146,6 +149,8 @@ function disconnect(message = "") {
   for (const popup of document.querySelectorAll("details[data-popup][open]")) popup.open = false;
   $("#content").innerHTML = "";
   $("#connect").hidden = false;
+  $("#connecting").hidden = true;
+  $("#login").hidden = false;
   $("#login-error").textContent = message;
   if ($("#dialog").open) $("#dialog").close();
   $("#login").elements.token.focus();
@@ -163,6 +168,18 @@ function refreshView() {
   return watch(watching?.controller.signal.aborted ? undefined : watching ?? undefined);
 }
 
+function waitForRetry(signal) {
+  return new Promise(resolve => {
+    const timer = setTimeout(finish, 2000);
+    signal.addEventListener("abort", finish);
+    function finish() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", finish);
+      resolve();
+    }
+  });
+}
+
 async function watch({deferHistory = false, focusTaskTab = false, investigation} = {}) {
   watching?.controller.abort();
   if (page !== "turns" || turnRetries?.repository !== turnsRepository) turnRetries = null;
@@ -171,6 +188,11 @@ async function watch({deferHistory = false, focusTaskTab = false, investigation}
   const navigation = {controller, deferHistory, focusTaskTab, investigation};
   watching = navigation;
   if (!deferHistory) saveLocation();
+  if (!view) {
+    $("#login").hidden = true;
+    $("#connecting").hidden = false;
+    $("#connection-status").textContent = "Connecting to your workspace…";
+  }
   // Making the previous view inert can blur the control that started this request.
   let pendingFocus = document.activeElement;
   setViewPending(true);
@@ -203,6 +225,7 @@ async function watch({deferHistory = false, focusTaskTab = false, investigation}
         if (!taskRoute && next.detail) taskRoute = {id: next.detail.id, tab: "overview"};
       }
       if (page === "turns") turnsRepository = next.repo || "";
+      if (document.activeElement === $("#connecting button")) navigation.focusTaskTab = true;
       $("#connect").hidden = true;
       $("#shell").hidden = false;
       sessionStorage.setItem("zavod.token", token);
@@ -221,12 +244,13 @@ async function watch({deferHistory = false, focusTaskTab = false, investigation}
       navigation.deferHistory = false;
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (error.status === 401 || !view || (error.status >= 400 && error.status < 500)) {
+      if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
         disconnect(error.message);
         return;
       }
-      notice("Connection interrupted. Reconnecting…");
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (view) notice("Connection interrupted. Reconnecting…");
+      else $("#connection-status").textContent = "Reconnecting to your workspace…";
+      await waitForRetry(controller.signal);
     }
   }
 }
@@ -2710,7 +2734,6 @@ function handleAction(id) {
     discardReviewMessage(reviewMessageKey);
     return $("#dialog").close();
   }
-  if (id === "disconnect") return disconnect();
   if (id === "waiting") {
     const target = view.tasks.find(item => item.waiting_input);
     if (target && !$("#content").inert) {
@@ -2822,6 +2845,7 @@ document.addEventListener("click", async event => {
       picker.open = false;
     }
   }
+  if (button?.dataset.action === "disconnect") return disconnect();
   if (!control || !view) return;
   const data = control.dataset;
   try {
