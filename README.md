@@ -91,7 +91,9 @@ Open **Queue** to choose a task. On wider screens, use the arrows beside **Queue
 
 To merge an active task automatically after code approval, choose **Enable auto-merge** in the **…** menu beside the task title or run `python3 -m zavod enable-auto-merge TASK_ID`. The current turn continues. If review requires changes, Zavod waits for approval of the revised code.
 
-When a task is **Waiting for input**, its question appears at the top of **Overview**. Choose a suggested answer or use **Write a custom answer** to resume that turn. You can also answer from **Turns**. Sending a message in **Discussion** or with `reply` resumes all agents waiting for answers on that task. If no agent is waiting, the helper replies. Human design and code reviews require a separate decision.
+When a task is **Waiting for input**, its question appears at the top of **Overview**. Choose a suggested answer or use **Write a custom answer** to resume that turn. You can also answer from **Turns**. Human design and code reviews require a separate decision.
+
+To answer one question from the CLI, run `show TASK` and find the `waiting_input` turn with that question in `input_request`. Use its `id` and `attempts` together in `reply TASK MESSAGE --job TURN_ID --attempt ATTEMPT`. If that attempt is no longer waiting, the reply fails. Sending a message in **Discussion** or using `reply TASK MESSAGE` without these options resumes all agents waiting for answers on that task. If no agent is waiting, the helper replies.
 
 The **Discussion** panel shows recent messages beside the task. Select a message to open it in context, or select the panel heading for the full history. On narrow screens or with the panel hidden, use the **Discussion** tab.
 

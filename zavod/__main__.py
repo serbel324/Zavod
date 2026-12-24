@@ -77,7 +77,13 @@ def parser():
     helper.add_argument("message")
     helper.add_argument("--task", type=int, help="Include this task in the conversation")
     helper.add_argument("--repo", help=repo_help)
-    command("reply", "Answer waiting agents or ask the helper", True).add_argument("message")
+    reply = command("reply", "Answer waiting agents or ask the helper", True)
+    reply.description = ("Use --job and --attempt together to answer one pending question. "
+                         "Omit both to answer all waiting agents or ask the helper if none are waiting.")
+    reply.add_argument("message")
+    reply.add_argument("--job", metavar="TURN_ID", action="append",
+                       help="The waiting_input turn's id in the turns list from show TASK")
+    reply.add_argument("--attempt", action="append", help="The same turn's attempts value from show TASK")
     review = command("review-design", "Decide a pending human design review", True)
     review.add_argument("job", metavar="TURN_ID", type=int)
     review.add_argument("decision", choices=("approve", "changes"))
@@ -332,6 +338,19 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "reply" and ("job" in body or "attempt" in body):
+            for key in ("job", "attempt"):
+                values = body.get(key, [])
+                if len(values) != 1:
+                    raise ValueError("Supply --job and --attempt together, each exactly once")
+                value = int(values[0]) if values[0].isdecimal() else 0
+                if value < 1:
+                    raise ValueError(f"--{key} must be a positive integer")
+                body[key] = integer(value, f"--{key}")
+            # Older servers ignore both identifiers and resume every waiting turn.
+            config = request_json(url, "config", token, {})
+            if not isinstance(config, dict) or config.get("supports_targeted_reply") is not True:
+                raise ValueError("Upgrade or restart the Zavod server to use reply --job and --attempt.")
         if command == "prorab":
             settings = {key: body.pop(key) for key in list(body) if key not in
                         ("action", "repo", "version", "investigation", "finding", "search", "before", "message", "memory", "changes")}

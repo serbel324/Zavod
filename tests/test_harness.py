@@ -12153,6 +12153,26 @@ signal.pause()
                 for detail in private_details:
                     self.assertNotIn(detail, request)
 
+    def test_targeted_reply_keeps_the_inspected_turn_and_revision_when_another_question_arrives(self):
+        self.assertIs(self.cmd("config")["supports_targeted_reply"], True)
+        task = self.submit("Two questions")["id"]
+        with self.store.db:
+            author = self.store.claim(1)
+            self.store.finish(author, dict(action="input", message="Format?", input_options=["CSV", "JSON"]),
+                              author["revision"])
+        selected, = self.cmd("show", task=task)["turns"]
+        with self.store.db:
+            self.store.enqueue(task, "code_review", "b" * 40)
+            review = self.store.claim(1)
+            self.store.finish(review, dict(action="input", message="Delimiter?", input_options=["Comma", "Tab"]),
+                              review["revision"])
+        self.cmd("reply", task=task, job=selected["id"], attempt=selected["attempts"], message="CSV")
+        resumed, waiting = self.cmd("show", task=task)["turns"]
+        self.assertEqual((resumed["id"], resumed["status"], resumed["input_request"]), (selected["id"], "queued", None))
+        self.assertEqual((waiting["status"], waiting["input_request"]["question"]), ("waiting_input", "Delimiter?"))
+        answer, = [message for message in self.cmd("chat", task=task) if message["speaker"] == "user"]
+        self.assertEqual((answer["job"], answer["revision"], answer["body"]), (selected["id"], selected["revision"], "CSV"))
+
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")
         other = self.cmd("draft", title="Unrelated")
