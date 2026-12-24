@@ -1489,6 +1489,43 @@ test("Code review keeps collapsed files across live polls and opens a jump targe
   assert.deepEqual(files.map(file => file.open), [true, true]);
 });
 
+test("Code review warns only on the last visible file when a diff limit hides changes", async t => {
+  const first = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const last = "diff --git a/<last> b/<last>\n@@ -1 +1 @@\n-old\n+new\n";
+  const fileLines = (first + last).trimEnd().split("\n").length;
+  const atLimit = first + "metadata\n".repeat(10000 - fileLines) + last;
+  for (const [name, result, partial] of [
+    ["server byte limit", {diff: first + last, truncated: true}, true],
+    ["browser line limit", {diff: atLimit + "diff --git a/hidden b/hidden\n"}, true],
+    ["complete at the line limit", {diff: atLimit}, false],
+  ]) {
+    await t.test(name, async () => {
+      const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+      const {renderView, diffs, element} =
+        mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+      await renderView();
+      diffs[0].finish(result);
+      await setImmediate();
+      const html = element("#content").innerHTML;
+      assert.equal(html.includes("Showing a partial diff"), partial);
+      const [, selector] = html.match(/<select id="diff-jump"[^>]*>(.*?)<\/select>/s);
+      assert.match(selector, /<option value="0">run \(\+0 −0\)<\/option>/);
+      assert.doesNotMatch(selector, /hidden/);
+      if (partial) {
+        assert.match(selector, /<optgroup label="Counts may be incomplete"><option value="1">&lt;last&gt; \(\+1 −1 shown\)<\/option><\/optgroup>/);
+      } else {
+        assert.doesNotMatch(selector, /Counts may be incomplete/);
+        assert.match(selector, /<option value="1">&lt;last&gt; \(\+1 −1\)<\/option>/);
+      }
+      const summaries = [...html.matchAll(/<details class="diff-file"[^>]*>\s*<summary.*?<\/summary>/gs)].map(([summary]) => summary);
+      assert.equal(summaries.length, 2);
+      assert.doesNotMatch(summaries[0], /Counts may be incomplete/);
+      assert.equal(summaries[1].includes(">Counts may be incomplete<"), partial);
+      assert.match(summaries[1], /&lt;last&gt;.*\+1<.*−1<.*data-viewed="1"/s);
+    });
+  }
+});
+
 test("Viewed files follow their Git changes across iterations and tab visits", async () => {
   const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
   const {renderView, clickButton, diffs, element} =
@@ -1545,9 +1582,14 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   await renderView();
   assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, unread]);
   await toggle(1, true);
+  await clickButton({tab: "overview"});
+  await clickButton({tab: "code_review"});
+  assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, read]);
+  assert.match(content.innerHTML, /id="diff-file-1">\s*<summary[^>]*>.*?Counts may be incomplete.*?Viewed x" checked>/s);
   task.revision = "e";
   await renderView();
   assert.deepEqual(await show(text), [unread]);
+  assert.doesNotMatch(content.innerHTML, /Counts may be incomplete/);
 });
 
 test("Viewed marks expire when a complete comparison omits a file", async t => {

@@ -546,6 +546,8 @@ function diffMarkup({diff, truncated}, panel) {
   }
   const files = groups.map(group => diffFile(group, locations));
   const totals = {added: 0, removed: 0};
+  const warning = "Counts may be incomplete";
+  const options = [];
   const sections = files.map((file, index) => {
     totals.added += file.added;
     totals.removed += file.removed;
@@ -561,17 +563,20 @@ function diffMarkup({diff, truncated}, panel) {
       // Forget superseded marks even if the user never checks the replacement before a revert.
       if (saved && !viewed) localStorage.removeItem(key);
     } catch { /* The diff remains usable when browser storage is blocked. */ }
+    const name = escapeHTML(file.name);
+    const option = `<option value="${index}">${name} (+${file.added} −${file.removed}${clipped ? " shown" : ""})</option>`;
+    // Keep the warning visible for long paths and the filename first for keyboard lookup.
+    options.push(clipped ? `<optgroup label="${warning}">${option}</optgroup>` : option);
     return `<details class="diff-file" id="diff-file-${index}"${viewed ? "" : " open"}>
-      <summary title="${escapeHTML(file.headers)}"><span class="mono">${escapeHTML(file.name)}</span>${diffStats(file)}
-        <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${escapeHTML(file.name)}"${viewed ? " checked" : ""}>Viewed</label>
+      <summary title="${escapeHTML(file.headers)}"><span class="mono">${name}</span>
+        ${clipped ? badge("partial", warning) : ""}${diffStats(file)}
+        <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${name}"${viewed ? " checked" : ""}>Viewed</label>
       </summary>
       <div class="task-diff">${file.rows}</div></details>`;
   });
   // Only a complete comparison proves that an omitted file is no longer changed.
   if (!partial) forgetAbsentViewedFiles(panel.viewPrefix, viewFiles);
   if (!diff) return '<p class="hint">No committed changes.</p>';
-  const options = files.map((file, index) =>
-    `<option value="${index}">${escapeHTML(file.name)} (+${file.added} −${file.removed})</option>`);
   return `${partial ? '<p class="hint">Showing a partial diff. Use Git to inspect the full comparison.</p>' : ""}
     <div class="diff-tools">
       <strong>${files.length} ${files.length === 1 ? "file" : "files"}${partial ? " shown" : ""}</strong>${diffStats(totals)}
