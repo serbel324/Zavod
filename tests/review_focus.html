@@ -38,7 +38,9 @@ async function exercise(markup, width) {
   let respond;
   const replies = [];
   win.fetch = (path, options) => {
-    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: [
+      {name: "Codex", buckets: [{windows: [{kind: "primary", minutes: 300, used_percent: 36, resets_at: 1800000000}]}]},
+    ]})});
     if (path === "/api/task-diff") {
       const diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new";
       return Promise.resolve({ok: true, json: () => ({diff})});
@@ -55,6 +57,7 @@ async function exercise(markup, width) {
     poll.resolve();
     return response.promise;
   };
+  const loaded = new Promise(resolve => win.addEventListener("load", resolve, {once: true}));
   doc.write(markup);
   doc.close();
 
@@ -67,8 +70,9 @@ async function exercise(markup, width) {
     check((detail?.id ?? null) === id, `Expected task #${id}, requested #${request.task}`);
     version++;
     const message = {id: version, speaker: "user", created: "2026-12-10 10:00:00", body: `Note ${version}`};
+    const waiting = tasks.flatMap(task => task.turns).filter(turn => turn.status === "waiting_input").length;
     respond({ok: true, json: () => ({version: String(version), repositories: ["/repo"], tasks, detail,
-      jobs: tasks[0].turns, thread: thread ?? [message], active: 0, counts: {queued: 0, waiting: 1}, config: {parallelism: 1}})});
+      jobs: tasks[0].turns, thread: thread ?? [message], active: 0, counts: {queued: 0, waiting}, config: {parallelism: 1}})});
     await poll.promise;
     check(new URLSearchParams(win.location.search).get("task") === (id === null ? null : String(id)),
       "Task URL did not follow navigation");
@@ -84,6 +88,7 @@ async function exercise(markup, width) {
   const reply = () => visible("[data-reply-task] textarea, [data-reply-task] input");
 
   await refresh(45);
+  await loaded;
   await doc.fonts.ready;
   check(!doc.querySelector("#task-queue").open, "Queue should start collapsed");
   click("#task-queue > summary");
@@ -196,9 +201,34 @@ async function exercise(markup, width) {
     visible(addMessage).focus();
     await refresh(11, messages);
     check(doc.activeElement === visible(addMessage), "Add message focus moved to the hidden task menu");
-    click("#waiting-count");
-    await refresh(4);
-    check(visible('[data-tab="overview"][aria-current="true"]'), "Waiting count should open the pending task");
+  } else {
+    check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
+    click(discussionTab);
+    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "discussion",
+      "Mobile discussion should open the selected task's thread and update its link");
+  }
+
+  const footer = visible(".quota-footer");
+  check(footer.scrollWidth <= footer.clientWidth && doc.documentElement.scrollWidth <= doc.documentElement.clientWidth,
+    "Horizontal overflow with pending input");
+  for (const selector of [".scheduler-link", "#waiting-count", ".quota-toggle"]) {
+    const control = visible(selector);
+    check(control, `Missing footer control ${selector}`);
+    const rect = control.getBoundingClientRect();
+    check(control.contains(doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)),
+      `Obscured footer control ${selector}`);
+  }
+  const waiting = visible("button#waiting-count");
+  check(waiting?.textContent === "1 waiting for input", "Expected a visible pending input count");
+  waiting.focus();
+  check(doc.activeElement === waiting && waiting.tabIndex === 0, "Waiting count should be keyboard accessible");
+  click("#waiting-count");
+  await refresh(4);
+  const overview = visible('[data-tab="overview"][aria-current="true"]');
+  check(overview && doc.activeElement === overview && new URLSearchParams(win.location.search).get("tab") === "overview",
+    "Waiting count should open and link to the pending task's overview");
+
+  if (width === 1024) {
     check(!visible(".quick-reply .hint"), "An empty reply should stay compact");
     reply().value = "Continue";
     reply().dispatchEvent(new win.Event("input", {bubbles: true}));
@@ -206,12 +236,11 @@ async function exercise(markup, width) {
     tasks[0].turns[0].stage = "human_design_review";
     await refresh(4);
     check(visible(".quick-reply .hint")?.textContent.includes("helper"), "A message asks the helper during design review");
-  } else {
-    check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
-    click(discussionTab);
-    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "discussion",
-      "Mobile discussion should open the selected task's thread and update its link");
   }
+  tasks[0].waiting_input = 0;
+  tasks[0].turns = [];
+  await refresh(4);
+  check(!visible("#waiting-count"), "Waiting count should disappear when input is no longer pending");
   check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
 
   async function press(key, prompt) {
@@ -230,6 +259,7 @@ async function exercise(markup, width) {
     input_request: {question: "Which format should we use?", options: ["Plain text", "JSON"]},
   }));
   tasks[0].turns = turns;
+  tasks[0].waiting_input = 1;
   click("#task-queue > summary");
   click('.queue [data-task="4"]');
   await refresh(4);
@@ -283,8 +313,9 @@ async function run() {
   if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
   const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
   await exercise(markup, 1024);
+  await exercise(markup, 700);
   await exercise(markup, 390);
-  result.textContent = "PASS Review focus at 1024 and 390 px";
+  result.textContent = "PASS Review focus at 1024, 700 and 390 px";
 }
 const result = document.getElementById("result");
 const timeout = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, keyboardCheck ? 120000 : 15000);

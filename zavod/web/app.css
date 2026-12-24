@@ -247,7 +247,7 @@ label.check { display: flex; align-items: center; gap: 9px }
   .panel-head, .panel-pad { padding: 12px }
   .repository-lists.with-pulls { grid-template-columns: minmax(0, 1fr) }
   .quota-footer { gap: 2px 6px; padding-inline: 6px }
-  .quota-window meter, #queued-count, #waiting-count { display: none }
+  .quota-window meter, #queued-count { display: none }
   #repository-picker summary { font-size: .8125rem }
 }
 @media (max-width: 520px) {
