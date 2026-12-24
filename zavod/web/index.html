@@ -12,14 +12,20 @@
 </head>
 <body>
   <main id="connect" class="connect">
-    <form id="login" class="login-card">
+    <div class="login-card">
       <div class="brand">Zavod</div>
-      <h1>Connect to your workspace</h1>
-      <label>Server token<input name="token" type="password" autocomplete="off" required></label>
-      <p class="hint">Use the token file shown when the server starts, or open this workspace with <code>python3 -m zavod ui</code>.</p>
-      <p id="login-error" class="error" role="alert"></p>
-      <button class="primary" type="submit">Connect</button>
-    </form>
+      <form id="login">
+        <h1>Connect to your workspace</h1>
+        <label>Server token<input name="token" type="password" autocomplete="off" required></label>
+        <p class="hint">Use the token file shown when the server starts, or open this workspace with <code>python3 -m zavod ui</code>.</p>
+        <p id="login-error" class="error" role="alert"></p>
+        <button class="primary" type="submit">Connect</button>
+      </form>
+      <div id="connecting" hidden>
+        <h1><span id="connection-status" role="status"></span></h1>
+        <button type="button" data-action="disconnect">Disconnect</button>
+      </div>
+    </div>
   </main>
   <div id="shell" class="shell" hidden>
     <header class="topbar">

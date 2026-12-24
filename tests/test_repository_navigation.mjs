@@ -19,6 +19,7 @@ function browserHistory(initialUrl) {
     listeners.get("popstate")?.({state: entries[index].state});
   };
   const history = {
+    get length() { return entries.length; },
     get state() { return entries[index].state; },
     replaceState(state, title, url = location.href) {
       location.href = new URL(url, location).href;
@@ -172,6 +173,8 @@ function mockWorkspace(repositories, tasks = [], {
   };
   const response = data => ({ok: true, json: async () => data});
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
+  element("#connect").hidden = false;
+  element("#shell").hidden = true;
   const login = element("#login");
   login.elements = {token: {value: "", focus() {}}};
   login.reset = () => { login.elements.token.value = ""; };
@@ -193,7 +196,16 @@ function mockWorkspace(repositories, tasks = [], {
       removeItem(key) { delete this[key]; },
     },
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, crypto, performance, setTimeout: callback => timers.push(callback),
+    AbortController, URL, URLSearchParams, crypto, performance,
+    setTimeout(callback, delay) {
+      const timer = {callback, delay};
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      const index = timers.indexOf(timer);
+      if (index !== -1) timers.splice(index, 1);
+    },
     FormData: function (form) {
       assert.equal(element("#fields").inert, false);
       return form;
@@ -333,7 +345,7 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(response({repository: repo}));
       }
       assert.equal(path, "/api/view");
-      return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal, headers}));
+      return new Promise((resolve, reject) => views.push({request: JSON.parse(body), resolve, reject, signal, headers}));
     },
   });
   const clickButton = dataset => click({button: 0, target: {
@@ -666,6 +678,103 @@ test("live Turns and Overview refreshes restore focus to the same task link", as
   assert.equal(document.activeElement, actions);
 });
 
+test("startup retries only the bookmarked view after a network failure and 503", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 4, title: "Repair storage", state: "active", repository, turns: [], issues: []};
+  const other = {...task, id: 5, title: "Default task"};
+  const url = "http://localhost/?task=4&tab=issues";
+  const workspace = mockWorkspace([repository], [task, other], {url});
+  const {element, views, storage, timers, requests, history, location} = workspace;
+  async function retryAfterFailure(attempt) {
+    await setImmediate();
+    assert.equal(storage.get("zavod.token"), "test-token");
+    assert.equal(element("#connect").hidden, false);
+    assert.equal(element("#shell").hidden, true);
+    assert.equal(element("#login").hidden, true);
+    assert.equal(element("#connecting").hidden, false);
+    assert.match(element("#connection-status").textContent, /Reconnecting/);
+    assert.equal(views.length, attempt);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].delay, 2000);
+    timers.shift().callback();
+    await setImmediate();
+    assert.equal(views.length, attempt + 1);
+  }
+  views[0].reject(new TypeError("Network unavailable"));
+  await retryAfterFailure(1);
+  views[1].resolve({ok: false, status: 503, json: async () => ({error: "Restarting"})});
+  await retryAfterFailure(2);
+  for (const {request, headers} of views) {
+    assert.equal(headers.Authorization, "Bearer test-token");
+    assert.deepEqual(request, {page: "tasks", task: 4, exact_task: true, repo: null, include_merged: false});
+  }
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "issues");
+  assert.equal(element("#connect").hidden, true);
+  assert.equal(element("#shell").hidden, false);
+  assert.equal(location.href, url);
+  assert.equal(history.length, 1);
+  assert.equal(timers.length, 0);
+  assert.deepEqual(requests, ["/api/view", "/api/view", "/api/view", "/api/provider-quotas", "/api/view"]);
+  assert.equal(views.at(-1).request.after, "instance-2");
+});
+
+test("a 401 during startup recovery clears the saved sign-in even without a JSON body", async () => {
+  const {views, timers, element, storage} = mockWorkspace([]);
+  views[0].resolve({ok: false, status: 408, json: async () => ({})});
+  await setImmediate();
+  timers.shift().callback();
+  await setImmediate();
+  views[1].resolve({ok: false, status: 401, json: async () => { throw new SyntaxError(); }});
+  await setImmediate();
+  assert.equal(storage.has("zavod.token"), false);
+  assert.equal(element("#connect").hidden, false);
+  assert.equal(element("#login").hidden, false);
+  assert.equal(element("#connecting").hidden, true);
+  assert.equal(timers.length, 0);
+});
+
+test("history navigation cancels a startup retry and ignores a late authentication failure", async () => {
+  const {views, timers, history, storage, renderView, location} = mockWorkspace([], [], {
+    url: "http://localhost/?task=4&tab=issues",
+  });
+  history.pushState(null, "", "?task=5&tab=turns");
+  history.back();
+  views.at(-1).resolve({ok: false, status: 429, json: async () => ({})});
+  await setImmediate();
+  assert.equal(timers.length, 1);
+  history.forward();
+  assert.equal(timers.length, 0);
+  assert.equal(views.at(-1).request.task, 5);
+  views[0].resolve({ok: false, status: 401, json: async () => ({error: "Unauthorized"})});
+  await renderView();
+  assert.equal(storage.get("zavod.token"), "test-token");
+  assert.equal(location.search, "?task=5&tab=turns");
+  assert.equal(history.length, 2);
+  assert.equal(views.length, 4);
+});
+
+test("disconnect cancels startup both during the delay and during the retry request", async () => {
+  for (const inFlight of [false, true]) {
+    const {views, timers, clickButton, element, storage, renderView} = mockWorkspace([]);
+    views[0].reject(new TypeError("Offline"));
+    await setImmediate();
+    assert.equal(timers.length, 1);
+    if (inFlight) {
+      timers.shift().callback();
+      await setImmediate();
+    }
+    await clickButton({action: "disconnect"});
+    assert.equal(views.at(-1).signal.aborted, true);
+    assert.equal(timers.length, 0);
+    if (inFlight) await renderView();
+    assert.equal(storage.has("zavod.token"), false);
+    assert.equal(element("#connect").hidden, false);
+    assert.equal(element("#login").hidden, false);
+    assert.equal(views.length, inFlight ? 2 : 1);
+  }
+});
+
 test("auth handoff preserves linked discussion for a merged task from a removed repository", async () => {
   const repository = "/checkouts/current";
   const current = {id: 6, title: "Current draft", state: "draft", repository, turns: []};
@@ -922,7 +1031,7 @@ test("Scheduler refreshes the running server after reconnect and preserves an un
   views.at(-1).resolve({ok: false, status: 503, json: async () => ({error: "Restarting"})});
   await setImmediate();
   assert.match(element("#notice").textContent, /Reconnecting/);
-  timers.shift()();
+  timers.shift().callback();
   await setImmediate();
   await renderView(undefined, [], {config: next});
 
