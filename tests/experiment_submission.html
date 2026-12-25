@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Experiment submission regression</title>
+<h1>Experiment submission regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open
+  <code>http://127.0.0.1:8000/tests/experiment_submission.html</code>.</p>
+<p>For native keyboard activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts.</p>
+<pre id="result">Running…</pre>
+<script>
+const keyboard = new URLSearchParams(location.search).has("keyboard");
+
+async function exercise(markup, width) {
+  let context = "initial load";
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px, ${context}: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 600;
+  frame.title = `Task board at ${width} px`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  const find = selector => doc.querySelector(selector);
+  const task = {id: 42, title: "Test", state: "delivered", experiments: 1, revision: "abcdef0123456789",
+    repository: "/repo", turns: [], issues: []};
+  const requests = [];
+  let submission;
+  let poll = Promise.withResolvers();
+  let respond;
+  const ok = data => Response.json(data);
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  win.fetch = async (path, options) => {
+    if (path === "/api/provider-quotas") return ok({providers: []});
+    if (path === "/api/view") {
+      const response = Promise.withResolvers();
+      respond = response.resolve;
+      poll.resolve();
+      return response.promise;
+    }
+    requests.push({path, body: JSON.parse(options.body)});
+    return submission.promise;
+  };
+  doc.write(markup);
+  doc.close();
+
+  let version = 0;
+  async function refresh(detail = task) {
+    await poll.promise;
+    poll = Promise.withResolvers();
+    respond(ok({version: String(++version), repositories: [task.repository], tasks: [detail], detail,
+      thread: [], counts: {queued: 0, waiting: 0}, config: {parallelism: 1}}));
+    await poll.promise;
+  }
+  await refresh();
+  await doc.fonts.ready;
+  check(win.innerWidth === width, "Wrong viewport width");
+  const dialog = find("#dialog");
+  const form = find("#editor");
+  const save = find("#save");
+  const alert = find("#form-error");
+  const values = () => JSON.stringify([...new win.FormData(form)]);
+  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  const open = () => find('[data-action="experiment"]').click();
+  const close = () => find('.dialog-foot [data-action="close"]').click();
+  const network = "Network error <offline> " + "x".repeat(900);
+  const rejection = "The delivered revision changed. Reopen the experiment form.";
+  let actions = 0;
+  for (const ydb of [false, true]) {
+    const target = ydb ? "ydb" : "local";
+    const path = ydb ? "/api/cluster-experiment" : "/api/experiment";
+    const scenario = ydb ? "UPDATE t SET n = n + 1;" : "Run the suite";
+    function start() {
+      open();
+      form.elements.deployment.value = target;
+      form.elements.deployment.dispatchEvent(new win.Event("change"));
+      save.click();
+      check(!form.checkValidity() && !alert.textContent && requests.length === actions, "Invalid form submitted");
+      find(`#${target}-experiment textarea`).value = scenario;
+      form.elements.pass_condition.value = "One change";
+      if (ydb) {
+        form.elements.slice.value = " pair ";
+        form.elements.min_hosts.value = "2";
+        form.elements.labels.value = "ssd, linux";
+      }
+      const entered = values();
+      submission = Promise.withResolvers();
+      save.focus();
+      actions++;
+      save.click();
+      // Repeated activation while the first request is pending must be ignored.
+      save.click();
+      check(save.disabled && requests.length === actions, `${target} should submit once`);
+      const request = requests.at(-1);
+      check(request.path === path && request.body.task === task.id && request.body.revision === task.revision &&
+        request.body.scenario === scenario && request.body.pass_condition === "One change", "Wrong experiment request");
+      check(ydb ? request.body.cluster.slice === "pair" && request.body.cluster.min_hosts === 2 &&
+        request.body.cluster.labels.join() === "ssd,linux" : !request.body.cluster, "Wrong cluster options");
+      return entered;
+    }
+
+    function invalidUtf8(fields) {
+      const bytes = new TextEncoder().encode(JSON.stringify({...task, ...fields}));
+      bytes[bytes.indexOf("?".charCodeAt(0))] = 0xff;
+      return new Response(bytes);
+    }
+    const malformed = (name, body) => [name, () => submission.resolve(ok(body)), "did not confirm"];
+    for (const [name, finish, detail] of [
+      ["network failure", () => submission.reject(new TypeError(network)), network],
+      ["502 HTML", () => submission.resolve(new Response("<html>Bad Gateway</html>",
+        {status: 502, statusText: "Bad Gateway"})), "Bad Gateway"],
+      ["504 JSON", () => submission.resolve(new Response('{"error":"Upstream timed out"}',
+        {status: 504, statusText: "Gateway Timeout"})), "Upstream timed out"],
+      ["invalid UTF-8 in title", () => submission.resolve(invalidUtf8({title: "?"})), "UTF-8"],
+      ["invalid UTF-8 in key", () => submission.resolve(invalidUtf8({"err?r": "Missing confirmation"})), "UTF-8"],
+      ["invalid JSON", () => submission.resolve(new Response('{"id":')), "JSON"],
+      malformed("null response", null),
+      malformed("array response", []),
+      malformed("empty object", {}),
+      malformed("task ID only", {id: task.id}),
+      malformed("wrong task", {...task, id: 43}),
+      malformed("wrong revision", {...task, revision: "newer"}),
+      malformed("draft task", {...task, state: "draft"}),
+      malformed("experiments disabled", {...task, experiments: 0}),
+      malformed("missing permission", {id: task.id, revision: task.revision, state: task.state}),
+      malformed("invalid permission", {...task, experiments: "0"}),
+      ["error in success response", () => submission.resolve(ok({error: "Missing confirmation"})), "Missing confirmation"],
+    ]) {
+      context = `${target} ${name}`;
+      const entered = start();
+      // A newer snapshot must not change the identity of the submitted experiment.
+      await refresh({...task, revision: "newer"});
+      finish();
+      await tick();
+      const link = alert.querySelector("a");
+      function checkRecovery() {
+        check(dialog.open && !save.disabled && values() === entered, "Lost form values or controls");
+        const message = alert.textContent;
+        check(alert.role === "alert" && message.includes(detail) && !alert.querySelector("offline") &&
+          /may already be scheduled.*task #42.*Turns.*abcdef012345.*before submitting again/.test(message),
+          `Missing ${target} recovery guidance or details`);
+        check(/Repeating this YDB query can change persistent data again/.test(message) === ydb, "Wrong YDB warning");
+        check(link && link.target === "_blank" && link.search === "?task=42&tab=turns" &&
+          link.tabIndex === 0 && doc.activeElement === link, "Turns link missing or lost keyboard focus");
+        const bounds = dialog.getBoundingClientRect();
+        const rect = link.getBoundingClientRect();
+        check(alert.getBoundingClientRect().top >= bounds.top && rect.bottom <= bounds.bottom &&
+          rect.width > 0 && dialog.scrollWidth <= dialog.clientWidth, "Recovery guidance clipped or overflowing");
+        check(requests.length === actions, "Unexpected automatic resubmission");
+      }
+      checkRecovery();
+      await refresh();
+      checkRecovery();
+      if (keyboard && detail === network) {
+        result.textContent = `Press Enter to check the ${target} Turns link at ${width} px.`;
+        result.scrollIntoView();
+        await new Promise(resolve => link.addEventListener("click", event => {
+          event.preventDefault();
+          if (event.isTrusted && event.detail === 0) resolve();
+        }));
+        result.textContent = "Running…";
+        checkRecovery();
+      }
+      close();
+    }
+
+    context = `${target} rejection`;
+    const entered = start();
+    submission.resolve({ok: false, status: 400, json: () => ({error: rejection})});
+    await tick();
+    check(dialog.open && alert.textContent === rejection && values() === entered && !save.disabled && requests.length === actions,
+      "Server rejection changed");
+    close();
+
+    context = `${target} success`;
+    start();
+    await refresh({...task, revision: "newer"});
+    submission.resolve(ok({...task, title: "Test \uFFFD", state: ydb ? "merged" : "delivered"}));
+    await tick();
+    check(!dialog.open && !alert.textContent, "Valid response did not close the dialog");
+    await refresh();
+    check(requests.length === actions, "Extra request after success");
+
+    context = `${target} late failure`;
+    start();
+    close();
+    open();
+    const focused = doc.activeElement;
+    submission.reject(new TypeError("Late failure"));
+    await tick();
+    await refresh();
+    check(dialog.open && !alert.textContent && doc.activeElement === focused && !save.disabled, "Changed a newer form");
+    close();
+    const late = find("#experiment-warnings [role=alert]");
+    check(late?.textContent.includes("Late failure") && late.querySelector("a").search === "?task=42&tab=turns",
+      "Lost the dismissed form's warning");
+    late.querySelector("button").click();
+    check(!late.isConnected && requests.length === actions, "Dismissal failed or repeated submission");
+  }
+  frame.remove();
+}
+
+const result = document.getElementById("result");
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  for (const width of [1280, 360]) await exercise(markup, width);
+  result.textContent = "PASS Local and YDB experiment submissions at 1280 and 360 px";
+}
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the board"; }, keyboard ? 120000 : 15000);
+run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timer));
+</script>
+</html>
