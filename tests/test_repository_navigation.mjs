@@ -61,6 +61,7 @@ function mockWorkspace(repositories, tasks = [], {
   const views = [];
   const drafts = [];
   const edits = [];
+  const deletions = [];
   const submissions = [];
   const diffs = [];
   const lineReviews = [];
@@ -279,6 +280,11 @@ function mockWorkspace(repositories, tasks = [], {
           resolve({ok: false, status: 409, json: async () => ({error: "Draft changed", conflicts, draft_guards})});
         }}));
       }
+      if (path === "/api/delete") {
+        const request = JSON.parse(body);
+        return new Promise(resolve => deletions.push({request,
+          finish: () => resolve(response({id: request.task})), reject: error => resolve(failure(error))}));
+      }
       if (path === "/api/enable-auto-merge") {
         const {task: id} = JSON.parse(body);
         const task = tasks.find(candidate => candidate.id === id);
@@ -373,7 +379,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
-    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
+    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips, deletions,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -3625,6 +3631,70 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#content").innerHTML, /<dt>Automatic merge<\/dt><dd class="mono">Enabled<\/dd>/);
   await clickButton({action: "edit"});
   assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
+});
+
+test("Delete task keeps the reviewed draft version through live edits, submission and delayed rejection", async () => {
+  const repository = "/source";
+  for (const submitted of [false, true]) {
+    const draft = {id: 4, title: "Original draft", repository, state: "draft", draft_version: 7, turns: []};
+    const tasks = [draft];
+    const {element, clickButton, submitForm, renderView, deletions, views} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({action: "delete"});
+    assert.match(element("#fields").innerHTML, /Original draft/);
+    // An edit reaches the open dialog via polling. Submission wins while the request is in flight.
+    if (!submitted) {
+      tasks[0] = {...draft, title: "Edited draft", draft_version: 8};
+      await renderView();
+    }
+    const pending = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[0].request, {task: 4, expected_draft_version: 7});
+    if (submitted) tasks[0] = {...draft, state: "active", draft_version: undefined};
+    const error = "The draft changed or was submitted. Close this dialog and review the current task.";
+    deletions[0].reject(error);
+    await pending;
+    assert.equal(views.at(-1).request.after, undefined);
+    await renderView();
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#form-error").textContent, error);
+    assert.match(element("#fields").innerHTML, /Original draft/);
+    const repeated = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[1].request, deletions[0].request);
+    deletions[1].reject(error);
+    await repeated;
+    await renderView();
+    await clickButton({action: "close"});
+    assertTaskDetail({element}, tasks[0].title, "overview");
+    await clickButton({action: "delete"});
+    assert.equal(element("#form-error").textContent, "");
+    const fresh = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[2].request, submitted
+      ? {task: 4, expected_submitted: true} : {task: 4, expected_draft_version: 8});
+    deletions[2].finish();
+    await fresh;
+    assert.equal(element("#dialog").open, false);
+  }
+});
+
+test("Delete task guards an unchanged draft and never falls back to unguarded deletion without a version", async () => {
+  const repository = "/source";
+  for (const draft_version of [1, undefined]) {
+    const draft = {id: 1, title: "Unchanged", repository, state: "draft", draft_version, turns: []};
+    const {element, clickButton, submitForm, renderView, deletions} = mockWorkspace([repository], [draft]);
+    await renderView();
+    await clickButton({action: "delete"});
+    const pending = submitForm({}, element("#save"));
+    if (draft_version) {
+      assert.deepEqual(deletions[0].request, {task: 1, expected_draft_version: 1});
+      deletions[0].finish();
+    }
+    await pending;
+    assert.equal(element("#dialog").open, !draft_version);
+    if (!draft_version) {
+      assert.equal(deletions.length, 0);
+      assert.match(element("#form-error").textContent, /Refresh and review/);
+    }
+  }
 });
 
 test("two draft editors retain their opening values through polls, conflicts and explicit reconciliation", async () => {

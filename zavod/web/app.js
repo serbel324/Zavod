@@ -2815,10 +2815,21 @@ function handleAction(id) {
       ${autoMergeWarning}`, "Enable automatic merge", () => api("enable-auto-merge", {task}));
   }
   if (id === "delete") {
-    return modal(`Delete task #${task}?`, `<p>${escapeHTML(view.detail.title)}</p>
+    const draft = view.detail.state === "draft";
+    const draftVersion = view.detail.draft_version;
+    return modal(`Delete task #${task}?`, `<p class="prose">${escapeHTML(view.detail.title)}</p>
       <p class="hint">This permanently deletes the discussion, issues and turns. Running turns will stop.
-      You can still access any Git branch and worktree on the server.</p>`, "Delete task", async () => {
-        await api("delete", {task});
+      You can still access any Git branch and worktree on the server.</p>`, "Delete task",
+      async (form, submitter, isCurrent) => {
+        if (draft && !Number.isSafeInteger(draftVersion)) {
+          throw new Error("Cannot verify this draft. Refresh and review the task before deleting it.");
+        }
+        try {
+          await api("delete", draft ? {task, expected_draft_version: draftVersion} : {task, expected_submitted: true});
+        } catch (error) {
+          if (draft && isCurrent()) refreshView();
+          throw error;
+        }
         taskSubmissions.delete(task);
         replyDrafts.delete(task);
       });

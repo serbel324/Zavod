@@ -126,6 +126,9 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(self.rfile.read(size))
             if not isinstance(data, dict):
                 raise Invalid("Request must be a JSON object")
+            # Old tabs reconnect after a restart. CLI requests to the same routes
+            # lack the browser-supplied fetch headers.
+            browser = any(name in self.headers for name in ("Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode"))
             if self.path == "/api/view":
                 result = self.server.service.view(data)
                 if result.get("detail") and result["detail"]["state"] == "draft":
@@ -135,12 +138,14 @@ class Handler(BaseHTTPRequestHandler):
                 decode_draft_priority(data)
                 decode_draft_priority(data.get("expected"))
                 result = encode_draft_priority(self.server.service.command("edit-draft", data))
-            elif self.path == "/api/edit" and any(name in self.headers for name in
-                                                  ("Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode")):
-                # Tabs running the old client reconnect after a restart. The CLI
-                # uses this same route without browser-supplied fetch headers.
+            elif self.path == "/api/edit" and browser:
                 raise Invalid("This editor is out of date. Copy your unsaved changes, reload the page, "
                               "then reopen the draft and compare before saving.")
+            elif (self.path == "/api/delete" and browser
+                  and "expected_draft_version" not in data and "expected_submitted" not in data):
+                # The task may have been submitted since the old tab opened its dialog.
+                raise Invalid("This confirmation is out of date. Close the dialog, reload the page, "
+                              "and review the current task before choosing Delete task again.")
             elif self.path == "/api/restart":
                 self.server.restart_requested = True
                 self.server.shutdown()

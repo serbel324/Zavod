@@ -187,6 +187,8 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
                                WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "draft_version" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN draft_version INTEGER NOT NULL DEFAULT 1")
             if "finding" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN finding INTEGER REFERENCES findings")
                 self.db.execute("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
@@ -857,8 +859,10 @@ class Store:
                          if task[key] != value and not draft_matches(task[key], expected[key])}
             if conflicts:
                 raise DraftConflict(conflicts)
-        for key, value in values.items():
-            self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
+        if any(task[key] != value for key, value in values.items()):
+            assignments = ",".join(f"{key}=?" for key in values)
+            self.db.execute(f"UPDATE tasks SET {assignments},draft_version=draft_version+1 WHERE id=?",
+                            (*values.values(), task["id"]))
 
     def job(self, job_id):
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
@@ -1084,6 +1088,20 @@ class Store:
         self.enqueue(task_id, stage, revision, request)
         return self.job(turn["id"])
 
+    def draft_version(self, task_id):
+        return self.one("SELECT draft_version FROM tasks WHERE id=?", task_id)["draft_version"]
+
+    def task_for_deletion(self, data):
+        task = self.command_task(data)
+        if "expected_submitted" in data and (data["expected_submitted"] is not True or task["state"] == "draft"):
+            raise Invalid("Expected a submitted task. Refresh and review the current task before deleting it.")
+        if "expected_draft_version" in data:
+            expected = integer(data["expected_draft_version"], "expected_draft_version")
+            if task["state"] != "draft" or self.draft_version(task["id"]) != expected:
+                raise Invalid("The draft changed or was submitted. Close this dialog, review the current task, "
+                              "then choose Delete task again.")
+        return task["id"]
+
     def delete_task(self, task_id):
         prorab.task_event(self, task_id, "deleted")
         self.db.execute("UPDATE findings SET status='deleted' WHERE task=?", (task_id,))
@@ -1174,13 +1192,15 @@ class Store:
             if outcome != "queued":
                 raise Invalid("Only a failed turn can be retried")
             return self.job(job["id"])
+        if cmd == "delete":
+            return self.delete_task(self.task_for_deletion(data))
         task = self.command_task(data)
         task_id = task["id"]
-        if cmd == "delete":
-            return self.delete_task(task_id)
         if cmd == "skip-experiment":
             return self.skip_experiment(task_id, data)
         if cmd == "show":
+            if task["state"] == "draft":
+                task["draft_version"] = self.draft_version(task_id)
             return {**task, "author_report": self.author_report(task_id, task["revision"]),
                     "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":

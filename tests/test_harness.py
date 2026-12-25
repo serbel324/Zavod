@@ -814,6 +814,45 @@ class Harness(unittest.TestCase):
         cli = self.post("edit", headers={"User-Agent": "Python-urllib/3.10"}, task=task, criteria="CLI")
         self.assertEqual(cli, {**current, "criteria": "CLI"})
 
+    def test_legacy_browser_delete_after_restart_preserves_changed_and_submitted_drafts(self):
+        edited = self.post("draft", title="Parser")["id"]
+        submitted = self.post("draft", title="Compiler")["id"]
+        self.close_store()
+        self.open_store()
+        browser = {"Origin": "http://localhost:8765"}
+        for task in (edited, submitted):
+            opening = self.post("view", headers=browser, task=task)["detail"]
+            if task == submitted:
+                self.post("submit", task=task)
+            else:
+                self.post("edit", task=task, criteria="Keep this change")
+            before = self.post("view", task=task)
+            # The old tab sends only the ID, even if submission won the race.
+            for headers in (browser, {"Origin": "null"}, {"Sec-Fetch-Site": "same-origin"},
+                            {"Sec-Fetch-Mode": "cors"}):
+                with self.subTest(task=task, headers=headers):
+                    error = self.post("delete", 400, headers=headers, task=task)
+                    self.assertIn("reload", error["error"])
+                    self.assertIn("review", error["error"])
+            self.post("delete", 400, headers=browser, task=task, expected_draft_version=opening["draft_version"])
+            if task == edited:
+                self.post("delete", 400, headers=browser, task=task, expected_submitted=True)
+                guard = {"expected_draft_version": before["detail"]["draft_version"]}
+            else:
+                self.post("delete", 400, headers=browser, task=task, expected_submitted=False)
+                guard = {"expected_submitted": True}
+            self.assertEqual(self.post("view", task=task), before)
+            self.assertEqual(self.post("delete", headers=browser, task=task, **guard), {"id": task})
+
+    def test_browser_draft_delete_and_unguarded_cli_and_api_delete(self):
+        browser = {"Sec-Fetch-Site": "same-origin"}
+        task = self.post("draft", title="Unchanged")["id"]
+        version = self.post("view", headers=browser, task=task)["detail"]["draft_version"]
+        self.assertEqual(self.post("delete", headers=browser, task=task, expected_draft_version=version), {"id": task})
+        for headers in ({}, {"User-Agent": "Python-urllib/3.10"}):
+            task = self.post("draft", title="Unguarded")["id"]
+            self.assertEqual(self.post("delete", headers=headers, task=task), {"id": task})
+
     def test_large_draft_comparisons_fit_compatible_saves_and_recheck_reviewed_text(self):
         task = self.post("draft", title="Parser")["id"]
         originals = {key: char * (800 * 1024) for key, char in (("description", "D"), ("criteria", "C"))}
@@ -11030,6 +11069,64 @@ signal.pause()
             self.assertEqual(store.config()["repository"], str(self.repo))
         finally:
             store.db.close()
+
+    def test_stale_draft_delete_preserves_edits_submission_and_running_turns(self):
+        for submit in (False, True):
+            with self.subTest(submit=submit):
+                task = self.cmd("draft", title="Review deletion")["id"]
+                version = self.service.view({"task": task})["detail"]["draft_version"]
+                if submit:
+                    self.cmd("submit", task=task)
+                else:
+                    self.cmd("helper", task=task, message="Review the new criteria")
+                    self.cmd("edit-draft", task=task, criteria="Keep this change", expected={"criteria": ""})
+                with self.store.db:
+                    job = self.store.claim(1)
+                control = Control()
+                self.service.active[job["id"]] = (job, control)
+                before = self.service.view({"task": task})
+                self.assertTrue(before["thread"])
+                with self.assertRaisesRegex(Invalid, "review the current task"):
+                    self.cmd("delete", task=task, expected_draft_version=version)
+                self.assertFalse(control.stopped)
+                self.assertEqual(self.service.view({"task": task}), before)
+
+                guard = {} if submit else {"expected_draft_version": before["detail"]["draft_version"]}
+                self.assertEqual(self.cmd("delete", task=task, **guard), {"id": task})
+                self.assertTrue(control.stopped)
+                del self.service.active[job["id"]]
+                self.assertEqual(self.store.chat(task), [])
+
+    def test_draft_delete_detects_reverted_helper_edit_across_restart(self):
+        task = self.cmd("draft", title="Review helper change")["id"]
+        version = self.cmd("show", task=task)["draft_version"]
+        self.cmd("helper", task=task, message="Update criteria")
+        with self.store.db:
+            job = self.store.claim(1)
+            self.store.finish(job, {"action": "edit_draft", "message": "Updated criteria",
+                                    "draft_changes": {"criteria": "New"}}, None, draft_snapshot=self.store.task(task))
+        helper_version = self.cmd("show", task=task)["draft_version"]
+        self.assertNotEqual(helper_version, version)
+        self.cmd("edit", task=task, criteria="")
+        self.close_store()
+        self.open_store()
+        for stale in (version, helper_version):
+            with self.assertRaises(Invalid):
+                self.store.command("delete", {"task": task, "expected_draft_version": stale}, self.ws)
+        self.assertEqual(self.cmd("delete", task=task), {"id": task})
+
+    def test_draft_delete_accepts_unchanged_version_and_rejects_malformed_guards(self):
+        task = self.cmd("draft", title="Unchanged")["id"]
+        version = self.service.view({"task": task})["detail"]["draft_version"]
+        self.cmd("edit", task=task, title="Unchanged", auto_merge=False)
+        with self.assertRaises(DraftConflict):
+            self.cmd("edit-draft", task=task, title="Other", expected={"title": "Older"})
+        self.cmd("edit-draft", task=task, title="Unchanged", expected={"title": "Older"})
+        self.cmd("draft", title="Unrelated")
+        for invalid in (None, True, str(version)):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.cmd("delete", task=task, expected_draft_version=invalid)
+        self.assertEqual(self.cmd("delete", task=task, expected_draft_version=version), {"id": task})
 
     def test_delete_discards_task_history_and_reserves_ids_across_restart(self):
         keep = self.cmd("draft", title="keep")
