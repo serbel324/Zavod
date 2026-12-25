@@ -29,7 +29,7 @@ class CliTest(unittest.TestCase):
                    for result in responses]
         return self.run_http(*args, responses=replies, commands=commands)
 
-    def run_http(self, *args, responses, commands=None, env=None):
+    def run_http(self, *args, responses, commands=None, env=None, expected_url=""):
         stdout, stderr = BytesIO(), StringIO()
         with (patch.dict("os.environ", env or {"ZAVOD_TOKEN": "test-token"}),
               patch("zavod.__main__.urllib.request.urlopen", side_effect=responses) as urlopen,
@@ -38,13 +38,15 @@ class CliTest(unittest.TestCase):
             code = main(args)
             text = stdout.getvalue().decode()
         if commands is not None:
-            self.assertEqual([call.args[0].selector for call in urlopen.call_args_list],
-                             [f"/api/{name}" for name in commands])
-            for call in urlopen.call_args_list:
-                self.assertEqual(call.args[0].get_header("Authorization"), "Bearer test-token")
+            requests = [call.args[0] for call in urlopen.call_args_list]
+            self.assertEqual([request.full_url if expected_url else request.selector for request in requests],
+                             [f"{expected_url}/api/{name}" for name in commands])
+            for request in requests:
+                self.assertEqual(request.get_header("Authorization"), "Bearer test-token")
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, text, stderr.getvalue(), bodies
 
+    @patch.dict("os.environ", clear=True)
     def test_draft_lost_confirmation_guides_recovery_without_replaying(self):
         for options in ([], ["--json"]):
             for response, repo, listing in [
@@ -62,6 +64,44 @@ class CliTest(unittest.TestCase):
                     self.assertIn("before retrying", stderr.lower())
                     self.assertIn(f"`python3 -m zavod {listing}`", stderr)
                     self.assertIn("python3 -m zavod show TASK_ID", stderr)
+
+    @patch.dict("os.environ", clear=True)
+    def test_draft_recovery_commands_reuse_connection_and_repository(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "server's token"
+            token_file.write_text("test-token\n")
+            repo = "/team's repo"
+            url = "https://example.test:9876/team's"
+            default = "http://127.0.0.1:8765"
+            for mode in ([], ["--json"]):
+                for server, use_file in ((url, False), (None, True), (url, True), (default, True)):
+                    with self.subTest(mode=mode, server=server, use_file=use_file):
+                        env = {"ZAVOD_TOKEN": "test-token"}
+                        options = []
+                        if server:
+                            env["ZAVOD_URL"] = "https://other.test"
+                            options.extend(["--url", server + "/"])
+                        if use_file:
+                            env.update(ZAVOD_TOKEN="", ZAVOD_TOKEN_FILE=str(Path(directory) / "missing"))
+                            options.extend(["--token-file", str(token_file)])
+                        code, stdout, stderr, bodies = self.run_http(
+                            *mode, *options, "draft", "Fix", "--repo", repo, responses=[TimeoutError()],
+                            commands=["draft"], env=env, expected_url=server or default)
+                        self.assertEqual((code, stdout, bodies), (1, "", [{"title": "Fix", "repo": repo}]))
+                        self.assertIn("draft may already exist", stderr)
+                        self.assertNotIn("test-token", stderr)
+                        listing, show = (shlex.split(command) for command in stderr.split("`")[1::2])
+                        self.assertEqual(show[-1], "TASK_ID")
+                        show[-1] = "8"
+                        for args, command, response, body in (
+                            (listing, "list", b"[]", {"repo": repo, "include_merged": False}),
+                            (show, "show", b'{"id": 8}', {"task": 8}),
+                        ):
+                            self.assertEqual(args[:3], ["python3", "-m", "zavod"])
+                            code, _, error, bodies = self.run_http(
+                                *args[3:], responses=[BytesIO(response)], commands=[command],
+                                env=env, expected_url=server or default)
+                            self.assertEqual((code, error, bodies), (0, "", [body]))
 
     def test_draft_success_and_rejection_preserve_output(self):
         task = {"id": 8, "title": "Fix", "state": "draft"}
