@@ -67,6 +67,7 @@ function openLocation() {
   const handoffToken = new URLSearchParams(location.hash.slice(1)).get("token");
   if (handoffToken && handoffToken !== token) {
     pendingRepositoryStatuses.clear();
+    $("#draft-recoveries").innerHTML = "";
     clearReviewMessages();
     token = handoffToken;
   }
@@ -101,14 +102,15 @@ async function api(command, data, signal) {
     headers: {"Authorization": `Bearer ${token}`, "Content-Type": "application/json"},
     body: JSON.stringify(data),
   });
-  if (response.ok && (command === "experiment" || command === "cluster-experiment")) {
+  if (response.ok && ["draft", "experiment", "cluster-experiment"].includes(command)) {
     // Response.json() silently replaces malformed UTF-8, even in confirmation keys.
     const bytes = await response.arrayBuffer();
     let text;
     try {
       text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
     } catch (error) {
-      throw new Error(`Invalid UTF-8 in experiment response: ${error.message}`);
+      const kind = command === "draft" ? "draft" : "experiment";
+      throw new Error(`Invalid UTF-8 in ${kind} response: ${error.message}`);
     }
     return JSON.parse(text);
   }
@@ -124,6 +126,11 @@ async function api(command, data, signal) {
   error.conflicts = result?.conflicts;
   error.draftGuards = result?.draft_guards;
   throw error;
+}
+
+function isUncertainWrite(error) {
+  // The response can be lost, unreadable or timed out by a gateway after Zavod commits.
+  return !error.status || error.status === 502 || error.status === 504;
 }
 
 function notice(message = "") {
@@ -143,6 +150,7 @@ function disconnect(message = "") {
   taskRoute = null;
   displayedDraftSettings = null;
   taskSubmissions.clear();
+  $("#draft-recoveries").innerHTML = "";
   replyDrafts.clear();
   clearReviewMessages();
   discussionHidden = false;
@@ -1870,6 +1878,28 @@ function draftRef(value) {
   return value.trim() || null;
 }
 
+function offerDraftRecovery(error) {
+  // Keep each dismissed attempt outside the poll's transient notice and the shared editor.
+  const {draftForm, message} = error;
+  const entry = document.createElement("div");
+  entry.className = "panel-pad";
+  entry.innerHTML = `<p class="error">${escapeHTML(message)}</p>
+    <div class="actions"><button type="button">Reopen draft form</button>
+      <button type="button">Discard form</button></div>`;
+  const [reopen, discard] = entry.querySelectorAll("button");
+  reopen.addEventListener("click", () => {
+    taskForm(false);
+    for (const field of $("#fields").querySelectorAll("[name]")) {
+      if (field.type === "checkbox") field.checked = draftForm.has(field.name);
+      else field.value = draftForm.get(field.name);
+    }
+    entry.remove();
+    showEditorError(error, true);
+  });
+  discard.addEventListener("click", () => entry.remove());
+  $("#draft-recoveries").append(entry);
+}
+
 function taskForm(edit) {
   const task = edit ? view.detail : {experiments: true};
   const displayed = {...task, design: Boolean(task.design), experiments: Boolean(task.experiments),
@@ -1924,7 +1954,18 @@ function taskForm(edit) {
     let result;
     try {
       result = edit ? await api("edit-draft", {...values, task: task.id, expected}) : await api("draft", values);
+      if (!edit && (!Number.isSafeInteger(result?.id) || result.id < 1 || result.repository !== values.repo)) {
+        throw new Error("The server response did not identify the new draft in the selected repository.");
+      }
     } catch (error) {
+      if (!edit && isUncertainWrite(error)) {
+        const title = values.title.trim() ? `“${values.title}”` :
+          "a title generated from the first nonblank line of your description";
+        const recovery = new Error(`The draft may already exist. Before trying again, open Zavod in another tab and select ` +
+          `${values.repo}. Check the task list (Tasks → Queue) for ${title}.\n\n${error.message}`);
+        recovery.draftForm = form;
+        throw recovery;
+      }
       if (edit && isCurrent() && error.status === 409 && error.conflicts) {
         conflicts = {...conflicts, ...error.conflicts};
         // A later conflict can replace a long saved value with short text or vice versa.
@@ -1978,8 +2019,7 @@ async function scheduleExperiment(request) {
     }
   } catch (error) {
     if (session !== token) return;
-    // A gateway can lose the response or time out after Zavod queues the experiment.
-    if (error.status && error.status !== 502 && error.status !== 504) throw error;
+    if (!isUncertainWrite(error)) throw error;
     const warning = new Error(`The experiment may already be scheduled for task #${request.task}. ` +
       `Check Turns for a matching experiment at revision ${request.revision.slice(0, 12)} before submitting again.` +
       (ydb ? " Repeating this YDB query can change persistent data again." : ""));
@@ -3182,11 +3222,19 @@ $("#merged-filter").addEventListener("change", () => {
 
 $("#dialog").addEventListener("cancel", () => discardReviewMessage(reviewMessageKey));
 
+function showEditorError({message, status}, isNewTask) {
+  const feedback = $("#form-error");
+  feedback.textContent = message;
+  if (isNewTask || status === 409) feedback.focus();
+  if (isNewTask) feedback.scrollIntoView({block: "start"});
+}
+
 $("#editor").addEventListener("submit", async event => {
   event.preventDefault();
   const dialog = $("#dialog");
   if ($("#save").disabled) return;
   const isNewTask = !$("#submit-task").hidden;
+  const sessionToken = token;
   const editor = submitEditor;
   if (!editor) return dialog.close();
   // A dismissed request can finish after the user opens a different form.
@@ -3202,8 +3250,9 @@ $("#editor").addEventListener("submit", async event => {
     if (error.experimentTask) {
       showExperimentWarning(error, isCurrent());
     } else if (isCurrent()) {
-      $("#form-error").textContent = error.message;
-      if (error.status === 409) $("#form-error").focus();
+      showEditorError(error, isNewTask);
+    } else if (error.draftForm) {
+      if (sessionToken === token) offerDraftRecovery(error);
     } else notice(error.message);
   } finally {
     if (submitEditor === editor) setEditorPending(false);
