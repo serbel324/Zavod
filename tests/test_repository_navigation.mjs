@@ -197,7 +197,7 @@ function mockWorkspace(repositories, tasks = [], {
       removeItem(key) { delete this[key]; },
     },
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, crypto, performance,
+    AbortController, URL, URLSearchParams, TextDecoder, crypto, performance,
     setTimeout(callback, delay) {
       const timer = {callback, delay};
       timers.push(timer);
@@ -235,7 +235,13 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(error ? failure(error) : response({}));
       }
       if (["add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup", "experiment", "cluster-experiment"].includes(path.slice(5))) {
-        clusterWrites.push([path, JSON.parse(body)]);
+        const request = JSON.parse(body);
+        clusterWrites.push([path, request]);
+        if (request.task) {
+          const task = tasks.find(item => item.id === request.task);
+          if (task.revision !== request.revision) return Promise.resolve(failure("The delivered revision changed. Reopen the experiment form."));
+          return Promise.resolve(Response.json(task));
+        }
         return Promise.resolve(response({}));
       }
       if (path === "/api/prorab") {
@@ -1341,6 +1347,7 @@ test("experiment target defaults to local and YDB takes literal YQL on one or mo
   assert.match(fields, /id="ydb-experiment" hidden disabled.*ydbd_slice.*YQL query.*min="1" name="min_hosts" value="1"/s);
   assert.doesNotMatch(fields, /bare-metal|Podman|\.zavod\/experiment/i);
   await submitForm({deployment: "local", scenario: "Run tests", pass_condition: "pass"}, element("#save"));
+  assert.equal(element("#dialog").open, false);
   await renderView();
   await clickButton({action: "experiment"});
   const change = element("#fields #experiment-target").listeners.get("change");
@@ -1354,6 +1361,7 @@ test("experiment target defaults to local and YDB takes literal YQL on one or mo
   }
   const scenario = 'SELECT "one";\nSELECT "two";';
   await submitForm({deployment: "ydb", slice: "pair", scenario, pass_condition: "two results", min_hosts: "1", labels: ""}, element("#save"));
+  assert.equal(element("#dialog").open, false);
   assert.deepEqual(clusterWrites, [
     ["/api/experiment", {task: 5, revision: "pinned", scenario: "Run tests", pass_condition: "pass"}],
     ["/api/cluster-experiment", {task: 5, revision: "pinned", scenario, pass_condition: "two results",
@@ -1372,6 +1380,8 @@ test("distributed requests retain the displayed commit and show cluster waits wi
   task.revision = "later";
   await renderView();
   await submitForm({deployment: "ydb", scenario: "SELECT 1;", pass_condition: "one", min_hosts: "3", labels: " ssd "}, element("#save"));
+  assert.equal(element("#form-error").textContent, "The delivered revision changed. Reopen the experiment form.");
+  await clickButton({action: "close"});
   assert.deepEqual(clusterWrites, [["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "SELECT 1;",
     pass_condition: "one", cluster: {deployment: "ydb", min_hosts: 3, labels: ["ssd"]}}]]);
   await clickButton({page: "turns"});

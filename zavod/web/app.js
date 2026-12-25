@@ -101,6 +101,17 @@ async function api(command, data, signal) {
     headers: {"Authorization": `Bearer ${token}`, "Content-Type": "application/json"},
     body: JSON.stringify(data),
   });
+  if (response.ok && (command === "experiment" || command === "cluster-experiment")) {
+    // Response.json() silently replaces malformed UTF-8, even in confirmation keys.
+    const bytes = await response.arrayBuffer();
+    let text;
+    try {
+      text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
+    } catch (error) {
+      throw new Error(`Invalid UTF-8 in experiment response: ${error.message}`);
+    }
+    return JSON.parse(text);
+  }
   if (response.ok) return response.json();
   let result;
   try {
@@ -148,6 +159,7 @@ function disconnect(message = "") {
   $("#shell").hidden = true;
   for (const popup of document.querySelectorAll("details[data-popup][open]")) popup.open = false;
   $("#content").innerHTML = "";
+  $("#experiment-warnings").textContent = "";
   $("#connect").hidden = false;
   $("#connecting").hidden = true;
   $("#login").hidden = false;
@@ -1953,6 +1965,56 @@ function clusterLabels(form) {
   return form.get("labels").split(",").map(label => label.trim()).filter(Boolean);
 }
 
+async function scheduleExperiment(request) {
+  const ydb = Boolean(request.cluster);
+  const session = token;
+  try {
+    // Both commands return the task as it was when the turn was queued.
+    const result = await api(ydb ? "cluster-experiment" : "experiment", request);
+    if (result?.id !== request.task || result.revision !== request.revision ||
+        !hasApprovedRevision(result) || ![1, true].includes(result.experiments) || result.error) {
+      const detail = typeof result?.error === "string" && result.error;
+      throw new Error(detail || "The response did not confirm the requested task and revision.");
+    }
+  } catch (error) {
+    if (session !== token) return;
+    // A gateway can lose the response or time out after Zavod queues the experiment.
+    if (error.status && error.status !== 502 && error.status !== 504) throw error;
+    const warning = new Error(`The experiment may already be scheduled for task #${request.task}. ` +
+      `Check Turns for a matching experiment at revision ${request.revision.slice(0, 12)} before submitting again.` +
+      (ydb ? " Repeating this YDB query can change persistent data again." : ""));
+    warning.experimentTask = request.task;
+    warning.detail = error.message;
+    throw warning;
+  }
+}
+
+function showExperimentWarning(warning, current) {
+  // A dismissed form's response must survive polling without overwriting a newer dialog.
+  const alert = current ? $("#form-error") : document.createElement("p");
+  alert.textContent = warning.message + " ";
+  const link = document.createElement("a");
+  link.href = taskUrl(warning.experimentTask, "turns");
+  link.target = "_blank";
+  link.rel = "opener"; // Let this same-origin tab inherit the session without putting the token in the URL.
+  link.textContent = "Open Turns in a new tab";
+  alert.append(link);
+  if (warning.detail) alert.append("\n" + warning.detail);
+  if (current) {
+    link.focus();
+    alert.scrollIntoView({block: "start"});
+  } else {
+    alert.className = "error panel-pad";
+    alert.setAttribute("role", "alert");
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.textContent = "Dismiss";
+    dismiss.onclick = () => alert.remove();
+    alert.append(" ", dismiss);
+    $("#experiment-warnings").append(alert);
+  }
+}
+
 function experimentForm({id: task, revision}) {
   const fields = `<label>Run on<select id="experiment-target" name="deployment">
       <option value="local">Local</option><option value="ydb">YDB cluster</option>
@@ -1970,11 +2032,12 @@ function experimentForm({id: task, revision}) {
     ${field("pass_condition", "Pass condition", "", "textarea", true)}`;
   modal("Schedule experiment", fields, "Schedule experiment", form => {
     const request = {task, revision, scenario: form.get("scenario"), pass_condition: form.get("pass_condition")};
-    if (form.get("deployment") !== "ydb") return api("experiment", request);
-    const cluster = {deployment: "ydb", min_hosts: Number(form.get("min_hosts")), labels: clusterLabels(form)};
-    const slice = form.get("slice")?.trim();
-    if (slice) cluster.slice = slice;
-    return api("cluster-experiment", {...request, cluster});
+    if (form.get("deployment") === "ydb") {
+      request.cluster = {deployment: "ydb", min_hosts: Number(form.get("min_hosts")), labels: clusterLabels(form)};
+      const slice = form.get("slice")?.trim();
+      if (slice) request.cluster.slice = slice;
+    }
+    return scheduleExperiment(request);
   });
   $("#fields #experiment-target").addEventListener("change", ({target}) => {
     const ydb = target.value === "ydb";
@@ -3136,7 +3199,9 @@ $("#editor").addEventListener("submit", async event => {
     if (current) dialog.close();
     if (current || !isNewTask) refreshView();
   } catch (error) {
-    if (isCurrent()) {
+    if (error.experimentTask) {
+      showExperimentWarning(error, isCurrent());
+    } else if (isCurrent()) {
       $("#form-error").textContent = error.message;
       if (error.status === 409) $("#form-error").focus();
     } else notice(error.message);
