@@ -15,12 +15,13 @@ import webbrowser
 from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer, nonempty
 
 
+DEFAULT_URL = "http://127.0.0.1:8765"
 MERGE_REASON_LIMIT = 120
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765"))
+    cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", DEFAULT_URL))
     cli.add_argument("--token-file", type=Path)
     cli.add_argument("--json", action="store_true", help="Machine-readable output")
     commands = cli.add_subparsers(dest="command", required=True)
@@ -382,6 +383,16 @@ def http_error_detail(error):
         error.close()
 
 
+def recovery_prefix(url, token_file):
+    prefix = "python3 -m zavod"
+    if url is not None:
+        prefix += f" --url {shlex.quote(url)}"
+    if token_file is not None:
+        separator = "=" if str(token_file).startswith("-") else " "
+        prefix += f" --token-file{separator}{shlex.quote(str(token_file))}"
+    return prefix
+
+
 def request_json(url, command, token, body, *, token_file=None):
     experiment = command in ("experiment", "cluster-experiment")
     if experiment:
@@ -401,13 +412,16 @@ def request_json(url, command, token, body, *, token_file=None):
             if not isinstance(cause, (TimeoutError, http.client.IncompleteRead)):
                 raise
             reason = "the request timed out" if isinstance(cause, TimeoutError) else "the response was interrupted"
-            listing = "python3 -m zavod list"
+            # Even the built-in URL can be an explicit override of ZAVOD_URL.
+            include_url = url != DEFAULT_URL or "ZAVOD_URL" in os.environ
+            prefix = recovery_prefix(url if include_url else None, token_file)
+            listing = f"{prefix} list"
             if repo := body.get("repo"):
                 separator = "=" if repo.startswith("-") else " "
                 listing += f" --repo{separator}{shlex.quote(repo)}"
             raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
                              f"Before retrying, check the same server with `{listing}` and inspect any match with "
-                             "`python3 -m zavod show TASK_ID`.") from error
+                             f"`{prefix} show TASK_ID`.") from error
         if not experiment or isinstance(error, http.client.InvalidURL):
             raise
         detail = str(error) or type(error).__name__
@@ -419,14 +433,11 @@ def request_json(url, command, token, body, *, token_file=None):
             if reason != detail:
                 detail += f" ({reason})"
         task = body["task"]
-        show = f"python3 -m zavod --url {shlex.quote(url)}"
-        if token_file is not None:
-            separator = "=" if str(token_file).startswith("-") else " "
-            show += f" --token-file{separator}{shlex.quote(str(token_file))}"
+        prefix = recovery_prefix(url, token_file)
         message = (f"Could not confirm experiment submission for task #{task}: {detail}\n"
                    "The server may already have scheduled the run. "
                    "Check the experiment turns before submitting again.\n"
-                   f"{show} show {task}")
+                   f"{prefix} show {task}")
         if command == "cluster-experiment":
             message += "\nRepeating the YDB query can change persistent data again."
         raise ValueError(message) from error
