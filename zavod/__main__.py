@@ -19,9 +19,21 @@ DEFAULT_URL = "http://127.0.0.1:8765"
 MERGE_REASON_LIMIT = 120
 
 
+def default_url():
+    return os.environ.get("ZAVOD_URL", DEFAULT_URL)
+
+
+def read_token(token_file=None):
+    token = os.environ.get("ZAVOD_TOKEN")
+    if token:
+        return token
+    path = token_file or Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
+    return path.read_text().strip()
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--url", default=os.environ.get("ZAVOD_URL", DEFAULT_URL))
+    cli.add_argument("--url", default=default_url())
     cli.add_argument("--token-file", type=Path)
     cli.add_argument("--json", action="store_true", help="Machine-readable output")
     commands = cli.add_subparsers(dest="command", required=True)
@@ -457,10 +469,7 @@ def main(argv=None):
     raw = args.pop("json")
     needs_attention = args.pop("needs_attention", False)
     try:
-        token = os.environ.get("ZAVOD_TOKEN")
-        if not token:
-            path = token_file or Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
-            token = path.read_text().strip()
+        token = read_token(token_file)
         if command == "ui":
             if not webbrowser.open(f"{url}/#" + urllib.parse.urlencode({"token": token})):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")

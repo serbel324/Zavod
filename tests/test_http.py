@@ -80,6 +80,51 @@ class HttpClientTest(unittest.TestCase):
     def view(self, **data):
         return self.api("view", **data)
 
+    def test_ydb_controller_directory_is_live_and_persists_across_restart(self):
+        self.cli("add-repo", str(self.repo))
+        before = self.view(page="clusters")
+        self.assertEqual(before["config"]["ydb_root"], "")
+        controller = str(self.root / "YDB tools")
+        saved = self.api("config", ydb_root=f" {controller} ")
+        self.assertEqual(saved["ydb_root"], controller)
+        self.assertEqual(self.view(page="clusters", after=before["version"])["config"], saved)
+        self.restart_from_client()
+        self.assertEqual(self.view(page="clusters")["config"]["ydb_root"], controller)
+        alias = self.root / "alias"
+        alias.symlink_to(self.repo)
+        for invalid in (False, None, 1, [], "relative", "/tmp/bad\0path", str(alias / "bin"),
+                        str(self.state / "worktrees/7"), str(self.state / "scratch")):
+            with self.subTest(root=invalid), self.assertRaises(HTTPError) as rejected:
+                self.api("config", ydb_root=invalid)
+            self.assertEqual(rejected.exception.code, 400)
+            rejected.exception.close()
+        self.assertEqual(self.api("config", limit=2)["ydb_root"], controller)
+        self.assertEqual(self.api("config", ydb_root="")["ydb_root"], "")
+        self.restart_from_client()
+        self.assertEqual(self.view(page="clusters")["config"]["ydb_root"], "")
+
+    def test_prepared_slice_script_checks_hosts_and_refuses_to_replace_reviewed_files(self):
+        source = self.root / "source.json"
+        description = {"hosts": [{"host": "node1"}, {"host": "node2"}], "static_erasure": "none",
+                       "domains": [{"domain_name": "Root"}]}
+        source.write_text(json.dumps(description))
+        script = Path(__file__).resolve().parents[1] / "scripts/prepare-ydb-slice.py"
+
+        def prepare(*hosts):
+            return subprocess.run([sys.executable, script, "pair", source, *hosts], capture_output=True,
+                                  env=self.env, timeout=10)
+
+        self.assertNotEqual(prepare("node1", "node2").returncode, 0)
+        self.api("config", ydb_root=str(self.root))
+        path = self.root / "slices/pair.json"
+        self.assertNotEqual(prepare("node1", "builder").returncode, 0)
+        self.assertFalse(path.exists())
+        self.assertEqual(prepare("node1", "node2").returncode, 0)
+        source.write_text(json.dumps({**description, "grpc": {"port": 2136}}))
+        self.assertNotEqual(prepare("node1", "node2").returncode, 0)
+        self.assertEqual(json.loads(path.read_text()), description)
+        self.assertFalse(path.stat().st_mode & 0o077)
+
     def test_deploy_script_queues_only_the_requested_slice_and_revision(self):
         self.cli("add-repo", str(self.repo))
         task = self.cli("draft", "YDB smoke test")

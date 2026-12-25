@@ -98,7 +98,7 @@ def stage_binary(directory, root, revision, control):
     return digest.hexdigest()
 
 
-def prepare(directory, job, snapshot, control):
+def prepare(directory, job, snapshot, control, ydb_root):
     nodes = snapshot["nodes"]
     if (snapshot.get("deployment") != "ydb" or job["cluster"].get("deployment") != "ydb"
             or snapshot.get("repository") != job["repository"]
@@ -109,9 +109,9 @@ def prepare(directory, job, snapshot, control):
             or any(node.get("cluster_id") != snapshot["cluster_id"] for node in nodes)):
         raise Invalid("Expected a dedicated YDB reservation for this revision")
     slice_name = validate_slice_name(snapshot["slice"])
-    root = Path(os.environ.get("ZAVOD_YDB_ROOT", ""))
+    root = Path(ydb_root)
     if not root.is_absolute():
-        raise Invalid("Set ZAVOD_YDB_ROOT to the absolute controller directory")
+        raise Invalid("Set the YDB controller directory in Clusters → Controller settings")
     for tool in ("ydbd_slice", "ydb"):
         if not shutil.which(str(root / "bin" / tool)):
             raise Invalid(f"Install {tool} in {root / 'bin'}")
@@ -176,13 +176,13 @@ def sql(control, directory, client, node, database, port, query, timeout):
     return run(control, directory, args, {"HOME": str(directory), "PATH": os.defpath}, timeout, 16384)
 
 
-def execute(job, snapshot, control):
+def execute(job, snapshot, control, ydb_root):
     evidence = {"revision": job["revision"], "run": snapshot["run"], "ok": False}
     recovery = False
     try:
         with tempfile.TemporaryDirectory(prefix="zavod-ydb-") as tmp:
             directory = Path(tmp).resolve()
-            update, env, client, database, port, digest = prepare(directory, job, snapshot, control)
+            update, env, client, database, port, digest = prepare(directory, job, snapshot, control, ydb_root)
             evidence.update(database=database, sha256=digest)
             recovery = True
             result = run(control, directory, update, env, UPDATE_TIMEOUT, 1024 * 1024)

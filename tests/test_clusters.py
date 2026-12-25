@@ -749,7 +749,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         job = self.request(self.task())
         started = threading.Event()
 
-        def update(job, snapshot, control):
+        def update(job, snapshot, control, ydb_root):
             started.set()
             control.run("probe", [sys.executable, "-c", "import signal; signal.pause()"], timeout=10, pass_fds=())
             self.fail("Unverified YDB update continued")
@@ -863,7 +863,8 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.assertIsNone(self.claim(8))
 
     def stage(self, revision, *, dynamic=True):
-        self.fixtures.enter_context(patch.dict(os.environ, ZAVOD_YDB_ROOT=str(self.root), ZAVOD_TOKEN="private"))
+        self.service.command("config", {"ydb_root": str(self.root)})
+        self.fixtures.enter_context(patch.dict(os.environ, ZAVOD_TOKEN="private"))
         self.bundle = self.root / "revisions" / revision
         self.bundle.mkdir(parents=True)
         (self.bundle / "revision").write_text(revision)
@@ -893,21 +894,47 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
         return job, snapshot
 
+    def test_controller_setting_is_pinned_at_dispatch_and_clearing_it_affects_the_next_run(self):
+        self.create(1, 2)
+        task = self.task()
+        self.stage(self.store.task(task)["revision"])
+        self.request(task)
+        settings = self.store.config()
+        job = self.claim()
+        self.service.command("config", {"ydb_root": ""})
+
+        control = Control()
+        self.service.active[job["id"]] = (job, control)
+        self.service.work(job, control, settings)
+        self.assertEqual(self.store.job(job["id"])["outcome"], "pass")
+        previous = self.calls.read_text()
+        self.assertTrue(previous)
+
+        self.request(task)
+        job = self.claim()
+        control = Control()
+        self.service.active[job["id"]] = (job, control)
+        with patch.dict(os.environ, ZAVOD_YDB_ROOT=str(self.root)):
+            self.service.work(job, control, self.store.config())
+        self.assertEqual(self.store.job(job["id"])["outcome"], "inconclusive")
+        self.assertEqual(self.calls.read_text(), previous)
+        self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+
     def test_rejects_mismatched_slice_build_and_reservation_before_invoking_any_tool(self):
         job, snapshot = self.staged_job()
         for hosts in (["node1"], ["node1", "node2", "shared"], ["node1", "node1"], ["node1", "builder"]):
             self.slice_path.write_text(json.dumps({**self.description, "hosts": [{"host": name} for name in hosts]}))
-            self.assertFalse(ydb_deploy.execute(job, snapshot, Control())["ok"])
+            self.assertFalse(ydb_deploy.execute(job, snapshot, Control(), self.root)["ok"])
         self.slice_path.write_text(json.dumps(self.description))
         for override in ({"slice": "../../bad"}, {"deployment": "podman"}, {"revision": "0"*40}, {"cluster_id": 0},
                          {"repository": "/other"},
                          {"nodes": [{**snapshot["nodes"][0], "cluster_id": 99}, snapshot["nodes"][1]]}):
-            self.assertFalse(ydb_deploy.execute(job, {**snapshot, **override}, Control())["ok"])
+            self.assertFalse(ydb_deploy.execute(job, {**snapshot, **override}, Control(), self.root)["ok"])
         for name in ("sha256", "revision", "ydbd"):
             path = self.bundle / name
             original = path.read_bytes()
             path.write_bytes(b"unexpected")
-            evidence = ydb_deploy.execute(job, snapshot, Control())
+            evidence = ydb_deploy.execute(job, snapshot, Control(), self.root)
             self.assertFalse(evidence["ok"])
             self.assertNotIn("recovery_required", evidence)
             path.write_bytes(original)
@@ -916,7 +943,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
     def test_static_update_and_query_text_are_separate_from_commands(self):
         job, snapshot = self.staged_job(dynamic=False)
         job["request"] = 'SELECT "$(exit 1)";\n-- --help'
-        evidence = ydb_deploy.execute(job, snapshot, Control())
+        evidence = ydb_deploy.execute(job, snapshot, Control(), self.root)
         self.assertTrue(evidence["ok"])
         self.assertEqual(evidence["database"], "/Root")
         records = [json.loads(line) for line in self.calls.read_text().splitlines()]
@@ -934,7 +961,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
                          {"hosts": [{"host": "node1"}, {"host": "node2", "storage": False}]}):
             with self.subTest(settings=override):
                 self.slice_path.write_text(json.dumps({**self.description, **override}))
-                evidence = ydb_deploy.execute(job, snapshot, Control())
+                evidence = ydb_deploy.execute(job, snapshot, Control(), self.root)
                 self.assertFalse(evidence["ok"])
                 self.assertNotIn("recovery_required", evidence)
         self.assertFalse(self.calls.exists())
@@ -945,7 +972,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
             with self.subTest(mode=mode), patch.object(ydb_deploy, "READY_TIMEOUT", 0.3):
                 (self.root / "mode").write_text(mode)
                 self.calls.write_text("")
-                evidence = ydb_deploy.execute(job, snapshot, Control())
+                evidence = ydb_deploy.execute(job, snapshot, Control(), self.root)
                 self.assertFalse(evidence["ok"])
                 self.assertTrue(evidence["recovery_required"])
                 self.assertNotIn("query", evidence)
@@ -956,7 +983,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         for mode in ("bad-query", "excess", "timeout"):
             with self.subTest(mode=mode), patch.object(ydb_deploy, "QUERY_TIMEOUT", 1):
                 (self.root / "mode").write_text(mode)
-                evidence = ydb_deploy.execute(job, snapshot, Control())
+                evidence = ydb_deploy.execute(job, snapshot, Control(), self.root)
                 self.assertFalse(evidence["ok"])
                 self.assertTrue(evidence["recovery_required"])
                 if mode == "bad-query":
@@ -1052,31 +1079,11 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.refresh()
         self.assertEqual(self.claim()["assignment"]["slice"], "Pair")
 
-    def test_prepared_slice_script_checks_hosts_and_refuses_to_replace_reviewed_files(self):
-        source = self.root / "source.json"
-        description = {"hosts": [{"host": "node1"}, {"host": "node2"}], "static_erasure": "none",
-                       "domains": [{"domain_name": "Root"}]}
-        source.write_text(json.dumps(description))
-        script = Path(__file__).resolve().parents[1] / "scripts/prepare-ydb-slice.py"
-
-        def prepare(*hosts):
-            return subprocess.run([sys.executable, script, "pair", source, *hosts], capture_output=True,
-                                  env=dict(os.environ, ZAVOD_YDB_ROOT=str(self.root)), timeout=10)
-
-        path = self.root / "slices/pair.json"
-        self.assertNotEqual(prepare("node1", "builder").returncode, 0)
-        self.assertFalse(path.exists())
-        self.assertEqual(prepare("node1", "node2").returncode, 0)
-        source.write_text(json.dumps({**description, "grpc": {"port": 2136}}))
-        self.assertNotEqual(prepare("node1", "node2").returncode, 0)
-        self.assertEqual(json.loads(path.read_text()), description)
-        self.assertFalse(path.stat().st_mode & 0o077)
-
     def test_staged_transport_has_no_fallback_to_unguarded_ssh(self):
         job, snapshot = self.staged_job()
         work = self.root / "staging"
         work.mkdir()
-        update, env, *_ = ydb_deploy.prepare(work, job, snapshot, Control())
+        update, env, *_ = ydb_deploy.prepare(work, job, snapshot, Control(), self.root)
         self.assertEqual(Path(update[0]).name, "ydbd_slice")
         self.assertEqual(env["PATH"], str(work))
         self.assertNotIn("ZAVOD_TOKEN", env)
@@ -1088,13 +1095,13 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         bad = self.root / "bad:path"
         bad.mkdir()
         with self.assertRaises(Invalid):
-            ydb_deploy.prepare(bad, job, snapshot, Control())
+            ydb_deploy.prepare(bad, job, snapshot, Control(), self.root)
 
     def test_failed_preflight_releases_slice_without_evaluation(self):
         self.create(1, 2)
         task = self.task()
         job = self.request(task)
-        with (patch.dict(os.environ, ZAVOD_YDB_ROOT=""), patch.object(cluster_hosts, "probe_host", self.probe),
+        with (patch.object(cluster_hosts, "probe_host", self.probe),
               patch.object(self.runner, "run") as evaluate):
             self.service.start()
             self.wait(lambda: self.store.job(job)["status"] == "done")

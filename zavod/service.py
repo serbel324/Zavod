@@ -1252,7 +1252,8 @@ class Service:
                     context["experiment_permissions"] = permissions
                     context["task"]["experiments"] = bool(permissions)
             if job.get("cluster"):
-                result, recovery_required = self.run_ydb_experiment(job, context, control, record_model_settings)
+                result, recovery_required = self.run_ydb_experiment(
+                    job, context, control, record_model_settings, config["ydb_root"])
                 revision = job["revision"]
             else:
                 result, revision = self.runner.run(context, control, record_model_settings)
@@ -1657,14 +1658,14 @@ class Service:
                                    job["revision"], job["id"])
             self.store.finish_auto_merge(job, "merged")
 
-    def run_ydb_experiment(self, job, context, control, record_model_settings):
+    def run_ydb_experiment(self, job, context, control, record_model_settings, ydb_root):
         run = job["assignment"]["run"]
         with self.changed:
             control.check()
             reservation = self.store.one("SELECT snapshot FROM reservations WHERE job=? AND run=? AND cleaning=0",
                                          job["id"], run)
         snapshot = json.loads(reservation["snapshot"])
-        evidence = ydb_deploy.execute(job, snapshot, control)
+        evidence = ydb_deploy.execute(job, snapshot, control, ydb_root)
         title = f"{snapshot['name']} · run {run}"
         # Preserve the measurements even if the evaluator fails or the server restarts.
         with self.changed, self.store.db:

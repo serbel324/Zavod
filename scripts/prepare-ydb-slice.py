@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zavod.__main__ import default_url, read_token, request_json
 from zavod.protocol import validate_slice_name
 from zavod.ydb_deploy import slice_settings
 
@@ -32,15 +33,16 @@ def main():
     parser.add_argument("hosts", nargs="+", help="Expected SSH hostnames, one per dedicated machine")
     args = parser.parse_args()
     try:
-        root = Path(os.environ.get("ZAVOD_YDB_ROOT", ""))
-        if not root.is_absolute():
-            raise ValueError("Set ZAVOD_YDB_ROOT to an absolute directory")
         name = validate_slice_name(args.name)
         description = load_description(args.source)
         database, port, components = slice_settings(description, args.hosts)
         content = json.dumps(description, indent=2, allow_nan=False)
         if "CHANGE_ME_HOST_" in content:
             raise ValueError("Replace every host placeholder in the slice description")
+        settings = request_json(default_url().rstrip("/"), "config", read_token(), {})
+        root = Path(settings.get("ydb_root", ""))
+        if not root.is_absolute():
+            raise ValueError("Set the YDB controller directory in Clusters → Controller settings")
         os.umask(0o077)
         path = root / "slices" / (name + ".json")
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -1547,10 +1547,14 @@ function buildHostsPage() {
 function clustersPage() {
   const hosts = view.cluster_hosts ?? [];
   const clusters = view.clusters ?? [];
+  const root = view.config.ydb_root;
   const cards = hosts.map(host => hostCard(host, clusters.find(cluster => cluster.hosts.includes(host.id))));
   return `<section class="host-section">
     <div class="item-head"><h2>YDB clusters</h2>${action("add-cluster", "Add cluster")}</div>
     <p>${view.active_distributed ?? 0} active · ${view.queued_distributed ?? 0} queued</p>
+    ${typeof root === "string" ? `<div class="item-head">
+      <p>Controller directory · ${root ? `<code>${escapeHTML(root)}</code>` : "Not configured"}</p>
+      ${action("ydb-settings", "Controller settings")}</div>` : ""}
     <p class="hint">Each run reserves the entire cluster and updates the existing YDB installation.
       The installed binary and database changes persist between runs.</p>
     ${clusters.length ? `<div class="host-grid">${clusters.map(clusterCard).join("")}</div>` : ""}
@@ -1572,7 +1576,7 @@ function paintHosts(html) {
     content.querySelector(`[data-host="${host}"][data-host-action="${hostAction}"]`)?.focus({preventScroll: true});
   } else if (cluster && clusterAction) {
     content.querySelector(`[data-cluster="${cluster}"][data-cluster-action="${clusterAction}"]`)?.focus({preventScroll: true});
-  } else if (focusedAction === "local-build-settings" || focusedAction === "add-cluster") {
+  } else if (["local-build-settings", "add-cluster", "ydb-settings"].includes(focusedAction)) {
     content.querySelector(`[data-action="${focusedAction}"]`)?.focus({preventScroll: true});
   }
 }
@@ -2876,6 +2880,19 @@ function handleAction(id) {
   if (id === "add-cluster") return clusterForm();
   if (id === "add-build-host") return hostForm("build");
   if (id === "add-cluster-host") return hostForm("cluster");
+  if (id === "ydb-settings") {
+    const initial = view.config.ydb_root;
+    return modal("YDB controller settings",
+      field("ydb_root", "Controller directory on the Zavod server", initial) +
+      `<p class="hint">Enter the absolute path to the trusted directory containing <code>bin</code>,
+      <code>slices</code> and <code>revisions</code>. Keep it outside repositories and agent worktrees.</p>
+      <p class="hint">All clusters use this setting for new runs. Running deployments keep their original directory.
+      Leave blank to clear it. Deployments require a configured directory.</p>`, "Save settings", form => {
+        const root = form.get("ydb_root").trim();
+        if (root === initial) return;
+        return api("config", {ydb_root: root});
+      });
+  }
   if (id === "local-build-settings") {
     const initiallyAllowed = view.config.allow_local_builds;
     return modal("Local build settings", `<label class="check">
