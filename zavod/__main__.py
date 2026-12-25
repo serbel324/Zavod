@@ -6,12 +6,16 @@ import os
 from pathlib import Path
 import shlex
 import sys
+from time import gmtime, strftime, time
 import urllib.error
 import urllib.request
 import urllib.parse
 import webbrowser
 
 from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer, nonempty
+
+
+MERGE_REASON_LIMIT = 120
 
 
 def parser():
@@ -200,6 +204,31 @@ def attention_groups(task):
     return groups
 
 
+def merge_deferral(task, now):
+    retry = task.get("deferred_auto_merge")
+    if not isinstance(retry, dict):
+        return ""
+    deadline = retry.get("retry_at")
+    if type(deadline) not in (int, float) or deadline <= 0:
+        return ""
+    try:
+        stamp = strftime("%Y-%m-%d %H:%M:%S UTC", gmtime(deadline))
+    except (OverflowError, OSError, ValueError):
+        return ""
+    timing = "elapsed" if deadline <= now else "upcoming"
+    note = f"  auto-merge deferred, earliest retry {stamp} ({timing})"
+    reason = retry.get("reason")
+    if isinstance(reason, str):
+        # Diagnostics can include subprocess output, terminal controls and multiple lines.
+        printable = "".join(char if char.isprintable() else " " for char in reason)
+        reason = " ".join(printable.split())
+        if len(reason) > MERGE_REASON_LIMIT:
+            reason = reason[:MERGE_REASON_LIMIT - 1] + "…"
+        if reason:
+            note += f"  {reason}"
+    return note
+
+
 def cluster_recovery(view):
     if not isinstance(view, dict) or not isinstance(view.get("clusters"), list):
         raise ValueError("Cluster inventory unavailable. Upgrade or restart the Zavod server.")
@@ -259,11 +288,14 @@ def display(command, result, *, needs_attention=False):
     elif command == "list":
         if needs_attention and not result:
             print("No tasks need attention.")
+        now = time()
         for row in result:
             line = f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})"
             if needs_attention:
                 line += "  " + ", ".join(f"{group['stage']} {group['status']} ×{group['count']}"
                                          for group in attention_groups(row))
+            else:
+                line += merge_deferral(row, now)
             print(line)
     elif command == "model-catalog":
         if not result["models"]:

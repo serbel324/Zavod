@@ -544,7 +544,8 @@ class Service:
                             if enable_jobs and isinstance(error, MergePending) and destination.get("enable_auto_merge"):
                                 retry_at = max(time() + AUTO_MERGE_RETRY_INTERVAL, error.retry_at or 0)
                                 with self.changed, self.store.db:
-                                    self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at)
+                                    self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at,
+                                                                            reason=str(error))
                             result["warning"] = f"Check auto-merge on GitHub. {error}"
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
@@ -1454,7 +1455,8 @@ class Service:
                 # GitHub explicitly rejected the mutation, so it is safe to retry after the deadline.
                 with self.changed, self.store.db:
                     pending = {**destination, "enable_auto_merge": True}
-                    self.store.save_auto_merge_destinations(enable_jobs, pending, retry_at=retry_at)
+                    self.store.save_auto_merge_destinations(enable_jobs, pending, retry_at=retry_at,
+                                                            reason="Waiting for GitHub's rate limit to reset.")
             raise
         finally:
             path = str(repository.path)
@@ -1490,7 +1492,8 @@ class Service:
                 # Manual creation may have pinned and deferred this job while it waited for the checkout.
                 current = self.store.job(job["id"])
                 if current["retry_at"] > time():
-                    raise MergePending("Waiting for GitHub's rate limit to reset.", retry_at=current["retry_at"])
+                    reason = current["error"] or "Waiting to retry automatic merge."
+                    raise MergePending(reason, retry_at=current["retry_at"])
                 destination = json.loads(current["auto_merge_destination"] or "null")
                 upstream_id, fork_identity = self.store.pr_target(path)
             if scan_revision is None:
