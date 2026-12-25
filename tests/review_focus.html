@@ -37,6 +37,7 @@ async function exercise(markup, width) {
   let request;
   let respond;
   const replies = [];
+  const staleDelete = "The draft changed or was submitted. Close this dialog, review the current task, then choose Delete task again.";
   win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: [
       {name: "Codex", buckets: [{windows: [{kind: "primary", minutes: 300, used_percent: 36, resets_at: 1800000000}]}]},
@@ -44,6 +45,10 @@ async function exercise(markup, width) {
     if (path === "/api/task-diff") {
       const diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new";
       return Promise.resolve({ok: true, json: () => ({diff})});
+    }
+    if (path === "/api/delete") {
+      check(JSON.parse(options.body).expected_draft_version === 1, "Lost draft version");
+      return Promise.resolve({ok: false, status: 400, json: () => ({error: staleDelete})});
     }
     if (path === "/api/reply") {
       const response = Promise.withResolvers();
@@ -87,9 +92,31 @@ async function exercise(markup, width) {
   const toggle = '[data-action="toggle-discussion"]';
   const reply = () => visible("[data-reply-task] textarea, [data-reply-task] input");
 
+  const submitted = tasks[2];
+  tasks[2] = {...submitted, state: "draft", draft_version: 1, title: "x".repeat(80)};
   await refresh(45);
   await loaded;
   await doc.fonts.ready;
+  click(".task-options summary");
+  click('[data-action="delete"]');
+  function checkDialog() {
+    const dialog = visible("#dialog");
+    check(dialog && dialog.scrollWidth <= dialog.clientWidth, "Delete dialog overflows horizontally");
+    for (const selector of ["#dialog-title", "#fields", ".dialog-foot", "#form-error"]) {
+      const rect = doc.querySelector(selector).getBoundingClientRect();
+      check(rect.left >= 0 && rect.right <= width && rect.top >= 0 && rect.bottom <= win.innerHeight,
+        `Delete dialog clips ${selector}`);
+    }
+  }
+  checkDialog();
+  tasks[2] = submitted;
+  await refresh(45);
+  poll = Promise.withResolvers();
+  click("#save");
+  await refresh(45);
+  check(visible("#form-error")?.textContent === staleDelete, "Missing stale deletion message");
+  checkDialog();
+  click(".dialog-foot [data-action=close]");
   check(!doc.querySelector("#task-queue").open, "Queue should start collapsed");
   click("#task-queue > summary");
   click('.queue [data-task="11"]');

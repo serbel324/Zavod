@@ -180,7 +180,8 @@ class Service:
                 monitor.changed.notify_all()
                 return {"id": host}
             if name == "delete":
-                result, deleted_jobs = self.delete_task(self.store.command_task(data)["id"])
+                # Check before cancellation under the scheduler lock. Drafts never wait for publication.
+                result, deleted_jobs = self.delete_task(self.store.task_for_deletion(data))
             else:
                 deleted_jobs = []
                 with self.store.db:
