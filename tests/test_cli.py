@@ -417,13 +417,43 @@ class CliTest(unittest.TestCase):
     def test_unfiltered_list_preserves_output_with_and_without_summaries(self):
         legacy = {"id": 1, "state": "active", "priority": 1, "title": "Fix", "repository": "/api"}
         current = {**legacy, "turn_summary": [{"stage": "help", "status": "failed", "count": 1}]}
-        for task in (legacy, current):
+        queued = {**legacy, "turn_summary": [{"stage": "auto_merge", "status": "queued", "count": 1}]}
+        for task in (legacy, current, queued):
             with self.subTest(task=task):
                 code, stdout, stderr, bodies = self.run_cli("list", responses=[[task]], commands=["list"])
                 self.assertEqual((code, stderr, bodies), (0, "", [{"include_merged": False}]))
                 self.assertEqual(stdout, "#1  active      priority 1  Fix  (/api)\n")
                 code, stdout, stderr, _ = self.run_cli("--json", "list", responses=[[task]])
                 self.assertEqual((code, json.loads(stdout), stderr), (0, [task], ""))
+
+    def test_list_shows_deferred_auto_merge_deadlines_without_changing_json_or_attention(self):
+        queued = {"stage": "auto_merge", "status": "queued", "count": 1}
+        retry = {"retry_at": 1800003600, "reason": "GitHub\r\nrate\tlimit\x00\x1b\x9b\u202e  reached"}
+        task = {"id": 1, "state": "delivered", "priority": 1, "title": "Ship", "repository": "/api",
+                "turn_summary": [queued], "deferred_auto_merge": retry}
+        blocked = dict(task, id=2, deferred_auto_merge={"retry_at": 1800000000, "reason": None},
+                       turn_summary=[queued, {"stage": "help", "status": "failed", "count": 1}])
+        tasks = [task, blocked]
+        with patch("zavod.__main__.time", return_value=1800000000):
+            code, stdout, stderr, bodies = self.run_cli("list", "--repo", "api", responses=[tasks], commands=["list"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"repo": "api", "include_merged": False}]))
+        self.assertEqual(stdout.splitlines(), [
+            "#1  delivered   priority 1  Ship  (/api)  auto-merge deferred, earliest retry "
+            "2027-01-15 09:00:00 UTC (upcoming)  GitHub rate limit reached",
+            "#2  delivered   priority 1  Ship  (/api)  auto-merge deferred, earliest retry "
+            "2027-01-15 08:00:00 UTC (elapsed)",
+        ])
+        code, stdout, stderr, _ = self.run_cli("--json", "list", responses=[tasks], commands=["list"])
+        self.assertEqual((code, json.loads(stdout), stderr), (0, tasks, ""))
+        code, stdout, stderr, _ = self.run_cli("list", "--needs-attention", responses=[tasks], commands=["list"])
+        self.assertEqual((code, stdout, stderr), (0, "#2  delivered   priority 1  Ship  (/api)  help failed ×1\n", ""))
+
+    def test_list_limits_long_merge_diagnostics(self):
+        task = {"id": 1, "state": "delivered", "priority": 1, "title": "Ship", "repository": "/api",
+                "deferred_auto_merge": {"retry_at": 1, "reason": "x" * 1000}}
+        code, stdout, stderr, _ = self.run_cli("list", responses=[[task]], commands=["list"])
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertTrue(stdout.endswith("(elapsed)  " + "x" * 119 + "…\n"))
 
     def test_cleanup_worktree_reports_the_result_for_one_task(self):
         for outcome in ("removed", "absent", "kept"):

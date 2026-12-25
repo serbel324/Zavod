@@ -2581,6 +2581,8 @@ class Harness(unittest.TestCase):
         self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
                          ("auto_merge", "queued", approved["revision"]))
         self.assertIn(str(self.repo), merge["error"])
+        listed, = self.cmd("list")
+        self.assertEqual(listed["deferred_auto_merge"], {"retry_at": merge["retry_at"], "reason": merge["error"]})
         self.assertEqual(json.loads(merge["auto_merge_destination"]),
                          {"project": None, "repository_id": None, "base": "main", "number": None})
         discussion = self.cmd("chat", task=task["id"])
@@ -2601,6 +2603,7 @@ class Harness(unittest.TestCase):
         listed, = self.service.view({"repo": "source"})["tasks"]
         self.assertEqual((listed["state"], listed["turn_summary"]),
                          ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
+        self.assertEqual(listed["deferred_auto_merge"], {"retry_at": pending["retry_at"], "reason": pending["error"]})
         self.service.start()
         retry()
         self.assertTrue(self.cmd("config")["halted"])
@@ -2609,6 +2612,8 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         landed = self.cmd("show", task=task["id"])
         self.assertEqual(landed["state"], "merged")
+        listed, = self.cmd("list", include_merged=True)
+        self.assertNotIn("deferred_auto_merge", listed)
         finished = landed["turns"][-1]
         self.assertEqual((finished["id"], finished["attempts"], finished["outcome"], finished["result_revision"]),
                          (merge["id"], 3, "merged", approved["revision"]))
@@ -9176,6 +9181,9 @@ signal.pause()
     def test_manual_pr_retries_auto_merge_after_rate_limited_rules_lookup(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, claim_before_creation=True)
 
+    def test_manual_pr_preserves_rules_timeout_for_claimed_auto_merge(self):
+        self.check_created_pr_auto_merge(manual=True, timeout_at="rules", claim_before_creation=True)
+
     def test_manual_pr_rejects_a_replaced_head_after_rate_limited_rules_lookup(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, replace_head=True)
 
@@ -9355,11 +9363,21 @@ signal.pause()
                 reads = provider.call_count
                 control = Control()
                 with self.service.changed:
+                    saved = self.store.job(claimed["id"])
+                    config = self.store.config()
                     self.service.active[claimed["id"]] = (claimed, control)
-                self.service.work(claimed, control, self.store.config())
+                self.service.work(claimed, control, config)
                 self.assertEqual(provider.call_count, reads)
+                listed, = self.cmd("list")
+                self.assertEqual(listed["deferred_auto_merge"],
+                                 {"retry_at": saved["retry_at"], "reason": saved["error"]})
+                if timeout_at == "rules":
+                    self.assertIn("Rules temporarily unavailable", saved["error"])
             if rate_limit_status:
                 self.assertEqual(self.store.next_retry_at(), now + 120)
+                listed, = self.cmd("list")
+                self.assertEqual(listed["deferred_auto_merge"]["retry_at"], now + 120)
+                self.assertIn("rate limit", listed["deferred_auto_merge"]["reason"].lower())
                 if rules_limited:
                     mutation.assert_not_called()
                 else:
@@ -11876,6 +11894,41 @@ signal.pause()
         self.assertEqual([turn["stage"] for turn in turns], ["implement", "code_review", "implement"])
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
+
+    def test_list_pairs_earliest_queued_merge_deadline_with_its_reason(self):
+        task = self.submit("Publish")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        self.cmd("draft", repo="other", title="Separate draft")
+
+        def listed():
+            row, = self.cmd("list", repo="source")
+            return row.get("deferred_auto_merge")
+
+        with patch("zavod.store.time", return_value=100) as clock, self.store.db:
+            self.store.defer_publication(self.store.claim(1), 600, "Other work")
+            self.store.enqueue(task["id"], "auto_merge", task["revision"])
+            self.assertIsNone(listed())
+            first = self.store.claim(1)
+            self.store.defer_publication(first, 400, "Checkout busy")
+            self.store.enqueue(task["id"], "auto_merge", task["revision"])
+            second = self.store.claim(1)
+            self.store.defer_publication(second, 200, "GitHub rate limit")
+            self.assertEqual(listed(), {"retry_at": 200, "reason": "GitHub rate limit"})
+            other, = self.cmd("list", repo="other")
+            self.assertNotIn("deferred_auto_merge", other)
+
+            clock.return_value = 201
+            self.assertEqual(listed(), {"retry_at": 200, "reason": "GitHub rate limit"})
+            retry = self.store.claim(1)
+            self.assertEqual(retry["id"], second["id"])
+            self.store.save_auto_merge_destination(retry, {}, retry_at=500, reason="Later rate limit")
+            self.assertEqual(listed(), {"retry_at": 400, "reason": "Checkout busy"})
+            self.store.defer_publication(retry, 300, "Shorter wait")
+            clock.return_value = 400
+            self.store.finish_auto_merge(self.store.claim(1), "skipped")
+            self.assertEqual(listed(), {"retry_at": 500, "reason": "Later rate limit"})
+            self.store.save_auto_merge_destination(retry, {}, retry_at=500, reason="Updated reason")
+            self.assertEqual(listed(), {"retry_at": 500, "reason": "Updated reason"})
 
     def test_task_lists_summarize_all_outstanding_turns(self):
         task = self.submit("Review a change")["id"]

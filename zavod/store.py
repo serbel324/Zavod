@@ -692,6 +692,14 @@ class Store:
             summary = by_task.get(task["id"], [])
             task["turn_summary"] = summary
             task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
+        # Keep the earliest positive deadline and its own diagnostic, even after it elapses.
+        by_id = {task["id"]: task for task in tasks}
+        for retry in self.rows(f"""SELECT task,retry_at,error AS reason FROM jobs
+                                   WHERE stage='auto_merge' AND status='queued' AND retry_at>0
+                                     AND task IN (SELECT id FROM tasks{scope})
+                                   ORDER BY retry_at,id""", *args):
+            task_id = retry.pop("task")
+            by_id[task_id].setdefault("deferred_auto_merge", retry)
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
@@ -1459,13 +1467,16 @@ class Store:
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
         return merged
 
-    def save_auto_merge_destination(self, job, destination, *, retry_at=0):
-        self.db.execute("UPDATE jobs SET auto_merge_destination=?,retry_at=max(retry_at,?) WHERE id=?",
-                        (json.dumps(destination), retry_at, job["id"]))
+    def save_auto_merge_destination(self, job, destination, *, retry_at=0, reason=None):
+        # Manual PR creation can extend a queued or claimed turn's deadline.
+        self.db.execute("""UPDATE jobs SET auto_merge_destination=:destination,retry_at=max(retry_at,:deadline),
+                           error=CASE WHEN :deadline>0 AND :deadline>=retry_at THEN :reason ELSE error END
+                           WHERE id=:id""",
+                        dict(destination=json.dumps(destination), deadline=retry_at, reason=reason, id=job["id"]))
 
-    def save_auto_merge_destinations(self, jobs, destination, *, retry_at=0):
+    def save_auto_merge_destinations(self, jobs, destination, *, retry_at=0, reason=None):
         for job in jobs:
-            self.save_auto_merge_destination(job, destination, retry_at=retry_at)
+            self.save_auto_merge_destination(job, destination, retry_at=retry_at, reason=reason)
 
     def pin_manual_auto_merge(self, task, destination):
         pinned = []
@@ -1497,9 +1508,11 @@ class Store:
                          job["revision"], job["id"])
 
     def defer_publication(self, job, retry_at, reason, pending_review=None):
-        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=?,pending_review=?
-                           WHERE id=? AND status='running'""",
-                        (retry_at, reason, json.dumps(pending_review) if pending_review else None, job["id"]))
+        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,:deadline),
+                           error=CASE WHEN :deadline>=retry_at THEN :reason ELSE error END,pending_review=:review
+                           WHERE id=:id AND status='running'""",
+                        dict(deadline=retry_at, reason=reason, id=job["id"],
+                             review=json.dumps(pending_review) if pending_review else None))
 
     def has_open_issues(self, task, *, after_review=None):
         closing = set()
