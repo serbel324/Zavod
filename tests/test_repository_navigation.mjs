@@ -168,6 +168,7 @@ function mockWorkspace(repositories, tasks = [], {
           this.listeners.delete("close");
         },
         focus() { document.activeElement = this; },
+        scrollIntoView() {},
       });
     }
     return elements.get(selector);
@@ -274,7 +275,7 @@ function mockWorkspace(repositories, tasks = [], {
           const draft = {...request, title, id: (tasks.at(-1)?.id ?? 0) + 1, repository: request.repo,
             state: "draft", turns: [], ...overrides};
           tasks.push(draft);
-          resolve(response(draft));
+          resolve(Response.json(draft));
           return draft;
         }, reject(error) { resolve(failure(error)); }}));
       }
