@@ -159,9 +159,9 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
             clusters.initialize(self)
-            for table in ("build_hosts", "clusters"):
+            for table in ("build_hosts", "clusters", "cluster_hosts"):
                 columns = {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}
-                if "repositories" not in columns:
+                if table != "cluster_hosts" and "repositories" not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repositories TEXT NOT NULL DEFAULT '[]'")
                 if "version" not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
@@ -614,7 +614,9 @@ class Store:
         if not cmd.startswith("add-"):
             host = integer(data.get("host"), "host")
             current = self.one(f"SELECT * FROM {table} WHERE id=?", host)
-            if not dedicated and "version" in data and integer(data["version"], "version") != current["version"]:
+            if "version" in data and integer(data["version"], "version") != current["version"]:
+                if dedicated:
+                    raise Invalid("Cluster host changed. Close this dialog and reopen it to review the current connection.")
                 raise Invalid("Build host changed. Reopen the form.")
             if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
@@ -632,7 +634,8 @@ class Store:
             renamed = host_key(current["hostname"]) != hostname
             if not dedicated and renamed:
                 self.forget_builder_machines(current)
-            self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?", (*values, host))
+            self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=?,version=version+1 WHERE id=?",
+                            (*values, host))
             if renamed:
                 self.forget_unused_addresses()
         else:
@@ -640,8 +643,7 @@ class Store:
                                    values).lastrowid
         if not dedicated:
             paths = self.resource_repositories(data, current)
-            self.db.execute("UPDATE build_hosts SET repositories=?,version=? WHERE id=?",
-                            (paths, current.get("version", 0) + 1, host))
+            self.db.execute("UPDATE build_hosts SET repositories=? WHERE id=?", (paths, host))
         saved = self.one(f"SELECT * FROM {table} WHERE id=?", host)
         if not dedicated:
             saved["repositories"] = json.loads(saved["repositories"])

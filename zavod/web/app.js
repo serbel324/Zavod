@@ -1474,9 +1474,12 @@ function clusterCard(cluster) {
     </article>`;
 }
 
-function hostCard(host, owner) {
+function hostDestination(host) {
   const hostname = host.port && host.hostname.includes(":") ? `[${host.hostname}]` : host.hostname;
-  const destination = `${host.ssh_user ? host.ssh_user + "@" : ""}${hostname}${host.port ? ":" + host.port : ""}`;
+  return `${host.ssh_user ? host.ssh_user + "@" : ""}${hostname}${host.port ? ":" + host.port : ""}`;
+}
+
+function hostCard(host, owner) {
   const checked = host.checked_at && new Date(host.checked_at * 1000);
   const status = host.checking && host.status === "pending" ? "checking" : host.status;
   const disk = host.disk_available_kib == null ? "Unavailable"
@@ -1488,7 +1491,7 @@ function hostCard(host, owner) {
     <dt>Login disk</dt><dd>${escapeHTML(disk)}</dd>${installation}</dl>` : "";
   return `<article class="panel panel-pad host-card"><div class="item-head">
     <h3>${escapeHTML(host.name)}</h3>${badge(status)}</div>
-    <p class="meta mono">${escapeHTML(destination)}</p>
+    <p class="meta mono">${escapeHTML(hostDestination(host))}</p>
     ${page === "build-hosts" ? repositoryAccess(host) : ""}
     ${metrics}
     ${host.error ? `<p class="error">${escapeHTML(host.error)}</p>` : ""}
@@ -2912,7 +2915,8 @@ document.addEventListener("click", async event => {
       if (!host) return;
       if (data.hostAction === "edit") hostForm(kind, host);
       if (data.hostAction === "remove") {
-        modal(`Remove ${kind} host?`, `<p>${escapeHTML(host.name)}</p>`, `Remove ${kind} host`,
+        const details = `<p class="prose">${escapeHTML(host.name)}</p><p class="mono">${escapeHTML(hostDestination(host))}</p>`;
+        modal(`Remove ${kind} host?`, details, `Remove ${kind} host`,
           () => api(`remove-${kind}-host`, {host: host.id, version: host.version}));
       }
       if (data.hostAction === "check" && !host.checking) await api(`check-${kind}-host`, {host: host.id});
