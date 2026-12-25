@@ -52,7 +52,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate, reviewGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog,
+  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog, hostError,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
   browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]),
 } = {}) {
@@ -229,8 +229,10 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
       }
       if (path.endsWith("-host")) {
-        hostWrites.push([path, JSON.parse(body)]);
-        return Promise.resolve(response({}));
+        const request = JSON.parse(body);
+        hostWrites.push([path, request]);
+        const error = hostError?.(request);
+        return Promise.resolve(error ? failure(error) : response({}));
       }
       if (["add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup", "experiment", "cluster-experiment"].includes(path.slice(5))) {
         clusterWrites.push([path, JSON.parse(body)]);
@@ -1175,6 +1177,47 @@ test("Build Hosts and Clusters keep SSH connections and controls separate even w
       [`/api/edit-${kind}-host`, {host: 1, port: 2222}],
       [`/api/remove-${kind}-host`, {host: 1}],
     ]);
+  }
+});
+
+test("cluster host edits and removals keep the original version until the dialog is reopened", async () => {
+  let host = {id: 4, name: "Node", hostname: "node", ssh_user: null, port: 2200, version: 3, status: "pending"};
+  const conflict = "Cluster host changed. Close this dialog and reopen it to review the current connection.";
+  const {element, clickButton, submitForm, renderView, hostWrites} = mockWorkspace([], [], {
+    hostError: request => request.version !== host.version ? conflict : null,
+  });
+  const refresh = () => renderView(undefined, [], {cluster_hosts: [host], clusters: []});
+  await renderView();
+  await clickButton({page: "clusters"});
+  await refresh();
+  for (const hostAction of ["edit", "remove"]) {
+    const open = () => clickButton({host: "4", hostAction});
+    const submit = connection => submitForm(hostAction === "edit" ?
+      {name: "New name", hostname: "node", ssh_user: "", port: String(connection.port)} : {}, element("#save"));
+    const original = host;
+    await open();
+    const fields = element("#fields").innerHTML;
+    host = {...host, version: host.version + 1, port: host.port + 1};
+    await refresh();
+    assert.match(element("#content").innerHTML, new RegExp("node:" + host.port));
+    assert.equal(element("#fields").innerHTML, fields);
+    const path = `/api/${hostAction}-cluster-host`;
+    const changes = hostAction === "edit" ? {name: "New name"} : {};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await submit(original);
+      assert.deepEqual(hostWrites.shift(), [path, {host: 4, version: original.version, ...changes}]);
+      assert.equal(element("#form-error").textContent, conflict);
+      assert.equal(element("#dialog").open, true);
+    }
+    await clickButton({action: "close"});
+    await open();
+    assert.equal(element("#form-error").textContent, "");
+    const destination = hostAction === "edit" ? `value="${host.port}"` : `node:${host.port}`;
+    assert.ok(element("#fields").innerHTML.includes(destination));
+    await submit(host);
+    assert.deepEqual(hostWrites.shift(), [path, {host: 4, version: host.version, ...changes}]);
+    assert.equal(element("#dialog").open, false);
+    await refresh();
   }
 });
 

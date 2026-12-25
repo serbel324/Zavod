@@ -253,8 +253,8 @@ class HostMonitor:
     def probe_settings(self, config):
         if self.kind == "build":
             return config["hostname"], config["ssh_user"], config["port"]
-        # Only the display name is independent of SSH, membership and identity checks.
-        return {key: value for key, value in config.items() if key != "name"}
+        # Display metadata can change without affecting SSH, membership or identity checks.
+        return {key: value for key, value in config.items() if key not in ("name", "version")}
 
     def configure(self, hosts):
         checks = {}

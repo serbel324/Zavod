@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Cluster host dialogs on narrow screens</title>
+<h1>Cluster host dialogs on narrow screens</h1>
+<p>Serve the repository with <code>python3 -m http.server --bind 127.0.0.1</code> and open <code>/tests/cluster_host_dialogs.html</code>.</p>
+<pre id="result">Running…</pre>
+<iframe width="320" height="480" title="Narrow workspace"></iframe>
+<script>
+const result = document.getElementById("result");
+function check(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  check(response.ok, "Could not load the workspace");
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  const win = document.querySelector("iframe").contentWindow;
+  const doc = win.document;
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  const host = {id: 1, version: 3, name: "N".repeat(100), hostname: "a".repeat(90), ssh_user: "operator",
+    port: 2222, status: "connected"};
+  const conflict = "Cluster host changed. Close this dialog and reopen it to review the current connection.";
+  const painted = Promise.withResolvers();
+  win.fetch = async (path, options) => {
+    if (path === "/api/provider-quotas") return {ok: true, json: () => ({providers: []})};
+    if (path === "/api/view") {
+      const {page, after} = JSON.parse(options.body);
+      if (after) {
+        if (page === "clusters") painted.resolve();
+        return new Promise(() => {});
+      }
+      return {ok: true, json: () => ({version: "1", repositories: [], tasks: [], clusters: [], cluster_hosts: [host],
+        counts: {queued: 0, waiting: 0}, config: {parallelism: 1}})};
+    }
+    check(["/api/edit-cluster-host", "/api/remove-cluster-host"].includes(path), "Unexpected request " + path);
+    return {ok: false, status: 400, json: () => ({error: conflict})};
+  };
+  const ready = new Promise(resolve => doc.addEventListener("DOMContentLoaded", resolve, {once: true}));
+  doc.write(markup);
+  doc.close();
+  await ready;
+  await doc.fonts.ready;
+  doc.querySelector("#workspace-menu summary").click();
+  doc.querySelector('#workspace-menu [data-page="clusters"]').click();
+  await painted.promise;
+  check(win.innerWidth === 320, "Expected a 320 px viewport");
+  const dialog = doc.querySelector("#dialog");
+  function reachable(selector) {
+    const element = doc.querySelector(selector);
+    check(element, "Missing " + selector);
+    element.scrollIntoView({block: "center"});
+    const rect = element.getBoundingClientRect();
+    check(rect.left >= 0 && rect.right <= win.innerWidth && rect.top >= 0 && rect.bottom <= win.innerHeight &&
+      element.contains(doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)),
+      selector + " is clipped or covered");
+    return element;
+  }
+  for (const action of ["edit", "remove"]) {
+    reachable(`[data-host-action="${action}"]`).click();
+    check(dialog.open, "Expected " + action + " dialog");
+    if (action === "edit") reachable('#fields [name="hostname"]').value = "new-node";
+    const error = doc.querySelector("#form-error");
+    const rejected = new Promise(resolve => new MutationObserver(resolve).observe(error, {childList: true}));
+    reachable("#save").click();
+    await rejected;
+    check(reachable("#form-error").textContent === conflict, "Missing conflict explanation");
+    check(dialog.scrollWidth <= dialog.clientWidth, action + " dialog scrolls horizontally");
+    reachable(".dialog-foot [data-action=close]").click();
+    check(!dialog.open, "Could not dismiss " + action + " conflict");
+  }
+  result.textContent = "PASS Both cluster host dialogs and conflicts fit at 320 px";
+}
+
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for workspace"; }, 10000);
+run().catch(error => { result.textContent = "FAIL " + error.message; }).finally(() => clearTimeout(timer));
+</script>
+</html>
