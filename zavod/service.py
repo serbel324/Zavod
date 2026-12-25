@@ -34,6 +34,16 @@ class ShuttingDown(Invalid):
     pass
 
 
+def decode_task_diff(patch):
+    # Git escapes literal backslashes even with quotePath=false, so \xNN escapes
+    # distinguish invalid filename bytes without changing UTF-8 paths or hunk text.
+    files = []
+    for change in patch.split(b"\ndiff --git "):
+        header, marker, hunks = change.partition(b"\n@@ ")
+        files.append(header.decode(errors="backslashreplace") + (marker + hunks).decode(errors="replace"))
+    return "\ndiff --git ".join(files)
+
+
 def merge_ref_git(checkout, *args, **options):
     run = partial(Control().run, "git", timeout=MERGE_REF_TIMEOUT)
     try:
@@ -170,7 +180,8 @@ class Service:
                 monitor.changed.notify_all()
                 return {"id": host}
             if name == "delete":
-                result, deleted_jobs = self.delete_task(self.store.command_task(data)["id"])
+                # Check before cancellation under the scheduler lock. Drafts never wait for publication.
+                result, deleted_jobs = self.delete_task(self.store.task_for_deletion(data))
             else:
                 deleted_jobs = []
                 with self.store.db:
@@ -219,7 +230,7 @@ class Service:
                     "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
                     task["base"], task["revision"], "--")
             patch = output.read(TASK_DIFF_LIMIT + 1)
-        return {"diff": patch[:TASK_DIFF_LIMIT].decode(errors="replace"), "truncated": len(patch) > TASK_DIFF_LIMIT}
+        return {"diff": decode_task_diff(patch[:TASK_DIFF_LIMIT]), "truncated": len(patch) > TASK_DIFF_LIMIT}
 
     def delete_task(self, task_id):
         if task_id in self.deleting:
@@ -534,7 +545,8 @@ class Service:
                             if enable_jobs and isinstance(error, MergePending) and destination.get("enable_auto_merge"):
                                 retry_at = max(time() + AUTO_MERGE_RETRY_INTERVAL, error.retry_at or 0)
                                 with self.changed, self.store.db:
-                                    self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at)
+                                    self.store.save_auto_merge_destinations(enable_jobs, destination, retry_at=retry_at,
+                                                                            reason=str(error))
                             result["warning"] = f"Check auto-merge on GitHub. {error}"
                 # Mark the merged delivery before scanning so a squash or rebase is already accounted for.
                 if name in ("merge-branch", "merge-pr"):
@@ -1445,7 +1457,8 @@ class Service:
                 # GitHub explicitly rejected the mutation, so it is safe to retry after the deadline.
                 with self.changed, self.store.db:
                     pending = {**destination, "enable_auto_merge": True}
-                    self.store.save_auto_merge_destinations(enable_jobs, pending, retry_at=retry_at)
+                    self.store.save_auto_merge_destinations(enable_jobs, pending, retry_at=retry_at,
+                                                            reason="Waiting for GitHub's rate limit to reset.")
             raise
         finally:
             path = str(repository.path)
@@ -1481,7 +1494,8 @@ class Service:
                 # Manual creation may have pinned and deferred this job while it waited for the checkout.
                 current = self.store.job(job["id"])
                 if current["retry_at"] > time():
-                    raise MergePending("Waiting for GitHub's rate limit to reset.", retry_at=current["retry_at"])
+                    reason = current["error"] or "Waiting to retry automatic merge."
+                    raise MergePending(reason, retry_at=current["retry_at"])
                 destination = json.loads(current["auto_merge_destination"] or "null")
                 upstream_id, fork_identity = self.store.pr_target(path)
             if scan_revision is None:

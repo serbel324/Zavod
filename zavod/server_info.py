@@ -33,4 +33,5 @@ def startup_revision():
 
 
 def server_info():
-    return {"server_started_at": datetime.now(timezone.utc).isoformat(), "server_revision": startup_revision()}
+    return {"server_started_at": datetime.now(timezone.utc).isoformat(), "server_revision": startup_revision(),
+            "supports_retry_attempt": True, "supports_targeted_reply": True}

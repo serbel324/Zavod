@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 from time import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -27,8 +28,9 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
                                 retry_github_reads, submodule_check_refs)
 from zavod.runner import Control, Runner, prompt, reported_model_settings
+from zavod.server import Handler
 from zavod.service import Service
-from zavod.store import Store
+from zavod.store import DraftConflict, Store
 from zavod.workspace import Workspace, alternate_task_branch, git, registered_worktree
 
 
@@ -538,6 +540,20 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("task-diff", **request)
 
+    def test_task_diff_keeps_non_utf8_review_paths_distinct(self):
+        task = self.submit("Review filenames")
+        # Build the tree directly so the host filesystem need not support these names.
+        blob = git(self.repo, "hash-object", "-w", "--stdin", input_text="content\n")
+        names = [r'"file\376"', r'"file\377"', r'"file\\xfe"', "file\ufffd"]
+        tree = git(self.repo, "mktree", input_text="".join(f"100644 blob {blob}\t{name}\n" for name in names))
+        revision = git(self.repo, "commit-tree", tree, "-p", task["base"], "-m", "Add files")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+
+        diff = self.cmd("task-diff", task=task["id"], base=task["base"], revision=revision)["diff"]
+        paths = [line[4:] for line in diff.split("\n") if line.startswith("+++ ")]
+        self.assertCountEqual(paths, [r"b/file\xfe", r"b/file\xff", r'"b/file\\xfe"', "b/file\ufffd"])
+
     def test_review_line_records_the_selected_side_and_rejects_an_outdated_comparison(self):
         task = self.submit("Review a line")
         task_id = task["id"]
@@ -725,6 +741,187 @@ class Harness(unittest.TestCase):
         saved = self.cmd("show", task=task["id"])
         self.assertEqual((saved["title"], saved["description"], saved["priority"]),
                          (task["title"], task["description"], task["priority"]))
+
+    def test_browser_draft_edits_compare_only_changed_fields_before_any_write(self):
+        draft = self.cmd("draft", title="Parser", criteria="Original")
+        task = draft["id"]
+        first = self.cmd("edit-draft", task=task, criteria="First", expected={"criteria": "Original"})
+        version = self.service.version("tasks")
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="Second", criteria="Second", auto_merge=True,
+                     expected={"title": "Parser", "criteria": "Original", "auto_merge": False})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": "First"})
+        self.assertEqual(self.store.task(task), first)
+        self.assertEqual(self.service.version("tasks"), version)
+
+        updated = self.cmd("edit-draft", task=task, priority=5, expected={"priority": 0})
+        self.assertEqual(updated, {**first, "priority": 5})
+        compatible = self.cmd("edit-draft", task=task, criteria="First", title="New title",
+                              expected={"criteria": "Original", "title": "Parser"})
+        self.assertEqual(compatible, {**updated, "title": "New title"})
+        submitted = self.cmd("submit", task=task)
+        with self.assertRaises(Invalid):
+            self.cmd("edit-draft", task=task, criteria="Late", expected={"criteria": "First"})
+        self.assertEqual(self.store.task(task), submitted)
+
+    def test_browser_draft_clear_rechecks_reviewed_criteria_and_keeps_disjoint_refs(self):
+        task = self.cmd("draft", title="Parser", branch="area/name/topic\ufeff", revision="\ufeffmain")["id"]
+        first = self.cmd("edit", task=task, criteria="First", branch="area/name/other", revision="other")
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="New", criteria="Mine",
+                     expected={"title": "Parser", "criteria": ""})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": "First"})
+        newer = self.cmd("edit", task=task, criteria="Helper")
+        with self.assertRaises(DraftConflict) as retry:
+            self.cmd("edit-draft", task=task, title="New", criteria="",
+                     expected={"title": "Parser", **conflict.exception.conflicts})
+        self.assertEqual(self.store.task(task), newer)
+        saved = self.cmd("edit-draft", task=task, title="New", criteria="",
+                         expected={"title": "Parser", **retry.exception.conflicts})
+        self.assertEqual(saved, {**first, "title": "New", "criteria": ""})
+
+    def post(self, command, status=200, *, headers=None, **data):
+        body = json.dumps(data).encode()
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(service=self.service, token="test")
+        handler.headers = {"Authorization": "Bearer test", "Content-Length": str(len(body)), **(headers or {})}
+        handler.path = "/api/" + command
+        handler.request_version = "HTTP/1.1"
+        handler.rfile = BytesIO(body)
+        handler.wfile = BytesIO()
+        handler.log_request = lambda *args: None
+        handler.do_POST()
+        response_headers, response = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
+        self.assertEqual(int(response_headers.split()[1]), status, response)
+        return json.loads(response)
+
+    def test_legacy_browser_edit_after_restart_cannot_overwrite_a_newer_draft(self):
+        task = self.post("draft", title="Parser", criteria="Original")["id"]
+        self.close_store()
+        self.open_store()
+        current = self.post("edit-draft", headers={"Origin": "http://localhost:8765"},
+                            task=task, criteria="First", expected={"criteria": "Original"})
+        version = self.service.version("tasks")
+        # A reconnected old tab posts its patch to the CLI endpoint without originals.
+        for headers in ({"Origin": "http://localhost:8765"}, {"Origin": "null"},
+                        {"Sec-Fetch-Site": "same-origin"}, {"Sec-Fetch-Mode": "cors"}):
+            with self.subTest(headers=headers):
+                error = self.post("edit", 400, headers=headers, task=task, title="New", criteria="Stale")
+                self.assertIn("Copy your unsaved changes", error["error"])
+                self.assertIn("reload", error["error"])
+                self.assertEqual(self.store.task(task), current)
+                self.assertEqual(self.service.version("tasks"), version)
+        cli = self.post("edit", headers={"User-Agent": "Python-urllib/3.10"}, task=task, criteria="CLI")
+        self.assertEqual(cli, {**current, "criteria": "CLI"})
+
+    def test_legacy_browser_delete_after_restart_preserves_changed_and_submitted_drafts(self):
+        edited = self.post("draft", title="Parser")["id"]
+        submitted = self.post("draft", title="Compiler")["id"]
+        self.close_store()
+        self.open_store()
+        browser = {"Origin": "http://localhost:8765"}
+        for task in (edited, submitted):
+            opening = self.post("view", headers=browser, task=task)["detail"]
+            if task == submitted:
+                self.post("submit", task=task)
+            else:
+                self.post("edit", task=task, criteria="Keep this change")
+            before = self.post("view", task=task)
+            # The old tab sends only the ID, even if submission won the race.
+            for headers in (browser, {"Origin": "null"}, {"Sec-Fetch-Site": "same-origin"},
+                            {"Sec-Fetch-Mode": "cors"}):
+                with self.subTest(task=task, headers=headers):
+                    error = self.post("delete", 400, headers=headers, task=task)
+                    self.assertIn("reload", error["error"])
+                    self.assertIn("review", error["error"])
+            self.post("delete", 400, headers=browser, task=task, expected_draft_version=opening["draft_version"])
+            if task == edited:
+                self.post("delete", 400, headers=browser, task=task, expected_submitted=True)
+                guard = {"expected_draft_version": before["detail"]["draft_version"]}
+            else:
+                self.post("delete", 400, headers=browser, task=task, expected_submitted=False)
+                guard = {"expected_submitted": True}
+            self.assertEqual(self.post("view", task=task), before)
+            self.assertEqual(self.post("delete", headers=browser, task=task, **guard), {"id": task})
+
+    def test_browser_draft_delete_and_unguarded_cli_and_api_delete(self):
+        browser = {"Sec-Fetch-Site": "same-origin"}
+        task = self.post("draft", title="Unchanged")["id"]
+        version = self.post("view", headers=browser, task=task)["detail"]["draft_version"]
+        self.assertEqual(self.post("delete", headers=browser, task=task, expected_draft_version=version), {"id": task})
+        for headers in ({}, {"User-Agent": "Python-urllib/3.10"}):
+            task = self.post("draft", title="Unguarded")["id"]
+            self.assertEqual(self.post("delete", headers=headers, task=task), {"id": task})
+
+    def test_large_draft_comparisons_fit_compatible_saves_and_recheck_reviewed_text(self):
+        task = self.post("draft", title="Parser")["id"]
+        originals = {key: char * (800 * 1024) for key, char in (("description", "D"), ("criteria", "C"))}
+        for key, value in originals.items():
+            self.post("edit-draft", task=task, **{key: value}, expected={key: ""})
+        opening = self.post("view", task=task)["detail"]
+        expected = opening["draft_guards"]
+        self.assertEqual(expected.keys(), originals.keys())
+        self.assertLess(len(json.dumps(expected)), 256)
+        self.post("edit-draft", 400, task=task, criteria=expected["criteria"], expected={"criteria": ""})
+        self.post("edit-draft", 400, task=task, criteria="Mine", expected={"criteria": {"sha256": ""}})
+        shortened = {key: value[:300 * 1024] for key, value in originals.items()}
+        for key, value in shortened.items():
+            current = self.post("edit-draft", task=task, **{key: value}, expected={key: expected[key]})
+        compatible = self.post("edit-draft", task=task, **shortened, expected=expected)
+        self.assertEqual(compatible, current)
+
+        patch = dict(task=task, title="New", criteria="Mine")
+        conflict = self.post("edit-draft", 409, **patch, expected={"title": "Parser", "criteria": expected["criteria"]})
+        self.assertEqual(conflict["conflicts"], {"criteria": shortened["criteria"]})
+        self.assertEqual(self.store.task(task), current)
+        newer = self.post("edit", task=task, criteria=shortened["criteria"] + "!")
+        retry = self.post("edit-draft", 409, **patch, expected={"title": "Parser", **conflict["draft_guards"]})
+        self.assertEqual(retry["conflicts"], {"criteria": newer["criteria"]})
+        self.assertEqual(self.store.task(task), newer)
+        saved = self.post("edit-draft", **patch, expected={"title": "Parser", **retry["draft_guards"]})
+        self.assertEqual(saved, {**newer, "title": "New", "criteria": "Mine"})
+
+    def test_browser_draft_http_preserves_exact_priorities_on_conflict_and_retry(self):
+        post = self.post
+        original = 2**53 + 1
+        task = post("draft", title="Parser", priority=original)["id"]
+        opening = post("view", task=task)["detail"]["priority"]
+        self.assertEqual(opening, str(original))
+        current = post("edit", task=task, priority=original - 1)
+        self.assertEqual(current["priority"], original - 1)
+        # A tab left open across a server upgrade can send a rounded JSON number.
+        post("edit-draft", 400, task=task, priority=7, expected={"priority": original - 1})
+        conflict = post("edit-draft", 409, task=task, title="New", priority=7,
+                        expected={"title": "Parser", "priority": opening})
+        self.assertEqual(conflict["conflicts"], {"priority": str(original - 1)})
+        self.assertEqual(self.store.task(task), current)
+        reviewed = conflict["conflicts"]
+        for priority in (-(2**63), 2**63 - 1, original):
+            saved = post("edit-draft", task=task, priority=str(priority), expected=reviewed)
+            self.assertEqual(saved["priority"], str(priority))
+            self.assertEqual(self.store.task(task)["priority"], priority)
+            reviewed = {"priority": saved["priority"]}
+        for invalid in ("7.5", str(2**63), str(-2**63 - 1)):
+            post("edit-draft", 400, task=task, priority=invalid, expected=reviewed)
+        saved = post("edit-draft", task=task, priority=7, expected={"priority": opening})
+        self.assertEqual(saved["priority"], 7)
+
+    def test_browser_draft_edit_requires_complete_comparison_and_uses_effective_values(self):
+        task = self.cmd("draft", title="Old", description="Derived")["id"]
+        saved = self.cmd("edit", task=task, title="Derived", revision="feature", branch="area/name/test")
+        for comparison in ({}, {"expected": None}, {"expected": {}}, {"expected": {"title": 1}},
+                           {"expected": {"title": "Old", "criteria": ""}}):
+            with self.subTest(comparison=comparison), self.assertRaises(Invalid):
+                self.cmd("edit-draft", task=task, title="Other", **comparison)
+        self.assertEqual(self.store.task(task), saved)
+        result = self.cmd("edit-draft", task=task, title="", revision=" feature ", branch="area/name/test",
+                          expected={"title": "Old", "revision": None, "branch": None})
+        self.assertEqual(result, saved)
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task, title="", description="Different", revision="other",
+                     expected={"title": "Old", "description": "Derived", "revision": None})
+        self.assertEqual(conflict.exception.conflicts, {"title": "Derived", "revision": "feature"})
+        self.assertEqual(self.store.task(task), saved)
 
     def test_submit_uses_saved_priority_and_main_at_submission(self):
         task = self.cmd("draft", title="late binding", revision="   ", priority="")
@@ -1112,6 +1309,11 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(self.store.job(edit["id"])["outcome"], "edit_draft")
         self.assertEqual(self.store.task(task["id"]), {**task, "criteria": "Parse lists.\nEmpty input returns an empty list."})
+        with self.assertRaises(DraftConflict) as conflict:
+            self.cmd("edit-draft", task=task["id"], criteria="Browser edit", expected={"criteria": task["criteria"]})
+        saved = self.cmd("edit-draft", task=task["id"], priority=10, expected={"priority": task["priority"]})
+        self.assertEqual(conflict.exception.conflicts, {"criteria": saved["criteria"]})
+        self.assertEqual(saved["criteria"], "Parse lists.\nEmpty input returns an empty list.")
 
     def test_helper_edit_respects_concurrent_edits_and_submission(self):
         task = self.cmd("draft", title="Parser", criteria="Original")
@@ -1402,6 +1604,101 @@ class Harness(unittest.TestCase):
         self.assertEqual(self.store.task(task["id"])["state"], "merged")
         self.assertFalse(worktree.exists())
         self.assertEqual(git(saved, "rev-parse", "HEAD"), task["base"])
+
+    def test_interrupted_worktree_creation_preserves_work_until_checkout_is_released(self):
+        self.check_interrupted_worktree_creation(design=False, extra_commit=True)
+
+    def test_interrupted_design_worktree_creation_reports_recovery_with_untracked_work(self):
+        self.check_interrupted_worktree_creation(design=True, extra_commit=False)
+
+    def test_interrupted_design_worktree_creation_restores_assigned_revision_after_backup(self):
+        self.check_interrupted_worktree_creation(design=True, extra_commit=True)
+
+    def check_interrupted_worktree_creation(self, *, design, extra_commit):
+        task = self.submit("Interrupted checkout", design=design)
+        path = self.ws.task_worktree(task)
+        with self.store.db:
+            turn = self.store.claim(1)
+        self.assertEqual(turn["stage"], "design" if design else "implement")
+
+        def stop_after_add(checkout, *args, **kwargs):
+            result = git(checkout, *args, **kwargs)
+            if args[:2] == ("worktree", "add"):
+                raise InterruptedError
+            return result
+
+        with self.assertRaises(InterruptedError):
+            self.ws.prepare(task, turn, stop_after_add)
+        self.close_store()
+        self.assertEqual(self.ws.worktree_record(task).read_bytes(), b"")
+        registration = Path(git(path, "rev-parse", "--absolute-git-dir"))
+        lock = (registration / "locked").read_bytes()
+        self.assertTrue(lock.startswith(b"Zavod creating worktree "))
+        if extra_commit:
+            (path / "notes").write_text("committed")
+            git(path, "add", "notes")
+            git(path, "commit", "-qm", "Save work before restart")
+            (path / "notes").write_text("edited")
+        revision = git(path, "rev-parse", "HEAD")
+        (path / "draft").write_text("untracked")
+        if not extra_commit:
+            self.assertEqual(revision, turn["revision"])
+            self.assertEqual(git(path, "status", "--porcelain"), "?? draft")
+        refs = git(self.repo, "show-ref")
+        worktrees = git(self.repo, "worktree", "list", "--porcelain")
+        restore = None
+        if design and extra_commit:
+            restore = ["git", "-C", str(self.repo), "update-ref", "--no-deref",
+                       "refs/heads/" + task["branch"], turn["revision"], revision]
+        self.open_store()
+        self.service.start()
+        for attempt in (2, 3):
+            if attempt == 3:
+                self.cmd("retry", job=turn["id"])
+            self.wait_idle()
+            failed = self.store.job(turn["id"])
+            self.assertEqual((failed["status"], failed["attempts"]), ("failed", attempt))
+            message = failed["error"]
+            for hint in (task["branch"], shlex.join(["git", "-C", str(self.repo), "worktree", "list", "--porcelain"]),
+                         shlex.join(["git", "-C", str(path), "log", "--oneline"]),
+                         shlex.join(["git", "-C", str(path), "status", "--ignored"]),
+                         "Zavod creating worktree", "worktree unlock", "Back up commits", "edits", "worktree move",
+                         "switch --detach", "Do not delete the task branch"):
+                self.assertIn(hint, message)
+            self.assertNotIn("worktree lock --reason", message)
+            if restore:
+                self.assertIn(f"assigned revision {turn['revision']}", message)
+                self.assertIn(f"backup contains {revision}", message)
+                self.assertIn(shlex.join(restore), message.splitlines())
+            else:
+                self.assertNotIn("update-ref", message)
+            self.assertEqual(git(self.repo, "show-ref"), refs)
+            self.assertEqual(git(self.repo, "worktree", "list", "--porcelain"), worktrees)
+            self.assertEqual((registration / "locked").read_bytes(), lock)
+            self.assertEqual(self.ws.worktree_record(task).read_bytes(), b"")
+            self.assertFalse((registration / "zavod-owner").exists())
+            if extra_commit:
+                self.assertEqual((path / "notes").read_text(), "edited")
+            self.assertEqual((path / "draft").read_text(), "untracked")
+            self.assertFalse((path / "feature").exists())
+
+        saved = self.root / "saved"
+        git(self.repo, "branch", "backup", revision)
+        git(self.repo, "worktree", "unlock", str(path))
+        git(self.repo, "worktree", "move", str(path), str(saved))
+        git(saved, "switch", "--detach")
+        if restore:
+            subprocess.run(restore, check=True)
+        self.cmd("retry", job=turn["id"])
+        self.wait_idle()
+        self.assertEqual(self.store.task(task["id"])["state"], "delivered", self.cmd("jobs"))
+        self.ws.read_worktree_owner(task).check_checkout(path, Path(git(path, "rev-parse", "--absolute-git-dir")))
+        self.assertEqual(git(path, "rev-parse", "HEAD^"), turn["revision"] if design else revision)
+        self.assertEqual(git(self.repo, "rev-parse", "backup"), revision)
+        self.assertEqual(git(saved, "rev-parse", "HEAD"), revision)
+        if extra_commit:
+            self.assertEqual((saved / "notes").read_text(), "edited")
+        self.assertEqual((saved / "draft").read_text(), "untracked")
 
     def test_legacy_design_approval_resumes_after_worktree_confirmation(self):
         draft = self.cmd("draft", title="Upgrade during design review", human_design_review=True)
@@ -2323,6 +2620,8 @@ class Harness(unittest.TestCase):
         self.assertEqual((merge["stage"], merge["status"], merge["revision"]),
                          ("auto_merge", "queued", approved["revision"]))
         self.assertIn(str(self.repo), merge["error"])
+        listed, = self.cmd("list")
+        self.assertEqual(listed["deferred_auto_merge"], {"retry_at": merge["retry_at"], "reason": merge["error"]})
         self.assertEqual(json.loads(merge["auto_merge_destination"]),
                          {"project": None, "repository_id": None, "base": "main", "number": None})
         discussion = self.cmd("chat", task=task["id"])
@@ -2343,6 +2642,7 @@ class Harness(unittest.TestCase):
         listed, = self.service.view({"repo": "source"})["tasks"]
         self.assertEqual((listed["state"], listed["turn_summary"]),
                          ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
+        self.assertEqual(listed["deferred_auto_merge"], {"retry_at": pending["retry_at"], "reason": pending["error"]})
         self.service.start()
         retry()
         self.assertTrue(self.cmd("config")["halted"])
@@ -2351,6 +2651,8 @@ class Harness(unittest.TestCase):
         self.wait_idle()
         landed = self.cmd("show", task=task["id"])
         self.assertEqual(landed["state"], "merged")
+        listed, = self.cmd("list", include_merged=True)
+        self.assertNotIn("deferred_auto_merge", listed)
         finished = landed["turns"][-1]
         self.assertEqual((finished["id"], finished["attempts"], finished["outcome"], finished["result_revision"]),
                          (merge["id"], 3, "merged", approved["revision"]))
@@ -8918,6 +9220,9 @@ signal.pause()
     def test_manual_pr_retries_auto_merge_after_rate_limited_rules_lookup(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, claim_before_creation=True)
 
+    def test_manual_pr_preserves_rules_timeout_for_claimed_auto_merge(self):
+        self.check_created_pr_auto_merge(manual=True, timeout_at="rules", claim_before_creation=True)
+
     def test_manual_pr_rejects_a_replaced_head_after_rate_limited_rules_lookup(self):
         self.check_created_pr_auto_merge(manual=True, rate_limit_status=429, replace_head=True)
 
@@ -9097,11 +9402,21 @@ signal.pause()
                 reads = provider.call_count
                 control = Control()
                 with self.service.changed:
+                    saved = self.store.job(claimed["id"])
+                    config = self.store.config()
                     self.service.active[claimed["id"]] = (claimed, control)
-                self.service.work(claimed, control, self.store.config())
+                self.service.work(claimed, control, config)
                 self.assertEqual(provider.call_count, reads)
+                listed, = self.cmd("list")
+                self.assertEqual(listed["deferred_auto_merge"],
+                                 {"retry_at": saved["retry_at"], "reason": saved["error"]})
+                if timeout_at == "rules":
+                    self.assertIn("Rules temporarily unavailable", saved["error"])
             if rate_limit_status:
                 self.assertEqual(self.store.next_retry_at(), now + 120)
+                listed, = self.cmd("list")
+                self.assertEqual(listed["deferred_auto_merge"]["retry_at"], now + 120)
+                self.assertIn("rate limit", listed["deferred_auto_merge"]["reason"].lower())
                 if rules_limited:
                     mutation.assert_not_called()
                 else:
@@ -10755,6 +11070,64 @@ signal.pause()
         finally:
             store.db.close()
 
+    def test_stale_draft_delete_preserves_edits_submission_and_running_turns(self):
+        for submit in (False, True):
+            with self.subTest(submit=submit):
+                task = self.cmd("draft", title="Review deletion")["id"]
+                version = self.service.view({"task": task})["detail"]["draft_version"]
+                if submit:
+                    self.cmd("submit", task=task)
+                else:
+                    self.cmd("helper", task=task, message="Review the new criteria")
+                    self.cmd("edit-draft", task=task, criteria="Keep this change", expected={"criteria": ""})
+                with self.store.db:
+                    job = self.store.claim(1)
+                control = Control()
+                self.service.active[job["id"]] = (job, control)
+                before = self.service.view({"task": task})
+                self.assertTrue(before["thread"])
+                with self.assertRaisesRegex(Invalid, "review the current task"):
+                    self.cmd("delete", task=task, expected_draft_version=version)
+                self.assertFalse(control.stopped)
+                self.assertEqual(self.service.view({"task": task}), before)
+
+                guard = {} if submit else {"expected_draft_version": before["detail"]["draft_version"]}
+                self.assertEqual(self.cmd("delete", task=task, **guard), {"id": task})
+                self.assertTrue(control.stopped)
+                del self.service.active[job["id"]]
+                self.assertEqual(self.store.chat(task), [])
+
+    def test_draft_delete_detects_reverted_helper_edit_across_restart(self):
+        task = self.cmd("draft", title="Review helper change")["id"]
+        version = self.cmd("show", task=task)["draft_version"]
+        self.cmd("helper", task=task, message="Update criteria")
+        with self.store.db:
+            job = self.store.claim(1)
+            self.store.finish(job, {"action": "edit_draft", "message": "Updated criteria",
+                                    "draft_changes": {"criteria": "New"}}, None, draft_snapshot=self.store.task(task))
+        helper_version = self.cmd("show", task=task)["draft_version"]
+        self.assertNotEqual(helper_version, version)
+        self.cmd("edit", task=task, criteria="")
+        self.close_store()
+        self.open_store()
+        for stale in (version, helper_version):
+            with self.assertRaises(Invalid):
+                self.store.command("delete", {"task": task, "expected_draft_version": stale}, self.ws)
+        self.assertEqual(self.cmd("delete", task=task), {"id": task})
+
+    def test_draft_delete_accepts_unchanged_version_and_rejects_malformed_guards(self):
+        task = self.cmd("draft", title="Unchanged")["id"]
+        version = self.service.view({"task": task})["detail"]["draft_version"]
+        self.cmd("edit", task=task, title="Unchanged", auto_merge=False)
+        with self.assertRaises(DraftConflict):
+            self.cmd("edit-draft", task=task, title="Other", expected={"title": "Older"})
+        self.cmd("edit-draft", task=task, title="Unchanged", expected={"title": "Older"})
+        self.cmd("draft", title="Unrelated")
+        for invalid in (None, True, str(version)):
+            with self.subTest(invalid=invalid), self.assertRaises(Invalid):
+                self.cmd("delete", task=task, expected_draft_version=invalid)
+        self.assertEqual(self.cmd("delete", task=task, expected_draft_version=version), {"id": task})
+
     def test_delete_discards_task_history_and_reserves_ids_across_restart(self):
         keep = self.cmd("draft", title="keep")
         global_helper = self.cmd("helper", message="general advice")
@@ -11619,6 +11992,41 @@ signal.pause()
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
 
+    def test_list_pairs_earliest_queued_merge_deadline_with_its_reason(self):
+        task = self.submit("Publish")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        self.cmd("draft", repo="other", title="Separate draft")
+
+        def listed():
+            row, = self.cmd("list", repo="source")
+            return row.get("deferred_auto_merge")
+
+        with patch("zavod.store.time", return_value=100) as clock, self.store.db:
+            self.store.defer_publication(self.store.claim(1), 600, "Other work")
+            self.store.enqueue(task["id"], "auto_merge", task["revision"])
+            self.assertIsNone(listed())
+            first = self.store.claim(1)
+            self.store.defer_publication(first, 400, "Checkout busy")
+            self.store.enqueue(task["id"], "auto_merge", task["revision"])
+            second = self.store.claim(1)
+            self.store.defer_publication(second, 200, "GitHub rate limit")
+            self.assertEqual(listed(), {"retry_at": 200, "reason": "GitHub rate limit"})
+            other, = self.cmd("list", repo="other")
+            self.assertNotIn("deferred_auto_merge", other)
+
+            clock.return_value = 201
+            self.assertEqual(listed(), {"retry_at": 200, "reason": "GitHub rate limit"})
+            retry = self.store.claim(1)
+            self.assertEqual(retry["id"], second["id"])
+            self.store.save_auto_merge_destination(retry, {}, retry_at=500, reason="Later rate limit")
+            self.assertEqual(listed(), {"retry_at": 400, "reason": "Checkout busy"})
+            self.store.defer_publication(retry, 300, "Shorter wait")
+            clock.return_value = 400
+            self.store.finish_auto_merge(self.store.claim(1), "skipped")
+            self.assertEqual(listed(), {"retry_at": 500, "reason": "Later rate limit"})
+            self.store.save_auto_merge_destination(retry, {}, retry_at=500, reason="Updated reason")
+            self.assertEqual(listed(), {"retry_at": 500, "reason": "Updated reason"})
+
     def test_task_lists_summarize_all_outstanding_turns(self):
         task = self.submit("Review a change")["id"]
         with self.store.db:
@@ -11731,6 +12139,7 @@ signal.pause()
             snapshot = self.cmd("jobs", ids=[failed, pending])
             self.assertEqual([(turn["status"], turn["attempts"]) for turn in snapshot],
                              [("failed", 1), ("queued", 0)])
+            self.assertIs(self.cmd("config")["supports_retry_attempt"], True)
             selection = [dict(id=failed, attempt=1), dict(id=pending, attempt=None)]
             with ThreadPoolExecutor(max_workers=2) as pool:
                 requests = [pool.submit(self.cmd, "retry", jobs=selection) for _ in range(2)]
@@ -11746,13 +12155,21 @@ signal.pause()
             self.assertEqual(self.cmd("retry", jobs=[*selection, dict(id=eligible, attempt=1)])["results"],
                              [dict(id=failed, outcome="turn_changed"), dict(id=pending, outcome="turn_changed"),
                               dict(id=eligible, outcome="queued")])
+            newer_failure = self.store.job(failed)
             with self.assertRaises(Invalid):
                 self.cmd("retry", job=failed, attempt=1)
+            self.assertEqual(self.store.job(failed), newer_failure)
         retry_message, = self.cmd("chat")[len(history):]
         self.assertEqual((retry_message["job"], retry_message["speaker"]), (eligible, "user"))
         self.assertEqual([(turn["id"], turn["attempts"], turn["status"]) for turn in self.cmd("jobs")],
                          [(failed, 2, "failed"), (pending, 1, "failed"), (eligible, 1, "queued")])
         self.assertEqual(run.call_count, 4)
+
+        history = self.cmd("chat")
+        queued = self.cmd("retry", job=failed, attempt=2)
+        self.assertEqual(queued, dict(newer_failure, status="queued", error=None))
+        retry_message, = self.cmd("chat")[len(history):]
+        self.assertEqual((retry_message["job"], retry_message["speaker"]), (failed, "user"))
 
     def test_batch_retry_waits_for_failed_implementation_worker_to_release_its_control(self):
         task = self.submit("Implementation to retry")
@@ -11885,6 +12302,26 @@ signal.pause()
                 self.assertNotIn("private command transcript", request)
                 for detail in private_details:
                     self.assertNotIn(detail, request)
+
+    def test_targeted_reply_keeps_the_inspected_turn_and_revision_when_another_question_arrives(self):
+        self.assertIs(self.cmd("config")["supports_targeted_reply"], True)
+        task = self.submit("Two questions")["id"]
+        with self.store.db:
+            author = self.store.claim(1)
+            self.store.finish(author, dict(action="input", message="Format?", input_options=["CSV", "JSON"]),
+                              author["revision"])
+        selected, = self.cmd("show", task=task)["turns"]
+        with self.store.db:
+            self.store.enqueue(task, "code_review", "b" * 40)
+            review = self.store.claim(1)
+            self.store.finish(review, dict(action="input", message="Delimiter?", input_options=["Comma", "Tab"]),
+                              review["revision"])
+        self.cmd("reply", task=task, job=selected["id"], attempt=selected["attempts"], message="CSV")
+        resumed, waiting = self.cmd("show", task=task)["turns"]
+        self.assertEqual((resumed["id"], resumed["status"], resumed["input_request"]), (selected["id"], "queued", None))
+        self.assertEqual((waiting["status"], waiting["input_request"]["question"]), ("waiting_input", "Delimiter?"))
+        answer, = [message for message in self.cmd("chat", task=task) if message["speaker"] == "user"]
+        self.assertEqual((answer["job"], answer["revision"], answer["body"]), (selected["id"], selected["revision"], "CSV"))
 
     def test_input_answer_targets_a_specific_waiting_attempt(self):
         task = self.submit("Questions")

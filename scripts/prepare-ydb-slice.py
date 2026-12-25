@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from zavod.__main__ import default_connection, read_token, request_json
+from zavod.__main__ import default_url, read_token, request_json
 from zavod.protocol import validate_slice_name
 from zavod.ydb_deploy import slice_settings
 
@@ -39,8 +39,7 @@ def main():
         content = json.dumps(description, indent=2, allow_nan=False)
         if "CHANGE_ME_HOST_" in content:
             raise ValueError("Replace every host placeholder in the slice description")
-        url, token_file = default_connection()
-        settings = request_json(url.rstrip("/"), "config", read_token(token_file), {})
+        settings = request_json(default_url().rstrip("/"), "config", read_token(), {})
         root = Path(settings.get("ydb_root", ""))
         if not root.is_absolute():
             raise ValueError("Set the YDB controller directory in Clusters → Controller settings")

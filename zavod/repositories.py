@@ -68,7 +68,8 @@ def graphql_rate_limited(response):
 
 
 class GitHubError(Invalid):
-    def __init__(self, message, status=None, headers=None, *, response="", graphql=False, write_operation=None):
+    def __init__(self, message, status=None, headers=None, *, response="", graphql=False,
+                 read_operation=None, write_operation=None):
         self.graphql_rate_limited = graphql and status == HTTPStatus.OK and graphql_rate_limited(response)
         if status is not None and status < HTTPStatus.BAD_REQUEST and not self.graphql_rate_limited:
             # The last page may have succeeded before a transport or output failure.
@@ -76,7 +77,10 @@ class GitHubError(Invalid):
         self.status = status
         self.headers = headers or {}
         self.response = response
-        if write_operation and self.is_ambiguous():
+        operation = write_operation or read_operation
+        if operation and not self.is_ambiguous():
+            message = f"GitHub {operation} failed: {message}"
+        elif write_operation:
             reason = f" (HTTP {status})" if status is not None else ""
             message = f"GitHub {write_operation} was not confirmed{reason}. {UNCERTAIN_WRITE}"
         super().__init__(message)
@@ -880,7 +884,7 @@ class Repository:
             operation, write = github_operation(resource, args)
             raise GitHubError(result.stderr.strip() or "GitHub request failed. Check gh authentication on the server.",
                               status, headers, response=output, graphql=resource == "graphql",
-                              write_operation=operation if write else None)
+                              read_operation=None if write else operation, write_operation=operation if write else None)
         return output.strip()
 
     def open_pulls(self):

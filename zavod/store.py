@@ -1,4 +1,5 @@
 from collections import defaultdict
+import hashlib
 import json
 import re
 import sqlite3
@@ -45,6 +46,22 @@ def load_turn(record):
     if batch is not None:
         record["review_batch"] = json.loads(batch)
     return load_model_info(record)
+
+
+class DraftConflict(Invalid):
+    def __init__(self, conflicts):
+        super().__init__("The draft changed while you were editing. Nothing was saved.")
+        self.conflicts = conflicts
+
+
+def draft_text_guard(text):
+    return {"sha256": hashlib.sha256(text.encode()).hexdigest()}
+
+
+def draft_matches(current, expected):
+    if isinstance(expected, dict):
+        return isinstance(current, str) and draft_text_guard(current) == expected
+    return current == expected
 
 
 def title_from_description(description):
@@ -143,9 +160,9 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
             clusters.initialize(self)
-            for table in ("build_hosts", "clusters"):
+            for table in ("build_hosts", "clusters", "cluster_hosts"):
                 columns = {row["name"] for row in self.rows(f"PRAGMA table_info({table})")}
-                if "repositories" not in columns:
+                if table != "cluster_hosts" and "repositories" not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN repositories TEXT NOT NULL DEFAULT '[]'")
                 if "version" not in columns:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN version INTEGER NOT NULL DEFAULT 1")
@@ -173,9 +190,12 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
                                WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "draft_version" not in task_columns:
+                self.db.execute("ALTER TABLE tasks ADD COLUMN draft_version INTEGER NOT NULL DEFAULT 1")
             if "finding" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN finding INTEGER REFERENCES findings")
                 self.db.execute("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+            prorab.initialize_findings(self)
             if "experiments" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN experiments INTEGER NOT NULL DEFAULT 1")
             if "auto_merge" not in task_columns:
@@ -617,7 +637,9 @@ class Store:
         if not cmd.startswith("add-"):
             host = integer(data.get("host"), "host")
             current = self.one(f"SELECT * FROM {table} WHERE id=?", host)
-            if not dedicated and "version" in data and integer(data["version"], "version") != current["version"]:
+            if "version" in data and integer(data["version"], "version") != current["version"]:
+                if dedicated:
+                    raise Invalid("Cluster host changed. Close this dialog and reopen it to review the current connection.")
                 raise Invalid("Build host changed. Reopen the form.")
             if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
@@ -635,7 +657,8 @@ class Store:
             renamed = host_key(current["hostname"]) != hostname
             if not dedicated and renamed:
                 self.forget_builder_machines(current)
-            self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=? WHERE id=?", (*values, host))
+            self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=?,version=version+1 WHERE id=?",
+                            (*values, host))
             if renamed:
                 self.forget_unused_addresses()
         else:
@@ -643,8 +666,7 @@ class Store:
                                    values).lastrowid
         if not dedicated:
             paths = self.resource_repositories(data, current)
-            self.db.execute("UPDATE build_hosts SET repositories=?,version=? WHERE id=?",
-                            (paths, current.get("version", 0) + 1, host))
+            self.db.execute("UPDATE build_hosts SET repositories=? WHERE id=?", (paths, host))
         saved = self.one(f"SELECT * FROM {table} WHERE id=?", host)
         if not dedicated:
             saved["repositories"] = json.loads(saved["repositories"])
@@ -697,6 +719,14 @@ class Store:
             summary = by_task.get(task["id"], [])
             task["turn_summary"] = summary
             task["waiting_input"] = int(any(group["status"] == "waiting_input" for group in summary))
+        # Keep the earliest positive deadline and its own diagnostic, even after it elapses.
+        by_id = {task["id"]: task for task in tasks}
+        for retry in self.rows(f"""SELECT task,retry_at,error AS reason FROM jobs
+                                   WHERE stage='auto_merge' AND status='queued' AND retry_at>0
+                                     AND task IN (SELECT id FROM tasks{scope})
+                                   ORDER BY retry_at,id""", *args):
+            task_id = retry.pop("task")
+            by_id[task_id].setdefault("deferred_auto_merge", retry)
         return tasks
 
     def delivered_tasks(self, repository, *, include_publications=False):
@@ -835,16 +865,29 @@ class Store:
         self.message(task["id"], "scheduler", f"Using {head} for publication because the previous name is unavailable.",
                      task["revision"])
 
-    def update_draft(self, task, values):
+    def update_draft(self, task, data):
         if task.get("finding") is not None:
             raise Invalid("Managed drafts cannot be edited")
         if task["state"] != "draft":
             raise Invalid("Only a draft can be edited")
-        values = draft_values(values)
+        values = draft_values(data)
         if "title" in values and not values["title"].strip():
             values["title"] = title_from_description(values.get("description", task["description"]))
-        for key, value in values.items():
-            self.db.execute(f"UPDATE tasks SET {key}=? WHERE id=?", (value, task["id"]))
+        if "expected" in data:
+            expected = data["expected"]
+            if not isinstance(expected, dict) or expected.keys() != values.keys():
+                raise Invalid("Provide the original value of each edited draft field")
+            expected = draft_values(expected, comparison=True)
+            # Service.command holds the scheduler lock from the task read through commit.
+            # Compare the effective values (including generated titles) before any write.
+            conflicts = {key: task[key] for key, value in values.items()
+                         if task[key] != value and not draft_matches(task[key], expected[key])}
+            if conflicts:
+                raise DraftConflict(conflicts)
+        if any(task[key] != value for key, value in values.items()):
+            assignments = ",".join(f"{key}=?" for key in values)
+            self.db.execute(f"UPDATE tasks SET {assignments},draft_version=draft_version+1 WHERE id=?",
+                            (*values.values(), task["id"]))
 
     def job(self, job_id):
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
@@ -1070,6 +1113,20 @@ class Store:
         self.enqueue(task_id, stage, revision, request)
         return self.job(turn["id"])
 
+    def draft_version(self, task_id):
+        return self.one("SELECT draft_version FROM tasks WHERE id=?", task_id)["draft_version"]
+
+    def task_for_deletion(self, data):
+        task = self.command_task(data)
+        if "expected_submitted" in data and (data["expected_submitted"] is not True or task["state"] == "draft"):
+            raise Invalid("Expected a submitted task. Refresh and review the current task before deleting it.")
+        if "expected_draft_version" in data:
+            expected = integer(data["expected_draft_version"], "expected_draft_version")
+            if task["state"] != "draft" or self.draft_version(task["id"]) != expected:
+                raise Invalid("The draft changed or was submitted. Close this dialog, review the current task, "
+                              "then choose Delete task again.")
+        return task["id"]
+
     def delete_task(self, task_id):
         prorab.task_event(self, task_id, "deleted")
         self.db.execute("UPDATE findings SET status='deleted' WHERE task=?", (task_id,))
@@ -1163,18 +1220,24 @@ class Store:
             if outcome != "queued":
                 raise Invalid("Only a failed turn can be retried")
             return self.job(job["id"])
+        if cmd == "delete":
+            return self.delete_task(self.task_for_deletion(data))
         task = self.command_task(data)
         task_id = task["id"]
-        if cmd == "delete":
-            return self.delete_task(task_id)
         if cmd == "skip-experiment":
             return self.skip_experiment(task_id, data)
         if cmd == "show":
+            if task["state"] == "draft":
+                task["draft_version"] = self.draft_version(task_id)
             return {**task, "author_report": self.author_report(task_id, task["revision"]),
                     "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
-        if cmd == "edit":
+        # A server still running older code can serve new web assets. Its edit
+        # command would silently ignore the comparison, so use a distinct route.
+        if cmd in ("edit", "edit-draft"):
+            if cmd == "edit-draft" and "expected" not in data:
+                raise Invalid("Draft edits require original values")
             self.update_draft(task, data)
             return self.task(task_id)
         if cmd in ("helper", "experiment", "cluster-experiment"):
@@ -1355,6 +1418,8 @@ class Store:
             active_stages = [row["stage"] for row in self.rows(
                 "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
         cluster_hosts = cluster_hosts or {}
+        if not config["halted"] and config["prorab_limit"]:
+            prorab.flush_releases(self)
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
@@ -1450,13 +1515,16 @@ class Store:
         self.message(job["task"], "scheduler", message, job["revision"], job["id"])
         return merged
 
-    def save_auto_merge_destination(self, job, destination, *, retry_at=0):
-        self.db.execute("UPDATE jobs SET auto_merge_destination=?,retry_at=max(retry_at,?) WHERE id=?",
-                        (json.dumps(destination), retry_at, job["id"]))
+    def save_auto_merge_destination(self, job, destination, *, retry_at=0, reason=None):
+        # Manual PR creation can extend a queued or claimed turn's deadline.
+        self.db.execute("""UPDATE jobs SET auto_merge_destination=:destination,retry_at=max(retry_at,:deadline),
+                           error=CASE WHEN :deadline>0 AND :deadline>=retry_at THEN :reason ELSE error END
+                           WHERE id=:id""",
+                        dict(destination=json.dumps(destination), deadline=retry_at, reason=reason, id=job["id"]))
 
-    def save_auto_merge_destinations(self, jobs, destination, *, retry_at=0):
+    def save_auto_merge_destinations(self, jobs, destination, *, retry_at=0, reason=None):
         for job in jobs:
-            self.save_auto_merge_destination(job, destination, retry_at=retry_at)
+            self.save_auto_merge_destination(job, destination, retry_at=retry_at, reason=reason)
 
     def pin_manual_auto_merge(self, task, destination):
         pinned = []
@@ -1488,9 +1556,11 @@ class Store:
                          job["revision"], job["id"])
 
     def defer_publication(self, job, retry_at, reason, pending_review=None):
-        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,?),error=?,pending_review=?
-                           WHERE id=? AND status='running'""",
-                        (retry_at, reason, json.dumps(pending_review) if pending_review else None, job["id"]))
+        self.db.execute("""UPDATE jobs SET status='queued',retry_at=max(retry_at,:deadline),
+                           error=CASE WHEN :deadline>=retry_at THEN :reason ELSE error END,pending_review=:review
+                           WHERE id=:id AND status='running'""",
+                        dict(deadline=retry_at, reason=reason, id=job["id"],
+                             review=json.dumps(pending_review) if pending_review else None))
 
     def has_open_issues(self, task, *, after_review=None):
         closing = set()

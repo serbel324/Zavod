@@ -4,8 +4,11 @@
 <title>Review focus regression</title>
 <h1>Review focus regression</h1>
 <p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/review_focus.html</code>.</p>
+<p>For native answer activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts.</p>
 <pre id="result">Running…</pre>
 <script>
+const keyboardCheck = new URLSearchParams(location.search).has("keyboard");
+
 async function exercise(markup, width) {
   function check(condition, message) {
     if (!condition) throw Error(`${width} px: ${message}`);
@@ -18,18 +21,35 @@ async function exercise(markup, width) {
   const win = frame.contentWindow;
   const doc = win.document;
   doc.open();
-  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  const session = new Map([["zavod.token", "fixture"]]);
+  Object.defineProperty(win, "sessionStorage", {value: {
+    getItem: key => session.get(key) ?? null,
+    setItem: (key, value) => session.set(key, value),
+    removeItem: key => session.delete(key),
+  }});
   const tasks = [4, 11, 45].map(id => ({id, title: `Task ${id}`, repository: "/repo",
     state: "active", turns: [], issues: [], waiting_input: Number(id === 4), description: `Description for ${id}`}));
   tasks[0].turns.push({id: 20, stage: "implement", status: "waiting_input",
     input_request: {question: "Which behavior should we use?", options: []}});
+  Object.assign(tasks[1], {base: "a".repeat(40), revision: "b".repeat(40)});
   let version = 0;
   let poll = Promise.withResolvers();
   let request;
   let respond;
   const replies = [];
+  const staleDelete = "The draft changed or was submitted. Close this dialog, review the current task, then choose Delete task again.";
   win.fetch = (path, options) => {
-    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: []})});
+    if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: [
+      {name: "Codex", buckets: [{windows: [{kind: "primary", minutes: 300, used_percent: 36, resets_at: 1800000000}]}]},
+    ]})});
+    if (path === "/api/task-diff") {
+      const diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new";
+      return Promise.resolve({ok: true, json: () => ({diff})});
+    }
+    if (path === "/api/delete") {
+      check(JSON.parse(options.body).expected_draft_version === 1, "Lost draft version");
+      return Promise.resolve({ok: false, status: 400, json: () => ({error: staleDelete})});
+    }
     if (path === "/api/reply") {
       const response = Promise.withResolvers();
       replies.push({request: JSON.parse(options.body), resolve: response.resolve});
@@ -42,6 +62,7 @@ async function exercise(markup, width) {
     poll.resolve();
     return response.promise;
   };
+  const loaded = new Promise(resolve => win.addEventListener("load", resolve, {once: true}));
   doc.write(markup);
   doc.close();
 
@@ -49,14 +70,17 @@ async function exercise(markup, width) {
   async function refresh(id, thread) {
     await poll.promise;
     poll = Promise.withResolvers();
-    const detail = request.exact_task ? tasks.find(task => task.id === request.task) : tasks.at(-1);
-    check(detail?.id === id, `Expected task #${id}, requested #${request.task}`);
+    let detail = null;
+    if (request.page === "tasks") detail = request.exact_task ? tasks.find(task => task.id === request.task) : tasks.at(-1);
+    check((detail?.id ?? null) === id, `Expected task #${id}, requested #${request.task}`);
     version++;
     const message = {id: version, speaker: "user", created: "2026-12-10 10:00:00", body: `Note ${version}`};
+    const waiting = tasks.flatMap(task => task.turns).filter(turn => turn.status === "waiting_input").length;
     respond({ok: true, json: () => ({version: String(version), repositories: ["/repo"], tasks, detail,
-      thread: thread ?? [message], active: 0, counts: {queued: 0, waiting: 1}, config: {parallelism: 1}})});
+      jobs: tasks[0].turns, thread: thread ?? [message], active: 0, counts: {queued: 0, waiting}, config: {parallelism: 1}})});
     await poll.promise;
-    check(new URLSearchParams(win.location.search).get("task") === String(id), "Task URL did not follow navigation");
+    check(new URLSearchParams(win.location.search).get("task") === (id === null ? null : String(id)),
+      "Task URL did not follow navigation");
   }
   const visible = selector => [...doc.querySelectorAll(selector)].find(node => node.getClientRects().length);
   function click(selector) {
@@ -68,14 +92,70 @@ async function exercise(markup, width) {
   const toggle = '[data-action="toggle-discussion"]';
   const reply = () => visible("[data-reply-task] textarea, [data-reply-task] input");
 
+  const submitted = tasks[2];
+  tasks[2] = {...submitted, state: "draft", draft_version: 1, title: "x".repeat(80)};
   await refresh(45);
+  await loaded;
   await doc.fonts.ready;
+  click(".task-options summary");
+  click('[data-action="delete"]');
+  function checkDialog() {
+    const dialog = visible("#dialog");
+    check(dialog && dialog.scrollWidth <= dialog.clientWidth, "Delete dialog overflows horizontally");
+    for (const selector of ["#dialog-title", "#fields", ".dialog-foot", "#form-error"]) {
+      const rect = doc.querySelector(selector).getBoundingClientRect();
+      check(rect.left >= 0 && rect.right <= width && rect.top >= 0 && rect.bottom <= win.innerHeight,
+        `Delete dialog clips ${selector}`);
+    }
+  }
+  checkDialog();
+  tasks[2] = submitted;
+  await refresh(45);
+  poll = Promise.withResolvers();
+  click("#save");
+  await refresh(45);
+  check(visible("#form-error")?.textContent === staleDelete, "Missing stale deletion message");
+  checkDialog();
+  click(".dialog-foot [data-action=close]");
   check(!doc.querySelector("#task-queue").open, "Queue should start collapsed");
   click("#task-queue > summary");
   click('.queue [data-task="11"]');
   await refresh(11);
   check(!doc.querySelector("#task-queue").open, "Picking a task should close the queue");
   check(visible('[data-tab="overview"][aria-current="true"]'), "Expected task overview after selection");
+
+  click('[data-tab="code_review"]');
+  const dialog = doc.querySelector("#dialog");
+  for (const selector of ['[data-review-line="1"]', '[data-action="review-code"]']) {
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    click(selector);
+    const text = "\nReview <this>\n" + "x".repeat(100);
+    const field = visible("#fields textarea");
+    check(field && doc.activeElement === field, `Expected text focus in ${selector}`);
+    field.value = text;
+    field.dispatchEvent(new win.Event("input", {bubbles: true}));
+    for (const direction of ["back", "forward"]) {
+      const moved = new Promise(resolve => win.addEventListener("popstate", resolve, {once: true}));
+      win.history[direction]();
+      await moved;
+      check(!dialog.open, "History should dismiss the editor");
+      await refresh(11);
+    }
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    const opener = visible(selector);
+    opener.focus();
+    opener.click();
+    const restored = visible("#fields textarea");
+    check(restored?.value === text && doc.activeElement === restored, `Lost text or focus in ${selector}`);
+    check(dialog.scrollWidth <= dialog.clientWidth && dialog.offsetWidth <= doc.documentElement.clientWidth,
+      `Editor overflows in ${selector}`);
+    dialog.requestClose(); // Follow the same cancel path as Escape.
+    check(!dialog.open && doc.activeElement === opener, "Cancel should return focus to the opener");
+    click(selector);
+    check(visible("#fields textarea").value === "", "Cancel should discard the text");
+    click(".dialog-foot [data-action=close]");
+  }
+  click('[data-tab="overview"]');
 
   if (width === 1024) {
     const panel = visible(".discussion-panel");
@@ -148,9 +228,34 @@ async function exercise(markup, width) {
     visible(addMessage).focus();
     await refresh(11, messages);
     check(doc.activeElement === visible(addMessage), "Add message focus moved to the hidden task menu");
-    click("#waiting-count");
-    await refresh(4);
-    check(visible('[data-tab="overview"][aria-current="true"]'), "Waiting count should open the pending task");
+  } else {
+    check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
+    click(discussionTab);
+    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "discussion",
+      "Mobile discussion should open the selected task's thread and update its link");
+  }
+
+  const footer = visible(".quota-footer");
+  check(footer.scrollWidth <= footer.clientWidth && doc.documentElement.scrollWidth <= doc.documentElement.clientWidth,
+    "Horizontal overflow with pending input");
+  for (const selector of [".scheduler-link", "#waiting-count", ".quota-toggle"]) {
+    const control = visible(selector);
+    check(control, `Missing footer control ${selector}`);
+    const rect = control.getBoundingClientRect();
+    check(control.contains(doc.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)),
+      `Obscured footer control ${selector}`);
+  }
+  const waiting = visible("button#waiting-count");
+  check(waiting?.textContent === "1 waiting for input", "Expected a visible pending input count");
+  waiting.focus();
+  check(doc.activeElement === waiting && waiting.tabIndex === 0, "Waiting count should be keyboard accessible");
+  click("#waiting-count");
+  await refresh(4);
+  const overview = visible('[data-tab="overview"][aria-current="true"]');
+  check(overview && doc.activeElement === overview && new URLSearchParams(win.location.search).get("tab") === "overview",
+    "Waiting count should open and link to the pending task's overview");
+
+  if (width === 1024) {
     check(!visible(".quick-reply .hint"), "An empty reply should stay compact");
     reply().value = "Continue";
     reply().dispatchEvent(new win.Event("input", {bubbles: true}));
@@ -158,13 +263,74 @@ async function exercise(markup, width) {
     tasks[0].turns[0].stage = "human_design_review";
     await refresh(4);
     check(visible(".quick-reply .hint")?.textContent.includes("helper"), "A message asks the helper during design review");
-  } else {
-    check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
-    click(discussionTab);
-    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "discussion",
-      "Mobile discussion should open the selected task's thread and update its link");
   }
+  tasks[0].waiting_input = 0;
+  tasks[0].turns = [];
+  await refresh(4);
+  check(!visible("#waiting-count"), "Waiting count should disappear when input is no longer pending");
   check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
+
+  async function press(key, prompt) {
+    result.textContent = `${width} px: ${prompt}`;
+    result.scrollIntoView();
+    win.focus();
+    await new Promise(resolve => doc.addEventListener("keyup", function onKey(event) {
+      if (!event.isTrusted || event.key !== key) return;
+      doc.removeEventListener("keyup", onKey);
+      resolve();
+    }));
+    await new Promise(resolve => win.setTimeout(resolve, 0));
+  }
+  const turns = Array.from({length: 12}, (_, index) => ({
+    id: 20 + index, task: 4, repository: "/repo", attempts: 2, stage: "implement", status: "waiting_input",
+    input_request: {question: "Which format should we use?", options: ["Plain text", "JSON"]},
+  }));
+  tasks[0].turns = turns;
+  tasks[0].waiting_input = 1;
+  click("#task-queue > summary");
+  click('.queue [data-task="4"]');
+  await refresh(4);
+  for (const [view, choice] of [["Overview", 1], ["Task Turns", 0], ["Turns", 2]]) {
+    if (view === "Task Turns") click('[data-tab="turns"]');
+    if (view === "Turns") {
+      if (!visible('[data-page="turns"]')) click("#workspace-menu > summary");
+      click('[data-page="turns"]');
+      await refresh(null);
+    }
+    const buttons = () => doc.querySelectorAll('[data-answer="25"]');
+    const target = buttons()[choice];
+    target.scrollIntoView({block: "center"});
+    if (keyboardCheck && choice > 0) {
+      buttons()[choice - 1].focus();
+      await press("Tab", `${view} — press Tab to focus ${target.textContent}.`);
+    } else target.focus();
+    check(doc.activeElement === target, `${view} did not focus the intended answer`);
+    const scroll = win.scrollY;
+    turns.reverse();
+    const taskId = view === "Turns" ? null : 4;
+    await refresh(taskId);
+    await new Promise(resolve => win.requestAnimationFrame(resolve));
+    check(doc.activeElement === buttons()[choice] && !target.isConnected, `${view} lost answer focus`);
+    check(scroll > 0 && Math.abs(win.scrollY - scroll) <= 1, `${view} jumped during refresh`);
+    check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${view} overflowed horizontally`);
+    const count = replies.length;
+    if (keyboardCheck) await press("Enter", `${view} — press Enter to activate ${target.textContent}.`);
+    else doc.activeElement.click();
+    let message = target.textContent;
+    if (!target.hasAttribute("data-choice")) {
+      const field = visible("#dialog textarea");
+      check(field && doc.activeElement === field && replies.length === count, "Expected the custom answer editor");
+      message = "Use CSV";
+      field.value = message;
+      await refresh(taskId);
+      check(doc.activeElement === field && field.value === message, "Refresh interrupted the custom answer editor");
+      click("#save");
+    }
+    const sent = replies.at(-1)?.request;
+    check(replies.length === count + 1 && sent.task === 4 && sent.job === 25 && sent.attempt === 2 &&
+      sent.message === message, `${view} sent the wrong answer`);
+    replies.at(-1).resolve({ok: true, json: () => ({})});
+  }
   frame.remove();
 }
 
@@ -174,11 +340,12 @@ async function run() {
   if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
   const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
   await exercise(markup, 1024);
+  await exercise(markup, 700);
   await exercise(markup, 390);
-  result.textContent = "PASS Review focus at 1024 and 390 px";
+  result.textContent = "PASS Review focus at 1024, 700 and 390 px";
 }
 const result = document.getElementById("result");
-const timeout = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, 15000);
+const timeout = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, keyboardCheck ? 120000 : 15000);
 run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timeout));
 </script>
 </html>

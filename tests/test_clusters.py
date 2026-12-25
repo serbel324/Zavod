@@ -117,6 +117,27 @@ class ClusterTest(unittest.TestCase):
             self.assertTrue((private / "account-id").is_file())
             self.assertEqual(list(builder.iterdir()), [])
 
+    def test_ssh_warnings_do_not_interfere_with_cluster_observations(self):
+        host = self.service.cluster_hosts.hosts[1].config
+        self.assertIn("LogLevel=ERROR", cluster_hosts.ssh_command(host))
+        identity = self.probe(host)["identity"]
+        warning = """** WARNING: connection is not using a post-quantum key exchange algorithm.
+** This session may be vulnerable to "store now, decrypt later" attacks.
+** The server may need to be upgraded. See https://openssh.com/pq.html"""
+        code = f"""
+import sys
+print({warning!r}, file=sys.stderr)
+print("zavod-identity " + {json.dumps(identity)!r})
+print({ssh_hosts.PROBE_MARKER!r}, flush=True)
+print({warning!r}, file=sys.stderr)
+print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
+"""
+        with patch.object(cluster_hosts, "ssh_command", return_value=[sys.executable, "-c", code]):
+            self.assertEqual(cluster_hosts.probe_host(host), {
+                "status": "connected", "identity": identity, "ydb_ready": True, "uptime": "up 2 days",
+                "disk_available_kib": 1024, "disk_used_percent": 20,
+            })
+
     def test_build_and_cluster_connections_have_independent_ids_checks_and_reservations(self):
         builder = self.service.command("add-build-host", dict(name="Builder", hostname="shared"))
         self.assertEqual(builder["id"], 1)
@@ -148,6 +169,57 @@ class ClusterTest(unittest.TestCase):
         self.assertEqual([node["hostname"] for node in snapshot["nodes"]], ["node1", "node2"])
         with self.assertRaises(Invalid):
             self.service.command("confirm-cluster-cleanup", {"cluster": 1, "run": snapshot["run"]})
+
+    def test_stale_cluster_host_edit_and_removal_leave_the_new_connection_and_probe_intact(self):
+        first = self.service.view({"page": "clusters"})["cluster_hosts"][0]
+        second = self.service.view({"page": "clusters"})["cluster_hosts"][0]
+        saved = self.service.command("edit-cluster-host", dict(host=first["id"], version=first["version"],
+                                                               hostname="new-node", ssh_user="operator", port=2222))
+        self.assertEqual(saved, dict(id=1, name="Node 1", hostname="new-node", ssh_user="operator", port=2222,
+                                     version=first["version"] + 1))
+        self.assertEqual(self.service.cluster_snapshot()[1]["status"], "pending")
+        self.refresh()
+        check = self.service.cluster_hosts.hosts[1]
+        before = self.service.view({"page": "clusters"})
+        self.assertEqual(before["cluster_hosts"][0]["version"], saved["version"])
+        for command, changes in (("edit-cluster-host", {"hostname": "stale"}), ("remove-cluster-host", {})):
+            for version in (second["version"], None, str(saved["version"]), True):
+                with self.subTest(command=command, version=version), self.assertRaises(Invalid):
+                    self.service.command(command, dict(host=second["id"], version=version, **changes))
+                self.assertEqual(self.store.one("SELECT * FROM cluster_hosts WHERE id=1"), saved)
+                self.assertIs(self.service.cluster_hosts.hosts[1], check)
+                after = self.service.view({"page": "clusters"})
+                self.assertEqual(after["version"], before["version"])
+                self.assertEqual(after["cluster_hosts"], before["cluster_hosts"])
+
+        self.service.command("remove-cluster-host", dict(host=1, version=saved["version"]))
+        self.assertNotIn(1, self.service.cluster_snapshot())
+        self.assertFalse(self.store.rows("SELECT 1 FROM cluster_hosts WHERE id=1"))
+
+    def test_cluster_host_version_upgrade_preserves_connections_and_membership(self):
+        self.create(1, 2)
+        self.service.command("edit-cluster-host", dict(host=3, ssh_user="alice", port=2222))
+        self.store.db.execute("ALTER TABLE cluster_hosts DROP COLUMN version")
+        self.close()
+        self.open()
+        hosts = self.service.view({"page": "clusters"})["cluster_hosts"]
+        self.assertEqual([host["version"] for host in hosts], [1] * 4)
+        self.assertEqual(self.store.one("SELECT * FROM cluster_hosts WHERE id=3"),
+                         dict(id=3, name="Node 3", hostname="node3", ssh_user="alice", port=2222, version=1))
+        for command in ("edit-cluster-host", "remove-cluster-host"):
+            with self.assertRaises(Invalid):
+                self.service.command(command, dict(host=1, version=hosts[0]["version"]))
+
+        # A legacy edit must also invalidate any versioned forms already open.
+        saved = self.service.command("edit-cluster-host", dict(host=3, name="Updated"))
+        self.assertEqual(saved["version"], 2)
+        self.close()
+        self.open()
+        self.assertEqual(self.service.view({"page": "clusters"})["cluster_hosts"][2]["version"], 2)
+        with self.assertRaises(Invalid):
+            self.service.command("remove-cluster-host", dict(host=3, version=hosts[2]["version"]))
+        self.service.command("remove-cluster-host", dict(host=3))
+        self.assertNotIn(3, self.service.cluster_snapshot())
 
     def test_different_ssh_users_ports_and_hostname_spellings_do_not_split_a_machine(self):
         self.service.command("add-build-host", dict(name="Shared", hostname="builder", ssh_user="build"))
@@ -585,12 +657,13 @@ class ClusterTest(unittest.TestCase):
         with patch.object(cluster_hosts, "probe_host", probe):
             self.service.start()
             self.assertTrue(started.wait(5))
-            self.service.command("edit-cluster-host", dict(host=alias["id"], name="Renamed"))
+            saved = self.service.command("edit-cluster-host", dict(host=alias["id"], name="Renamed"))
             release.set()
             changed = self.service.cluster_hosts_changed
             with changed:
                 self.assertTrue(changed.wait_for(lambda: sample()["status"] != "pending", 5))
                 self.assertEqual(sample()["name"], "Renamed")
+                self.assertEqual(sample()["version"], saved["version"])
                 self.assertEqual(sample()["status"], "connected")
                 self.assertEqual(sample()["identity"], observation["identity"])
                 self.service.command("check-cluster-host", {"host": alias["id"]})

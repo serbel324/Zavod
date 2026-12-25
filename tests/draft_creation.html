@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Draft creation recovery</title>
+<h1>Draft creation recovery</h1>
+<p>Serve the repository with <code>python3 -m http.server --bind 127.0.0.1</code> and open <code>/tests/draft_creation.html</code>.</p>
+<p>For native activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts.</p>
+<pre id="result">Running…</pre>
+<iframe width="320" height="480" title="New task at 320 px"></iframe>
+<script>
+const result = document.getElementById("result");
+const keyboard = new URLSearchParams(location.search).has("keyboard");
+function check(condition, message) {
+  if (!condition) throw Error(message);
+}
+
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  check(response.ok, "Could not load the workspace");
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  const win = document.querySelector("iframe").contentWindow;
+  const doc = win.document;
+  doc.open();
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  const first = "/work/first";
+  const second = "/other/second";
+  const tasks = [];
+  const writes = [];
+  let version = 0;
+  let poll = Promise.withResolvers();
+  let draft;
+  let reply;
+  win.fetch = (path, options) => {
+    if (path === "/api/provider-quotas") return Response.json({providers: []});
+    const request = JSON.parse(options.body);
+    if (path === "/api/view") {
+      const pending = Promise.withResolvers();
+      poll.resolve({request, respond: pending.resolve});
+      return pending.promise;
+    }
+    writes.push(path);
+    check(path === "/api/draft", "Unexpected write " + path);
+    draft = {...request, repository: request.repo, id: tasks.length + 1, state: "draft", turns: []};
+    return reply.promise;
+  };
+  async function refresh() {
+    const {request, respond} = await poll.promise;
+    poll = Promise.withResolvers();
+    const repo = request.repo || first;
+    const visible = tasks.filter(task => task.repository === repo);
+    respond(Response.json({version: String(++version), repositories: [first, second], repo, tasks: visible,
+      detail: visible.find(task => task.id === request.task) ?? visible.at(-1), thread: [],
+      counts: {queued: 0, waiting: 0}, config: {parallelism: 1}}));
+    await poll.promise;
+    return request;
+  }
+  doc.write(markup);
+  doc.close();
+  await refresh();
+  await doc.fonts.ready;
+  const find = selector => doc.querySelector(selector);
+  const dialog = find("#dialog");
+  const form = find("#editor");
+  const fields = form.elements;
+  const error = find("#form-error");
+  function focus(selector) {
+    const control = find(selector);
+    control.focus();
+    control.scrollIntoView({block: "center"});
+    const box = control.getBoundingClientRect();
+    check(doc.activeElement === control && control.tabIndex >= 0 && box.left >= 0 && box.right <= win.innerWidth &&
+      control.contains(doc.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)), "Unreachable " + selector);
+    return control;
+  }
+  async function activate(selector) {
+    const control = focus(selector);
+    if (!keyboard) return control.click();
+    result.textContent = `Press Enter on ${control.textContent}`;
+    await new Promise(resolve => control.addEventListener("click", () => setTimeout(resolve, 0), {once: true}));
+  }
+  function feedback(target = error) {
+    return new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(target, {childList: true});
+    });
+  }
+  const values = () => JSON.stringify([...new win.FormData(form)]);
+  function invalidUtf8({auto_merge, ...rest}) {
+    // Damage only the setting key, leaving the draft ID and repository readable.
+    const bytes = new TextEncoder().encode(JSON.stringify({"auto_merg?": auto_merge, ...rest}));
+    bytes[bytes.indexOf("?".charCodeAt(0))] = 0xff;
+    return new Response(bytes);
+  }
+  const malformed = new Response('{"id":');
+  const parseError = await malformed.clone().text().then(JSON.parse).catch(error => error.message);
+  let attempts = 0;
+  const outcomes = ["lost", "malformed", "utf8", "incomplete", "gateway", "rejected", "saved",
+    "closed", "replaced", "timeout", "closed-utf8"];
+  for (const outcome of outcomes) {
+    const dismissed = ["closed", "replaced", "timeout", "closed-utf8"].includes(outcome);
+    find('[data-action="new"]').click();
+    check(dialog.open && doc.activeElement === fields.title, "Expected initial title focus");
+    fields.repo.value = outcome === "lost" || dismissed ? first : second;
+    fields.title.value = outcome === "malformed" ? "" : `Draft <${outcome}> & ${"x".repeat(48)}`;
+    fields.description.value = "Generated title\nMore details";
+    fields.criteria.value = "Keep this text";
+    fields.design.checked = true;
+    fields.experiments.checked = false;
+    fields.branch.value = " area/component/feature ";
+    fields.revision.value = " main ";
+    if (outcome === "lost") {
+      fields.priority.value = "9007199254740992";
+      const invalid = feedback();
+      await activate("#save");
+      await invalid;
+      check(!writes.length && error.innerText.startsWith("Enter a whole-number priority"), "Local validation changed");
+    }
+    fields.priority.value = "7";
+    const original = values();
+    reply = Promise.withResolvers();
+    const submitNow = ["malformed", "replaced", "timeout", "closed-utf8"].includes(outcome);
+    await activate(submitNow ? "#submit-task" : "#save");
+    attempts++;
+    check(writes.length === attempts && find("#save").disabled && find("#submit-task").disabled,
+      "Expected a single pending creation");
+    const rejection = "Enter a valid branch name";
+    const recoveries = find("#draft-recoveries");
+    const reported = outcome !== "saved" && feedback(dismissed ? recoveries : error);
+    let replacement;
+    if (outcome === "lost") {
+      tasks.push(draft);
+      await refresh();
+      check(find('[data-task="1"] strong')?.textContent === draft.title, "Saved draft missing from live queue");
+      reply.reject(new TypeError("Connection lost <offline>"));
+    } else if (outcome === "malformed") {
+      reply.resolve(malformed);
+    } else if (outcome === "utf8") {
+      tasks.push(draft);
+      reply.resolve(invalidUtf8(draft));
+    } else if (outcome === "incomplete") {
+      reply.resolve(Response.json({auto_merge: false}));
+    } else if (outcome === "gateway") {
+      tasks.push(draft);
+      reply.resolve(new Response("<html>Bad Gateway</html>", {status: 502, statusText: "Bad Gateway"}));
+    } else if (outcome === "rejected") {
+      reply.resolve(Response.json({error: rejection}, {status: 400}));
+    } else if (outcome === "saved") {
+      tasks.push(draft);
+      reply.resolve(Response.json(draft));
+      // The successful save starts a new view request, replacing the outstanding poll.
+      poll = Promise.withResolvers();
+      const request = await refresh();
+      check(!dialog.open && request.task === draft.id && find(".task-title h2").textContent === draft.title &&
+        find("#repository-name").textContent === "second", "Did not navigate to the saved draft");
+      continue;
+    } else if (dismissed) {
+      await activate(".dialog-foot [data-action=close]");
+      check(!dialog.open, "Could not close pending save");
+      if (outcome === "replaced") {
+        find('[data-action="new"]').click();
+        fields.title.value = "Unrelated work";
+      }
+      replacement = values();
+      tasks.push(draft);
+      if (outcome === "closed") reply.reject(new TypeError("Connection lost <offline>"));
+      else if (outcome === "closed-utf8") reply.resolve(invalidUtf8(draft));
+      else if (outcome === "timeout") reply.resolve(Response.json({error: "Upstream timed out"}, {status: 504}));
+      else reply.resolve(new Response('{"id":'));
+    } else {
+      throw Error("Unhandled outcome " + outcome);
+    }
+    await reported;
+    if (dismissed) {
+      await refresh();
+      if (outcome === "replaced") {
+        check(dialog.open && values() === replacement && !error.textContent && doc.activeElement === fields.title &&
+          !find("#fields").inert && !find("#save").disabled, "Background failure disturbed the replacement editor");
+        await activate(".dialog-foot [data-action=close]");
+      }
+      const warning = find("#draft-recoveries p");
+      const box = warning?.getBoundingClientRect();
+      check(!dialog.open && box?.height > 0 && box.top >= 0 && box.bottom <= find(".quota-footer").getBoundingClientRect().top &&
+        warning.innerText.includes(draft.title) && warning.innerText.includes(draft.repository) &&
+        warning.innerText.includes("may already exist") && warning.innerText.includes("Tasks → Queue") &&
+        recoveries.scrollWidth <= recoveries.clientWidth, "Lost or obscured background warning on refresh");
+      focus("#draft-recoveries button:last-child");
+      await activate("#draft-recoveries button:first-child");
+      check(!recoveries.childElementCount && error.innerText === warning.textContent && writes.length === attempts,
+        "Reopening lost the warning or repeated the request");
+    }
+    const message = error.innerText;
+    await refresh();
+    check(dialog.open && !find("#fields").inert && values() === original, "Lost form values or editing");
+    const bounds = dialog.getBoundingClientRect();
+    check(error.innerText === message && doc.activeElement === error && error.getBoundingClientRect().top >= bounds.top &&
+      error.getBoundingClientRect().bottom <= bounds.bottom, "Feedback obscured or focus lost on refresh");
+    if (outcome === "rejected") {
+      check(message === rejection, "Server rejection changed");
+    } else {
+      check(message.includes("may already exist") && message.includes("Before trying again") &&
+        message.includes(draft.repository) && message.includes("Tasks → Queue") &&
+        message.includes(draft.title || "description"), "Missing recovery guidance");
+      if (outcome === "lost" || outcome === "closed") check(message.includes("Connection lost <offline>"), "Lost network detail");
+      if (outcome === "gateway") check(message.includes("Bad Gateway"), "Lost gateway status");
+      if (outcome === "timeout") check(message.includes("Upstream timed out"), "Lost gateway error detail");
+      if (outcome === "malformed" || outcome === "replaced") check(message.includes(parseError), "Lost parse detail");
+      if (outcome === "utf8" || outcome === "closed-utf8") {
+        check(message.includes("Invalid UTF-8 in draft response"), "Lost decoding detail");
+      }
+    }
+    check(win.innerWidth === 320 && dialog.scrollWidth <= dialog.clientWidth, "Dialog overflow");
+    focus('[name="description"]');
+    focus("#save");
+    focus("#submit-task");
+    await activate(".dialog-foot [data-action=close]");
+    check(!dialog.open && writes.length === attempts, "Could not cancel or unexpectedly retried");
+  }
+  check(writes.length === outcomes.length && writes.every(path => path === "/api/draft"), "Unexpected write count");
+  result.textContent = "PASS Draft creation, recovery, live refresh, focus and narrow layout";
+}
+
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for workspace"; }, keyboard ? 120000 : 10000);
+run().catch(error => { result.textContent = "FAIL " + error.message; }).finally(() => clearTimeout(timer));
+</script>
+</html>

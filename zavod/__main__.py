@@ -1,32 +1,40 @@
 """Command-line client for the Zavod agent harness."""
 import argparse
+import http.client
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
+from time import gmtime, strftime, time
 import urllib.error
 import urllib.request
 import urllib.parse
 import webbrowser
 
-from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request
+from .protocol import AGENT_ROLES, DEPLOYMENTS, MODEL_FIELDS, cluster_request, integer, nonempty
 
 
-def default_connection():
-    url = os.environ.get("ZAVOD_URL", "http://127.0.0.1:8765")
-    token_file = Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
-    return url, token_file
+DEFAULT_URL = "http://127.0.0.1:8765"
+MERGE_REASON_LIMIT = 120
 
 
-def read_token(token_file):
-    return os.environ.get("ZAVOD_TOKEN") or token_file.read_text().strip()
+def default_url():
+    return os.environ.get("ZAVOD_URL", DEFAULT_URL)
+
+
+def read_token(token_file=None):
+    token = os.environ.get("ZAVOD_TOKEN")
+    if token:
+        return token
+    path = token_file or Path(os.environ.get("ZAVOD_TOKEN_FILE", "~/.local/state/zavod/token")).expanduser()
+    return path.read_text().strip()
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
-    url, token_file = default_connection()
-    cli.add_argument("--url", default=url)
-    cli.add_argument("--token-file", type=Path, default=token_file)
+    cli.add_argument("--url", default=default_url())
+    cli.add_argument("--token-file", type=Path)
     cli.add_argument("--json", action="store_true", help="Machine-readable output")
     commands = cli.add_subparsers(dest="command", required=True)
 
@@ -87,7 +95,13 @@ def parser():
     helper.add_argument("message")
     helper.add_argument("--task", type=int, help="Include this task in the conversation")
     helper.add_argument("--repo", help=repo_help)
-    command("reply", "Answer waiting agents or ask the helper", True).add_argument("message")
+    reply = command("reply", "Answer waiting agents or ask the helper", True)
+    reply.description = ("Use --job and --attempt together to answer one pending question. "
+                         "Omit both to answer all waiting agents or ask the helper if none are waiting.")
+    reply.add_argument("message")
+    reply.add_argument("--job", metavar="TURN_ID", action="append",
+                       help="The waiting_input turn's id in the turns list from show TASK")
+    reply.add_argument("--attempt", action="append", help="The same turn's attempts value from show TASK")
     review = command("review-design", "Decide a pending human design review", True)
     review.add_argument("job", metavar="TURN_ID", type=int)
     review.add_argument("decision", choices=("approve", "changes"))
@@ -114,6 +128,7 @@ def parser():
     experiment.add_argument("--slice", help="Require a specific YDB slice name")
     experiment.add_argument("--min-hosts", type=int, help="Minimum YDB cluster size (default 1)")
     experiment.add_argument("--label", action="append", help="Required YDB cluster capability (repeatable)")
+    command("cluster-recovery", "List cluster runs awaiting manual recovery or cleanup")
     skip = command("skip-experiment", "Skip a queued local follow-up that has never started", True)
     skip.add_argument("job", metavar="TURN_ID", type=int)
     skip.add_argument("--revision", required=True, help="Full commit ID pinned to this turn, as shown by jobs")
@@ -140,6 +155,8 @@ def parser():
         settings.add_argument("--" + key, action=argparse.BooleanOptionalAction, default=None)
     for key in ("cooldown", "exploration-cooldown", "max-tasks", "max-findings", "max-experiments"):
         settings.add_argument("--" + key, type=int)
+    settings.add_argument("--release-size", type=int, help="Compatible autonomous findings per task (default 1)")
+    settings.add_argument("--release-wait", type=int, help="Maximum seconds to collect a release (default 3600)")
     prorab.add_argument("--changes", type=json.loads, help="Finding edits as a JSON object for edit, approve or schedule")
     config.add_argument("--auto-resolve-conflicts", action=argparse.BooleanOptionalAction, default=None,
                         help="Automatically resolve conflicts after merges, check open PRs and push reviewed fixes")
@@ -155,8 +172,10 @@ def parser():
     command("halt", "Halt scheduling and interrupt active agent turns")
     command("resume", "Resume scheduling")
     command("restart", "Restart the server on the same port")
-    command("retry", "Retry selected failed turns").add_argument(
-        "jobs", metavar="TURN_ID", type=int, nargs="+", help="One or more turn IDs")
+    retry = command("retry", "Retry selected failed turns")
+    retry.add_argument("jobs", metavar="TURN_ID", type=int, nargs="+", help="One or more turn IDs")
+    retry.add_argument("--attempt", metavar="N", type=int,
+                       help="For a single turn, retry only if the failed attempt is still N (see jobs)")
     return cli
 
 
@@ -198,6 +217,60 @@ def attention_groups(task):
     return groups
 
 
+def merge_deferral(task, now):
+    retry = task.get("deferred_auto_merge")
+    if not isinstance(retry, dict):
+        return ""
+    deadline = retry.get("retry_at")
+    if type(deadline) not in (int, float) or deadline <= 0:
+        return ""
+    try:
+        stamp = strftime("%Y-%m-%d %H:%M:%S UTC", gmtime(deadline))
+    except (OverflowError, OSError, ValueError):
+        return ""
+    timing = "elapsed" if deadline <= now else "upcoming"
+    note = f"  auto-merge deferred, earliest retry {stamp} ({timing})"
+    reason = retry.get("reason")
+    if isinstance(reason, str):
+        # Diagnostics can include subprocess output, terminal controls and multiple lines.
+        printable = "".join(char if char.isprintable() else " " for char in reason)
+        reason = " ".join(printable.split())
+        if len(reason) > MERGE_REASON_LIMIT:
+            reason = reason[:MERGE_REASON_LIMIT - 1] + "…"
+        if reason:
+            note += f"  {reason}"
+    return note
+
+
+def cluster_recovery(view):
+    if not isinstance(view, dict) or not isinstance(view.get("clusters"), list):
+        raise ValueError("Cluster inventory unavailable. Upgrade or restart the Zavod server.")
+    reservations = []
+    for cluster in view["clusters"]:
+        if not isinstance(cluster, dict):
+            raise ValueError("Incomplete cluster inventory from the Zavod server.")
+        cluster_id = integer(cluster.get("id"), "Cluster ID")
+        nonempty(cluster.get("name"), "Cluster name")
+        status = nonempty(cluster.get("status"), "Cluster status")
+        cleanup = cluster.get("manual_cleanup")
+        if cleanup is None and status not in ("manual recovery required", "manual cleanup required"):
+            continue
+        if not isinstance(cleanup, dict):
+            raise ValueError(f"Missing manual_cleanup details for cluster #{cluster_id}.")
+        nonempty(cleanup.get("run"), "Recovery run ID")
+        hosts = cleanup.get("hosts")
+        if not isinstance(hosts, list) or not hosts:
+            raise ValueError(f"Missing snapshot hosts for cluster #{cluster_id}.")
+        for host in hosts:
+            nonempty(host, "Snapshot hostname")
+        job = cluster.get("job")
+        if job is not None:
+            integer(job, "Turn ID")
+        reservations.append({"id": cluster_id, "name": cluster["name"], "status": status,
+                             "job": job, "manual_cleanup": cleanup})
+    return reservations
+
+
 def display(command, result, *, needs_attention=False):
     if command == "chat":
         for row in result:
@@ -217,14 +290,25 @@ def display(command, result, *, needs_attention=False):
     elif command == "repos":
         for path in result:
             print(path)
+    elif command == "cluster-recovery":
+        if not result:
+            print("No clusters await manual recovery or cleanup.")
+        for cluster in result:
+            turn = f"  Turn #{cluster['job']}" if cluster["job"] is not None else ""
+            cleanup = cluster["manual_cleanup"]
+            print(f"Cluster #{cluster['id']}  {cluster['name']}  {cluster['status']}{turn}")
+            print(f"  Run {cleanup['run']}  Hosts: {', '.join(cleanup['hosts'])}")
     elif command == "list":
         if needs_attention and not result:
             print("No tasks need attention.")
+        now = time()
         for row in result:
             line = f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})"
             if needs_attention:
                 line += "  " + ", ".join(f"{group['stage']} {group['status']} ×{group['count']}"
                                          for group in attention_groups(row))
+            else:
+                line += merge_deferral(row, now)
             print(line)
     elif command == "model-catalog":
         if not result["models"]:
@@ -273,11 +357,102 @@ def display(command, result, *, needs_attention=False):
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def request_json(url, command, token, body):
+def experiment_response(response, task, revision):
+    def reject_constant(value):
+        # A later duplicate key could hide this value before validation.
+        raise ValueError(f"Invalid numeric constant {value}")
+
+    try:
+        result = json.loads(response.read().decode("utf-8"), parse_constant=reject_constant)
+        # Reject overflowing floats and escaped lone surrogates before either output mode prints.
+        json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, RecursionError) as error:
+        raise http.client.HTTPException(f"Invalid JSON in experiment response: {error}") from error
+    if not isinstance(result, dict):
+        raise http.client.HTTPException("Expected a JSON object in the experiment response")
+    if type(result.get("id")) is not int:
+        raise http.client.HTTPException("Missing or invalid task ID in experiment response")
+    if result["id"] != task:
+        raise http.client.HTTPException(f"Received experiment response for task #{result['id']}")
+    if revision is not None and "revision" in result and result["revision"] != revision:
+        raise http.client.HTTPException(
+            f"Experiment response reported revision {result['revision']!r}, expected {revision!r}")
+    if "state" in result and result["state"] not in ("delivered", "merged"):
+        raise http.client.HTTPException(
+            f"Experiment response reported task state {result['state']!r}, expected 'delivered' or 'merged'")
+    if "experiments" in result and result["experiments"] != 1:
+        raise http.client.HTTPException(
+            f"Experiment response reported experiments={result['experiments']!r}, expected experiments to be enabled")
+    return result
+
+
+def http_error_detail(error):
+    try:
+        return json.load(error)["error"]
+    except (ValueError, KeyError, TypeError, RecursionError, OverflowError, OSError, http.client.HTTPException):
+        return str(error)
+    finally:
+        error.close()
+
+
+def recovery_prefix(url, token_file):
+    prefix = "python3 -m zavod"
+    if url is not None:
+        prefix += f" --url {shlex.quote(url)}"
+    if token_file is not None:
+        separator = "=" if str(token_file).startswith("-") else " "
+        prefix += f" --token-file{separator}{shlex.quote(str(token_file))}"
+    return prefix
+
+
+def request_json(url, command, token, body, *, token_file=None):
+    experiment = command in ("experiment", "cluster-experiment")
+    if experiment:
+        server = urllib.parse.urlsplit(url)
+        if server.scheme not in ("http", "https") or not server.hostname or server.port == 0:
+            raise ValueError("Invalid server URL: expected an HTTP or HTTPS URL with a host and valid port")
     request = urllib.request.Request(f"{url}/api/{command}", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if experiment:
+                return experiment_response(response, body["task"], body.get("revision"))
+            return json.load(response)
+    except (OSError, OverflowError, http.client.HTTPException) as error:
+        if command == "draft":
+            cause = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(cause, (TimeoutError, http.client.IncompleteRead)):
+                raise
+            reason = "the request timed out" if isinstance(cause, TimeoutError) else "the response was interrupted"
+            # Even the built-in URL can be an explicit override of ZAVOD_URL.
+            include_url = url != DEFAULT_URL or "ZAVOD_URL" in os.environ
+            prefix = recovery_prefix(url if include_url else None, token_file)
+            listing = f"{prefix} list"
+            if repo := body.get("repo"):
+                separator = "=" if repo.startswith("-") else " "
+                listing += f" --repo{separator}{shlex.quote(repo)}"
+            raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
+                             f"Before retrying, check the same server with `{listing}` and inspect any match with "
+                             f"`{prefix} show TASK_ID`.") from error
+        if not experiment or isinstance(error, http.client.InvalidURL):
+            raise
+        detail = str(error) or type(error).__name__
+        if isinstance(error, urllib.error.HTTPError):
+            # A gateway can lose the response or time out after Zavod commits the experiment.
+            if error.code not in (502, 504):
+                raise
+            reason = http_error_detail(error)
+            if reason != detail:
+                detail += f" ({reason})"
+        task = body["task"]
+        prefix = recovery_prefix(url, token_file)
+        message = (f"Could not confirm experiment submission for task #{task}: {detail}\n"
+                   "The server may already have scheduled the run. "
+                   "Check the experiment turns before submitting again.\n"
+                   f"{prefix} show {task}")
+        if command == "cluster-experiment":
+            message += "\nRepeating the YDB query can change persistent data again."
+        raise ValueError(message) from error
 
 
 def require_config_fields(config, fields):
@@ -300,6 +475,19 @@ def main(argv=None):
                 raise ValueError(f"Open {url}/ in your browser and enter the server token")
             return 0
         body = {key: value for key, value in args.items() if value is not None}
+        if command == "reply" and ("job" in body or "attempt" in body):
+            for key in ("job", "attempt"):
+                values = body.get(key, [])
+                if len(values) != 1:
+                    raise ValueError("Supply --job and --attempt together, each exactly once")
+                value = int(values[0]) if values[0].isdecimal() else 0
+                if value < 1:
+                    raise ValueError(f"--{key} must be a positive integer")
+                body[key] = integer(value, f"--{key}")
+            # Older servers ignore both identifiers and resume every waiting turn.
+            config = request_json(url, "config", token, {})
+            if not isinstance(config, dict) or config.get("supports_targeted_reply") is not True:
+                raise ValueError("Upgrade or restart the Zavod server to use reply --job and --attempt.")
         if command == "prorab":
             settings = {key: body.pop(key) for key in list(body) if key not in
                         ("action", "repo", "version", "investigation", "finding", "search", "before", "message", "memory", "changes")}
@@ -318,9 +506,18 @@ def main(argv=None):
                 cluster["slice"] = body.pop("slice")
             body["cluster"] = cluster_request(cluster)
         if command == "retry":
-            jobs = body["jobs"]
+            jobs = body.pop("jobs")
+            if "attempt" in body:
+                if len(jobs) != 1:
+                    raise ValueError("--attempt requires exactly one turn ID")
+                if integer(body["attempt"], "--attempt") < 1:
+                    raise ValueError("--attempt must be a positive integer")
+                # Older servers silently ignore attempt and retry the latest failure.
+                config = request_json(url, "config", token, {})
+                if not isinstance(config, dict) or config.get("supports_retry_attempt") is not True:
+                    raise ValueError("Upgrade or restart the Zavod server to use retry --attempt.")
             if len(jobs) == 1:
-                body = {"job": jobs[0]}
+                body["job"] = jobs[0]
             else:
                 ids = list(dict.fromkeys(jobs))
                 turns = request_json(url, "jobs", token, {"ids": ids})
@@ -353,7 +550,10 @@ def main(argv=None):
             # Check support before an older server can submit the task without the requested setting.
             if "auto_merge" not in request_json(url, "show", token, {"task": body["task"]}):
                 raise ValueError("Upgrade or restart the Zavod server to enable automatic merge.")
-        result = request_json(url, command, token, body)
+        if command == "cluster-recovery":
+            result = cluster_recovery(request_json(url, "view", token, {"page": "clusters"}))
+        else:
+            result = request_json(url, command, token, body, token_file=token_file)
         if needs_attention:
             result = [row for row in result if attention_groups(row)]
         require_config_fields(result, config_fields)
@@ -373,15 +573,9 @@ def main(argv=None):
             if "branch" not in result or result["branch"] != (body["branch"].strip() or None):
                 raise ValueError("The server did not save the requested branch name.")
     except urllib.error.HTTPError as error:
-        try:
-            detail = json.load(error)["error"]
-        except (ValueError, KeyError):
-            detail = str(error)
-        finally:
-            error.close()
-        print(f"zavod: {detail}", file=sys.stderr)
+        print(f"zavod: {http_error_detail(error)}", file=sys.stderr)
         return 1
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, http.client.HTTPException) as error:
         print(f"zavod: {error}", file=sys.stderr)
         return 1
     if raw:

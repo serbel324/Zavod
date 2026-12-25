@@ -130,11 +130,13 @@ def host_key(hostname):
     return str(address)
 
 
-def ssh_transport(host):
+def ssh_transport(host, *, log_level=None):
     command = ["ssh", "-T", "-a", "-x", "-S", "none",
                "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
                "-o", "ConnectTimeout=5", "-o", "ClearAllForwardings=yes", "-o", "Tunnel=no",
                "-o", "PermitLocalCommand=no", "-o", "RemoteCommand=none"]
+    if log_level:
+        command.extend(("-o", f"LogLevel={log_level}"))
     if host["ssh_user"] is not None:
         command.extend(("-l", host["ssh_user"]))
     if host["port"] is not None:
@@ -147,23 +149,37 @@ def monitor_command(host, script, observation, *args):
     # on one line for csh, and the metrics script still runs under /bin/sh.
     remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({observation + REMOTE_GUARD!r})",
                          str(REMOTE_CHECK_TIMEOUT), script, *args))
-    return [*ssh_transport(host), remote]
+    # Keep client warnings from obscuring the remote error on a failed check.
+    return [*ssh_transport(host, log_level="ERROR"), remote]
 
 
 def read_output(process, timeout, limit, *, operation="SSH check"):
+    output, _ = read_streams(process, timeout, limit, operation=operation)
+    return output
+
+
+def read_streams(process, timeout, limit, *, operation="SSH check"):
     output = bytearray()
+    diagnostics = bytearray()
     deadline = time.monotonic() + timeout
     with selectors.DefaultSelector() as selector:
-        selector.register(process.stdout, selectors.EVENT_READ)
-        while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
-            chunk = os.read(process.stdout.fileno(), 4096)
-            if not chunk:
-                process.wait(timeout=max(0, deadline - time.monotonic()))
-                return output.decode(errors="replace").strip()
-            output.extend(chunk)
-            if len(output) > limit:
-                raise Invalid(f"{operation} produced too much output")
-    raise subprocess.TimeoutExpired(process.args, timeout)
+        selector.register(process.stdout, selectors.EVENT_READ, output)
+        if process.stderr is not None:
+            selector.register(process.stderr, selectors.EVENT_READ, diagnostics)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not (events := selector.select(remaining)):
+                raise subprocess.TimeoutExpired(process.args, timeout)
+            for key, _ in events:
+                chunk = os.read(key.fd, 4096)
+                if not chunk:
+                    selector.unregister(key.fd)
+                    continue
+                key.data.extend(chunk)
+                if len(output) + len(diagnostics) > limit:
+                    raise Invalid(f"{operation} produced too much output")
+    process.wait(timeout=max(0, deadline - time.monotonic()))
+    return output.decode(errors="replace").strip(), diagnostics.decode(errors="replace").strip()
 
 
 def run_probe(ssh, read_observation):
@@ -171,11 +187,11 @@ def run_probe(ssh, read_observation):
     try:
         with (
             guarded_command("probe", ssh) as (command, guard_fds, writer),
-            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              pass_fds=guard_fds, start_new_session=True, env=env) as process,
         ):
             try:
-                output = read_output(process, CHECK_TIMEOUT, OUTPUT_LIMIT)
+                output, diagnostics = read_streams(process, CHECK_TIMEOUT, OUTPUT_LIMIT)
             finally:
                 if process.returncode is None:
                     writer.close()
@@ -190,6 +206,9 @@ def run_probe(ssh, read_observation):
     result = {}
     read_observation(result, lines[:marker], metrics)
     if process.returncode or marker == len(lines):
+        # SSH warnings are not a monitoring response or a reason for a missing one.
+        if process.returncode:
+            lines.extend(diagnostics.splitlines())
         error = "\n".join(line for line in lines if not line.startswith(("zavod-machine ", "zavod-identity ")))
         if process.returncode == 255:
             return {**result, "status": "ssh_failed", "error": error[-1000:] or "SSH connection failed"}
@@ -234,8 +253,8 @@ class HostMonitor:
     def probe_settings(self, config):
         if self.kind == "build":
             return config["hostname"], config["ssh_user"], config["port"]
-        # Only the display name is independent of SSH, membership and identity checks.
-        return {key: value for key, value in config.items() if key != "name"}
+        # Display metadata can change without affecting SSH, membership or identity checks.
+        return {key: value for key, value in config.items() if key not in ("name", "version")}
 
     def configure(self, hosts):
         checks = {}

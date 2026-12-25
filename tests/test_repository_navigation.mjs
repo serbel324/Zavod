@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {webcrypto as crypto} from "node:crypto";
 import {readFileSync} from "node:fs";
 import {setImmediate} from "node:timers/promises";
 import test from "node:test";
@@ -18,6 +19,7 @@ function browserHistory(initialUrl) {
     listeners.get("popstate")?.({state: entries[index].state});
   };
   const history = {
+    get length() { return entries.length; },
     get state() { return entries[index].state; },
     replaceState(state, title, url = location.href) {
       location.href = new URL(url, location).href;
@@ -34,7 +36,11 @@ function browserHistory(initialUrl) {
     history.pushState(null, "", hash);
     listeners.get("hashchange")?.();
   }
-  return {location, history, followFragment, addEventListener: (type, handler) => listeners.set(type, handler)};
+  function unload() {
+    listeners.get("pagehide")?.({persisted: false});
+    listeners.clear();
+  }
+  return {location, history, followFragment, unload, addEventListener: (type, handler) => listeners.set(type, handler)};
 }
 
 function taskRow(html, id) {
@@ -44,16 +50,18 @@ function taskRow(html, id) {
 }
 
 function mockWorkspace(repositories, tasks = [], {
-  deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate,
+  deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate, reviewGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi, modelCatalog,
+  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog, hostError,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
+  browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]),
 } = {}) {
   const elements = new Map();
   const requests = [];
   const views = [];
   const drafts = [];
   const edits = [];
+  const deletions = [];
   const submissions = [];
   const diffs = [];
   const lineReviews = [];
@@ -75,10 +83,11 @@ function mockWorkspace(repositories, tasks = [], {
   const retryControls = new Map();
   const focusable = (dataset, {textContent = "", disabled = false} = {}) => ({
     dataset, disabled, textContent,
-    focus() { if (!this.disabled) document.activeElement = this; },
+    focus(options) {
+      this.focusOptions = options;
+      if (!this.disabled) document.activeElement = this;
+    },
   });
-  const browser = browserHistory(url);
-  const storage = new Map([["zavod.token", storedToken]]);
   let click;
   const element = selector => {
     if (selector === retryButtonSelector || selector === retryFeedbackSelector) return retryControls.get(selector) ?? null;
@@ -99,9 +108,13 @@ function mockWorkspace(repositories, tasks = [], {
             const action = markup.match(/data-action="([^"]+)"/)?.[1];
             this.firstElementChild = action ? {dataset: {action}} : null;
           }
+          if (selector === "#fields") {
+            for (const id of ["#history-query", "#history-search", "#history-results"]) elements.delete(id);
+          }
           if (selector === "#content") {
             const {activeElement} = document;
-            if (activeElement?.dataset?.taskLink !== undefined || [...retryControls.values()].includes(activeElement)) {
+            if (activeElement?.dataset?.taskLink !== undefined || activeElement?.dataset?.answer ||
+                [...retryControls.values()].includes(activeElement)) {
               document.activeElement = document.body;
             }
             retryControls.clear();
@@ -113,11 +126,30 @@ function mockWorkspace(repositories, tasks = [], {
           }
         },
         querySelector(child) {
+          if (selector === "#fields" && child === "input,textarea,select,button" && html.includes('id="history-query"')) {
+            const query = element("#history-query");
+            query.value = "";
+            return query;
+          }
           if (child.startsWith("#") && html.includes(`id="${child.slice(1)}"`)) return element(`${selector} ${child}`);
           if (selector === "#content") return retryControls.get(child) ?? null;
           return null;
         },
         querySelectorAll(query) {
+          const answer = query.match(/^\[data-answer="(\d+)"\]$/)?.[1];
+          if (selector === "#content" && answer) {
+            const entry = html.match(new RegExp(`id="turn-${answer}">(.*?)</article>`, "s"))?.[1];
+            const group = entry?.match(/data-answer-task="([^"]*)" data-attempt="([^"]*)"/);
+            if (!group) return [];
+            const question = entry.match(/<p class="turn-question">(.*?)<\/p>/s)?.[1];
+            const buttons = entry.matchAll(/<button type="button" data-answer="\d+"(?: data-choice="(\d+)")?>(.*?)<\/button>/gs);
+            return Array.from(buttons, ([, choice, textContent]) => ({
+              ...focusable({answer, choice}, {textContent}),
+              closest: parent => parent === ".input-answers"
+                ? {dataset: {answerTask: group[1], attempt: group[2]}}
+                : {querySelector: () => question && {textContent: question}},
+            }));
+          }
           if (selector !== "#content" || query !== "a[data-task-link]") return [];
           return taskAnchors(html, browser.location).map(anchor => ({
             ...anchor, focus(options) {
@@ -130,14 +162,21 @@ function mockWorkspace(repositories, tasks = [], {
         addEventListener(type, handler) { this.listeners.set(type, handler); },
         classList: {toggle() {}},
         showModal() { this.open = true; },
-        close() { this.open = false; },
-        focus() {},
+        close() {
+          this.open = false;
+          this.listeners.get("close")?.();
+          this.listeners.delete("close");
+        },
+        focus() { document.activeElement = this; },
+        scrollIntoView() {},
       });
     }
     return elements.get(selector);
   };
   const response = data => ({ok: true, json: async () => data});
   const failure = error => ({ok: false, status: 400, json: async () => ({error})});
+  element("#connect").hidden = false;
+  element("#shell").hidden = true;
   const login = element("#login");
   login.elements = {token: {value: "", focus() {}}};
   login.reset = () => { login.elements.token.value = ""; };
@@ -150,7 +189,8 @@ function mockWorkspace(repositories, tasks = [], {
   document.activeElement = document.body;
   runInNewContext(source, {
     document,
-    sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+    sessionStorage: {get length() { return storage.size; }, key: index => [...storage.keys()][index],
+      getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
     localStorage: {
       getItem(key) { return this[key] ?? null; },
@@ -158,7 +198,16 @@ function mockWorkspace(repositories, tasks = [], {
       removeItem(key) { delete this[key]; },
     },
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, performance, setTimeout: callback => timers.push(callback),
+    AbortController, URL, URLSearchParams, TextDecoder, crypto, performance,
+    setTimeout(callback, delay) {
+      const timer = {callback, delay};
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout(timer) {
+      const index = timers.indexOf(timer);
+      if (index !== -1) timers.splice(index, 1);
+    },
     FormData: function (form) {
       assert.equal(element("#fields").inert, false);
       return form;
@@ -173,7 +222,7 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         (path === "/api/review-code" ? codeReviews : lineReviews).push(request);
         const task = tasks.find(candidate => candidate.id === request.task);
-        return Promise.resolve(task.base === request.base && task.revision === request.revision
+        return Promise.resolve(reviewGate).then(() => task.base === request.base && task.revision === request.revision
           ? response({}) : failure("Comparison changed"));
       }
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
@@ -181,16 +230,25 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
       }
       if (path.endsWith("-host")) {
-        hostWrites.push([path, JSON.parse(body)]);
-        return Promise.resolve(response({}));
+        const request = JSON.parse(body);
+        hostWrites.push([path, request]);
+        const error = hostError?.(request);
+        return Promise.resolve(error ? failure(error) : response({}));
       }
       if (["add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup", "experiment", "cluster-experiment"].includes(path.slice(5))) {
-        clusterWrites.push([path, JSON.parse(body)]);
+        const request = JSON.parse(body);
+        clusterWrites.push([path, request]);
+        if (request.task) {
+          const task = tasks.find(item => item.id === request.task);
+          if (task.revision !== request.revision) return Promise.resolve(failure("The delivered revision changed. Reopen the experiment form."));
+          return Promise.resolve(Response.json(task));
+        }
         return Promise.resolve(response({}));
       }
       if (path === "/api/prorab") {
-        prorabWrites.push(JSON.parse(body));
-        return Promise.resolve(response({}));
+        const request = JSON.parse(body);
+        prorabWrites.push(request);
+        return Promise.resolve(prorabApi?.(request) ?? {}).then(response);
       }
       if (path === "/api/config") {
         const request = JSON.parse(body);
@@ -217,17 +275,24 @@ function mockWorkspace(repositories, tasks = [], {
           const draft = {...request, title, id: (tasks.at(-1)?.id ?? 0) + 1, repository: request.repo,
             state: "draft", turns: [], ...overrides};
           tasks.push(draft);
-          resolve(response(draft));
+          resolve(Response.json(draft));
           return draft;
         }, reject(error) { resolve(failure(error)); }}));
       }
-      if (path === "/api/edit") {
+      if (path === "/api/edit-draft") {
         const request = JSON.parse(body);
-        return new Promise(resolve => edits.push({request, save(title) {
+        return new Promise(resolve => edits.push({request, save(title, changes = {}) {
           const draft = tasks.find(candidate => candidate.id === request.task);
-          draft.title = title;
+          Object.assign(draft, {title}, changes);
           resolve(response(draft));
+        }, conflict(conflicts, draft_guards) {
+          resolve({ok: false, status: 409, json: async () => ({error: "Draft changed", conflicts, draft_guards})});
         }}));
+      }
+      if (path === "/api/delete") {
+        const request = JSON.parse(body);
+        return new Promise(resolve => deletions.push({request,
+          finish: () => resolve(response({id: request.task})), reject: error => resolve(failure(error))}));
       }
       if (path === "/api/enable-auto-merge") {
         const {task: id} = JSON.parse(body);
@@ -295,7 +360,7 @@ function mockWorkspace(repositories, tasks = [], {
         return Promise.resolve(response({repository: repo}));
       }
       assert.equal(path, "/api/view");
-      return new Promise(resolve => views.push({request: JSON.parse(body), resolve, signal, headers}));
+      return new Promise((resolve, reject) => views.push({request: JSON.parse(body), resolve, reject, signal, headers}));
     },
   });
   const clickButton = dataset => click({button: 0, target: {
@@ -323,7 +388,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
-    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips,
+    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips, deletions,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -474,7 +539,7 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
     workspace.element("#save"));
   const [edit] = workspace.edits;
-  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle});
+  assert.deepEqual(edit.request, {task: draft.id, title: updatedTitle, expected: {title: draft.title}});
 
   workspace.history.back();
   await workspace.renderView();
@@ -626,6 +691,103 @@ test("live Turns and Overview refreshes restore focus to the same task link", as
   repositoryStatuses.at(-1)();
   await setImmediate();
   assert.equal(document.activeElement, actions);
+});
+
+test("startup retries only the bookmarked view after a network failure and 503", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 4, title: "Repair storage", state: "active", repository, turns: [], issues: []};
+  const other = {...task, id: 5, title: "Default task"};
+  const url = "http://localhost/?task=4&tab=issues";
+  const workspace = mockWorkspace([repository], [task, other], {url});
+  const {element, views, storage, timers, requests, history, location} = workspace;
+  async function retryAfterFailure(attempt) {
+    await setImmediate();
+    assert.equal(storage.get("zavod.token"), "test-token");
+    assert.equal(element("#connect").hidden, false);
+    assert.equal(element("#shell").hidden, true);
+    assert.equal(element("#login").hidden, true);
+    assert.equal(element("#connecting").hidden, false);
+    assert.match(element("#connection-status").textContent, /Reconnecting/);
+    assert.equal(views.length, attempt);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].delay, 2000);
+    timers.shift().callback();
+    await setImmediate();
+    assert.equal(views.length, attempt + 1);
+  }
+  views[0].reject(new TypeError("Network unavailable"));
+  await retryAfterFailure(1);
+  views[1].resolve({ok: false, status: 503, json: async () => ({error: "Restarting"})});
+  await retryAfterFailure(2);
+  for (const {request, headers} of views) {
+    assert.equal(headers.Authorization, "Bearer test-token");
+    assert.deepEqual(request, {page: "tasks", task: 4, exact_task: true, repo: null, include_merged: false});
+  }
+  await workspace.renderView();
+  assertTaskDetail(workspace, task.title, "issues");
+  assert.equal(element("#connect").hidden, true);
+  assert.equal(element("#shell").hidden, false);
+  assert.equal(location.href, url);
+  assert.equal(history.length, 1);
+  assert.equal(timers.length, 0);
+  assert.deepEqual(requests, ["/api/view", "/api/view", "/api/view", "/api/provider-quotas", "/api/view"]);
+  assert.equal(views.at(-1).request.after, "instance-2");
+});
+
+test("a 401 during startup recovery clears the saved sign-in even without a JSON body", async () => {
+  const {views, timers, element, storage} = mockWorkspace([]);
+  views[0].resolve({ok: false, status: 408, json: async () => ({})});
+  await setImmediate();
+  timers.shift().callback();
+  await setImmediate();
+  views[1].resolve({ok: false, status: 401, json: async () => { throw new SyntaxError(); }});
+  await setImmediate();
+  assert.equal(storage.has("zavod.token"), false);
+  assert.equal(element("#connect").hidden, false);
+  assert.equal(element("#login").hidden, false);
+  assert.equal(element("#connecting").hidden, true);
+  assert.equal(timers.length, 0);
+});
+
+test("history navigation cancels a startup retry and ignores a late authentication failure", async () => {
+  const {views, timers, history, storage, renderView, location} = mockWorkspace([], [], {
+    url: "http://localhost/?task=4&tab=issues",
+  });
+  history.pushState(null, "", "?task=5&tab=turns");
+  history.back();
+  views.at(-1).resolve({ok: false, status: 429, json: async () => ({})});
+  await setImmediate();
+  assert.equal(timers.length, 1);
+  history.forward();
+  assert.equal(timers.length, 0);
+  assert.equal(views.at(-1).request.task, 5);
+  views[0].resolve({ok: false, status: 401, json: async () => ({error: "Unauthorized"})});
+  await renderView();
+  assert.equal(storage.get("zavod.token"), "test-token");
+  assert.equal(location.search, "?task=5&tab=turns");
+  assert.equal(history.length, 2);
+  assert.equal(views.length, 4);
+});
+
+test("disconnect cancels startup both during the delay and during the retry request", async () => {
+  for (const inFlight of [false, true]) {
+    const {views, timers, clickButton, element, storage, renderView} = mockWorkspace([]);
+    views[0].reject(new TypeError("Offline"));
+    await setImmediate();
+    assert.equal(timers.length, 1);
+    if (inFlight) {
+      timers.shift().callback();
+      await setImmediate();
+    }
+    await clickButton({action: "disconnect"});
+    assert.equal(views.at(-1).signal.aborted, true);
+    assert.equal(timers.length, 0);
+    if (inFlight) await renderView();
+    assert.equal(storage.has("zavod.token"), false);
+    assert.equal(element("#connect").hidden, false);
+    assert.equal(element("#login").hidden, false);
+    assert.equal(views.length, inFlight ? 2 : 1);
+  }
 });
 
 test("auth handoff preserves linked discussion for a merged task from a removed repository", async () => {
@@ -884,7 +1046,7 @@ test("Scheduler refreshes the running server after reconnect and preserves an un
   views.at(-1).resolve({ok: false, status: 503, json: async () => ({error: "Restarting"})});
   await setImmediate();
   assert.match(element("#notice").textContent, /Reconnecting/);
-  timers.shift()();
+  timers.shift().callback();
   await setImmediate();
   await renderView(undefined, [], {config: next});
 
@@ -1022,6 +1184,47 @@ test("Build Hosts and Clusters keep SSH connections and controls separate even w
       [`/api/edit-${kind}-host`, {host: 1, port: 2222}],
       [`/api/remove-${kind}-host`, {host: 1}],
     ]);
+  }
+});
+
+test("cluster host edits and removals keep the original version until the dialog is reopened", async () => {
+  let host = {id: 4, name: "Node", hostname: "node", ssh_user: null, port: 2200, version: 3, status: "pending"};
+  const conflict = "Cluster host changed. Close this dialog and reopen it to review the current connection.";
+  const {element, clickButton, submitForm, renderView, hostWrites} = mockWorkspace([], [], {
+    hostError: request => request.version !== host.version ? conflict : null,
+  });
+  const refresh = () => renderView(undefined, [], {cluster_hosts: [host], clusters: []});
+  await renderView();
+  await clickButton({page: "clusters"});
+  await refresh();
+  for (const hostAction of ["edit", "remove"]) {
+    const open = () => clickButton({host: "4", hostAction});
+    const submit = connection => submitForm(hostAction === "edit" ?
+      {name: "New name", hostname: "node", ssh_user: "", port: String(connection.port)} : {}, element("#save"));
+    const original = host;
+    await open();
+    const fields = element("#fields").innerHTML;
+    host = {...host, version: host.version + 1, port: host.port + 1};
+    await refresh();
+    assert.match(element("#content").innerHTML, new RegExp("node:" + host.port));
+    assert.equal(element("#fields").innerHTML, fields);
+    const path = `/api/${hostAction}-cluster-host`;
+    const changes = hostAction === "edit" ? {name: "New name"} : {};
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await submit(original);
+      assert.deepEqual(hostWrites.shift(), [path, {host: 4, version: original.version, ...changes}]);
+      assert.equal(element("#form-error").textContent, conflict);
+      assert.equal(element("#dialog").open, true);
+    }
+    await clickButton({action: "close"});
+    await open();
+    assert.equal(element("#form-error").textContent, "");
+    const destination = hostAction === "edit" ? `value="${host.port}"` : `node:${host.port}`;
+    assert.ok(element("#fields").innerHTML.includes(destination));
+    await submit(host);
+    assert.deepEqual(hostWrites.shift(), [path, {host: 4, version: host.version, ...changes}]);
+    assert.equal(element("#dialog").open, false);
+    await refresh();
   }
 });
 
@@ -1166,6 +1369,7 @@ test("experiment target defaults to local and YDB takes literal YQL on one or mo
   assert.match(fields, /id="ydb-experiment" hidden disabled.*ydbd_slice.*YQL query.*min="1" name="min_hosts" value="1"/s);
   assert.doesNotMatch(fields, /bare-metal|Podman|\.zavod\/experiment/i);
   await submitForm({deployment: "local", scenario: "Run tests", pass_condition: "pass"}, element("#save"));
+  assert.equal(element("#dialog").open, false);
   await renderView();
   await clickButton({action: "experiment"});
   const change = element("#fields #experiment-target").listeners.get("change");
@@ -1179,6 +1383,7 @@ test("experiment target defaults to local and YDB takes literal YQL on one or mo
   }
   const scenario = 'SELECT "one";\nSELECT "two";';
   await submitForm({deployment: "ydb", slice: "pair", scenario, pass_condition: "two results", min_hosts: "1", labels: ""}, element("#save"));
+  assert.equal(element("#dialog").open, false);
   assert.deepEqual(clusterWrites, [
     ["/api/experiment", {task: 5, revision: "pinned", scenario: "Run tests", pass_condition: "pass"}],
     ["/api/cluster-experiment", {task: 5, revision: "pinned", scenario, pass_condition: "two results",
@@ -1197,6 +1402,8 @@ test("distributed requests retain the displayed commit and show cluster waits wi
   task.revision = "later";
   await renderView();
   await submitForm({deployment: "ydb", scenario: "SELECT 1;", pass_condition: "one", min_hosts: "3", labels: " ssd "}, element("#save"));
+  assert.equal(element("#form-error").textContent, "The delivered revision changed. Reopen the experiment form.");
+  await clickButton({action: "close"});
   assert.deepEqual(clusterWrites, [["/api/cluster-experiment", {task: 5, revision: "pinned", scenario: "SELECT 1;",
     pass_condition: "one", cluster: {deployment: "ydb", min_hosts: 3, labels: ["ssd"]}}]]);
   await clickButton({page: "turns"});
@@ -1460,7 +1667,7 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   await setImmediate();
   diffs[0].finish({diff: "+stale"});
   await setImmediate();
-  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">-removed.*class="added">\+&lt;script&gt;/s);
+  assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">removed.*class="added">&lt;script&gt;/s);
   assert.doesNotMatch(main(), /stale|<script>/);
   await clickButton({tab: "discussion"});
   assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
@@ -1476,6 +1683,56 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.match(main(), /No committed changes/);
   await clickButton({tab: "overview"});
   assert.match(main(), /<aside class="discussion-panel"/);
+});
+
+test("Code review switches layouts without mixing source text, line actions or hunks", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = [
+    "diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -8,4 +10,3 @@",
+    "   start", "---old", "-\tmore", "+++new", "", "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
+    "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1,2 @@", "+", "+  <tag>",
+  ].join("\n");
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /id="diff-layout".*>Unified<.*>Split</s);
+  assert.doesNotMatch(content.innerHTML, /diff-split/);
+  const bodies = [element("#first"), element("#second")];
+  document.querySelectorAll = selector => selector === ".task-diff" ? bodies : [];
+  const layout = value => content.listeners.get("change")({target: {id: "diff-layout", value}});
+  const code = html => [...html.matchAll(/<span class="(?:context|added|removed)">([^<]*)<\/span>/g)].map(match => match[1]);
+  await layout("split");
+  const [first, second] = bodies[0].innerHTML.split('class="diff-split"').slice(1);
+  const [base, revision] = first.split('class="revision"');
+  assert.deepEqual(code(base), ["  start", "--old", "\tmore", ""]);
+  assert.deepEqual(code(revision), ["  start", "++new", ""]);
+  assert.match(revision, /<div><\/div><div class="diff-row context">/);
+  assert.match(base, /data-review-line="1" aria-label="Review base line 9"/);
+  assert.match(revision, /data-review-line="3" aria-label="Review revision line 11"/);
+  assert.match(second, /gone.*No newline at end of file.*class="revision".*last/s);
+  assert.match(bodies[1].innerHTML, /class="base"><\/div><div class="revision">/);
+  assert.deepEqual(code(bodies[1].innerHTML), ["", "  &lt;tag&gt;"]);
+  await clickButton({reviewLine: "3"});
+  assert.match(element("#fields").innerHTML, /x:11 · revision b.*max="12".*class="review-snippet">\+\+new</s);
+  element("#review-end").listeners.get("input")({target: {valueAsNumber: 12}});
+  assert.equal(element(".review-snippet").textContent, "++new\n");
+  await clickButton({action: "close"});
+  await layout("unified");
+  assert.deepEqual(code(bodies[0].innerHTML), ["  start", "--old", "\tmore", "++new", "", "gone", "last"]);
+  assert.doesNotMatch(bodies[0].innerHTML, /diff-split/);
+  assert.equal(diffs.length, 1);
+  await layout("split");
+  task.revision = "c";
+  await renderView();
+  diffs[1].reject("Unavailable");
+  await setImmediate();
+  await clickButton({action: "retry-diff"});
+  diffs[2].finish({diff});
+  await setImmediate();
+  assert.match(content.innerHTML, /value="split" selected.*diff-split/s);
 });
 
 test("Code review keeps collapsed files across live polls and opens a jump target", async () => {
@@ -1508,6 +1765,43 @@ test("Code review keeps collapsed files across live polls and opens a jump targe
   assert.deepEqual(files.map(file => file.open), [false, true]);
   await clickButton({action: "expand-files"});
   assert.deepEqual(files.map(file => file.open), [true, true]);
+});
+
+test("Code review warns only on the last visible file when a diff limit hides changes", async t => {
+  const first = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const last = "diff --git a/<last> b/<last>\n@@ -1 +1 @@\n-old\n+new\n";
+  const fileLines = (first + last).trimEnd().split("\n").length;
+  const atLimit = first + "metadata\n".repeat(10000 - fileLines) + last;
+  for (const [name, result, partial] of [
+    ["server byte limit", {diff: first + last, truncated: true}, true],
+    ["browser line limit", {diff: atLimit + "diff --git a/hidden b/hidden\n"}, true],
+    ["complete at the line limit", {diff: atLimit}, false],
+  ]) {
+    await t.test(name, async () => {
+      const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+      const {renderView, diffs, element} =
+        mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+      await renderView();
+      diffs[0].finish(result);
+      await setImmediate();
+      const html = element("#content").innerHTML;
+      assert.equal(html.includes("Showing a partial diff"), partial);
+      const [, selector] = html.match(/<select id="diff-jump"[^>]*>(.*?)<\/select>/s);
+      assert.match(selector, /<option value="0">run \(\+0 −0\)<\/option>/);
+      assert.doesNotMatch(selector, /hidden/);
+      if (partial) {
+        assert.match(selector, /<optgroup label="Counts may be incomplete"><option value="1">&lt;last&gt; \(\+1 −1 shown\)<\/option><\/optgroup>/);
+      } else {
+        assert.doesNotMatch(selector, /Counts may be incomplete/);
+        assert.match(selector, /<option value="1">&lt;last&gt; \(\+1 −1\)<\/option>/);
+      }
+      const summaries = [...html.matchAll(/<details class="diff-file"[^>]*>\s*<summary.*?<\/summary>/gs)].map(([summary]) => summary);
+      assert.equal(summaries.length, 2);
+      assert.doesNotMatch(summaries[0], /Counts may be incomplete/);
+      assert.equal(summaries[1].includes(">Counts may be incomplete<"), partial);
+      assert.match(summaries[1], /&lt;last&gt;.*\+1<.*−1<.*data-viewed="1"/s);
+    });
+  }
 });
 
 test("Viewed files follow their Git changes across iterations and tab visits", async () => {
@@ -1566,9 +1860,14 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   await renderView();
   assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, unread]);
   await toggle(1, true);
+  await clickButton({tab: "overview"});
+  await clickButton({tab: "code_review"});
+  assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, read]);
+  assert.match(content.innerHTML, /id="diff-file-1">\s*<summary[^>]*>.*?Counts may be incomplete.*?Viewed x" checked>/s);
   task.revision = "e";
   await renderView();
   assert.deepEqual(await show(text), [unread]);
+  assert.doesNotMatch(content.innerHTML, /Counts may be incomplete/);
 });
 
 test("Viewed marks expire when a complete comparison omits a file", async t => {
@@ -1609,6 +1908,392 @@ test("Viewed marks expire when a complete comparison omits a file", async t => {
   }
 });
 
+async function reviewWorkspace({paths = ["one", "two"], ...options} = {}) {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb", turns: []};
+  const workspace = mockWorkspace([task.repository], [{...task, id: 3}, task], options);
+  const {renderView, clickButton, diffs, element, history} = workspace;
+  async function loadDiff() {
+    const diff = paths.map(path =>
+      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-old\n+new\n+next`).join("\n");
+    diffs.at(-1).finish({diff});
+    await setImmediate();
+  }
+  async function roundTrip() {
+    history.back();
+    assert.equal(element("#dialog").open, false);
+    await renderView();
+    history.forward();
+    await renderView();
+    await loadDiff();
+  }
+  async function open(control, expected = "") {
+    await clickButton(control);
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#fields textarea").value ?? "", expected);
+  }
+  function type(message) {
+    const field = element("#fields textarea");
+    field.value = message;
+    field.listeners.get("input")?.({target: field});
+  }
+  function through(valueAsNumber) {
+    element("#review-end").listeners.get("input")({target: {valueAsNumber}});
+  }
+  await renderView();
+  if (workspace.location.searchParams.get("tab") !== "code_review") await clickButton({tab: "code_review"});
+  await loadDiff();
+  return {...workspace, task, loadDiff, roundTrip, open, type, through};
+}
+
+test("bookmarked review editors survive Back and Forward with fresh documents in the same tab", async () => {
+  const browser = browserHistory("http://localhost/?task=4&tab=overview");
+  browser.history.pushState(null, "", "/?task=4&tab=code_review");
+  let review = await reviewWorkspace({browser});
+  const {storage} = review;
+  async function traverse() {
+    browser.unload();
+    assert.equal(review.element("#dialog").open, false);
+    browser.history.back();
+    const back = mockWorkspace(["/source"], [review.task], {browser, storage});
+    await back.renderView();
+    assertTaskDetail(back, review.task.title, "overview");
+    browser.unload();
+    browser.history.forward();
+    review = await reviewWorkspace({browser, storage});
+    assertTaskDetail(review, review.task.title, "code_review");
+  }
+
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  const comment = "\nCheck\nthis path  ";
+  const message = "Overall\nlooks good";
+  await review.open(line);
+  review.type(comment);
+  const {lineReviews} = review;
+  await traverse();
+  assert.deepEqual(lineReviews, []);
+  await review.open({reviewLine: "4"});
+  await review.clickButton({action: "close"});
+  await review.open(summary);
+  review.type(message);
+  const {codeReviews} = review;
+  await traverse();
+  assert.deepEqual(codeReviews, []);
+  await review.open(line, comment);
+  await review.clickButton({action: "close"});
+  await review.open(summary, message);
+  review.task.revision = "changed";
+  await review.submitForm({decision: "approve", message});
+  assert.equal(review.element("#dialog").open, true);
+  await traverse();
+  await review.open(line);
+  await review.clickButton({action: "close"});
+  await review.open(summary, message);
+  await review.submitForm({decision: "approve", message});
+  assert.deepEqual(review.codeReviews, [{task: 4, base: "aaa", revision: "bbb", decision: "approve", comments: [], message}]);
+  browser.unload();
+  const reopened = await reviewWorkspace({storage, url: "http://localhost/?task=4&tab=code_review"});
+  await reopened.open(summary);
+});
+
+class LimitedReviewStorage extends Map {
+  constructor() {
+    super([["zavod.token", "test-token"]]);
+  }
+
+  set(key, value) {
+    let size = key.length + value.length;
+    for (const [other, saved] of this) {
+      if (other !== key) size += other.length + saved.length;
+    }
+    if (size > 1800) throw new DOMException("Storage full", "QuotaExceededError");
+    return super.set(key, value);
+  }
+}
+
+test("freeing space before cross-document Back and Forward saves the latest review edit", async () => {
+  for (const control of [{reviewLine: "1"}, {action: "review-code"}]) {
+    const browser = browserHistory("http://localhost/?task=4&tab=overview");
+    browser.history.pushState(null, "", "/?task=4&tab=code_review");
+    const storage = new LimitedReviewStorage();
+    const review = await reviewWorkspace({browser, storage});
+    const other = {reviewLine: "4"};
+    const filler = "x".repeat(1000);
+    const message = "Latest edit\n" + "y".repeat(1000);
+    await review.open(other);
+    review.type(filler);
+    await review.roundTrip();
+    await review.open(control);
+    review.type("Older edit");
+    review.type(message);
+    assert.equal(review.element("#review-storage-warning").hidden, false);
+    await review.roundTrip();
+    await review.open(other, filler);
+    await review.clickButton({action: "close"});
+    assert.equal(browser.onbeforeunload, null);
+    browser.unload();
+    browser.history.back();
+    const back = mockWorkspace(["/source"], [review.task], {browser, storage});
+    await back.renderView();
+    browser.unload();
+    browser.history.forward();
+    const reopened = await reviewWorkspace({browser, storage});
+    await reopened.open(control, message);
+    assert.deepEqual(review.lineReviews, []);
+    assert.deepEqual(review.codeReviews, []);
+  }
+});
+
+test("a full tab warns before leaving and retries review drafts even on pagehide alone", async () => {
+  const browser = browserHistory("http://localhost/?task=4&tab=code_review");
+  const storage = new LimitedReviewStorage();
+  storage.set("other", "x".repeat(1000));
+  const review = await reviewWorkspace({browser, storage});
+  const summary = {action: "review-code"};
+  const message = "Summary\n" + "y".repeat(1000);
+  await review.open(summary);
+  review.type(message);
+  assert.equal(review.element("#review-storage-warning").hidden, false);
+  const leave = new Event("beforeunload", {cancelable: true});
+  browser.onbeforeunload(leave);
+  assert.equal(leave.defaultPrevented, true);
+  storage.delete("other");
+  browser.unload();
+  const reopened = await reviewWorkspace({browser, storage});
+  await reopened.open(summary, message);
+  assert.equal(reopened.element("#review-storage-warning").hidden, true);
+});
+
+test("a late submission preserves a newer line edit saved on retry", async () => {
+  const browser = browserHistory("http://localhost/");
+  const storage = new LimitedReviewStorage();
+  storage.set("other", "x".repeat(1000));
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const review = await reviewWorkspace({browser, storage, reviewGate});
+  const line = {reviewLine: "1"};
+  const message = "Follow up\n" + "y".repeat(1000);
+  await review.open(line);
+  review.type("First");
+  const pending = review.submitForm({action: "helper", message: "First"});
+  await review.roundTrip();
+  await review.open(line, "First");
+  review.type(message);
+  storage.delete("other");
+  const leave = new Event("beforeunload", {cancelable: true});
+  browser.onbeforeunload(leave);
+  assert.equal(leave.defaultPrevented, false);
+  assert.equal(review.element("#review-storage-warning").hidden, true);
+  finish();
+  await pending;
+  assert.deepEqual(review.lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, message: "First"}]);
+  browser.unload();
+  const reopened = await reviewWorkspace({browser, storage});
+  await reopened.open(line, message);
+});
+
+test("a late line submission leaves an identical new edit from another document intact", async () => {
+  const url = "http://localhost/?task=4&tab=code_review";
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const first = await reviewWorkspace({url, reviewGate});
+  const line = {reviewLine: "1"};
+  const message = "Check\nagain";
+  await first.open(line);
+  first.type(message);
+  const pending = first.submitForm({action: "helper", message});
+  const second = await reviewWorkspace({url, storage: first.storage});
+  await second.open(line, message);
+  second.type("");
+  second.type(message);
+  finish();
+  await pending;
+  assert.deepEqual(first.lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, message}]);
+  const reopened = await reviewWorkspace({url, storage: first.storage});
+  await reopened.open(line, message);
+});
+
+test("Back and Forward restore only the matching line or summary without submitting", async () => {
+  const {open, type, roundTrip, clickButton, task, renderView, loadDiff, lineReviews, codeReviews, storage} =
+    await reviewWorkspace();
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  const comment = "\n  First line\n</textarea> & more  ";
+  const message = "Overall\nlooks good";
+  await open(line);
+  type(comment);
+  await roundTrip();
+  for (const reviewLine of ["0", "2", "4"]) { // Other side, line, file.
+    await open({reviewLine});
+    await clickButton({action: "close"});
+  }
+  await open(summary);
+  type(message);
+  await roundTrip();
+  await open(line, comment);
+  await roundTrip();
+  await open(summary, message);
+  await roundTrip();
+  assert.deepEqual(lineReviews, []);
+  assert.deepEqual(codeReviews, []);
+  assert.ok(![...storage.keys()].some(key => key.startsWith("zavod.review.")));
+
+  for (const change of [{base: "other"}, {revision: "other"},
+    {turns: [{id: 12, stage: "human_code_review", status: "waiting_input"}]}]) {
+    const original = {...task};
+    Object.assign(task, change);
+    await renderView();
+    await loadDiff();
+    for (const control of [line, summary]) {
+      await open(control);
+      await clickButton({action: "close"});
+    }
+    Object.assign(task, original);
+  }
+  await clickButton({task: "3"});
+  await renderView();
+  await clickButton({tab: "code_review"});
+  await loadDiff();
+  for (const control of [line, summary]) {
+    await open(control);
+    await clickButton({action: "close"});
+  }
+});
+
+test("cancelling a draft on another escaped Git path leaves the original comment intact", async () => {
+  const paths = ["file\\xfe", "file\\xff"];
+  const {open, type, roundTrip, clickButton, submitForm, lineReviews} = await reviewWorkspace({paths});
+  const first = {reviewLine: "1"};
+  const second = {reviewLine: "4"};
+  const message = "First file\nonly";
+  await open(first);
+  type(message);
+  await roundTrip();
+  await open(second);
+  type("Discard this");
+  await clickButton({action: "close"});
+  await open(first, message);
+  await submitForm({action: "helper", message});
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: paths[0], side: "revision", line: 1, message}]);
+});
+
+test("review drafts survive rejection and clear separately on adding a comment and submitting the review", async () => {
+  const {task, open, type, through, roundTrip, submitForm, renderView, clickButton, loadDiff, codeReviews, element} =
+    await reviewWorkspace();
+  const comment = "Check\nthis";
+  const message = "Please\nrevise";
+  const line = {reviewLine: "1"};
+  const summary = {action: "review-code"};
+  await open(line);
+  through(2);
+  type(comment);
+  through(3);
+  await submitForm({action: "review", message: comment, end_line: "3"});
+  await roundTrip();
+  await open(line);
+  through(2);
+  assert.equal(element("#fields textarea").value, comment);
+  await submitForm({action: "review", message: comment, end_line: "2"});
+  await renderView();
+  await open(line);
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
+  await open(summary);
+  type(message);
+  task.revision = "ccc";
+  await submitForm({decision: "changes", message});
+  assert.equal(element("#dialog").open, true);
+  task.revision = "bbb";
+  await roundTrip();
+  await open(summary, message);
+  await submitForm({decision: "changes", message});
+  assert.deepEqual(codeReviews[1], {task: 4, base: "aaa", revision: "bbb", decision: "changes", message,
+    comments: [{path: "one", side: "revision", line: 1, end_line: 2, message: comment}]});
+  await renderView();
+  await clickButton({tab: "code_review"});
+  await loadDiff();
+  await open(summary);
+  type("Discard this");
+  element("#dialog").listeners.get("cancel")();
+  element("#dialog").close();
+  await open(summary);
+});
+
+test("a late line submission clears only the range selected when sending", async () => {
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const {open, type, through, roundTrip, submitForm, lineReviews, element} = await reviewWorkspace({reviewGate});
+  const line = {reviewLine: "1"};
+  await open(line);
+  type("Only line one");
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+  const message = "Both\nlines";
+  type(message);
+  const pending = submitForm({action: "helper", message, end_line: "2"});
+  through(1);
+  assert.equal(element("#fields textarea").value, "Only line one");
+  type("Updated line one");
+  await roundTrip();
+  finish();
+  await pending;
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action: "helper",
+    path: "one", side: "revision", line: 1, end_line: 2, message}]);
+  await open(line, "Updated line one");
+  through(2);
+  assert.equal(element("#fields textarea").value, "");
+});
+
+test("a late line submission clears only the submitted text in a reopened editor", async () => {
+  for (const action of ["helper", "issue"]) {
+    let finish;
+    const reviewGate = new Promise(resolve => { finish = resolve; });
+    const {open, type, roundTrip, submitForm, lineReviews, clickButton, element} = await reviewWorkspace({reviewGate});
+    const line = {reviewLine: "1"};
+    await open(line);
+    type("First");
+    const pending = submitForm({action, message: "First"});
+    await roundTrip();
+    await open(line, "First");
+    const replacement = action === "helper" ? "Second" : "";
+    if (replacement) type(replacement);
+    finish();
+    await pending;
+    assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "bbb", action,
+      path: "one", side: "revision", line: 1, message: "First"}]);
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#fields textarea").value, replacement);
+    await roundTrip();
+    await open(line, replacement);
+    await clickButton({action: "close"});
+    await open(line);
+  }
+});
+
+test("disconnect forgets interrupted review editors", async () => {
+  const {open, type, roundTrip, clickButton, element, renderView, loadDiff} = await reviewWorkspace();
+  const controls = [{reviewLine: "1"}, {action: "review-code"}];
+  for (const control of controls) {
+    await open(control);
+    type("Private\nnotes");
+    await roundTrip();
+  }
+  await clickButton({action: "disconnect"});
+  const login = element("#login");
+  login.elements.token.value = "test-token";
+  login.listeners.get("submit")({preventDefault() {}, currentTarget: login});
+  await renderView();
+  await loadDiff();
+  for (const control of controls) {
+    await open(control);
+    await clickButton({action: "close"});
+  }
+});
+
 test("Code review counts only hunk lines and binds feedback to the displayed file, side and commits", async () => {
   const repository = "/source";
   const task = {id: 4, title: "Changes", repository, state: "active", base: "aaa", revision: "bbb", turns: [], issues: []};
@@ -1631,7 +2316,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.match(html, /class="gutter">8<.*class="gutter">10</s);
   assert.doesNotMatch(html, /<script>|<new>/);
   await clickButton({reviewLine: "1"});
-  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*--- old.*Open issue/s);
+  assert.match(element("#fields").innerHTML, /old file:9 · base aaa.*class="review-snippet">-- old.*Open issue/s);
   task.revision = "ccc";
   await renderView();
   diffs[1].finish({diff});
@@ -1643,7 +2328,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.equal(element("#form-error").textContent, "Comparison changed");
   await clickButton({action: "close"});
   await clickButton({reviewLine: "3"});
-  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*\+&lt;script&gt;/s);
+  assert.match(element("#fields").innerHTML, /&lt;new&gt;:12 · revision ccc.*class="review-snippet">&lt;script&gt;/s);
   await submitForm({action: "issue", message: "Escape this"});
   await renderView();
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "issues"));
@@ -1658,6 +2343,129 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
     side: "revision", line: 52, action: "helper", message: "Explain"});
   await renderView();
   assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
+});
+
+test("Dragging + previews and submits only the selected side of the displayed hunk", async () => {
+  const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb",
+    turns: [], issues: []};
+  const {renderView, clickButton, submitForm, diffs, element, document, lineReviews, history} =
+    mockWorkspace([task.repository], [task], {url: "http://localhost/?task=4&tab=overview"});
+  const diff = ["diff --git a/old b/new", "--- a/old", "+++ b/new", "@@ -8,3 +10,4 @@",
+    " before", "-gone", "+<one>", "+two", " after", "@@ -40,0 +50 @@", "+next",
+    "diff --git a/file b/file", "--- a/file", "+++ b/file", "@@ -0,0 +1 @@", "+other"].join("\n");
+  await renderView();
+  await clickButton({tab: "code_review"});
+  diffs[0].finish({diff});
+  await setImmediate();
+
+  const content = element("#content");
+  const file = new EventTarget();
+  file.setPointerCapture = id => assert.equal(id, 1);
+  const selected = new Set();
+  const rows = [...content.innerHTML.matchAll(/class="diff-row (\w+)".*?data-review-line="(\d+)"/gs)]
+    .map(([, kind, reviewLine], index) => {
+      const button = {dataset: {reviewLine}, closest: selector => {
+        if (selector === ".task-diff") return file;
+        if (selector === ".diff-row") return rows[index];
+        if (selector === "[data-review-line]") return button;
+      }};
+      return {
+        closest: selector => selector === ".diff-row" ? rows[index] : null,
+        querySelector: selector => selector === "[data-review-line]" ? button : null,
+        get nextElementSibling() { return rows[index + 1]; },
+        matches: selector => selector.includes("." + kind),
+        classList: {add: () => selected.add(index), remove: () => selected.delete(index)},
+      };
+    });
+  document.elementFromPoint = (x, y) => rows[y];
+  const press = index => content.listeners.get("pointerdown")({pointerType: "mouse", button: 0, pointerId: 1,
+    clientY: index, target: rows[index].querySelector("[data-review-line]")});
+  const send = (type, index) => file.dispatchEvent(Object.assign(new Event(type), {pointerId: 1, clientY: index}));
+  const fields = () => element("#fields").innerHTML;
+  const end = () => fields().match(/name="end_line"[^>]+value="(\d+)"/)[1];
+  const through = valueAsNumber => element("#review-end").listeners.get("input")({target: {valueAsNumber}});
+
+  press(2);
+  send("pointerup", 2);
+  assert.equal(end(), "11");
+  assert.match(fields(), />&lt;one&gt;<\/pre>/);
+  await clickButton({action: "close"});
+
+  press(3);
+  send("pointermove", 0);
+  assert.deepEqual([...selected], [0, 2, 3]);
+  send("pointerup", 0);
+  assert.equal(selected.size, 0);
+  assert.match(fields(), /new:10 · revision bbb.*>before\n&lt;one&gt;\ntwo<\/pre>/s);
+  await clickButton({action: "close"});
+
+  press(0);
+  send("pointerup", 2);
+  assert.equal(end(), "11");
+  through(12);
+  assert.equal(element(".review-snippet").textContent, "before\n<one>\ntwo");
+  const message = "Check\nthis range";
+  const field = element("#fields textarea");
+  field.value = message;
+  field.listeners.get("input")({target: field});
+  history.back();
+  assert.equal(element("#dialog").open, false);
+  await renderView();
+  history.forward();
+  await renderView();
+  diffs.at(-1).finish({diff});
+  await setImmediate();
+  press(0);
+  send("pointerup", 2);
+  assert.equal(element("#fields textarea").value, "");
+  through(12);
+  assert.equal(element("#fields textarea").value, message);
+  through(11);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
+  press(0);
+  send("pointerup", 3);
+  assert.equal(element("#fields textarea").value, message);
+  assert.equal(end(), "12");
+  await submitForm({action: "review", message, end_line: end()});
+  await renderView();
+  assert.match(content.innerHTML, /new:10–12 · revision/);
+  press(0);
+  send("pointerup", 3);
+  assert.equal(element("#fields textarea").value, "");
+  await clickButton({action: "close"});
+
+  for (const index of [1, 5, 6, 99]) {
+    press(2);
+    send("pointermove", 3);
+    send("pointerup", index);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+  for (const cancel of ["lostpointercapture", "pointercancel"]) {
+    press(0);
+    send(cancel, 2);
+    send("pointerup", 2);
+    assert.equal(element("#dialog").open, false);
+    assert.equal(selected.size, 0);
+  }
+
+  press(1);
+  task.revision = "ccc";
+  await renderView();
+  diffs.at(-1).finish({diff});
+  await setImmediate();
+  send("pointerup", 4);
+  assert.equal(element("#dialog").open, false);
+  await clickButton({removeComment: "0"});
+
+  press(1);
+  send("pointerup", 4);
+  assert.match(fields(), /old:9 · base aaa.*>gone\nafter<\/pre>/s);
+  assert.equal(end(), "10");
+  await submitForm({action: "helper", message: "Why?", end_line: end()});
+  assert.deepEqual(lineReviews, [{task: 4, base: "aaa", revision: "ccc", path: "old",
+    side: "base", line: 9, end_line: 10, action: "helper", message: "Why?"}]);
 });
 
 test("Discussion asks the helper during human review and pins the questions shown in the editor", async () => {
@@ -2112,6 +2920,58 @@ test("the task details show a deferred remote branch check after submission", as
   await renderView();
   assert.ok(element("#content").innerHTML.includes(`<p class="hint" role="status">${warning}</p>`));
   assert.doesNotMatch(element("#content").innerHTML, /data-action="submit"/);
+});
+
+test("live refresh keeps only the same pending answer across reordered turns", async () => {
+  const repository = "/checkouts/source";
+  const turns = [7, 8].map(id => ({id, task: 4, attempts: 2, repository, stage: "implement", status: "waiting_input",
+    input_request: {question: "Which format?", options: ["Text", "JSON"]}}));
+  const task = {id: 4, title: "Pick a format", repository, state: "active", turns};
+  const {element, document, clickButton, renderView} = mockWorkspace([repository], [task], {jobs: turns});
+  const content = element("#content");
+  const target = turns[0];
+  const button = choice => content.querySelectorAll('[data-answer="7"]').find(item => item.dataset.choice === choice);
+  await renderView();
+  for (const route of [null, {tab: "turns"}, {page: "turns"}]) {
+    if (route) await clickButton(route);
+    if (route?.page) await renderView();
+    for (const choice of ["1", "0", undefined]) {
+      const previous = button(choice);
+      previous.focus();
+      turns.reverse();
+      await renderView();
+      assert.notEqual(document.activeElement, previous);
+      assert.deepEqual(document.activeElement.dataset, {answer: "7", choice});
+      assert.equal(document.activeElement.focusOptions.preventScroll, true);
+    }
+  }
+
+  // A new poll can make the old view inert while the user moves focus elsewhere.
+  button("1").focus();
+  await clickButton({page: "turns"});
+  document.activeElement = element("#waiting-count");
+  await renderView();
+  assert.equal(document.activeElement, element("#waiting-count"));
+
+  button(undefined).focus();
+  await clickButton({page: "turns"});
+  document.activeElement = document.body;
+  element("#dialog").showModal();
+  await renderView();
+  assert.equal(document.activeElement, document.body);
+  element("#dialog").close();
+
+  async function changed(choice, update) {
+    button(choice).focus();
+    update();
+    await renderView();
+    assert.equal(document.activeElement, document.body);
+  }
+  await changed("1", () => target.input_request.options.reverse());
+  await changed("1", () => target.input_request.options.pop());
+  await changed("0", () => target.input_request.question = "Which fallback?");
+  await changed(undefined, () => target.attempts++);
+  await changed(undefined, () => target.status = "queued");
 });
 
 test("the work order targets each blocked turn and Turns also accepts custom answers", async () => {
@@ -2848,6 +3708,269 @@ test("saving a new draft opens its chosen checkout when the Overview poll resolv
   assert.match(element("#fields").innerHTML, /name="auto_merge" checked>/);
 });
 
+test("Delete task keeps the reviewed draft version through live edits, submission and delayed rejection", async () => {
+  const repository = "/source";
+  for (const submitted of [false, true]) {
+    const draft = {id: 4, title: "Original draft", repository, state: "draft", draft_version: 7, turns: []};
+    const tasks = [draft];
+    const {element, clickButton, submitForm, renderView, deletions, views} = mockWorkspace([repository], tasks);
+    await renderView();
+    await clickButton({action: "delete"});
+    assert.match(element("#fields").innerHTML, /Original draft/);
+    // An edit reaches the open dialog via polling. Submission wins while the request is in flight.
+    if (!submitted) {
+      tasks[0] = {...draft, title: "Edited draft", draft_version: 8};
+      await renderView();
+    }
+    const pending = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[0].request, {task: 4, expected_draft_version: 7});
+    if (submitted) tasks[0] = {...draft, state: "active", draft_version: undefined};
+    const error = "The draft changed or was submitted. Close this dialog and review the current task.";
+    deletions[0].reject(error);
+    await pending;
+    assert.equal(views.at(-1).request.after, undefined);
+    await renderView();
+    assert.equal(element("#dialog").open, true);
+    assert.equal(element("#form-error").textContent, error);
+    assert.match(element("#fields").innerHTML, /Original draft/);
+    const repeated = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[1].request, deletions[0].request);
+    deletions[1].reject(error);
+    await repeated;
+    await renderView();
+    await clickButton({action: "close"});
+    assertTaskDetail({element}, tasks[0].title, "overview");
+    await clickButton({action: "delete"});
+    assert.equal(element("#form-error").textContent, "");
+    const fresh = submitForm({}, element("#save"));
+    assert.deepEqual(deletions[2].request, submitted
+      ? {task: 4, expected_submitted: true} : {task: 4, expected_draft_version: 8});
+    deletions[2].finish();
+    await fresh;
+    assert.equal(element("#dialog").open, false);
+  }
+});
+
+test("Delete task guards an unchanged draft and never falls back to unguarded deletion without a version", async () => {
+  const repository = "/source";
+  for (const draft_version of [1, undefined]) {
+    const draft = {id: 1, title: "Unchanged", repository, state: "draft", draft_version, turns: []};
+    const {element, clickButton, submitForm, renderView, deletions} = mockWorkspace([repository], [draft]);
+    await renderView();
+    await clickButton({action: "delete"});
+    const pending = submitForm({}, element("#save"));
+    if (draft_version) {
+      assert.deepEqual(deletions[0].request, {task: 1, expected_draft_version: 1});
+      deletions[0].finish();
+    }
+    await pending;
+    assert.equal(element("#dialog").open, !draft_version);
+    if (!draft_version) {
+      assert.equal(deletions.length, 0);
+      assert.match(element("#form-error").textContent, /Refresh and review/);
+    }
+  }
+});
+
+test("two draft editors retain their opening values through polls, conflicts and explicit reconciliation", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "Original", description: "",
+    priority: 0, revision: null, branch: null, experiments: 1, turns: []};
+  const tasks = [draft];
+  const first = mockWorkspace([repository], tasks);
+  const second = mockWorkspace([repository], tasks);
+  for (const editor of [first, second]) {
+    await editor.renderView();
+    await editor.clickButton({action: "edit"});
+  }
+  const fields = {title: "Parser", description: "", priority: "0", revision: "", branch: "", experiments: "on"};
+  const criteria = "First </textarea> edit";
+  const saving = first.submitForm({...fields, criteria}, first.element("#save"));
+  assert.deepEqual(first.edits[0].request, {task: 1, criteria, expected: {criteria: "Original"}});
+  first.edits[0].save("Parser", {criteria});
+  await saving;
+  await second.renderView();
+
+  const {element, edits, submitForm} = second;
+  const mine = {...fields, title: "New title", criteria: "Second"};
+  const request = {task: 1, title: mine.title, criteria: mine.criteria, expected: {title: "Parser", criteria: "Original"}};
+  const error = element("#form-error");
+  error.focus = () => { second.document.activeElement = error; };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pending = submitForm(mine, element("#save"));
+    assert.deepEqual(edits[attempt].request, request);
+    edits[attempt].conflict({criteria});
+    await pending;
+    assert.equal(edits.length, attempt + 1);
+    assert.ok(element("#dialog").open);
+    assert.equal(element("#save").disabled, false);
+    assert.equal(second.document.activeElement, error);
+    assert.match(element("#draft-conflict").innerHTML, /Saved acceptance criteria.*First &lt;\/textarea&gt; edit/s);
+  }
+  // A helper changes the same field after the user reviews the first conflict.
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  tasks[0] = {...draft, criteria: "Helper"};
+  await second.renderView();
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, {title: "Parser", criteria});
+  edits[2].conflict({criteria: "Helper"});
+  await retry;
+  assert.match(element("#draft-conflict").innerHTML, /Helper/);
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const merged = submitForm({...mine, criteria: "Helper and second"}, element("#save"));
+  assert.deepEqual(edits[3].request, {...request, criteria: "Helper and second",
+    expected: {title: "Parser", criteria: "Helper"}});
+  edits[3].save(mine.title, {criteria: "Helper and second"});
+  await merged;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("large draft saves use compact opening and reviewed guards without changing the displayed text", async () => {
+  const repository = "/source";
+  const guards = {description: {sha256: "a".repeat(64)}, criteria: {sha256: "b".repeat(64)}};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", priority: 0, turns: [],
+    description: "D".repeat(800 * 1024), criteria: "C".repeat(800 * 1024), draft_guards: guards};
+  const tasks = [draft];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: draft.title, priority: "0", revision: "", branch: "",
+    description: "D".repeat(300 * 1024), criteria: "C".repeat(300 * 1024)};
+  const shorter = {description: fields.description, criteria: fields.criteria};
+  const current = {description: {sha256: "e".repeat(64)}, criteria: {sha256: "c".repeat(64)}};
+  tasks[0] = {...draft, ...shorter, draft_guards: current};
+  await renderView();
+  const saving = submitForm(fields, element("#save"));
+  assert.ok(JSON.stringify(edits[0].request).length < 1024 * 1024);
+  assert.deepEqual(edits[0].request, {task: 1, ...shorter, expected: guards});
+  edits[0].save(draft.title, shorter);
+  await saving;
+  assert.equal(element("#dialog").open, false);
+
+  await renderView();
+  await clickButton({action: "edit"});
+  const mine = {...fields, criteria: "Mine"};
+  const pending = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, criteria: "Mine", expected: {criteria: current.criteria}});
+  const reviewed = {criteria: {sha256: "d".repeat(64)}};
+  const saved = "Helper " + "x".repeat(800 * 1024);
+  edits[1].conflict({criteria: saved}, reviewed);
+  await pending;
+  assert.ok(element("#draft-conflict").innerHTML.includes(saved));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[2].request.expected, reviewed);
+  edits[2].conflict({criteria: "Shorter"}, {});
+  await retry;
+  assert.equal(element("#draft-conflict #confirm-draft-edit").checked, false);
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const confirmed = submitForm(mine, element("#save"));
+  assert.deepEqual(edits[3].request.expected, {criteria: "Shorter"});
+  edits[3].save(draft.title, {criteria: "Mine"});
+  await confirmed;
+  assert.equal(element("#dialog").open, false);
+});
+
+test("confirming a return to empty criteria guards the reviewed value with the other edits", async () => {
+  const repository = "/source";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  const fields = {title: "New title", criteria: "Mine", priority: "0", revision: "", branch: ""};
+  const saving = submitForm(fields, element("#save"));
+  edits[0].conflict({criteria: "First"});
+  await saving;
+  for (const [index, reviewed] of ["First", "Helper"].entries()) {
+    const confirm = element("#draft-conflict #confirm-draft-edit");
+    assert.equal(confirm.checked, false);
+    confirm.checked = true;
+    const retry = submitForm({...fields, criteria: ""}, element("#save"));
+    const edit = edits[index + 1];
+    assert.deepEqual(edit.request, {task: 1, title: fields.title, criteria: "",
+      expected: {title: "Parser", criteria: reviewed}});
+    if (index === 0) edit.conflict({criteria: "Helper"});
+    else edit.save(fields.title, {criteria: ""});
+    await retry;
+    assert.equal(element("#dialog").open, index === 0);
+  }
+});
+
+test("draft priorities preserve exact CLI values on open, conflict and confirmation", async () => {
+  const repository = "/source";
+  const priority = "9007199254740993";
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority, turns: []};
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], [draft]);
+  await renderView();
+  await clickButton({action: "edit"});
+  assert.ok(element("#fields").innerHTML.includes(`value="${priority}"`));
+  const fields = {title: "Parser", priority, revision: "", branch: ""};
+  const saving = submitForm({...fields, priority: "7"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 7, expected: {priority}});
+  const current = "9007199254740992";
+  edits[0].conflict({priority: current});
+  await saving;
+  assert.ok(element("#draft-conflict").innerHTML.includes(current));
+  element("#draft-conflict #confirm-draft-edit").checked = true;
+  const retry = submitForm(fields, element("#save"));
+  assert.deepEqual(edits[1].request, {task: 1, priority, expected: {priority: current}});
+  edits[1].save(draft.title, {priority});
+  await retry;
+  await renderView();
+  await clickButton({action: "edit"});
+  const disjoint = submitForm({...fields, criteria: "Mine"}, element("#save"));
+  assert.deepEqual(edits[2].request, {task: 1, criteria: "Mine", expected: {criteria: ""}});
+  edits[2].save(draft.title, {criteria: "Mine"});
+  await disjoint;
+});
+
+test("normalized opening refs stay out of disjoint saves and retain exact guards when edited", async () => {
+  const repository = "/source";
+  const refs = {branch: "area/name/topic\uFEFF", revision: "\uFEFFmain\nline"};
+  const draft = {id: 1, title: "Parser", repository, state: "draft", criteria: "", priority: 0, turns: [], ...refs};
+  for (const changeRefs of [false, true]) {
+    const tasks = [draft];
+    const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+    const controls = {branch: refs.branch, revision: "\uFEFFmainline"};
+    element("#fields").querySelectorAll = () => Object.entries(controls).map(([name, value]) => ({name, value}));
+    await renderView();
+    await clickButton({action: "edit"});
+    tasks[0] = {...draft, branch: "area/name/other", revision: "other"};
+    await renderView();
+    const changes = changeRefs ? {branch: "area/name/mine", revision: "mine"} : {};
+    const saving = submitForm({title: "Parser", criteria: "Mine", priority: "0", ...controls, ...changes}, element("#save"));
+    assert.deepEqual(edits[0].request, {task: 1, criteria: "Mine", ...changes,
+      expected: {criteria: "", ...(changeRefs ? refs : {})}});
+    if (changeRefs) edits[0].conflict({branch: tasks[0].branch, revision: tasks[0].revision});
+    else edits[0].save(draft.title, {criteria: "Mine"});
+    await saving;
+    assert.equal(element("#dialog").open, changeRefs);
+  }
+});
+
+test("a helper's disjoint draft edit stays out of the browser patch and late conflicts leave new forms alone", async () => {
+  const repository = "/source";
+  const tasks = [{id: 1, repository, title: "Parser", criteria: "Original", state: "draft", priority: 0,
+    experiments: 1, human_code_review: 1, turns: []}];
+  const {renderView, clickButton, submitForm, element, edits} = mockWorkspace([repository], tasks);
+  await renderView();
+  await clickButton({action: "edit"});
+  tasks[0] = {...tasks[0], criteria: "Helper"};
+  await renderView();
+  const pending = submitForm({title: "Parser", criteria: "Original", revision: " main ", branch: "",
+    priority: "9", experiments: "on", auto_merge: "on"}, element("#save"));
+  assert.deepEqual(edits[0].request, {task: 1, priority: 9, revision: "main", human_code_review: false, auto_merge: true,
+    expected: {priority: 0, revision: null, human_code_review: true, auto_merge: false}});
+  await clickButton({action: "close"});
+  await clickButton({action: "edit"});
+  edits[0].conflict({priority: 7});
+  await pending;
+  assert.equal(element("#draft-conflict").innerHTML, "");
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#fields").innerHTML, /Helper/);
+});
+
 test("clearing a saved draft title sends the empty title and displays the generated one", async () => {
   const repository = "/checkouts/source";
   const draft = {id: 1, repository, title: "Original title", description: "Generated title\nMore details",
@@ -2861,7 +3984,7 @@ test("clearing a saved draft title sends the empty title and displays the genera
     criteria: "", experiments: "on"}, element("#save"));
 
   assert.equal(edits.length, 1);
-  assert.deepEqual(edits[0].request, {task: draft.id, title: ""});
+  assert.deepEqual(edits[0].request, {task: draft.id, title: "", expected: {title: draft.title}});
   edits[0].save("Generated title");
   await saved;
   await renderView();
@@ -3254,6 +4377,110 @@ test("closing a pending submission lets the user inspect and retry the saved dra
   assert.match(content.innerHTML, /class="badge active"/);
 });
 
+function investigationWorkspace(prorabApi) {
+  const repository = "/checkouts/second";
+  const repositories = ["/checkouts/first", repository];
+  const jobs = [1, 2, 3].map(id => ({id, investigation: id, stage: "prorab", status: "failed",
+    repository: id === 1 ? repositories[0] : repository}));
+  const workspace = mockWorkspace(repositories, [], {jobs, prorabApi});
+  const prorab = {repository, policy: {}, usage: {}, findings: [], turns: [], events: [],
+    investigations: [2, 3].map(id => ({id, subject: `Subject ${id}`, status: "idle"}))};
+  const snapshot = (changes = {}, poll) => workspace.renderView(poll, repositories, {prorab: {...prorab, ...changes}});
+  return {...workspace, repository, snapshot};
+}
+
+test("keyboard activation from all Turns opens just the named investigation in its checkout", async () => {
+  const event = {id: 42, speaker: "user", created: "2026-01-01 01:00:00", investigation: 3, body: "Evidence for three"};
+  const {repository, renderView, clickButton, element, views, click, document, snapshot, prorabWrites, history} =
+    investigationWorkspace(() => ({events: [event]}));
+  await renderView();
+  await clickButton({page: "turns"});
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Investigation #1/);
+  const attributes = content.innerHTML.match(/<button\b([^>]*)>Investigation #3<\/button>/)?.[1];
+  assert.match(attributes, /type="button"/);
+  const control = {tagName: "BUTTON", dataset: {
+    prorabRepo: attributes.match(/data-prorab-repo="([^"]+)"/)[1],
+    investigation: attributes.match(/data-investigation="(\d+)"/)[1],
+  }};
+  // Native keyboard activation dispatches a click with no pointer clicks.
+  await click({detail: 0, target: {closest: () => control}});
+  assert.equal(views.at(-1).request.page, "prorab");
+  assert.equal(views.at(-1).request.repo, repository);
+  assert.deepEqual(prorabWrites, []);
+  await snapshot();
+  assert.equal(element("#dialog").open, true);
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(document.activeElement, element("#history-query"));
+  assert.match(element("#history-results").innerHTML, /Evidence for three/);
+  assert.deepEqual(prorabWrites, [{repo: repository, action: "show", investigation: 3, search: ""}]);
+  await snapshot();
+  const historyButton = element('[data-prorab="history"][data-id="3"]');
+  content.querySelector = selector => selector === '[data-prorab="history"][data-id="3"]' ? historyButton : null;
+  await clickButton({action: "close"});
+  assert.equal(document.activeElement, historyButton);
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  history.back();
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  await clickButton({prorabRepo: repository});
+  await snapshot();
+  assert.equal(element("#dialog").open, false);
+  assert.equal(prorabWrites.length, 1);
+});
+
+test("missing or superseded investigation targets never open another history", async () => {
+  const {repository, renderView, clickButton, element, views, snapshot, prorabWrites} = investigationWorkspace();
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  const superseded = views.at(-1);
+  await clickButton({page: "turns"});
+  await renderView();
+  await snapshot({}, superseded);
+  assert.ok(!element("#dialog").open);
+  await clickButton({prorabRepo: repository, investigation: "3"});
+  await snapshot({investigations: [{id: 2, subject: "Other", status: "idle"}]});
+  assert.match(element("#notice").textContent, /Investigation #3 is unavailable/);
+  await snapshot();
+  assert.ok(!element("#dialog").open);
+  assert.deepEqual(prorabWrites, []);
+});
+
+test("a failed investigation history request can be retried without losing its scope", async () => {
+  let rejectSearch;
+  const {repository, renderView, clickButton, element, snapshot, prorabWrites} = investigationWorkspace(() => {
+    if (prorabWrites.length === 1) return Promise.reject(new Error("Connection interrupted"));
+    if (prorabWrites.length === 3) return new Promise((resolve, reject) => { rejectSearch = reject; });
+    return {events: []};
+  });
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: repository}});
+  await renderView();
+  await clickButton({prorabRepo: repository, investigation: "2"});
+  await snapshot();
+  assert.equal(element("#dialog-title").textContent, "Investigation #2");
+  assert.match(element("#form-error").textContent, /Could not load history.*Connection interrupted/);
+  element("#history-query").value = "retry";
+  await element("#history-search").onclick();
+  assert.equal(element("#form-error").textContent, "");
+  assert.match(element("#history-results").innerHTML, /No messages yet/);
+  assert.deepEqual(prorabWrites, ["", "retry"].map(search => ({repo: repository, action: "show", investigation: 2, search})));
+  const delayed = element("#history-search").onclick();
+  await clickButton({action: "close"});
+  await clickButton({prorab: "history", id: "3"});
+  rejectSearch(new Error("Old search failed"));
+  await delayed;
+  assert.equal(element("#dialog-title").textContent, "Investigation #3");
+  assert.equal(element("#form-error").textContent, "");
+});
+
 test("Prorab configuration, direction, evidence and approvals keep their checkout and displayed versions", async () => {
   const repository = "/checkouts/source";
   const task = {id: 5, repository, title: "Handle an empty list", state: "active", turns: [], issues: []};
@@ -3263,7 +4490,8 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     fast_modes: {prorab: null}};
   const policy = {enabled: true, paused: false, instructions: "Investigate", sources: [], code: true, external: false,
     local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false,
-    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1};
+    cooldown: 30, exploration_cooldown: 900, max_tasks: 1, max_findings: 5, max_experiments: 1,
+    release_size: 1, release_wait: 3600};
   const proposal = {title: "Empty list", description: "Handle it", criteria: "No crash", evidence: "Experiment #4",
     impact: "Avoid crash", priority: 1, design: false, human_design_review: false, human_code_review: false,
     experiments: false, auto_merge: false};
@@ -3290,12 +4518,15 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
   assert.match(content.innerHTML, /Observed &lt;error&gt;/);
   assert.match(content.innerHTML, /Await decision/);
   await clickButton({prorab: "config"});
+  assert.match(element("#fields").innerHTML, /name="release_size" type="number" value="1"/);
+  assert.match(element("#fields").innerHTML, /name="release_wait" type="number" value="3600"/);
   await submitForm({instructions: "Measure latency", sources: "owner/repo", external: "on", code: "on",
-    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "1", max_experiments: "0"});
+    cooldown: "5", exploration_cooldown: "300", max_tasks: "2", max_findings: "3", max_experiments: "0",
+    release_size: "3", release_wait: "600"});
   assert.deepEqual(prorabWrites[0], {action: "config", repo: repository, version: 1,
     settings: {instructions: "Measure latency", sources: ["owner/repo"], code: true, external: true,
       local_experiments: false, cluster_experiments: false, submit: false, auto_merge: false, cooldown: 5,
-      exploration_cooldown: 300, max_tasks: 2, max_findings: 1, max_experiments: 0}});
+      exploration_cooldown: 300, max_tasks: 2, max_findings: 3, max_experiments: 0, release_size: 3, release_wait: 600}});
   await refresh();
   await clickButton({prorab: "memory"});
   await refresh({memory_version: 3, memory: "newer"});
@@ -3314,6 +4545,13 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     evidence: proposal.evidence, impact: proposal.impact, priority: "1", human_code_review: "on"});
   assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
     changes: {...proposal, title: task.title, human_code_review: true}});
+  await refresh({findings: [{...finding, release_due: 2000, status: "batching"}]});
+  assert.match(content.innerHTML, /Release deadline/);
+  await clickButton({prorab: "message", id: "2"});
+  await refresh({findings: [{...finding, version: 4, status: "scheduled"}]});
+  await submitForm({message: "Hold this finding"});
+  assert.deepEqual(prorabWrites[4], {repo: repository, action: "message", investigation: 2,
+    finding: 8, version: 3, message: "Hold this finding"});
   await refresh({findings: [{...finding, task: 5, task_state: "active", status: "scheduled"}]});
   await clickLink(workspace, taskLink(workspace, task.id));
   await refresh();
