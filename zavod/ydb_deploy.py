@@ -1,4 +1,5 @@
 """Update an installed YDB slice with a pinned binary, then run one YQL experiment."""
+from contextlib import nullcontext
 import hashlib
 from ipaddress import ip_address
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,31 +73,50 @@ def slice_settings(description, hosts):
     return "/" + "/".join(parts), port, components
 
 
-def stage_binary(directory, root, revision, control):
+def check_managed(bundle):
+    if stat.S_ISLNK(bundle.parent.lstat().st_mode) or stat.S_ISLNK(bundle.lstat().st_mode):
+        raise Invalid("Managed build directory changed")
+    for name in ("revision", "sha256"):
+        if not stat.S_ISREG((bundle / name).lstat().st_mode):
+            raise Invalid(f"Expected a regular {name} file")
+
+
+def verify_binary(bundle, revision, control, expected=None, destination=None):
     if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", revision):
         raise Invalid("Expected a full pinned Git revision")
-    bundle = root / "revisions" / revision
-    if not bundle.is_dir():
+    try:
+        directory = stat.S_ISDIR(bundle.stat().st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        directory = False
+    if not directory:
         raise Invalid(f"Stage the ydbd build for {revision} in {bundle} before scheduling this experiment")
+    if not stat.S_ISREG((bundle / "ydbd").lstat().st_mode):
+        raise Invalid("Expected a regular ydbd file")
     if (bundle / "revision").read_text().strip() != revision:
         raise Invalid("The staged ydbd build does not match the pinned revision")
     source = bundle / "ydbd"
-    if not source.is_file() or source.is_symlink() or not source.stat().st_size:
+    if not source.stat().st_size:
         raise Invalid("Expected a regular, nonempty ydbd binary")
-    # Keep one immutable copy during fan-out. Never expose sibling libraries to
-    # ydbd_slice, which would otherwise copy them into the remote system /lib.
-    binary = directory / "ydbd"
     digest = hashlib.sha256()
-    with source.open("rb") as original, binary.open("xb") as staged:
+    with source.open("rb") as original, (destination.open("xb") if destination else nullcontext()) as staged:
         while chunk := original.read(1024 * 1024):
             control.check()
             digest.update(chunk)
-            staged.write(chunk)
-    if digest.hexdigest() != (bundle / "sha256").read_text().strip():
-        raise Invalid("The staged ydbd checksum does not match the build manifest")
+            if staged:
+                staged.write(chunk)
+    value = digest.hexdigest()
+    if value != (bundle / "sha256").read_text().strip() or (expected and value != expected):
+        raise Invalid("The staged ydbd checksum does not match the build manifest or selected artifact")
+    return value
+
+
+def stage_binary(directory, root, revision, control, *, bundle=None, expected=None):
+    # Keep one immutable copy during fan-out. Never expose sibling libraries to ydbd_slice.
+    binary = directory / "ydbd"
+    digest = verify_binary(bundle or root / "revisions" / revision, revision, control, expected, binary)
     binary.chmod(0o755)
-    (directory / "sha256").write_text(digest.hexdigest())
-    return digest.hexdigest()
+    (directory / "sha256").write_text(digest)
+    return digest
 
 
 def prepare(directory, job, snapshot, control, ydb_root):
@@ -124,7 +145,13 @@ def prepare(directory, job, snapshot, control, ydb_root):
     except json.JSONDecodeError as error:
         raise Invalid(f"Invalid YDB slice description ({error})") from None
     database, port, components = slice_settings(description, [node["hostname"] for node in nodes])
-    digest = stage_binary(directory, root, job["revision"], control)
+    if snapshot.get("artifact"):
+        bundle = snapshot.get("bundle")
+        if not bundle or bundle.name != snapshot["artifact"]:
+            raise Invalid("Managed build directory changed")
+        check_managed(bundle)
+    digest = stage_binary(directory, root, job["revision"], control,
+                          bundle=snapshot.get("bundle"), expected=snapshot.get("digest"))
     (directory / "nodes.json").write_text(json.dumps(nodes))
     config = directory / "slice.yaml"
     config.write_text(json.dumps(description, allow_nan=False))

@@ -12,6 +12,7 @@ RUN git config --system user.name Zavod \
 
 WORKDIR /opt/zavod
 COPY zavod/ zavod/
+COPY scripts/build-ydbd.sh scripts/
 ARG ZAVOD_BUILD_REVISION
 RUN printf '%s\n' "$ZAVOD_BUILD_REVISION" > zavod/_build_revision
 ENV PYTHONDONTWRITEBYTECODE=1

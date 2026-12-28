@@ -46,6 +46,22 @@ class CliTest(unittest.TestCase):
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, text, stderr.getvalue(), bodies
 
+    def test_build_commands_preserve_revision_and_request_ids(self):
+        revision = "a" * 40
+        for arguments, expected in [
+            (["build", "/my repo", revision], {"repo": "/my repo", "revision": revision}),
+            (["builds", "4"], {"build": 4}),
+            (["build-environment", "3", "--version", "5", "--no-enabled"],
+             {"host": 3, "version": 5, "enabled": False}),
+            (["cancel-build", "7"], {"request": 7}),
+            (["retry-build", "8"], {"request": 8}),
+            (["trust-builds", "/my repo", "--no-enabled"], {"repo": "/my repo", "enabled": False}),
+        ]:
+            with self.subTest(arguments=arguments):
+                code, output, error, bodies = self.run_cli("--json", *arguments, responses=[expected],
+                                                           commands=[arguments[0]])
+                self.assertEqual((code, json.loads(output), error, bodies), (0, expected, "", [expected]))
+
     @patch.dict("os.environ", clear=True)
     def test_draft_lost_confirmation_guides_recovery_without_replaying(self):
         for options in ([], ["--json"]):

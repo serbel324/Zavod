@@ -92,6 +92,21 @@ class BuildYdbdTest(unittest.TestCase):
         self.assertNotEqual(self.build(revision).returncode, 0)
         self.assertEqual(binary.read_bytes(), b"pinned\n")
 
+    def test_shallow_checkout_uses_attempt_ref_after_cached_branch_moves(self):
+        self.commit()
+        (self.checkout / "version").write_text("boundary\n")
+        self.commit()
+        cache = self.root / "cache"
+        self.git("clone", "-q", "--no-local", "--depth=1", str(self.checkout), str(cache))
+        self.checkout = cache
+        (cache / "version").write_text("pinned\n")
+        revision = self.commit()
+        self.git("update-ref", "refs/zavod/attempt", revision)
+        self.git("reset", "--hard", "HEAD^")
+        result = self.build(revision)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.output / revision / "ydbd").read_text(), "pinned\n")
+
     def test_refuses_shared_output_without_changing_permissions(self):
         self.output.mkdir(parents=True)
         self.output.chmod(0o755)

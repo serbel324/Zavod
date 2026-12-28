@@ -729,7 +729,7 @@ def next_wake(store, after=None):
     return min(deadlines, default=None)
 
 
-def candidates(store, queued, active_ids, config, submitting):
+def candidates(store, queued, active_ids, config, submitting, *, planning=True, continuing=()):
     # A worker may have committed its result but still own its slots during cleanup.
     live = store.rows(f"""SELECT repository,stage,autonomous FROM jobs
                           WHERE status='running' OR id IN (NULL{',?' * len(active_ids)})""", *active_ids)
@@ -737,7 +737,8 @@ def candidates(store, queued, active_ids, config, submitting):
     if isinstance(active_ids, dict):
         # Deleted tasks can have workers still performing cleanup.
         live_count = max(live_count, sum(job.get("autonomous", 0) for job, _ in active_ids.values()))
-    capacity = not config["halted"] and live_count < config["prorab_limit"]
+    enabled = not config["halted"] and config["prorab_limit"] > 0
+    capacity = enabled and live_count < config["prorab_limit"]
     planners = {job["repository"] for job in live if job["stage"] == "prorab"}
     busy = set(submitting) | {job["repository"] for job in live if job["stage"] == "prorab_submit"}
     cursor = store.one("SELECT prorab_cursor FROM settings")["prorab_cursor"]
@@ -750,7 +751,9 @@ def candidates(store, queued, active_ids, config, submitting):
         if not job["autonomous"]:
             yield job
             continue
-        if not capacity:
+        # A planner taking the last agent slot cannot revoke an existing
+        # Builder dependency. Pauses and permission checks still apply.
+        if not enabled or (not capacity and job["id"] not in continuing):
             continue
         if job["stage"] == "update_pull" and not config["auto_resolve_conflicts"]:
             continue
@@ -767,9 +770,7 @@ def candidates(store, queued, active_ids, config, submitting):
         followup = job["stage"] == "experiment" and not job["resume_stage"]
         rank = (2 if job["investigation"] else 1, followup, -job["priority"], repo <= cursor, repo)
         ranked.append((rank, job))
-    if not capacity:
-        return
-    for item in due_plans(store):
+    for item in due_plans(store) if planning and capacity else ():
         repo = item["repository"]
         if repo in planners or item["wake"] > time():
             continue

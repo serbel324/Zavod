@@ -10,7 +10,7 @@ import threading
 from time import time
 import uuid
 
-from . import build_hosts, cluster_hosts, clusters, prorab, repositories, ydb_deploy
+from . import build_hosts, build_transport, builder, cluster_hosts, clusters, prorab, repositories, ydb_deploy
 from .models import ModelCatalog, validate_model_choices
 from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
@@ -75,6 +75,7 @@ class Service:
         self.serial = 0
         self.build_hosts_serial = 0
         self.cluster_hosts_serial = 0
+        self.builder = builder.Builder(self)
         self.scheduler = threading.Thread(target=self.dispatch, name="scheduler")
         self.pull_control = Control()
         self.head_monitor = threading.Thread(target=self.monitor_heads, name="prorab-heads")
@@ -86,9 +87,19 @@ class Service:
                                          lambda: self.closing, self.cluster_connections(), "cluster", cluster_hosts)
 
     def start(self):
+        recovery_git = guarded_local_git()
+        # Pin intent is durable before Git takes a shared writer lock. Recover
+        # it before other startup ref writes, even for an unregistered checkout.
+        for row in self.store.rows("""SELECT DISTINCT b.repository FROM build_pins p
+                                      JOIN build_attempts t ON t.id=p.attempt JOIN builds b ON b.id=t.build"""):
+            path = row["repository"]
+            try:
+                checkout = self.workspace.checkout(path, run_git=recovery_git)
+                build_transport.recover_pin_staging(checkout, self.instance, recovery_git)
+            except (Invalid, OSError) as error:
+                logging.getLogger(__name__).warning("Could not recover Builder source locks in %s: %s", path, error)
         self.reconcile_merge_targets()
 
-        recovery_git = guarded_local_git()
         # A claimed merge can create a temporary checkout after unregistering.
         # Release it on restart even if its turn is ineligible to run.
         for path in self.store.repositories(include_unregistered=True):
@@ -154,6 +165,22 @@ class Service:
         with self.changed:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
+            if name in ("build", "builds", "trust-builds", "build-environment", "cancel-build", "retry-build"):
+                with self.store.db:
+                    result = self.builder.command(name, data)
+                if name == "build-environment":
+                    self.build_hosts.configure(self.store.build_hosts())
+                if name != "builds":
+                    self.notify()
+                if name in ("build", "retry-build") and self.scheduler.is_alive():
+                    # Acknowledging a queued request promises that its source remains
+                    # available even if the caller moves the last ordinary Git ref.
+                    self.changed.wait_for(lambda: self.closing or self.builder.source_retained(result["build"])
+                                          or self.store.one("SELECT status FROM build_requests WHERE id=?",
+                                                            result["request"])["status"] != "pending")
+                    if self.closing:
+                        raise ShuttingDown("Server is shutting down")
+                return result
             if name in ("add-cluster", "edit-cluster", "remove-cluster", "confirm-cluster-cleanup"):
                 with self.store.db:
                     result = clusters.configure(self.store, name, data, self.cluster_snapshot())
@@ -196,6 +223,7 @@ class Service:
                 if name in ("config", "halt", "resume"):
                     result.update(self.server_info)
                 if name == "halt":
+                    self.builder.cancel(keep_pinning=True)
                     for _, control in [*self.active.values(), *self.submissions.values()]:
                         control.cancel()
                 if name == "halt" or (name == "config" and not result["auto_resolve_conflicts"]):
@@ -949,6 +977,21 @@ class Service:
         inventory = None
         for turn in turns:
             if turn.get("cluster") and turn["status"] == "queued":
+                dependencies = self.store.rows("""SELECT r.id,r.status,r.build,r.manual_retry,r.manual_error,b.state,t.log
+                    FROM build_requests r
+                    JOIN builds b ON r.build=b.id LEFT JOIN build_attempts t ON t.id=b.current WHERE r.job=?""", turn["id"])
+                if dependencies:
+                    dependency = dependencies[0]
+                    turn["build"] = dependency["build"]
+                    turn["build_request"] = dependency["id"]
+                    if dependency["status"] == "pending":
+                        if dependency["manual_retry"] > time():
+                            turn["waiting"] = f"Waiting to retry manual ydbd inspection. {dependency['manual_error']}"
+                        else:
+                            turn["waiting"] = f"Waiting for build #{dependency['build']} ({dependency['state']})"
+                            if dependency["state"] in ("waiting", "retrying"):
+                                turn["waiting"] += " " + dependency["log"]
+                        continue
                 if inventory is None:
                     inventory = clusters.inventory(self.store, self.cluster_snapshot())
                 reserved = next((item for item in inventory if item["job"] == turn["id"]), None)
@@ -980,6 +1023,7 @@ class Service:
                                               (host, sample["machine"]))
             if added.rowcount and self.update_excluded_machines():
                 self.notify_cluster_hosts()
+        self.changed.notify_all()
         self.build_hosts_serial += 1
         self.build_hosts_changed.notify_all()
 
@@ -1029,7 +1073,12 @@ class Service:
         if page == "build-hosts":
             builders = self.build_hosts.snapshot()
             for host in builders:
+                if builder.observed(host):
+                    host["builder_key"] = builder.environment_key(host)
                 host.pop("machine", None)
+                if settings := self.store.rows("""SELECT workspace,pool,capacity,min_bytes,version
+                                                  FROM build_environments WHERE host=?""", host["id"]):
+                    host["environment"] = settings[0]
             return {"build_hosts": builders,
                     "active_experiments": experiments["active_experiments"] - active,
                     "queued_experiments": experiments["queued_experiments"] - queued}
@@ -1117,6 +1166,8 @@ class Service:
                 host_info["dashboard"] = dashboard
                 counts = {"queued": dashboard["turns"].get("queued", 0),
                           "waiting": dashboard["turns"].get("waiting_input", 0)}
+            elif page == "builds":
+                host_info["builder"] = self.builder.snapshot()
             elif page in ("build-hosts", "clusters"):
                 host_info.update(self.host_view(page, experiments))
             else:
@@ -1171,7 +1222,8 @@ class Service:
         with self.changed:
             while not self.closing:
                 config = self.store.config()
-                timeout = None
+                with self.store.db:
+                    timeout = self.builder.tick()
                 if not config["halted"] and len(self.active) < config["parallelism"]:
                     # A turn can be requeued before its worker releases its control and slots.
                     checked_at = time()
@@ -1195,7 +1247,7 @@ class Service:
                     retry_at = self.store.next_retry_at(deleting=self.deleting, active_ids=self.active, after=checked_at)
                     deadlines = [due for due in (retry_at, prorab.next_wake(self.store, checked_at)) if due is not None]
                     if deadlines:
-                        timeout = min(threading.TIMEOUT_MAX, max(0.05, min(deadlines) - time()))
+                        timeout = min(timeout, threading.TIMEOUT_MAX, max(0.05, min(deadlines) - time()))
                 self.changed.wait(timeout)
 
     def agent_context(self, job, config):
@@ -1363,6 +1415,7 @@ class Service:
                 if job.get("cluster"):
                     with self.store.db:
                         # Interrupted updates and queries may still be running remotely.
+                        self.store.db.execute("DELETE FROM build_readers WHERE run=?", (job["assignment"]["run"],))
                         held = self.store.db.execute("UPDATE reservations SET cleaning=1,manual_cleanup=1 WHERE run=?",
                                                      (job["assignment"]["run"],))
                     if held.rowcount:
@@ -1704,6 +1757,8 @@ class Service:
             reservation = self.store.one("SELECT snapshot FROM reservations WHERE job=? AND run=? AND cleaning=0",
                                          job["id"], run)
         snapshot = json.loads(reservation["snapshot"])
+        if snapshot.get("artifact"):
+            snapshot["bundle"] = self.builder.cache.path(snapshot["artifact"])
         evidence = ydb_deploy.execute(job, snapshot, control, ydb_root)
         title = f"{snapshot['name']} · run {run}"
         # Preserve the measurements even if the evaluator fails or the server restarts.
@@ -1738,13 +1793,14 @@ class Service:
     def close(self):
         with self.changed:
             self.closing = True
+            self.builder.cancel()
             self.pull_control.cancel()
             for _, control in [*self.active.values(), *self.submissions.values()]:
                 control.cancel()
             self.changed.notify_all()
             self.build_hosts_changed.notify_all()
             self.cluster_hosts_changed.notify_all()
-            self.changed.wait_for(lambda: not self.active and not self.submissions)
+            self.changed.wait_for(lambda: not self.active and not self.submissions and not self.builder.active)
         self.scheduler.join()
         self.pull_monitor.join()
         self.head_monitor.join()

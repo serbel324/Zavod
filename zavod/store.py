@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from time import time
 
-from . import clusters, prorab
+from . import builder, clusters, prorab
 from .models import role_overrides
 from .protocol import (AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, allows_repository, cluster_request, draft_values,
                        integer, nonempty)
@@ -160,7 +160,7 @@ class Store:
                 decision_message INTEGER REFERENCES messages(id)
             );
         """)
-        self.db.executescript(clusters.SCHEMA + prorab.SCHEMA)
+        self.db.executescript(clusters.SCHEMA + prorab.SCHEMA + builder.SCHEMA)
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings(id,instance,parallelism,halted) VALUES(1,?,1,0)",
                             (uuid.uuid4().hex[:12],))
@@ -305,6 +305,7 @@ class Store:
             self.db.execute("UPDATE jobs SET status='done',outcome='interrupted' WHERE stage='prorab' AND status='running'")
             self.db.execute("UPDATE jobs SET status='queued' WHERE status='running'")
             prorab.cancel_obsolete_experiments(self)
+            builder.initialize(self)
 
     def interrupt_ydb(self, job):
         if job["autonomous"]:
@@ -646,6 +647,8 @@ class Store:
                 if dedicated:
                     raise Invalid("Cluster host changed. Close this dialog and reopen it to review the current connection.")
                 raise Invalid("Build host changed. Reopen the form.")
+            if not dedicated:
+                builder.guard_host(self, host)
             if dedicated and self.rows("SELECT 1 FROM cluster_members WHERE host=?", host):
                 raise Invalid("Remove this host from its cluster before changing the connection")
             if cmd.startswith("remove-"):
@@ -660,6 +663,8 @@ class Store:
             raise Invalid("Build hosts and dedicated cluster hosts must be separate machines")
         if current:
             renamed = host_key(current["hostname"]) != hostname
+            if not dedicated and values[1:] != tuple(current[key] for key in ("hostname", "ssh_user", "port")):
+                self.db.execute("DELETE FROM build_environments WHERE host=?", (host,))
             if not dedicated and renamed:
                 self.forget_builder_machines(current)
             self.db.execute(f"UPDATE {table} SET name=?,hostname=?,ssh_user=?,port=?,version=version+1 WHERE id=?",
@@ -1069,6 +1074,7 @@ class Store:
             self.db.execute("UPDATE jobs SET investigation=?,autonomous=1 WHERE id=?", (investigation, job_id))
         if cluster is not None:
             self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
+            builder.request(self, repository, revision, job_id)
         if stage == "human_code_review":
             if not task["human_code_review"]:
                 # An unsolicited review is completed in this transaction without a scheduling pause.
@@ -1177,11 +1183,17 @@ class Store:
             current = prorab.state(self, repository)
             if current["policy"]["enabled"]:
                 prorab.configure(self, current, {"enabled": False})
+            builder.permission(self, repository, False)
             self.db.execute("UPDATE repositories SET registered=0 WHERE path=?", (repository,))
             return {"repository": repository}
         if cmd == "config":
             if "ydb_root" in data:
                 root = self.controller_directory(data["ydb_root"], workspace)
+                # Manual readiness belongs to the directory whose bundle was verified.
+                # Keep managed artifacts ready across controller directory changes.
+                self.db.execute("""UPDATE build_requests SET status='pending',digest=NULL,attempt=NULL,manual_root=NULL
+                    WHERE status='ready' AND artifact IS NULL AND job IN
+                    (SELECT id FROM jobs WHERE status='queued') AND manual_root IS NOT ?""", (root,))
                 self.db.execute("UPDATE settings SET ydb_root=?", (root,))
             if "prorab_limit" in data:
                 limit = integer(data["prorab_limit"], "Prorab limit")
@@ -1432,16 +1444,8 @@ class Store:
         self.message(task, "user", request, revision, job)
         return self.job(job)
 
-    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None,
-              submitting=()):
-        if config is None:
-            config = self.config()
-        if active_stages is None:
-            active_stages = [row["stage"] for row in self.rows(
-                "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
-        cluster_hosts = cluster_hosts or {}
-        if not config["halted"] and config["prorab_limit"]:
-            prorab.flush_releases(self)
+    def candidates(self, build_slots, active_stages, deleting, active_ids, config, submitting, *,
+                   planning=True, continuing=()):
         # Queued helpers in unregistered repositories yield their place to eligible requests.
         candidates = self.db.execute(f"""
             WITH deleting(task) AS (VALUES (NULL){", (?)" * len(deleting)}),
@@ -1460,15 +1464,34 @@ class Store:
             ORDER BY (j.stage='experiment' AND j.resume_stage IS NULL), coalesce(t.priority,0) DESC, j.id
         """, (*deleting, *active_ids, time(), "help" not in active_stages,
               active_stages.count("experiment") < build_slots))
+        return prorab.candidates(self, (dict(item) for item in candidates), active_ids, config, submitting,
+                                 planning=planning, continuing=continuing)
+
+    def claim(self, build_slots, active_stages=None, *, deleting=(), active_ids=(), config=None, cluster_hosts=None,
+              submitting=()):
+        if config is None:
+            config = self.config()
+        if active_stages is None:
+            active_stages = [row["stage"] for row in self.rows(
+                "SELECT stage FROM jobs WHERE status='running' AND cluster IS NULL")]
+        cluster_hosts = cluster_hosts or {}
+        if not config["halted"] and config["prorab_limit"]:
+            prorab.flush_releases(self)
+        candidates = self.candidates(build_slots, active_stages, deleting, active_ids, config, submitting)
         inventory = None
-        for row in prorab.candidates(self, (dict(item) for item in candidates), active_ids, config, submitting):
+        for row in candidates:
             if row["cluster"] is None:
                 break
+            if config["halted"]:
+                continue
+            artifact = builder.source(self, row)
+            if not artifact:
+                continue
             if inventory is None:
                 inventory = clusters.inventory(self, cluster_hosts)
             cluster, _ = clusters.match(json.loads(row["cluster"]), inventory, row["repository"])
             if cluster:
-                clusters.reserve(self, row, cluster, cluster_hosts)
+                clusters.reserve(self, row, cluster, cluster_hosts, artifact)
                 break
         else:
             return None

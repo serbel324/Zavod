@@ -88,8 +88,23 @@ class ClusterTest(unittest.TestCase):
                                                        cluster=requirements, **kwargs))
         return self.store.turns(task=task)[-1]["id"]
 
+    def verify_dependencies(self):
+        root = self.store.config()["ydb_root"]
+        for row in self.store.rows("""SELECT r.id,b.revision FROM build_requests r JOIN builds b ON r.build=b.id
+                                      WHERE r.status='pending'"""):
+            bundle = (Path(root) if root else self.root) / "revisions" / row["revision"]
+            if not bundle.exists():
+                bundle.mkdir(parents=True)
+                (bundle / "revision").write_text(row["revision"])
+                (bundle / "ydbd").write_bytes(b"pinned binary")
+                (bundle / "sha256").write_text(hashlib.sha256(b"pinned binary").hexdigest())
+            digest = ydb_deploy.verify_binary(bundle, row["revision"], Control())
+            self.store.db.execute("""UPDATE build_requests SET status='ready',digest=?,manual_root=? WHERE id=?""",
+                                  (digest, root, row["id"]))
+
     def claim(self, slots=0):
         with self.store.db:
+            self.verify_dependencies()
             return self.store.claim(slots, cluster_hosts=self.service.cluster_snapshot())
 
     def wait(self, predicate):
@@ -243,6 +258,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
                 self.assertTrue(self.service.build_hosts_changed.wait_for(lambda: machine in self.service.excluded_machines, 5))
             self.close()
         self.open()
+        self.service.command("resume", {})
         self.refresh()
         host = self.service.view({"page": "clusters"})["cluster_hosts"][0]
         self.assertNotIn("member_key", host)
@@ -476,6 +492,8 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.open()
         self.refresh()
         self.create(3, 4, name="Shared")
+        with self.store.db:
+            self.verify_dependencies()
         self.assertIn("repository", self.service.command("jobs", {})[0]["waiting"])
         job = self.claim()
         self.assertEqual((job["id"], job["assignment"]["name"]), (fallback, "Shared"))
@@ -673,6 +691,8 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.open()
         self.refresh()
         job = self.request(task)
+        self.assertIsNone(self.claim())
+        self.service.command("resume", {})
         with self.store.db:
             self.store.register("/zavod")
         address = observation["identity"]["address"]
@@ -747,6 +767,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         repository = self.store.task(self.task("ydb"))["repository"]
         self.create(1, 2)
         job = self.request(self.task())
+        self.stage(self.store.job(job)["revision"])
         started = threading.Event()
 
         def update(job, snapshot, control, ydb_root):
@@ -893,9 +914,11 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
 
     def staged_job(self, *, dynamic=True):
         self.create(1, 2)
-        self.request(self.task())
+        identifier = self.request(self.task())
+        self.stage(self.store.job(identifier)["revision"], dynamic=dynamic)
+        with self.store.db:
+            self.assertIsNone(self.store.claim(0, cluster_hosts=self.service.cluster_snapshot()))
         job = self.claim()
-        self.stage(job["revision"], dynamic=dynamic)
         snapshot = json.loads(self.store.one("SELECT snapshot FROM reservations")["snapshot"])
         return job, snapshot
 
@@ -924,6 +947,41 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.assertEqual(self.store.job(job["id"])["outcome"], "inconclusive")
         self.assertEqual(self.calls.read_text(), previous)
         self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+
+    def test_manual_dependency_is_reverified_after_controller_directory_changes(self):
+        self.create(1, 2)
+        task = self.task()
+        job_id = self.request(task)
+        self.stage(self.store.job(job_id)["revision"])
+        with self.store.db:
+            self.verify_dependencies()
+        previous = self.store.one("SELECT status,digest,manual_root FROM build_requests WHERE job=?", job_id)
+        self.assertEqual(previous["manual_root"], str(self.root))
+
+        next_root = self.root / "next-controller"
+        next_root.mkdir()
+        self.service.command("config", {"ydb_root": str(next_root)})
+        dependency = self.store.one("SELECT status,digest,manual_root FROM build_requests WHERE job=?", job_id)
+        self.assertEqual(dependency, dict(status="pending", digest=None, manual_root=None))
+        with self.store.db:
+            self.assertIsNone(self.store.claim(0, cluster_hosts=self.service.cluster_snapshot()))
+        self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+
+        # A delayed writer or an older controller can leave a stale ready row.
+        with self.store.db:
+            self.store.db.execute("""UPDATE build_requests SET status='ready',digest=?,manual_root=? WHERE job=?""",
+                                  (previous["digest"], previous["manual_root"], job_id))
+            self.assertIsNone(self.store.claim(0, cluster_hosts=self.service.cluster_snapshot()))
+            self.store.db.execute("UPDATE build_requests SET status='pending' WHERE job=?", (job_id,))
+        self.assertFalse(self.store.rows("SELECT * FROM reservations"))
+
+        with self.store.db:
+            self.verify_dependencies()
+            claimed = self.store.claim(0, cluster_hosts=self.service.cluster_snapshot())
+        self.assertEqual(claimed["id"], job_id)
+        current = self.store.one("SELECT status,digest,manual_root FROM build_requests WHERE job=?", job_id)
+        self.assertEqual(current["manual_root"], str(next_root))
+        self.assertEqual(current["digest"], previous["digest"])
 
     def test_rejects_mismatched_slice_build_and_reservation_before_invoking_any_tool(self):
         job, snapshot = self.staged_job()

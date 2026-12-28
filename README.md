@@ -190,7 +190,7 @@ To disable scheduled experiments for a task, clear **Allow experiments** in the 
 
 **Clusters** manages dedicated YDB installations. Each cluster owns its machines exclusively. **Build Hosts** remains a separate inventory for shared build and test servers.
 
-Follow the [YDB deployment instructions](scripts/README.md) to prepare a slice, stage the binary built from the pinned commit, and register its hosts. From the Zavod checkout, queue an update and a smoke query on the named slice with `scripts/deploy-ydb.sh TASK_ID FULL_DELIVERED_REVISION SLICE_NAME`. Check **Turns** and **Discussion** for the result.
+Follow the [YDB deployment instructions](scripts/README.md) to prepare a slice, enable automatic builds or stage a pinned binary, and register the dedicated hosts. From the Zavod checkout, queue an update and a smoke query on the named slice with `scripts/deploy-ydb.sh TASK_ID FULL_DELIVERED_REVISION SLICE_NAME`. Check **Turns** and **Discussion** for the result.
 
 For a custom experiment, choose **Schedule experiment → Run on → YDB cluster** and enter literal YQL, or use the CLI.
 
