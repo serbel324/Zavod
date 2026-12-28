@@ -907,6 +907,18 @@ class Store:
             return report
         return None
 
+    def dashboard(self):
+        # Retained history includes unregistered repositories and taskless turns.
+        tasks = dict(self.db.execute("SELECT state,count(*) FROM tasks GROUP BY state"))
+        turns = defaultdict(int)
+        stages = defaultdict(dict)
+        for stage, status, count in self.db.execute(
+                "SELECT stage,status,count(*) FROM jobs GROUP BY stage,status"):
+            stages[stage][status] = count
+            turns[status] += count
+        cleanup = self.one("SELECT count(*) AS total FROM reservations WHERE manual_cleanup=1")
+        return {"tasks": tasks, "turns": dict(turns), "stages": dict(stages), "manual_cleanup": cleanup["total"]}
+
     def turns(self, *, task=None, repository=None, generated=False):
         scope = ""
         order = "j.id"

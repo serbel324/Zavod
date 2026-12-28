@@ -225,17 +225,19 @@ label.check { display: flex; align-items: center; gap: 9px }
 .connect { min-height: 100vh; display: grid; place-items: center; padding: 16px }
 .login-card .brand { margin-bottom: 18px }
 .login-card button { margin-top: 18px }
-@media (min-width: 791px) {
+@media (min-width: 891px) {
   #workspace-menu [data-page]:not([data-page="repositories"]) { display: none }
 }
-@media (max-width: 930px) {
+@media (max-width: 1040px) {
   .topbar { gap: 2px; padding-inline: 10px }
   .workspace-nav svg { display: none }
   .repository-nav button, .workspace-nav button { padding-inline: 7px }
   .topbar .brand { padding-right: 10px }
+}
+@media (max-width: 930px) {
   .quota-window meter { width: 30px }
 }
-@media (max-width: 790px) {
+@media (max-width: 890px) {
   .workspace-nav { display: none }
   #workspace-menu { margin-left: auto }
   .topbar .brand { font-size: 1.375rem }
@@ -485,3 +487,26 @@ label.check { display: flex; align-items: center; gap: 9px }
 @media (max-width: 790px) {
   .prorab-columns { grid-template-columns: minmax(0, 1fr) }
 }
+
+.dashboard { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr);
+  font-variant-numeric: tabular-nums }
+.dashboard-cards { display: flex; flex-wrap: wrap; gap: 14px }
+.dashboard-cards > section { flex: 1 1 310px }
+.dashboard nav { margin-left: auto }
+.dashboard .refs, .dashboard section > .dashboard-cards, .dashboard table { margin-top: 10px }
+.dashboard .refs { grid-template-columns: minmax(0, max-content) minmax(0, 1fr); overflow-wrap: anywhere }
+.dashboard .refs dd { text-align: right }
+.dashboard .hint { margin-top: 6px }
+.dashboard h3 strong { font-size: 1.25rem }
+.distribution { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px 14px; margin: 10px 0 0 }
+.distribution dd { margin: 0; display: grid; grid-column: span 2; grid-template-columns: subgrid;
+  align-items: center; text-align: right; font-weight: 600 }
+.distribution meter { width: 100%; min-width: 0; height: 12px; background: var(--soft); border: none; border-radius: 2px }
+.distribution meter::-webkit-meter-bar { background: var(--soft); border: none; border-radius: 2px }
+.distribution meter::-webkit-meter-optimum-value { background: var(--brand) }
+.distribution meter::-moz-meter-bar { background: var(--brand) }
+.stage-table { overflow-x: auto }
+.dashboard table { width: 100%; border-collapse: collapse; font-size: .8125rem }
+.dashboard th, .dashboard td { text-align: right; padding: 6px 4px; border-bottom: 1px solid var(--line) }
+.dashboard th:first-child { text-align: left }
+.dashboard thead { color: var(--dim) }

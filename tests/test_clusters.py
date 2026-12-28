@@ -777,14 +777,19 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.open()
         self.refresh()
         self.assertEqual(self.store.job(old["id"])["outcome"], "inconclusive")
+        dashboard = self.service.view({"page": "dashboard"})["dashboard"]
+        self.assertEqual(dashboard["stages"]["experiment"], {"done": 1})
+        self.assertEqual(dashboard["manual_cleanup"], 1)
         self.assertIsNone(self.claim())
         self.service.command("delete", {"task": task})
+        self.assertEqual(self.store.dashboard()["manual_cleanup"], 1)
         next_job = self.request(self.task("other"))
         self.assertIsNone(self.claim())
         for command, data in (("remove-cluster", cluster), ("confirm-cluster-cleanup", {**cluster, "run": "stale"})):
             with self.assertRaises(Invalid):
                 self.service.command(command, data)
         self.service.command("confirm-cluster-cleanup", {**cluster, "run": old["assignment"]["run"]})
+        self.assertEqual(self.store.dashboard()["manual_cleanup"], 0)
         self.refresh()
         self.assertEqual(self.claim()["id"], next_job)
 

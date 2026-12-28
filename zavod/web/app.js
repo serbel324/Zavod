@@ -229,7 +229,13 @@ async function watch({deferHistory = false, focusTaskTab = false, investigation}
       notice();
       refreshQuotas();
       after = next.version;
-      if (!next.config) continue;
+      if (!next.config) {
+        if (page === "dashboard" && next.dashboard?.runtime && view?.dashboard) {
+          view.dashboard.runtime = next.dashboard.runtime;
+          paintDashboardRuntime(next.dashboard.runtime);
+        }
+        continue;
+      }
       // Older servers can substitute a visible task for a bookmarked ID.
       if (requestedTask && next.detail && next.detail.id !== requestedTask.id) {
         next.detail = null;
@@ -1524,6 +1530,101 @@ function hostCard(host, owner) {
     </div></article>`;
 }
 
+function paintDashboardRuntime(runtime) {
+  const seconds = runtime.uptime_seconds;
+  const days = Math.floor(seconds / 86400);
+  const clock = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, "0")).join(":");
+  $("#uptime").textContent = days ? `${days}d ${clock}` : clock;
+  $("#scheduler-thread").textContent = runtime.scheduler_alive ? "Alive" : "Stopped";
+  $("#api-requests").textContent = runtime.requests;
+  for (const group of ["2xx", "4xx", "5xx"]) $("#api-" + group).textContent = runtime[group];
+  $("#api-mean").textContent = runtime.mean_command_ms == null ? "Unavailable" : `${runtime.mean_command_ms.toFixed(1)} ms`;
+}
+
+function distribution(title, counts, states) {
+  const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  const bars = states.map(state => {
+    const count = counts[state] ?? 0;
+    return `<dt>${escapeHTML(label(state))}</dt><dd>
+      <meter aria-hidden="true" max="${total || 1}" value="${count}"></meter>${count}</dd>`;
+  }).join("");
+  return `<section class="panel panel-pad"><h3 class="item-head">${title}<strong>${total}</strong></h3>
+    <dl class="distribution">${bars}</dl></section>`;
+}
+
+function dashboardPage() {
+  const {config, dashboard} = view;
+  if (!dashboard) return '<p class="hint">Restart the server to enable the dashboard.</p>';
+  const {tasks, turns, stages, active_distributed, queued_distributed} = dashboard;
+  const statuses = ["queued", "running", "waiting_input", "failed", "done"];
+  const rows = Object.entries(stages).map(([stage, counts]) =>
+    `<tr><th scope="row">${escapeHTML(label(stage))}</th>${statuses.map(key => `<td>${counts[key] ?? 0}</td>`).join("")}</tr>`);
+  const links = ["turns", "build-hosts", "clusters"].map(target =>
+    `<button type="button" data-page="${target}" data-dashboard-link>${label(target)}</button>`);
+  return `<div class="dashboard">
+    <section class="panel panel-pad actions">
+      <h2>Needs attention</h2>
+      <span>${badge(turns.failed ? "failed" : "", turns.failed ?? 0)} Failed turns</span>
+      <span>${badge(turns.waiting_input ? "waiting_input" : "", turns.waiting_input ?? 0)} Waiting for input</span>
+      <span>${badge(dashboard.manual_cleanup ? "blocked" : "", dashboard.manual_cleanup)} Clusters awaiting manual cleanup</span>
+      <nav class="actions" aria-label="Investigate">${links.join("")}</nav>
+    </section>
+    <div class="dashboard-cards">
+      <section class="panel panel-pad">
+        <h2>Server</h2>
+        <dl class="refs">
+          <dt>Scheduling</dt><dd>${config.halted ? badge("blocked", "Halted") : badge("running")}</dd>
+          <dt>Scheduler thread</dt><dd id="scheduler-thread"></dd>
+          <dt>Uptime</dt><dd id="uptime"></dd>
+          <dt>Registered repositories</dt><dd>${view.repositories.length}</dd>
+        </dl>
+        ${serverIdentity(config)}
+      </section>
+      <section class="panel panel-pad">
+        <h2>API activity</h2>
+        <p class="hint">Since server startup</p>
+        <dl class="refs">
+          <dt>Requests</dt><dd id="api-requests"></dd>
+          <dt>HTTP 2xx</dt><dd id="api-2xx"></dd>
+          <dt>HTTP 4xx</dt><dd id="api-4xx"></dd>
+          <dt>HTTP 5xx</dt><dd id="api-5xx"></dd>
+          <dt>Mean command latency</dt><dd id="api-mean"></dd>
+        </dl>
+        <p class="hint">Latency excludes view requests.</p>
+      </section>
+      <section class="panel panel-pad">
+        <h2>Capacity</h2>
+        <dl class="refs">
+          <dt>Occupied workers</dt><dd>${view.active} / ${config.parallelism}</dd>
+          <dt>Local build slots</dt><dd>${dashboard.effective_build_slots} effective · ${view.build_slots} configured</dd>
+        </dl>
+        ${config.allow_local_builds ? "" : '<p class="hint">Local builds disabled</p>'}
+        <table><thead><tr><th>Experiments</th><th>Active</th><th>Queued</th></tr></thead>
+          <tbody><tr><th scope="row">Local</th><td>${config.active_experiments - active_distributed}</td>
+            <td>${config.queued_experiments - queued_distributed}</td></tr>
+          <tr><th scope="row">Distributed</th><td>${active_distributed}</td><td>${queued_distributed}</td></tr></tbody>
+        </table>
+      </section>
+    </div>
+    <section>
+      <h2>Retained history</h2>
+      <p class="hint">Includes unregistered repositories. Queued turns include deferred and ineligible work.
+        Done includes cancellations and inconclusive results.</p>
+      <div class="dashboard-cards">
+        ${distribution("Tasks", tasks, ["draft", "active", "delivered", "merged"])}
+        ${distribution("Turns", turns, statuses)}
+      </div>
+    </section>
+    <section class="panel panel-pad">
+      <h3>Turns by stage</h3>
+      ${rows.length ? `<div class="stage-table" tabindex="0" role="region" aria-label="Turns by stage">
+        <table><thead><tr><th>Stage</th>${statuses.map(key => `<th>${label(key)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.join("")}</tbody></table></div>` : '<p class="hint">No turns yet.</p>'}
+    </section>
+  </div>`;
+}
+
 function buildHostsPage() {
   const hosts = view.build_hosts ?? [];
   const allowed = view.config.allow_local_builds;
@@ -1768,6 +1869,16 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
       // The branch list may be replaced briefly by a loading state.
       repositoryPanel.focusedTaskLink = !repositoryPanel.result && !repositoryPanel.error ? focusedTaskLink : null;
     }
+  }
+  if (page === "dashboard") {
+    const scrollLeft = content.querySelector(".stage-table")?.scrollLeft ?? 0;
+    content.innerHTML = dashboardPage();
+    if (view.dashboard) paintDashboardRuntime(view.dashboard.runtime);
+    const table = content.querySelector(".stage-table");
+    if (table) table.scrollLeft = scrollLeft;
+    if (focusedControl?.dashboardLink !== undefined) {
+      content.querySelector(`[data-page="${focusedControl.page}"]`)?.focus({preventScroll: true});
+    } else if (focused?.matches?.(".stage-table")) table?.focus({preventScroll: true});
   }
   if (page === "prorab") content.innerHTML = prorabPage();
   if (page === "turns") content.innerHTML = turnsPage();
@@ -2475,10 +2586,13 @@ async function reviewDesign(button) {
   }
 }
 
-function paintServerIdentity({server_started_at, server_revision}) {
+function paintServerIdentity(config) {
   const identity = $("#fields").querySelector("#server-identity");
-  if (!identity) return;
-  identity.innerHTML = server_started_at ? `<dl class="refs">
+  if (identity) identity.innerHTML = serverIdentity(config);
+}
+
+function serverIdentity({server_started_at, server_revision}) {
+  return server_started_at ? `<dl class="refs">
     <dt>Server started</dt><dd><time datetime="${escapeHTML(server_started_at)}">${escapeHTML(
       new Date(server_started_at).toLocaleString(undefined, {timeZoneName: "short"}))}</time></dd>
     <dt>Server revision</dt><dd class="mono">${escapeHTML(server_revision || "Unavailable")}</dd></dl>`
@@ -2998,6 +3112,7 @@ document.addEventListener("click", async event => {
       selectTasks(page === "turns" ? turnsRepository : selectedRepository, id, tab);
       watch({focusTaskTab: true});
     } else if (data.page) {
+      if (data.page === "turns" && page === "dashboard") turnsRepository = "";
       if (data.page === "turns" && page === "tasks" && selectedRepository) turnsRepository = selectedRepository;
       if (data.page === "helper" && page === "turns" && selectedRepository !== turnsRepository) {
         taskRoute = null;
