@@ -457,7 +457,7 @@ def prompt(context):
                     'For YDB set cluster to {"deployment": "ydb", "min_hosts": 1, "labels": []} '
                     "and adjust the minimum host count and labels to the required capabilities. "
                     "The request waits for a matching dedicated cluster independently of local build slots. "
-                    "Zavod uses ydbd_slice to update the installed YDB binary from a pre-staged artifact for "
+                    "Zavod uses ydbd_slice to update the installed YDB binary from an automatically built or pre-staged artifact for "
                     "the pinned revision, then runs the scenario through the YDB CLI. Supply only literal YQL "
                     "in message for a blocking YDB request. "
                     "Put the justification and expected query result in pass_condition. Data persists across "
@@ -524,7 +524,13 @@ class Runner:
                     path = temp / "build"
                     run_git(repo, "clone", "--local", "--no-checkout", "--quiet",
                             "--", str(repo), str(path))
-                    run_git(path, "checkout", "--detach", job["revision"])
+                    # A shallow source ignores --local and the default clone
+                    # can omit a commit reachable only via Builder's private ref.
+                    revision = job["revision"]
+                    if run_git(path, "rev-parse", "--verify", "--quiet", revision + "^{commit}",
+                               absent_status=1) is None:
+                        run_git(path, "fetch", "--quiet", "--no-tags", "--update-shallow", "--", str(repo), revision)
+                    run_git(path, "checkout", "--detach", revision)
                 else:
                     path = self.workspace.prepare(context["task"], job, run_git)
                 result = self.invoke(path, temp, context, control, lock.fileno(), on_model_settings)

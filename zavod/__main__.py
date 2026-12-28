@@ -128,6 +128,25 @@ def parser():
     experiment.add_argument("--slice", help="Require a specific YDB slice name")
     experiment.add_argument("--min-hosts", type=int, help="Minimum YDB cluster size (default 1)")
     experiment.add_argument("--label", action="append", help="Required YDB cluster capability (repeatable)")
+    build = command("build", "Request a managed ydbd-release artifact")
+    build.add_argument("repo", help=repo_help)
+    build.add_argument("revision", help="Full commit ID in the controller checkout")
+    command("builds", "Inspect builds, dependencies, logs and cache usage").add_argument("build", type=int, nargs="?")
+    for operation in ("retry", "cancel"):
+        command(operation + "-build", operation.title() + " one build request").add_argument("request", type=int)
+    command("build-hosts", "Inspect Builder connections, observation keys and execution settings")
+    environment = command("build-environment", "Enable or disable a verified Build Host for ydbd-release")
+    environment.add_argument("host", type=int)
+    environment.add_argument("--version", type=int, required=True)
+    environment.add_argument("--enabled", action=argparse.BooleanOptionalAction, required=True)
+    environment.add_argument("--key", help="Observed builder_key from build-hosts")
+    environment.add_argument("--workspace", help="Absolute private directory on the Build Host")
+    environment.add_argument("--pool", help="User name in the shared ssh_ya_pool reservation")
+    environment.add_argument("--capacity", type=int)
+    environment.add_argument("--min-bytes", type=int)
+    trust = command("trust-builds", "Allow trusted revisions to execute on enabled Build Hosts")
+    trust.add_argument("repo", help=repo_help)
+    trust.add_argument("--enabled", action=argparse.BooleanOptionalAction, required=True)
     command("cluster-recovery", "List cluster runs awaiting manual recovery or cleanup")
     skip = command("skip-experiment", "Skip a queued local follow-up that has never started", True)
     skip.add_argument("job", metavar="TURN_ID", type=int)
@@ -550,7 +569,9 @@ def main(argv=None):
             # Check support before an older server can submit the task without the requested setting.
             if "auto_merge" not in request_json(url, "show", token, {"task": body["task"]}):
                 raise ValueError("Upgrade or restart the Zavod server to enable automatic merge.")
-        if command == "cluster-recovery":
+        if command == "build-hosts":
+            result = request_json(url, "view", token, {"page": "build-hosts"})["build_hosts"]
+        elif command == "cluster-recovery":
             result = cluster_recovery(request_json(url, "view", token, {"page": "clusters"}))
         else:
             result = request_json(url, command, token, body, token_file=token_file)

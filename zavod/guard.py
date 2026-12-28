@@ -47,7 +47,8 @@ def main():
     try:
         child = subprocess.Popen(sys.argv[3:], start_new_session=True, stdout=stream, stderr=stream)
     except OSError as error:
-        sys.exit(str(error))
+        print(error, file=sys.stderr)
+        return 127  # Keep a launch failure distinct from the child's exit status 1.
     # Main owns process reaping. The monitor also runs after an ungraceful server exit.
     exited = threading.Event()
 

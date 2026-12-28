@@ -950,12 +950,13 @@ class Harness(unittest.TestCase):
         self.assertEqual((runtime["requests"], runtime["2xx"], runtime["5xx"]), (101, 100, 1))
 
     def test_dashboard_global_history_and_experiment_capacity(self):
-        task = self.submit("Work")["id"]
+        task = self.submit("Work")
         self.cmd("helper", message="Taskless")
         with self.store.db:
             self.store.claim(1)
-            self.store.enqueue(task, "experiment", cluster=dict(deployment="ydb", min_hosts=1, labels=[]))
-            self.store.enqueue(task, "experiment")
+            self.store.enqueue(task["id"], "experiment", task["revision"],
+                               cluster=dict(deployment="ydb", min_hosts=1, labels=[]))
+            self.store.enqueue(task["id"], "experiment", task["revision"])
             self.store.db.execute("UPDATE jobs SET retry_at=? WHERE stage='experiment'", (time() + 600,))
         self.cmd("remove-repo", repo=str(self.repo))
         self.cmd("config", allow_local_builds=False)
@@ -965,7 +966,7 @@ class Harness(unittest.TestCase):
               patch.object(self.store, "chat", side_effect=AssertionError),
               patch.object(self.service, "cluster_snapshot", side_effect=AssertionError),
               patch("subprocess.run", side_effect=AssertionError)):
-            snapshot = self.service.view(dict(page="dashboard", repo="ignored", task=task))
+            snapshot = self.service.view(dict(page="dashboard", repo="ignored", task=task["id"]))
         self.service.active.clear()
         dashboard = snapshot["dashboard"]
         self.assertEqual((snapshot["tasks"], snapshot["detail"], snapshot["jobs"], snapshot["repositories"]),
@@ -979,7 +980,7 @@ class Harness(unittest.TestCase):
         self.assertEqual(dashboard["turns"], dict(running=1, queued=3))
         self.assertEqual(dashboard["stages"], {"implement": {"running": 1}, "help": {"queued": 1},
                                                "experiment": {"queued": 2}})
-        self.cmd("delete", task=task)
+        self.cmd("delete", task=task["id"])
         updated = self.service.view(dict(page="dashboard", after=snapshot["version"]))["dashboard"]
         self.assertEqual((updated["tasks"], updated["stages"]), ({}, {"help": {"queued": 1}}))
 

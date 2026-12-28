@@ -48,7 +48,39 @@ This checks the supplied host list, prints the database, port and components, an
 
 Zavod blocks matching build hostnames and observed machine identities, including known SSH aliases. It cannot discover other users, unobserved aliases or other controllers. The operator must enforce exclusive allocation.
 
-## 3. Build and stage the pinned revision
+## 3. Choose how to supply the pinned revision
+
+### Automatic builds
+
+Automatic execution is off by default. **Enabling a checkout trusts its committed code, including agent changes, to execute as the build account.** Use only trusted sources, a dedicated build account without deployment credentials, and reviewed SSH configuration. A build server needs no YDB cluster access. Restrict its allowed repositories in **Build Hosts**. The Builder never discovers an external pool.
+
+1. Prepare a Linux x86-64 build account with Python 3.10+, Git 2.29+, Bash, procps, GNU coreutils, the usual YA prerequisites and enough local disk for Git history, the reusable YA cache and each checkout and output. Create a private, persistent workspace such as `mkdir -m 700 /local/build-user/zavod`. Use a real absolute path without symlinks. Keep this workspace exclusive to Builder. Never point it at a user checkout.
+2. On the controller, add the SSH connection in **Build Hosts** and wait for a successful machine check. Open **Build environment**, check **Allow execution**, and enter the workspace and the interactive client's `USER` used for `/tmp/ssh_ya_pool_USER.lock`. All interactive clients must use the same SSH account, lock name and local filesystem. Builder respects foreign locks even when stale. Investigate abandoned reservations with their owner. The default is one build per machine and 50 GiB of free workspace storage required at acquisition. Up to four Builder slots can share a single pool reservation. The controller runs at most four concurrent build workers, independent of Codex and local slots.
+3. In **Builds**, enable the trusted checkout. Removing its registration revokes this grant. The initial profile is `ydbd-release` with version `linux-x86_64-release-ya1-v1`. Use a uniform toolchain across enabled hosts. Bump `VERSION` in `zavod/builder.py` and re-enable environments when changing the toolchain generation, platform, flags or recipe.
+4. Schedule a YDB experiment normally. Zavod first checks for a manual bundle. If present, it must verify successfully. On a miss, the Builder sends the exact commit from the registered controller checkout over SSH, even if unpublished. It checks out detached HEAD, builds with the packaged script, downloads the bundle and verifies its revision and SHA-256 before cluster reservation. The deployment checks the selected digest again. A compilation failure is inconclusive. Retrying a build alone never repeats a query.
+
+For native service installations, keep `scripts/build-ydbd.sh` alongside the `zavod` package. The writable cache is `builder-cache` under the server state directory. Keep it separate from the read-only controller inputs. Set `ZAVOD_CACHE_IDLE_SECONDS` (default 604800) and `ZAVOD_CACHE_BYTES` (default 53687091200) in the server environment. Restart after changing limits. Startup and periodic cleanup remove idle generations, then reclaim least recently used unpinned binaries under pressure. Requests and readers protect active generations. Viewing history does not extend retention.
+
+For Compose, rebuild the image with `docker compose up -d --build`. The image includes the recipe. Keep the writable home volume for state and cache, mount the controller tools and slices read-only as in step 1, and give the container access to the registered checkout and the SSH connections. Set any cache overrides under `services.zavod.environment`. No local installation of `ssh_ya` or `ssh_ya_pool` is needed.
+
+The **Builds** page and the authenticated CLI expose requests, attempts, phases, diagnostics and cache history. Use the request ID for cancellation or retry and the build ID for inspection.
+
+```sh
+python3 -m zavod build-hosts
+python3 -m zavod build-environment HOST_ID --version HOST_VERSION --enabled --key BUILDER_KEY \
+  --workspace /local/build-user/zavod --pool INTERACTIVE_USER
+python3 -m zavod trust-builds /path/to/ydb --enabled
+python3 -m zavod build /path/to/ydb FULL_COMMIT_ID
+python3 -m zavod builds
+python3 -m zavod builds BUILD_ID
+python3 -m zavod cancel-build REQUEST_ID
+python3 -m zavod retry-build REQUEST_ID
+python3 -m zavod trust-builds /path/to/ydb --no-enabled
+```
+
+Cancellation affects only the selected waiting request. An already reserved run follows the recovery rules below. A host remains unavailable for reconfiguration until cleanup confirms that its old attempt stopped. Restore the original SSH connection and identity if cleanup is pending.
+
+### Manual staging
 
 Get the full delivered commit ID from `python3 -m zavod --json show 12`. Ensure that exact commit is available in the builder's Git checkout. On the Linux builder, run the following as the build user with Bash, GNU coreutils, Git and the usual `ya` build prerequisites.
 
@@ -69,7 +101,7 @@ test "$(cat "$incoming/revision")" = "$revision" &&
   mv -Tn "$incoming" "$HOME/zavod-ydb/revisions/$revision"
 ```
 
-Stage the artifact **before** requesting a run. A missing build, mismatched digest, or host list mismatch ends the experiment as inconclusive before any deployment command. An agent request also needs a build for its pinned revision.
+With automatic builds disabled, stage the artifact **before** requesting a run. A missing build, mismatched digest, or host list mismatch ends the experiment as inconclusive before any deployment command. An agent request also needs a build for its pinned revision.
 
 ## 4. Deploy and verify
 

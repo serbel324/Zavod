@@ -1315,6 +1315,8 @@ function turnList(turns, {retries, compact = false} = {}) {
     } else if (turn.stage === "experiment" && turn.status === "queued" && experimentInstructions.length) {
       html += `<p class="hint">Waiting for a build slot. ${experimentInstructions.join(" ")}</p>`;
     }
+    const build = turn.build || turn.assignment?.build;
+    if (build) html += `<button data-page="builds">Build #${build}</button>`;
     html += mergeRetryNotice(turn);
     if (compact && turn.status === "failed" && turn.error) {
       html += `<p class="error">${escapeHTML(turn.error.slice(0, 300))}${turn.error.length > 300 ? "…" : ""}</p>`;
@@ -2172,6 +2174,9 @@ function hostCard(host, owner) {
     <p class="meta mono">${escapeHTML(hostDestination(host))}</p>
     ${page === "build-hosts" ? repositoryAccess(host) : ""}
     ${metrics}
+    ${page === "build-hosts" && (host.builder_key || host.environment) ?
+      `<p class="meta">${host.environment ? "ydbd-release · " + host.environment.capacity + " slots" : "Monitoring only"}</p>
+       <button data-host="${host.id}" data-host-action="environment">Build environment</button>` : ""}
     ${host.error ? `<p class="error">${escapeHTML(host.error)}</p>` : ""}
     ${checked ? `<p class="meta">Last checked <time datetime="${checked.toISOString()}">${escapeHTML(checked.toLocaleString())}</time></p>` : ""}
     <div class="actions">
@@ -2275,6 +2280,62 @@ function dashboardPage() {
         <tbody>${rows.join("")}</tbody></table></div>` : '<p class="hint">No turns yet.</p>'}
     </section>
   </div>`;
+}
+
+function buildsPage() {
+  const {cache, builds, profile, version, trusted} = view.builder;
+  const size = bytes => bytes < 1048576 ? bytes + " B" : (bytes / 1073741824).toFixed(2) + " GiB";
+  const date = seconds => new Date(seconds * 1000).toLocaleString();
+  function attemptRow(item) {
+    return `<p>Attempt #${item.id} · ${escapeHTML(item.hostname || "Controller")} ·
+      ${escapeHTML(item.phase)} · ${item.duration}s · ${escapeHTML(item.outcome || "in progress")}
+      ${item.exit_code != null ? " · exit " + item.exit_code : ""}
+      ${item.retry ? " · retry " + date(item.retry) : ""}
+      ${item.cleanup && item.finished ? " · cleanup pending" : ""}</p>
+      ${item.log ? `<pre class="prose">${escapeHTML(item.log)}</pre>` : ""}
+      ${item.cleanup_error ? `<p class="error">${escapeHTML(item.cleanup_error)}</p>` : ""}`;
+  }
+  function requestRow(item) {
+    const cancel = ["pending", "ready"].includes(item.status) && item.turn_status !== "running";
+    const retry = ["failed", "cancelled"].includes(item.status);
+    return `<p>Request #${item.id} · ${item.job ? "Turn #" + item.job : "Standalone"} · ${escapeHTML(item.status)}
+      ${item.attempt ? " · attempt #" + item.attempt : ""}
+      ${cancel || retry ? `<button data-build-request="${item.id}" data-operation="${cancel ? "cancel" : "retry"}">${cancel ? "Cancel request" : "Retry binary only"}</button>` : ""}</p>`;
+  }
+  return `<section class="panel panel-pad">
+    <div class="item-head"><h2>Managed ydbd cache</h2>${action("new-build", "New build", true)}</div>
+    <p>${size(cache.bytes)} of ${size(cache.budget)} · ${size(cache.pinned)} pinned · ${size(cache.reserved)} reserved</p>
+    <p class="meta">Expires after ${cache.idle_seconds / 86400} idle days · ${escapeHTML(profile)} · ${escapeHTML(version)}</p>
+    <h3>Repository trust</h3>
+    ${view.repositories.map(repo => `<p class="mono">${escapeHTML(repo)}
+      <button data-trust-repo="${escapeHTML(repo)}">${trusted.includes(repo) ? "Disable builds" : "Enable builds"}</button></p>`).join("")}
+    </section>
+    ${builds.map(build => `<article class="panel panel-pad host-section">
+      <div class="item-head"><h3>Build #${build.id} · ${escapeHTML(build.profile)}</h3>${badge(build.state)}</div>
+      <p class="mono">${escapeHTML(build.repository)} · ${escapeHTML(build.version)}</p>
+      <p class="mono">${escapeHTML(build.revision)}</p>
+      ${build.attempts.length ? attemptRow(build.attempts[0]) : ""}
+      ${build.requests.map(requestRow).join("")}
+      ${build.artifacts.map(item => `<p class="meta">Attempt #${item.attempt} · ${size(item.size)} · ${escapeHTML(item.state)}
+        ${item.used ? " · last used " + date(item.used) : ""}
+        ${escapeHTML(item.reason || "")} ${escapeHTML(item.error || "")}</p>`).join("")}
+      ${build.attempts.length > 1 ? `<details><summary>Earlier attempts</summary>${build.attempts.slice(1).map(attemptRow).join("")}</details>` : ""}
+    </article>`).join("")}`;
+}
+
+function environmentForm(host) {
+  const settings = host.environment;
+  const fields = `<p>Run trusted ydbd-release builds on ${escapeHTML(hostDestination(host))}.</p>
+    <label class="check"><input type="checkbox" name="enabled" ${settings ? "checked" : ""}>Allow execution</label>` +
+    field("workspace", "Absolute private workspace (0700)", settings?.workspace) +
+    field("pool", "Interactive ssh_ya_pool user", settings?.pool) +
+    field("capacity", "Concurrent builds (1–4)", settings?.capacity ?? 1, "number") +
+    field("min_bytes", "Minimum free bytes", settings?.min_bytes ?? 50 * 1024 ** 3, "number");
+  modal("Build environment", fields, "Save environment", form => api("build-environment", {
+    host: host.id, version: host.version, key: host.builder_key, enabled: form.has("enabled"),
+    workspace: form.get("workspace"), pool: form.get("pool"),
+    capacity: Number(form.get("capacity")), min_bytes: Number(form.get("min_bytes")),
+  }));
 }
 
 function buildHostsPage() {
@@ -2552,6 +2613,7 @@ function paint({liveUpdate = false, pendingFocus} = {}) {
     } else if (focused?.matches?.(".stage-table")) table?.focus({preventScroll: true});
   }
   if (page === "prorab") content.innerHTML = prorabPage();
+  if (page === "builds") content.innerHTML = buildsPage();
   if (page === "turns") content.innerHTML = turnsPage();
   if (page === "helper") content.innerHTML = `<section class="panel"><div class="panel-head">
     <h2>Instance conversation</h2></div><div class="panel-pad">${thread(view.helper)}</div></section>`;
@@ -3786,6 +3848,12 @@ function handleAction(id) {
     selectTasks("");
     return watch({deferHistory: refreshDefault});
   }
+  if (id === "new-build") {
+    const options = view.builder.trusted.map(repo => `<option>${escapeHTML(repo)}</option>`).join("");
+    return modal("New ydbd-release build", `<label>Trusted checkout<select name="repo" required>${options}</select></label>` +
+      field("revision", "Full commit ID", "", "text", true), "Build",
+      form => api("build", {repo: form.get("repo"), revision: form.get("revision")}));
+  }
   if (id === "add-cluster") return clusterForm();
   if (id === "add-build-host") return hostForm("build");
   if (id === "add-cluster-host") return hostForm("cluster");
@@ -3936,6 +4004,23 @@ document.addEventListener("click", async event => {
     else if (data.integrate) integrateBranch(Number(data.integrate));
     else if (data.resolveConflicts) resolveConflicts(Number(data.resolveConflicts));
     else if (data.mergePr) mergePull(Number(data.mergePr));
+    else if (data.trustRepo) {
+      const repo = data.trustRepo;
+      const enabled = !view.builder.trusted.includes(repo);
+      const version = view.builder.permissions[repo] ?? 0;
+      const title = enabled ? "Enable builds" : "Disable builds";
+      modal(title + "?", `<p class="mono">${escapeHTML(repo)}</p><p>Trusted revisions execute repository code
+        as the build account on enabled hosts. Enable only for trusted sources.</p>`, title,
+        () => api("trust-builds", {repo, enabled, version}));
+    }
+    else if (data.buildRequest) {
+      const request = Number(data.buildRequest);
+      const retry = data.operation === "retry";
+      const title = retry ? "Retry binary only" : "Cancel request";
+      modal(title + "?", `<p>Request #${request}. ${retry ? "This will not replay the experiment." :
+        "Other consumers can continue. A waiting experiment will finish as inconclusive."}</p>`, title,
+        () => api(data.operation + "-build", {request}));
+    }
     else if (data.clusterAction) {
       const cluster = view.clusters.find(item => item.id === Number(data.cluster));
       if (!cluster) return;
@@ -3955,6 +4040,7 @@ document.addEventListener("click", async event => {
       const kind = page === "clusters" ? "cluster" : "build";
       const host = view[`${kind}_hosts`]?.find(item => item.id === Number(data.host));
       if (!host) return;
+      if (data.hostAction === "environment") environmentForm(host);
       if (data.hostAction === "edit") hostForm(kind, host);
       if (data.hostAction === "remove") {
         const details = `<p class="prose">${escapeHTML(host.name)}</p><p class="mono">${escapeHTML(hostDestination(host))}</p>`;

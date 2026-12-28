@@ -3,3 +3,5 @@
 !zavod/**
 **/__pycache__/
 **/*.pyc
+!scripts/
+!scripts/build-ydbd.sh

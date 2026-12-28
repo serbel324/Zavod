@@ -32,12 +32,23 @@ mkdir "$work/home" "$work/tmp" "$work/bundle"
 # files private, even when invoked from another worktree or a Git hook.
 clean=(env -i PATH="$PATH" HOME="$work/home" TMPDIR="$work/tmp" GIT_CONFIG_NOSYSTEM=1
        GIT_ALLOW_PROTOCOL=file GIT_NO_REPLACE_OBJECTS=1)
-"${clean[@]}" git clone --quiet --local --shared --no-checkout -- "$checkout" "$work/source"
+if [[ $("${clean[@]}" git -C "$checkout" rev-parse --is-shallow-repository) == true ]]; then
+    # Git ignores --local for shallow clones. Fetch the exact commit since
+    # another Builder slot can move the cache's advertised branch at any time.
+    format=$("${clean[@]}" git -C "$checkout" rev-parse --show-object-format)
+    "${clean[@]}" git init --quiet --object-format="$format" "$work/source"
+    "${clean[@]}" git -C "$work/source" fetch --quiet --no-tags --update-shallow -- "$checkout" "$revision"
+else
+    "${clean[@]}" git clone --quiet --local --shared --no-checkout -- "$checkout" "$work/source"
+fi
 (
     cd "$work/source"
     "${clean[@]}" git checkout --quiet --detach "$revision"
     [[ $("${clean[@]}" git rev-parse --verify HEAD) == "$revision" ]] || fail "Expected a commit ID"
-    "${clean[@]}" YA_CACHE_DIR="${YA_CACHE_DIR:-$HOME/.ya}" YA_TOKEN_PATH=/dev/null ./ya make -r ydb/apps/ydbd
+    "${clean[@]}" YA_CACHE_DIR="${YA_CACHE_DIR:-$HOME/.ya}" YA_TOKEN_PATH=/dev/null ./ya make -r ydb/apps/ydbd || {
+        printf 'ya make failed (exit %s)\n' "$?" >&2
+        exit 42  # Machine-readable compilation failure for Builder.
+    }
 )
 
 # ya can leave a symlink into its cache. Publish an independent executable.

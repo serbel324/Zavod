@@ -234,7 +234,7 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/model-catalog") {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
       }
-      if (path.endsWith("-host")) {
+      if (path.endsWith("-host") || ["/api/build", "/api/cancel-build", "/api/build-environment"].includes(path)) {
         const request = JSON.parse(body);
         hostWrites.push([path, request]);
         const error = hostError?.(request);
@@ -5208,4 +5208,36 @@ test("Dashboard shows global state, samples runtime in place and reconnects acro
   assert.equal(views.at(-1).request.page, "dashboard");
   await renderView();
   assert.match(content.innerHTML, /Restart the server/);
+});
+
+test("Builder forms keep the observed machine, pinned commit and selected consumer across refreshes", async () => {
+  const {element, clickButton, submitForm, renderView, hostWrites} = mockWorkspace(["/ydb"]);
+  await renderView();
+  await clickButton({page: "build-hosts"});
+  const host = {id: 3, version: 7, name: "Linux", hostname: "linux", builder_key: "observed", status: "connected"};
+  await renderView(undefined, ["/ydb"], {build_hosts: [host]});
+  await clickButton({host: "3", hostAction: "environment"});
+  await renderView(undefined, ["/ydb"], {build_hosts: [{...host, version: 8, builder_key: "other"}]});
+  await submitForm({enabled: "on", workspace: "/private", pool: "dev", capacity: "1", min_bytes: "10"}, element("#save"));
+  assert.deepEqual(hostWrites.pop(), ["/api/build-environment", {host: 3, version: 7, key: "observed",
+    enabled: true, workspace: "/private", pool: "dev", capacity: 1, min_bytes: 10}]);
+  await clickButton({page: "builds"});
+  const revision = "a".repeat(40);
+  const build = {id: 6, repository: "/ydb", profile: "ydbd-release", revision, version: "v1", state: "compiling",
+    attempts: [{id: 7, phase: "compiling", duration: 5, hostname: "linux", log: "<b>compile</b>"}],
+    requests: [{id: 8, job: 14, status: "pending"}], artifacts: []};
+  const builder = {cache: {bytes: 10, pinned: 5, reserved: 3, budget: 20, idle_seconds: 86400},
+    builds: [build], trusted: ["/ydb"], profile: build.profile, version: build.version};
+  await renderView(undefined, ["/ydb"], {builder});
+  assert.match(element("#content").innerHTML, /Turn #14/);
+  assert.match(element("#content").innerHTML, /&lt;b&gt;compile/);
+  assert.match(element("#content").innerHTML, /5 B pinned/);
+  await clickButton({buildRequest: "8", operation: "cancel"});
+  await renderView(undefined, ["/ydb"], {builder: {...builder, builds: []}});
+  await submitForm({}, element("#save"));
+  assert.deepEqual(hostWrites.pop(), ["/api/cancel-build", {request: 8}]);
+  await renderView(undefined, ["/ydb"], {builder});
+  await clickButton({action: "new-build"});
+  await submitForm({repo: "/ydb", revision}, element("#save"));
+  assert.deepEqual(hostWrites.pop(), ["/api/build", {repo: "/ydb", revision}]);
 });

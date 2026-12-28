@@ -227,12 +227,16 @@ def match(request, clusters, repository):
     return None, "Waiting for " + ", ".join(f"{item['name']} ({item['status']})" for item in suitable)
 
 
-def reserve(store, job, cluster, hosts):
+def reserve(store, job, cluster, hosts, artifact):
     assignment = {"name": cluster["name"], "slice": cluster["slice"], "run": uuid.uuid4().hex,
                   "attempt": job["attempts"] + 1, "revision": job["revision"],
                   "hosts": len(cluster["hosts"]), "deployment": cluster["deployment"]}
     nodes = [{key: hosts[host][key] for key in ("id", "cluster_id", "hostname", "ssh_user", "port", "identity")}
              for host in cluster["hosts"]]
+    assignment.update(artifact)
+    if artifact["artifact"]:
+        store.db.execute("INSERT INTO build_readers VALUES(?,?)", (assignment["run"], artifact["artifact"]))
+        store.db.execute("UPDATE artifacts SET used=? WHERE token=?", (time(), artifact["artifact"]))
     snapshot = {**assignment, "repository": job["repository"], "cluster_id": cluster["id"], "nodes": nodes}
     store.db.execute("INSERT INTO reservations(cluster,job,run,snapshot) VALUES(?,?,?,?)",
                      (cluster["id"], job["id"], assignment["run"], json.dumps(snapshot)))
