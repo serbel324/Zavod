@@ -130,6 +130,15 @@ class Service:
             return self.submit(data)
         if name == "task-diff":
             return self.task_diff(data)
+        if name == "checkout-status":
+            with self.changed:
+                if self.closing:
+                    raise ShuttingDown("Server is shutting down")
+                path = self.store.select_repository(nonempty(data.get("repo"), "repo"))
+            # This read-only preview must not queue behind remote checks or perform recovery.
+            run_git = guarded_local_git(env={"GIT_NO_LAZY_FETCH": "1"})
+            checkout = self.workspace.checkout(path, run_git)
+            return Repository(checkout, run_git=run_git).checkout_status(run_git=run_git)
         if name == "cleanup-worktree":
             with self.changed:
                 task = self.store.command_task(data)

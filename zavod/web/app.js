@@ -1200,41 +1200,79 @@ function taskBoard(content) {
   }
 }
 
+async function loadRepositoryStatus(panel, command) {
+  // Coalesce refreshes independently so a slow remote never holds up the local preview.
+  const preview = command === "checkout-status";
+  const field = preview ? "checkout" : "result";
+  const key = command + ":" + panel.path;
+  if (panel[field] !== undefined || pendingRepositoryStatuses.has(key)) return;
+  pendingRepositoryStatuses.set(key, panel);
+  try {
+    panel[field] = await api(command, {repo: panel.path});
+  } catch (error) {
+    panel[field] = null;
+    // The full check reports errors even if the optional preview is unavailable.
+    if (!preview) panel.error = error.message;
+  }
+  if (pendingRepositoryStatuses.get(key) !== panel) return;
+  pendingRepositoryStatuses.delete(key);
+  if (page === "repositories" && repositoryPanel?.path === panel.path) {
+    if (preview && repositoryPanel.result) return;
+    paint();
+  }
+}
+
+function repositoryFacts(result, missingBase = "Unavailable") {
+  const connection = {
+    local: "Local only", filesystem: "Filesystem remote", network: "Network remote", multiple: "Multiple remotes",
+  }[result.connection];
+  const remote = [result.remote, result.source_project || result.project || result.host].filter(Boolean).join(" · ")
+    || result.remotes.join(", ");
+  return `<dl class="repository-facts">
+    <div><dt>Connection</dt><dd>${escapeHTML(connection)}${remote ? `<small class="mono">${escapeHTML(remote)}</small>` : ""}</dd></div>
+    <div><dt>Checkout</dt><dd>${escapeHTML(result.checkout_branch || "Detached HEAD")}
+      <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
+    <div><dt>Merge target</dt><dd>${escapeHTML(result.base || missingBase)}
+      ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
+    </dl>`;
+}
+
+function deliveredTasks(tasks) {
+  return tasks.length ? branchPanel("Delivered tasks", tasks) : "";
+}
+
 function repositoriesPage(path) {
   if (!path) return '<section class="panel blank"><h2>No repositories yet</h2><p class="hint">Add a Git checkout to see its branches and pull requests.</p></section>';
-  const delivered = view.tasks.filter(task => task.repository === path && task.state === "delivered");
+  const delivered = view.tasks.filter(task => task.repository === path && task.state === "delivered").reverse();
   const revision = view.repository_versions ? (view.repository_versions[path] ?? 0) : view.repository_version;
   const key = JSON.stringify([path, view.version.split("-")[0], revision,
     delivered.map(task => [task.id, task.revision])]);
   if (repositoryPanel?.key !== key) {
     const focusedTaskLink = repositoryPanel?.path === path ? repositoryPanel.focusedTaskLink : null;
-    repositoryPanel = {key, path, focusedTaskLink};
+    const panel = {key, path, focusedTaskLink};
+    repositoryPanel = panel;
+    // Avoid a second worktree scan when the full status is fast.
+    setTimeout(() => {
+      if (page !== "repositories" || repositoryPanel !== panel || panel.result) return;
+      panel.slow = true;
+      loadRepositoryStatus(panel, "checkout-status");
+    }, 500);
   }
-  const {result, error} = repositoryPanel;
-  if (result === undefined && error === undefined && !pendingRepositoryStatuses.has(path)) {
-    // Refreshes replace the panel. Only the latest panel still needs a request when this one settles.
-    const panel = repositoryPanel;
-    pendingRepositoryStatuses.set(path, panel);
-    api("repository-status", {repo: path}).then(result => { panel.result = result; })
-      .catch(error => { panel.error = error.message; })
-      .finally(() => {
-        if (pendingRepositoryStatuses.get(path) !== panel) return;
-        pendingRepositoryStatuses.delete(path);
-        if (page === "repositories" && repositoryPanel?.path === path) paint();
-      });
-  }
+  const {result, error, checkout} = repositoryPanel;
+  loadRepositoryStatus(repositoryPanel, "repository-status");
+  if (!result && (repositoryPanel.slow || error)) loadRepositoryStatus(repositoryPanel, "checkout-status");
   const message = repositoryMessages.get(path);
   const head = `<section class="panel repository-summary"><div class="panel-head">
     <span class="meta mono">${escapeHTML(path)}</span><div class="actions">
     ${action("refresh-repository", "Refresh")}${action("remove-repo", "Remove repository")}</div></div>
     <div class="panel-pad">${message ? `<p class="repository-message" role="status">${escapeHTML(message)}</p>` : ""}`;
-  if (error) return head + `<p class="error" role="alert">${escapeHTML(error)}</p></div></section>`;
-  if (!result) return head + '<p class="meta" role="status">Loading repository…</p></div></section>';
-  const connection = {
-    local: "Local only", filesystem: "Filesystem remote", network: "Network remote", multiple: "Multiple remotes",
-  }[result.connection];
+  if (!result) {
+    const facts = checkout ? repositoryFacts(checkout, error ? "Unavailable" : "Checking…") : "";
+    const status = error ? `<p class="error" role="alert">${escapeHTML(error)}</p>`
+      : '<p class="meta" role="status">Loading repository… Checking branches and pull requests.</p>';
+    return head + facts + status + "</div></section>" + deliveredTasks(delivered);
+  }
   const {project, source_project: source, upstream_project: upstream} = result;
-  const remote = [result.remote, source || project || result.host].filter(Boolean).join(" · ") || result.remotes.join(", ");
   const destinationError = result.destination_error;
   const resetTarget = result.can_reset_to_fork ? action("reset-pr-target", "Use fork for pull requests") : "";
   const forkActions = upstream ? `<div class="actions fork-actions">
@@ -1243,16 +1281,11 @@ function repositoriesPage(path) {
       <option value="${escapeHTML(source)}"${project === source ? " selected" : ""}>Fork · ${escapeHTML(source)}</option>
       <option value="${escapeHTML(upstream)}"${project === upstream ? " selected" : ""}>Original · ${escapeHTML(upstream)}</option>
     </select>${action("sync-fork", "Sync fork")}</div>` : "";
-  const summary = head + `<dl class="repository-facts">
-    <div><dt>Connection</dt><dd>${escapeHTML(connection)}${remote ? `<small class="mono">${escapeHTML(remote)}</small>` : ""}</dd></div>
-    <div><dt>Checkout</dt><dd>${escapeHTML(result.checkout_branch || "Detached HEAD")}
-      <small>${result.dirty ? "Uncommitted changes" : "Clean worktree"}</small></dd></div>
-    <div><dt>Merge target</dt><dd>${escapeHTML(result.base || "Unavailable")}
-      ${result.base ? `<small>${result.project ? "Remote default branch" : "Local branch"}</small>` : ""}</dd></div>
-    </dl>${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
+  const summary = head + repositoryFacts(result) + `
+    ${result.discovery_warning ? `<p class="hint" role="status">${escapeHTML(result.discovery_warning)}</p>` : ""}
     ${destinationError ? `<p class="error" role="alert">${escapeHTML(destinationError)}</p>${resetTarget}` : forkActions}
     ${result.merge_confirmation_required ? action("confirm-merged-tasks", "Confirm merged tasks") : ""}</div></section>`;
-  if (destinationError) return summary;
+  if (destinationError) return summary + deliveredTasks(delivered);
   const showPulls = result.connection === "network";
   const ready = branchPanel("Ready to merge", result.branches, {
     error: result.branch_error, empty: "No approved branches are ready to merge.",
@@ -1261,11 +1294,16 @@ function repositoriesPage(path) {
   const conflicts = result.conflicts?.length ? branchPanel("Branches with conflicts", result.conflicts, {
     button: branch => `<button type="button" data-resolve-conflicts="${branch.id}">Resolve conflicts</button>`,
   }) : "";
+  let unchecked = "";
+  if (result.branch_error) {
+    const shown = new Set([...result.branches, ...(result.conflicts ?? [])].map(branch => branch.id));
+    unchecked = deliveredTasks(delivered.filter(task => !shown.has(task.id)));
+  }
   return summary + `<div class="repository-lists${showPulls ? " with-pulls" : ""}">
-    <div class="repository-lists">${ready}${conflicts}</div>${showPulls ? pullRequests(result) : ""}</div>`;
+    <div class="repository-lists">${ready}${conflicts}${unchecked}</div>${showPulls ? pullRequests(result) : ""}</div>`;
 }
 
-function branchPanel(title, branches, {error, empty, button}) {
+function branchPanel(title, branches, {error, empty, button} = {}) {
   let html = `<section class="panel"><div class="panel-head"><h2>${escapeHTML(title)}</h2>
     ${branches.length || !error ? `<span class="count">${branches.length}</span>` : ""}</div><div class="panel-pad">`;
   if (error) html += `<p class="error" role="alert">${escapeHTML(error)}</p>`;
@@ -1275,7 +1313,7 @@ function branchPanel(title, branches, {error, empty, button}) {
       <a data-task-link="branch-${escapeHTML(branch.id)}" href="${escapeHTML(taskUrl(branch.id, "overview"))}">${escapeHTML(branch.title)}</a>
       <p class="meta mono">${escapeHTML(branch.branch)} · ${escapeHTML(branch.revision.slice(0, 12))}${branch.pull ?
         ` · PR #${escapeHTML(branch.pull.number)}` : ""}</p></div>
-      ${button(branch)}</div></article>`;
+      ${button ? button(branch) : ""}</div></article>`;
   }
   return html + "</div></section>";
 }

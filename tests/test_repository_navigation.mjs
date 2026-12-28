@@ -77,6 +77,7 @@ function mockWorkspace(repositories, tasks = [], {
   const scheduleChanges = [];
   const overviews = [];
   const repositoryStatuses = [];
+  const checkoutStatuses = [];
   const timers = [];
   const retryButtonSelector = '[data-action="retry-selected"]';
   const retryFeedbackSelector = "[data-retry-feedback]";
@@ -262,6 +263,10 @@ function mockWorkspace(repositories, tasks = [], {
       if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
       }
+      if (path === "/api/checkout-status") {
+        return new Promise(resolve => checkoutStatuses.push({repo: JSON.parse(body).repo,
+          finish: result => resolve(result instanceof Error ? failure(result.message) : response(result))}));
+      }
       if (path === "/api/repository-status") {
         overviews.push(JSON.parse(body).repo);
         if (deferRepositoryStatus) return new Promise(resolve => repositoryStatuses.push((result = overview) => {
@@ -388,7 +393,7 @@ function mockWorkspace(repositories, tasks = [], {
     await setImmediate();
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
-    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, timers, skips, deletions,
+    lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, checkoutStatuses, timers, skips, deletions,
     document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
@@ -3064,6 +3069,118 @@ test("repository actions wait for the latest checkout to render", async () => {
   checkOverview("first", true);
   await renderView(views.at(-1));
   checkOverview("second", false);
+});
+
+test("a slow Overview links delivered tasks and shows local facts before enabling integration", async () => {
+  const repository = "/checkouts/source";
+  const other = "/checkouts/other";
+  const task = {id: 4, title: "Reviewed <change>", state: "delivered", repository, branch: "topic",
+    revision: "1234567890abcdef", turns: [], issues: []};
+  const tasks = [task, {...task, id: 5, repository: other}, {...task, id: 6, state: "active"}];
+  const workspace = mockWorkspace([repository, other], tasks, {deferRepositoryStatus: true});
+  const {element, renderView, clickButton, repositoryStatuses, checkoutStatuses, timers, document} = workspace;
+  const content = element("#content");
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  assert.match(content.innerHTML, /Delivered tasks/);
+  assert.match(content.innerHTML, /Reviewed &lt;change&gt;/);
+  assert.match(content.innerHTML, /topic · 1234567890ab/);
+  assert.doesNotMatch(content.innerHTML, /branch-[56]|Ready to merge|data-integrate/);
+  taskLink(workspace, task.id).focus();
+  timers.shift().callback();
+  assert.equal(checkoutStatuses[0].repo, repository);
+  const checkout = {connection: "network", remote: "origin", source_project: "github.com/team/fork",
+    checkout_branch: "personal", dirty: true};
+  checkoutStatuses[0].finish(checkout);
+  await setImmediate();
+  assert.match(content.innerHTML, /origin · github.com\/team\/fork/);
+  assert.match(content.innerHTML, /personal.*\s+<small>Uncommitted changes/);
+  assert.match(content.innerHTML, /Checking…/);
+  assert.doesNotMatch(content.innerHTML, /data-integrate|data-merge-pr|data-resolve-conflicts|sync-fork|pr-target/);
+  assert.equal(document.activeElement.dataset.taskLink, "branch-4");
+  repositoryStatuses[0]({...checkout, base: "stable", project: "github.com/org/project", branches: [task], pulls: []});
+  await setImmediate();
+  assert.match(content.innerHTML, /data-integrate="4">Create PR/);
+  assert.doesNotMatch(content.innerHTML, /Delivered tasks|Loading repository/);
+  assert.equal(document.activeElement.dataset.taskLink, "branch-4");
+
+  await clickButton({action: "refresh-repository"});
+  assert.doesNotMatch(content.innerHTML, /data-integrate/);
+  await clickLink(workspace, taskLink(workspace, task.id));
+  await renderView();
+  assertTaskDetail(workspace, "Reviewed &lt;change&gt;", "overview");
+});
+
+test("Overview keeps delivered links on remote errors and ignores superseded or late checkout facts", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 1, title: "Approved", state: "delivered", branch: "topic", revision: "abc", repository};
+  const {element, renderView, clickButton, timers, checkoutStatuses, repositoryStatuses} =
+    mockWorkspace([repository], [task], {deferRepositoryStatus: true});
+  const content = element("#content");
+  const checkout = {connection: "network", remote: "origin", checkout_branch: "personal", dirty: false};
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  timers.shift().callback();
+  await clickButton({action: "refresh-repository"});
+  timers.shift().callback();
+  assert.equal(checkoutStatuses.length, 1);
+  checkoutStatuses[0].finish({...checkout, checkout_branch: "stale"});
+  await setImmediate();
+  assert.doesNotMatch(content.innerHTML, /stale/);
+  checkoutStatuses[1].finish(checkout);
+  repositoryStatuses[0]();
+  await setImmediate();
+  repositoryStatuses[1](new Error("Request failed"));
+  await setImmediate();
+  assert.match(content.innerHTML, /personal/);
+  assert.match(content.innerHTML, /Request failed/);
+  assert.match(content.innerHTML, /data-task-link="branch-1"/);
+  for (const error of [{destination_error: "No destination"}, {branch_error: "Offline"}]) {
+    await clickButton({action: "refresh-repository"});
+    repositoryStatuses.at(-1)({...checkout, ...error, branches: [], pulls: []});
+    await setImmediate();
+    timers.shift().callback();
+    assert.match(content.innerHTML, /data-task-link="branch-1"/);
+    assert.doesNotMatch(content.innerHTML, /data-integrate/);
+  }
+  assert.equal(checkoutStatuses.length, 2);
+  await clickButton({action: "refresh-repository"});
+  timers.shift().callback();
+  repositoryStatuses.at(-1)({connection: "local", remotes: [], branches: [task], base: "main"});
+  await setImmediate();
+  const current = content.innerHTML;
+  assert.match(current, /data-integrate="1">Merge/);
+  checkoutStatuses[2].finish(checkout);
+  await setImmediate();
+  assert.equal(content.innerHTML, current);
+});
+
+test("a failed checkout preview leaves the full check and partial branch results usable", async () => {
+  const repository = "/checkouts/source";
+  const tasks = [1, 2, 3].map(id => ({id, title: `Change ${id}`, state: "delivered",
+    branch: `topic-${id}`, revision: `abc${id}`, repository}));
+  const {element, renderView, clickButton, timers, checkoutStatuses, repositoryStatuses} =
+    mockWorkspace([repository], tasks, {deferRepositoryStatus: true});
+  await renderView();
+  await clickButton({repository});
+  await renderView();
+  timers.shift().callback();
+  checkoutStatuses[0].finish(new Error("Preview unavailable"));
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /Loading repository/);
+  assert.equal(checkoutStatuses.length, 1);
+  repositoryStatuses[0]({connection: "network", remotes: ["origin"], project: "github.com/team/project",
+    base: "main", branches: [tasks[0]], conflicts: [tasks[1]], pulls: [], branch_error: "History unavailable"});
+  await setImmediate();
+  assert.match(content.innerHTML, /History unavailable/);
+  assert.match(content.innerHTML, /data-integrate="1"/);
+  assert.match(content.innerHTML, /data-resolve-conflicts="2"/);
+  assert.match(content.innerHTML, /Delivered tasks.*data-task-link="branch-3"/s);
+  assert.doesNotMatch(content.innerHTML, /data-(integrate|resolve-conflicts)="3"/);
+  assert.equal(content.querySelectorAll("a[data-task-link]").length, 3);
 });
 
 test("Overview refreshes only for changes to its selected checkout", async () => {
