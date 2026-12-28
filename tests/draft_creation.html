@@ -89,6 +89,25 @@ async function run() {
     });
   }
   const values = () => JSON.stringify([...new win.FormData(form)]);
+  const longDescription = "Generated title\n" + "Preserve the current behavior when the input ends midway through a record.\n".repeat(32);
+  function checkActions() {
+    const bounds = dialog.getBoundingClientRect();
+    for (const selector of ["#save", "#submit-task", ".dialog-foot [data-action=close]"]) {
+      const control = find(selector);
+      const box = control.getBoundingClientRect();
+      check(box.top >= bounds.top && box.bottom <= bounds.bottom &&
+        control.contains(doc.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)),
+        "Action obscured while writing " + selector);
+    }
+  }
+  function pasteDescription() {
+    const height = fields.description.offsetHeight;
+    fields.description.value = longDescription;
+    fields.description.dispatchEvent(new win.InputEvent("input", {bubbles: true, inputType: "insertFromPaste"}));
+    check(fields.description.offsetHeight > height && fields.description.offsetHeight <= win.innerHeight * .75 &&
+      doc.activeElement === fields.description, "Pasting did not grow the description in place");
+    checkActions();
+  }
   function invalidUtf8({auto_merge, ...rest}) {
     // Damage only the setting key, leaving the draft ID and repository readable.
     const bytes = new TextEncoder().encode(JSON.stringify({"auto_merg?": auto_merge, ...rest}));
@@ -103,13 +122,19 @@ async function run() {
   for (const outcome of outcomes) {
     const dismissed = ["closed", "replaced", "timeout", "closed-utf8"].includes(outcome);
     find('[data-action="new"]').click();
-    check(dialog.open && doc.activeElement === fields.title, "Expected initial title focus");
+    check(dialog.open && doc.activeElement === fields.description, "Expected initial description focus");
+    check(fields.description.offsetHeight >= 190 && win.getComputedStyle(fields.description).resize === "vertical",
+      "Description is too short or cannot be resized");
+    checkActions();
     fields.repo.value = outcome === "lost" || dismissed ? first : second;
     fields.title.value = outcome === "malformed" ? "" : `Draft <${outcome}> & ${"x".repeat(48)}`;
-    fields.description.value = "Generated title\nMore details";
+    if (outcome === "saved" || dismissed) pasteDescription();
+    else fields.description.value = "Generated title\nMore details";
     fields.criteria.value = "Keep this text";
     fields.design.checked = true;
     fields.experiments.checked = false;
+    fields.experiments.dispatchEvent(new win.Event("input", {bubbles: true}));
+    check(find("#draft-review-plan").textContent.includes("Experiments off"), "Review summary was stale");
     fields.branch.value = " area/component/feature ";
     fields.revision.value = " main ";
     if (outcome === "lost") {
@@ -156,6 +181,20 @@ async function run() {
       const request = await refresh();
       check(!dialog.open && request.task === draft.id && find(".task-title h2").textContent === draft.title &&
         find("#repository-name").textContent === "second", "Did not navigate to the saved draft");
+      const frame = document.querySelector("iframe");
+      frame.width = 1280;
+      frame.height = 840;
+      find('[data-action="edit"]').click();
+      check(fields.description.value === longDescription && fields.description.offsetHeight >= 500 &&
+        fields.description.offsetWidth >= 760 && doc.activeElement === fields.description, "Long draft reopened in a small field");
+      find(".dialog-foot [data-action=close]").click();
+      find('[data-action="new"]').click();
+      check(fields.description.offsetHeight >= 280 && fields.description.offsetWidth >= 760,
+        "New desktop task has a small description");
+      pasteDescription();
+      find(".dialog-foot [data-action=close]").click();
+      frame.width = 320;
+      frame.height = 480;
       continue;
     } else if (dismissed) {
       await activate(".dialog-foot [data-action=close]");
@@ -177,7 +216,7 @@ async function run() {
     if (dismissed) {
       await refresh();
       if (outcome === "replaced") {
-        check(dialog.open && values() === replacement && !error.textContent && doc.activeElement === fields.title &&
+        check(dialog.open && values() === replacement && !error.textContent && doc.activeElement === fields.description &&
           !find("#fields").inert && !find("#save").disabled, "Background failure disturbed the replacement editor");
         await activate(".dialog-foot [data-action=close]");
       }
@@ -185,12 +224,14 @@ async function run() {
       const box = warning?.getBoundingClientRect();
       check(!dialog.open && box?.height > 0 && box.top >= 0 && box.bottom <= find(".quota-footer").getBoundingClientRect().top &&
         warning.innerText.includes(draft.title) && warning.innerText.includes(draft.repository) &&
-        warning.innerText.includes("may already exist") && warning.innerText.includes("Tasks → Queue") &&
+        warning.innerText.includes("may already exist") && warning.innerText.includes("Check the task list") &&
         recoveries.scrollWidth <= recoveries.clientWidth, "Lost or obscured background warning on refresh");
       focus("#draft-recoveries button:last-child");
       await activate("#draft-recoveries button:first-child");
       check(!recoveries.childElementCount && error.innerText === warning.textContent && writes.length === attempts,
         "Reopening lost the warning or repeated the request");
+      check(fields.description.offsetHeight >= 300 && find("#draft-review-plan").textContent.includes("Experiments off"),
+        "Reopening lost the expanded description or settings summary");
     }
     const message = error.innerText;
     await refresh();
@@ -202,7 +243,7 @@ async function run() {
       check(message === rejection, "Server rejection changed");
     } else {
       check(message.includes("may already exist") && message.includes("Before trying again") &&
-        message.includes(draft.repository) && message.includes("Tasks → Queue") &&
+        message.includes(draft.repository) && message.includes("Check the task list") &&
         message.includes(draft.title || "description"), "Missing recovery guidance");
       if (outcome === "lost" || outcome === "closed") check(message.includes("Connection lost <offline>"), "Lost network detail");
       if (outcome === "gateway") check(message.includes("Bad Gateway"), "Lost gateway status");

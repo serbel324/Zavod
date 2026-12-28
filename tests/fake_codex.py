@@ -292,8 +292,10 @@ def main():
             findings = any(issue["state"] == "open" for issue in context["issues"])
             Path("feature").write_text("revised\n" if findings else "implemented\n")
             action, message = "submit", "Implementation ready for review"
+        result["review_files"] = []
         result["author_checks"] = []
         if action == "submit":
+            result["review_files"] = [{"path": "feature", "kind": "production"}]
             checks = result["author_checks"]
             if job["merge_target"]:
                 checks.append({"check": "Inspect merge", "outcome": "passed", "detail": ""})

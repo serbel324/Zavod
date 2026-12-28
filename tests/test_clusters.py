@@ -542,7 +542,7 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
             with self.assertRaises(Invalid):
                 self.request(task, value)
         result = dict(action="experiment", message="probe", pass_condition="pinned", input_options=[], cluster=REQUEST,
-                      author_checks=[])
+                      author_checks=[], review_files=[])
         validate_result("implement", result, clusters=True)
         with self.assertRaises(Invalid):
             validate_result("implement", result, experiments=False, clusters=True)

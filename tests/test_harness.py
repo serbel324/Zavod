@@ -27,6 +27,7 @@ from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFI
                                 GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
                                 isolated_merge_checkout, network_git, prepare_ref_update, remote_location,
                                 retry_github_reads, submodule_check_refs)
+from zavod.review_diff import default_kind
 from zavod.runner import Control, Runner, prompt, reported_model_settings
 from zavod.server import Handler
 from zavod.service import Service
@@ -122,6 +123,7 @@ class ImplementationPrompt(unittest.TestCase):
                 self.assertEqual("delayed or concurrent write" in instructions, stage == "implement")
                 self.assertEqual("multiple supported entry points" in instructions, stage == "implement")
                 self.assertEqual("When fixing a blocker" in instructions, stage == "implement")
+                self.assertEqual("review_files" in instructions, stage == "implement")
                 self.assertEqual("disprove each required outcome" in instructions, stage == "code_review")
                 self.assertEqual("cited limitation" in instructions, stage == "code_review")
                 self.assertEqual("For a confirmed defect" in instructions, stage == "code_review")
@@ -349,15 +351,38 @@ class AuthorChecksProtocol(unittest.TestCase):
         item = schema["properties"]["author_checks"]["items"]
         self.assertEqual(set(item["required"]), {"check", "outcome", "detail"})
         self.assertFalse(item["additionalProperties"])
-        result = dict(action="submit", message="Ready", input_options=[], resolved_conflicts=["feature"],
+        result = dict(action="submit", message="Ready", input_options=[], resolved_conflicts=["feature"], review_files=[],
                       author_checks=[dict(check="Unit tests", outcome="failed", detail="One failure"),
                                      dict(check="Integration", outcome="blocked", detail="Missing library")])
         validate_result("implement", result, experiments=False, resolve_conflicts=True)
         with self.assertRaises(Invalid):
             validate_result("implement", dict(result, action="propose_design"), experiments=False, resolve_conflicts=True)
 
+    def test_missing_review_hints_only_exclude_conventional_tests_and_support(self):
+        for kind, paths in {
+            "production": ["testing.py", "docs/test_plan.md", "tests/README.md", "contest/a", "shared/runner.cpp"],
+            "test_support": ["conftest.py", "src/__mocks__/store.js", "test_harness/runner.cpp", "a/testdata/file"],
+            "test": ["tests.py", "test_cli.py", "tests/abc", "unit/foo_ut.cpp", "store.spec.ts", "src/app.test.js", "a_test.go"],
+        }.items():
+            for path in paths:
+                self.assertEqual(default_kind(path.encode()), kind, path)
+
+    def test_review_files_are_private_bounded_implementation_hints(self):
+        self.assertNotIn("review_files", result_schema("code_review")["properties"])
+        result = dict(action="submit", message="Ready", input_options=[],
+                      author_checks=[dict(check="Unit tests", outcome="passed", detail="")])
+        entry = dict(path="tests/a.py", kind="test")
+        validate_result("implement", dict(result, review_files=[entry]), experiments=False)
+        for files in (None, {}, [entry] * 1001, [None], [dict(entry, extra=1)], [dict(entry, kind="ignore")],
+                      *([dict(entry, path=path)] for path in ("", 1, "/abs", "a//b", "../b", "a\0b", "x" * 4097))):
+            with self.subTest(files=files), self.assertRaises(Invalid):
+                validate_result("implement", dict(result, review_files=files), experiments=False)
+        with self.assertRaises(Invalid):
+            validate_result("implement", dict(result, action="propose_design", author_checks=[], review_files=[entry]),
+                            experiments=False)
+
     def test_report_requires_explicit_bounded_checks_and_reasons_for_gaps(self):
-        result = dict(action="submit", message="Tests passed", input_options=[])
+        result = dict(action="submit", message="Tests passed", input_options=[], review_files=[])
         check = dict(check="Unit tests", outcome="passed", detail="")
         with self.assertRaises(Invalid):
             validate_result("implement", result, experiments=False)
@@ -377,7 +402,7 @@ class ReviewProtocol(unittest.TestCase):
         self.assertEqual(schema["properties"]["min_hosts"]["minimum"], 1)
         request = {"min_hosts": 1, "labels": [], "deployment": "ydb"}
         response = dict(action="experiment", message="SELECT 1;", pass_condition="one row", input_options=[],
-                        author_checks=[])
+                        author_checks=[], review_files=[])
         validate_result("implement", dict(response, cluster=request), clusters=True)
         validate_result("implement", dict(response, cluster=None), clusters=True)
         for cluster in ({"min_hosts": 2, "labels": []}, dict(request, deployment="podman"),
@@ -412,7 +437,7 @@ class ExperimentProtocol(unittest.TestCase):
     def test_disabled_tasks_reject_agent_experiment_responses(self):
         for stage, response in (
             ("implement", {"action": "experiment", "message": "Run checks", "pass_condition": "They pass",
-                           "input_options": [], "author_checks": []}),
+                           "input_options": [], "author_checks": [], "review_files": []}),
             ("code_review", {"action": "approve", "message": "Approved", "followup_scenario": "Run checks",
                              "pass_condition": "They pass", "open_issues": [], "resolve_issues": [],
                              "dismiss_issues": [], "blocking_issues": [], "input_options": []}),
@@ -425,7 +450,7 @@ class ExperimentProtocol(unittest.TestCase):
 
 class InputProtocol(unittest.TestCase):
     def test_suggested_answers_are_required_only_for_input_requests(self):
-        response = {"action": "input", "message": "Which interface should we support?", "author_checks": []}
+        response = {"action": "input", "message": "Which interface should we support?", "author_checks": [], "review_files": []}
         with self.assertRaises(Invalid):
             validate_result("implement", response, experiments=False)
         for options in ("Keep it", [], ["Keep it"], ["Keep it", " "], ["Keep it", False],
@@ -540,6 +565,88 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("task-diff", **request)
 
+    def test_structured_diff_uses_git_paths_full_totals_and_private_submission_order(self):
+        for name in ("before", "removed", "mode"):
+            (self.repo / name).write_text(name + "\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "Base")
+        task = self.submit("Review")
+        git(self.repo, "switch", task["branch"])
+        unusual = "new \tname\n.py"
+        git(self.repo, "mv", "before", unusual)
+        git(self.repo, "rm", "removed")
+        for path in ("a.py", "test_api.py", "tests/example", "shared", "runner"):
+            (self.repo / path).parent.mkdir(exist_ok=True)
+            (self.repo / path).write_text("one\ntwo\n")
+        (self.repo / "blob").write_bytes(b"\0binary")
+        git(self.repo, "add", ".")
+        git(self.repo, "update-index", "--chmod=+x", "mode")
+        git(self.repo, "commit", "-qm", "Review changes")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        request = dict(task=task["id"], base=task["base"], revision=revision, structured=True)
+        with self.store.db:
+            author = self.store.claim(1)
+            self.store.finish(author, dict(action="input", message="Choose", input_options=["A", "B"]), revision)
+        checkpoint = self.cmd("task-diff", **request)
+        self.assertEqual(checkpoint["totals"]["production"], dict(files=7, added=6, removed=1))
+        self.cmd("reply", task=task["id"], message="A")
+        annotations = [dict(path=path, kind=kind) for path, kind in [
+            ("removed", "test"), ("runner", "test_support"), ("shared", "production"),
+            ("unknown-private", "test"), ("shared", "test"), (unusual, "test"), ("test_api.py", "production")]]
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready", review_files=annotations,
+                              author_checks=[dict(check="Check", outcome="passed", detail="")]), revision)
+            reviewer = self.store.claim(1)
+            context = self.store.context(reviewer)
+        for payload in (self.cmd("show", task=task["id"]), context, self.store.chat(task["id"]), self.cmd("jobs")):
+            self.assertNotIn("review_files", json.dumps(payload))
+            self.assertNotIn("unknown-private", json.dumps(payload))
+        result = self.cmd("task-diff", **request)
+        self.assertNotIn("unknown-private", json.dumps(result))
+        self.assertEqual(result["totals"], dict(all=dict(files=9, added=10, removed=1),
+                                               production=dict(files=5, added=6, removed=0)))
+        self.assertFalse(result["truncated"])
+        expected = ["shared", "test_api.py", "a.py", "blob", "mode", "removed", "runner", "before", "tests/example"]
+        for file, path in zip(result["files"], expected, strict=True):
+            self.assertIn("a/" + path, file["diff"].splitlines()[0])
+        self.assertEqual([file["kind"] for file in result["files"]], ["production"] * 5 + [
+            "test", "test_support", "test", "test"])
+        with patch("zavod.service.TASK_DIFF_LIMIT", 40):
+            short = self.cmd("task-diff", **request)
+        self.assertEqual(short["totals"], result["totals"])
+        self.assertEqual(short["files"], [dict(kind="production", diff=result["files"][0]["diff"][:40], clipped=True)])
+        self.assertTrue(short["truncated"])
+
+        # A later submission can correct the reading order without creating a commit.
+        self.cmd("issue", task=task["id"], message="Recheck the file list")
+        with self.store.db:
+            self.store.finish(reviewer, dict(action="approve", message="Checked"), revision)
+            self.store.finish(self.store.claim(1), dict(action="submit", message="No change", review_files=[]), revision)
+        self.assertEqual(self.cmd("task-diff", **request), checkpoint)
+
+    def test_unmatched_diff_sections_keep_original_patch_and_full_totals(self):
+        (self.repo / "file").write_text("old\n")
+        (self.repo / "test_api.py").write_text("before\n")
+        git(self.repo, "add", "file", "test_api.py")
+        git(self.repo, "commit", "-qm", "Base")
+        task = self.submit("Type change")
+        (self.repo / "file").unlink()
+        (self.repo / "file").symlink_to("target")
+        (self.repo / "test_api.py").write_text("after\nmore\n")
+        git(self.repo, "commit", "-qam", "Replace file with symlink")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+        request = dict(task=task["id"], base=task["base"], revision=revision)
+        totals = dict(all=dict(files=2, added=3, removed=2), production=dict(files=1, added=1, removed=1))
+        original = self.cmd("task-diff", **request)
+        self.assertEqual(original["diff"].count("diff --git "), 3)
+        self.assertEqual(self.cmd("task-diff", structured=True, **request),
+                         dict(original, unclassified=True, totals=totals))
+        with patch("zavod.service.TASK_DIFF_LIMIT", 40):
+            self.assertEqual(self.cmd("task-diff", structured=True, **request),
+                             dict(diff=original["diff"][:40], truncated=True, unclassified=True, totals=totals))
+
     def test_task_diff_keeps_non_utf8_review_paths_distinct(self):
         task = self.submit("Review filenames")
         # Build the tree directly so the host filesystem need not support these names.
@@ -553,6 +660,9 @@ class Harness(unittest.TestCase):
         diff = self.cmd("task-diff", task=task["id"], base=task["base"], revision=revision)["diff"]
         paths = [line[4:] for line in diff.split("\n") if line.startswith("+++ ")]
         self.assertCountEqual(paths, [r"b/file\xfe", r"b/file\xff", r'"b/file\\xfe"', "b/file\ufffd"])
+        result = self.cmd("task-diff", task=task["id"], base=task["base"], revision=revision, structured=True)
+        self.assertEqual(len(result["files"]), 4)
+        self.assertEqual("".join(file["diff"] for file in result["files"]), diff)
 
     def test_review_line_records_the_selected_side_and_rejects_an_outdated_comparison(self):
         task = self.submit("Review a line")
@@ -5260,6 +5370,8 @@ with patch('zavod.repositories.prepare_ref_update', side_effect=interrupt):
         self.assertFalse(resolved["experiments"])
         self.assertEqual(resolved["base"], target)
         review = resolved["turns"][-1]
+        self.assertEqual(self.store.review_files(resolved), [dict(path="feature", kind="production")])
+        self.assertEqual(self.store.review_files(dict(resolved, base=task["base"])), [])
         self.assertEqual(resolved["author_report"], {
             "turn": job["id"], "revision": git(worktree, "rev-parse", "HEAD"),
             "checks": [{"check": "Inspect merge", "outcome": "passed", "detail": ""}]})
@@ -11282,6 +11394,8 @@ signal.pause()
                          [("implement", 1), ("code_review", 1)])
         self.assertEqual(revision, state["turns"][1]["revision"])
         self.assertNotEqual(author["revision"], revision)
+        self.assertEqual(self.store.review_files(state), [dict(path="feature", kind="production")])
+        self.assertEqual(self.store.review_files(dict(state, revision=author["revision"])), [])
         self.assertEqual(state["author_report"], {
             "turn": author["id"], "revision": revision, "checks": [
                 {"check": "Inspect feature", "outcome": "passed", "detail": ""},
@@ -12144,6 +12258,12 @@ signal.pause()
         draft = self.cmd("draft", repo="other", title="Separate draft")
 
         listed, other = self.service.view({"page": "tasks", "task": draft["id"]})["tasks"]
+        inbox = {"page": "tasks", "prefer_attention": True}
+        self.assertEqual(self.service.view(inbox)["detail"]["id"], task)
+        self.assertEqual(self.service.view({**inbox, "repo": "other"})["detail"]["id"], draft["id"])
+        self.assertEqual(self.service.view({**inbox, "exact_task": True, "task": draft["id"]})["detail"]["id"],
+                         draft["id"])
+        self.assertEqual(self.service.view({"page": "tasks"})["detail"]["id"], draft["id"])
         self.assertEqual((other["id"], other["turn_summary"]), (draft["id"], []))
         self.assertEqual(self.service.view({"page": "tasks", "repo": "source"})["tasks"], [listed])
         self.assertEqual((listed["id"], listed["state"], listed["waiting_input"]), (task, "active", 1))
@@ -12154,7 +12274,9 @@ signal.pause()
             {"stage": "help", "status": "queued", "count": 2},
         ])
         self.cmd("reply", task=task, job=review["id"], attempt=review["attempts"], message="A")
+        self.assertEqual(self.service.view(inbox)["detail"]["id"], task)
         self.cmd("retry", job=failed["id"])
+        self.assertEqual(self.service.view(inbox)["detail"]["id"], draft["id"])
         retried, = self.cmd("list", repo="source")
         self.assertEqual(retried["waiting_input"], 0)
         self.assertEqual(retried["turn_summary"], [

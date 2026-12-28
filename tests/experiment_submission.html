@@ -62,7 +62,16 @@ async function exercise(markup, width) {
   const save = find("#save");
   const alert = find("#form-error");
   const values = () => JSON.stringify([...new win.FormData(form)]);
-  const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+  // Reading a Response body may take more than one event loop turn.
+  function settled(target = save) {
+    return new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(target, target === save ? {attributeFilter: ["disabled"]} : {childList: true});
+    });
+  }
   const open = () => find('[data-action="experiment"]').click();
   const close = () => find('.dialog-foot [data-action="close"]').click();
   const network = "Network error <offline> " + "x".repeat(900);
@@ -133,7 +142,7 @@ async function exercise(markup, width) {
       // A newer snapshot must not change the identity of the submitted experiment.
       await refresh({...task, revision: "newer"});
       finish();
-      await tick();
+      await settled();
       const link = alert.querySelector("a");
       function checkRecovery() {
         check(dialog.open && !save.disabled && values() === entered, "Lost form values or controls");
@@ -169,7 +178,7 @@ async function exercise(markup, width) {
     context = `${target} rejection`;
     const entered = start();
     submission.resolve({ok: false, status: 400, json: () => ({error: rejection})});
-    await tick();
+    await settled();
     check(dialog.open && alert.textContent === rejection && values() === entered && !save.disabled && requests.length === actions,
       "Server rejection changed");
     close();
@@ -178,7 +187,7 @@ async function exercise(markup, width) {
     start();
     await refresh({...task, revision: "newer"});
     submission.resolve(ok({...task, title: "Test \uFFFD", state: ydb ? "merged" : "delivered"}));
-    await tick();
+    await settled();
     check(!dialog.open && !alert.textContent, "Valid response did not close the dialog");
     await refresh();
     check(requests.length === actions, "Extra request after success");
@@ -189,7 +198,7 @@ async function exercise(markup, width) {
     open();
     const focused = doc.activeElement;
     submission.reject(new TypeError("Late failure"));
-    await tick();
+    await settled(find("#experiment-warnings"));
     await refresh();
     check(dialog.open && !alert.textContent && doc.activeElement === focused && !save.disabled, "Changed a newer form");
     close();

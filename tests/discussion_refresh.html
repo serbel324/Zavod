@@ -265,7 +265,7 @@ async function exercise(width, markup) {
   await refresh(queueTasks);
   const queue = () => doc.querySelector(".queue");
   const queueRow = () => queue().querySelector('[data-task="10"]');
-  doc.querySelector("#task-queue > summary").click();
+  if (!doc.querySelector("#task-queue").open) doc.querySelector("#task-queue > summary").click();
   queueRow().scrollIntoView({block: "nearest"});
   queueRow().focus({preventScroll: true});
   const queueTop = queue().scrollTop;

@@ -16,6 +16,7 @@ from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
+from .review_diff import decode_task_diff, review_preview
 from .runner import AgentExit, Control, Interrupted
 from .server_info import ApiActivity, server_info
 from .ssh_hosts import HostMonitor, host_key
@@ -32,16 +33,6 @@ TASK_DIFF_LIMIT = 512 * 1024
 
 class ShuttingDown(Invalid):
     pass
-
-
-def decode_task_diff(patch):
-    # Git escapes literal backslashes even with quotePath=false, so \xNN escapes
-    # distinguish invalid filename bytes without changing UTF-8 paths or hunk text.
-    files = []
-    for change in patch.split(b"\ndiff --git "):
-        header, marker, hunks = change.partition(b"\n@@ ")
-        files.append(header.decode(errors="backslashreplace") + (marker + hunks).decode(errors="replace"))
-    return "\ndiff --git ".join(files)
 
 
 def merge_ref_git(checkout, *args, **options):
@@ -231,14 +222,20 @@ class Service:
             if data.get("base") != task["base"] or data.get("revision") != task["revision"]:
                 raise Invalid("The task comparison has changed. Refresh the task.")
 
+            structured = data.get("structured") is True
+            annotations = self.store.review_files(task) if structured else []
+
         # Compare the saved commits outside the scheduler lock. Neither checkout needs to be clean.
         run_git = guarded_local_git()
         checkout = self.workspace.checkout(task["repository"], run_git)
         with tempfile.NamedTemporaryFile() as output:
-            run_git(checkout, "-c", "core.quotePath=false", "diff", "--src-prefix=a/", "--dst-prefix=b/",
+            options = ("--numstat", "-z", "--patch") if structured else ()
+            run_git(checkout, "-c", "core.quotePath=false", "diff", *options, "--src-prefix=a/", "--dst-prefix=b/",
                     "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative", "--full-index",
                     "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
                     task["base"], task["revision"], "--")
+            if structured:
+                return review_preview(output, annotations, TASK_DIFF_LIMIT)
             patch = output.read(TASK_DIFF_LIMIT + 1)
         return {"diff": decode_task_diff(patch[:TASK_DIFF_LIMIT]), "truncated": len(patch) > TASK_DIFF_LIMIT}
 
@@ -1129,6 +1126,9 @@ class Service:
                 exact_task = data.get("exact_task", False)
                 if type(exact_task) is not bool:
                     raise Invalid("exact_task must be a boolean")
+                prefer_attention = data.get("prefer_attention", False)
+                if type(prefer_attention) is not bool:
+                    raise Invalid("prefer_attention must be a boolean")
                 if page == "tasks" and exact_task:
                     # A permalink identifies a task independently of the visible queue.
                     if task_id is not None and not self.store.rows(
@@ -1136,6 +1136,11 @@ class Service:
                         # Older servers can return empty detail just because the filtered queue is empty.
                         missing_task = task_id
                         task_id = None
+                elif page == "tasks" and prefer_attention and task_id is None and tasks:
+                    # Select from the same snapshot as the sidebar, without loading every task's history.
+                    task_id = next((task["id"] for task in reversed(tasks)
+                                    if any(group["status"] in ("failed", "waiting_input")
+                                           for group in task["turn_summary"])), tasks[-1]["id"])
                 elif not any(task["id"] == task_id for task in tasks):
                     task_id = tasks[-1]["id"] if tasks else None
                 if task_id is not None:
