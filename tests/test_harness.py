@@ -795,6 +795,84 @@ class Harness(unittest.TestCase):
         self.assertEqual(int(response_headers.split()[1]), status, response)
         return json.loads(response)
 
+    def test_dashboard_runtime_samples_and_restart(self):
+        self.cmd("remove-repo", repo=str(self.repo))
+        first = self.post("view", page="dashboard")
+        runtime = first["dashboard"]["runtime"]
+        self.assertEqual((runtime["requests"], runtime["mean_command_ms"]), (0, None))
+        self.assertEqual((first["repositories"], first["dashboard"]["tasks"], first["dashboard"]["turns"]),
+                         ([], {}, {}))
+        version = first["version"]
+        with patch("zavod.server.monotonic", side_effect=[10, 30, 30, 30.25, 31, 31.5]):
+            self.post("view", 401, headers={"Authorization": "Bearer invalid"}, page="dashboard")
+            self.post("repos")
+            self.post("unknown", 400)
+        with (patch.object(self.service.changed, "wait_for", return_value=False) as wait,
+              patch.object(self.store, "dashboard", side_effect=AssertionError),
+              patch.object(self.service.scheduler, "is_alive", return_value=True),
+              patch("zavod.server_info.monotonic", return_value=self.service.api_activity.started + 65)):
+            sample = self.post("view", page="dashboard", after=version)
+            wait.assert_called_once()
+            self.assertEqual(sample, {"version": version, "dashboard": {"runtime": {
+                "requests": 4, "2xx": 2, "4xx": 2, "5xx": 0, "mean_command_ms": 375,
+                "uptime_seconds": 65, "scheduler_alive": True}}})
+            self.assertEqual(self.post("view", after=version), {"version": version})
+        self.cmd("add-repo", path=str(self.repo))
+        self.cmd("draft", title="Retained")
+        before = self.post("view", page="dashboard", after=version)
+        self.close_store()
+        self.open_store()
+        after = self.post("view", page="dashboard", after=before["version"])
+        self.assertNotEqual(before["version"], after["version"])
+        self.assertEqual(after["dashboard"]["tasks"], {"draft": 1})
+        self.assertEqual(after["dashboard"]["runtime"]["requests"], 0)
+
+    def test_dashboard_concurrent_responses_do_not_wake_viewers(self):
+        version = self.service.version("dashboard")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda _: self.post("repos"), range(100)))
+        with (patch.object(self.service, "command", side_effect=RuntimeError),
+              patch.object(Handler, "log_error"), self.assertRaises(RuntimeError)):
+            self.post("repos")
+        sample = self.post("view", page="dashboard")
+        self.assertEqual(sample["version"], version)
+        runtime = sample["dashboard"]["runtime"]
+        self.assertEqual((runtime["requests"], runtime["2xx"], runtime["5xx"]), (101, 100, 1))
+
+    def test_dashboard_global_history_and_experiment_capacity(self):
+        task = self.submit("Work")["id"]
+        self.cmd("helper", message="Taskless")
+        with self.store.db:
+            self.store.claim(1)
+            self.store.enqueue(task, "experiment", cluster=dict(deployment="ydb", min_hosts=1, labels=[]))
+            self.store.enqueue(task, "experiment")
+            self.store.db.execute("UPDATE jobs SET retry_at=? WHERE stage='experiment'", (time() + 600,))
+        self.cmd("remove-repo", repo=str(self.repo))
+        self.cmd("config", allow_local_builds=False)
+        self.cmd("halt")
+        self.service.active = {1: (dict(stage="experiment"), None), 2: (dict(stage="experiment", cluster={}), None)}
+        with (patch.object(self.store, "command", side_effect=AssertionError),
+              patch.object(self.store, "chat", side_effect=AssertionError),
+              patch.object(self.service, "cluster_snapshot", side_effect=AssertionError),
+              patch("subprocess.run", side_effect=AssertionError)):
+            snapshot = self.service.view(dict(page="dashboard", repo="ignored", task=task))
+        self.service.active.clear()
+        dashboard = snapshot["dashboard"]
+        self.assertEqual((snapshot["tasks"], snapshot["detail"], snapshot["jobs"], snapshot["repositories"]),
+                         ([], None, [], []))
+        self.assertEqual(snapshot["counts"], dict(queued=3, waiting=0))
+        self.assertTrue(snapshot["config"]["halted"])
+        self.assertEqual((snapshot["active"], snapshot["build_slots"], dashboard["effective_build_slots"]), (2, 1, 0))
+        self.assertEqual((snapshot["config"]["active_experiments"], dashboard["active_distributed"]), (2, 1))
+        self.assertEqual((snapshot["config"]["queued_experiments"], dashboard["queued_distributed"]), (2, 1))
+        self.assertEqual(dashboard["tasks"], {"active": 1})
+        self.assertEqual(dashboard["turns"], dict(running=1, queued=3))
+        self.assertEqual(dashboard["stages"], {"implement": {"running": 1}, "help": {"queued": 1},
+                                               "experiment": {"queued": 2}})
+        self.cmd("delete", task=task)
+        updated = self.service.view(dict(page="dashboard", after=snapshot["version"]))["dashboard"]
+        self.assertEqual((updated["tasks"], updated["stages"]), ({}, {"help": {"queued": 1}}))
+
     def test_legacy_browser_edit_after_restart_cannot_overwrite_a_newer_draft(self):
         task = self.post("draft", title="Parser", criteria="Original")["id"]
         self.close_store()
@@ -12081,9 +12159,15 @@ signal.pause()
         failure = self.cmd("show", task=failed)["turns"][0]
         self.assertEqual(failure["status"], "failed")
         self.assertIn("simulated failure", failure["error"])
+        dashboard = self.service.view({"page": "dashboard"})
+        self.assertTrue(dashboard["dashboard"]["runtime"]["scheduler_alive"])
+        self.assertEqual(dashboard["dashboard"]["turns"], dict(waiting_input=1, failed=1))
         self.cmd("retry", job=failure["id"])
         self.cmd("reply", task=question, job=turn["id"], attempt=turn["attempts"], message="use blue")
         self.wait_idle()
+        updated = self.service.view(dict(page="dashboard", after=dashboard["version"]))["dashboard"]
+        self.assertEqual(updated["tasks"], {"delivered": 2})
+        self.assertEqual(updated["stages"]["implement"], {"done": 2})
         for task in (question, failed):
             self.assertEqual(self.cmd("show", task=task)["state"], "delivered")
         self.assertIsNone(self.cmd("show", task=question)["turns"][0]["input_request"])

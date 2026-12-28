@@ -17,7 +17,7 @@ from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
 from .runner import AgentExit, Control, Interrupted
-from .server_info import server_info
+from .server_info import ApiActivity, server_info
 from .ssh_hosts import HostMonitor, host_key
 from .workspace import alternate_task_branch, git, local_branches
 
@@ -58,6 +58,7 @@ class Service:
         self.runner = runner
         self.workspace = workspace
         self.build_slots = build_slots
+        self.api_activity = ApiActivity()
         self.server_info = server_info()
         self.instance = store.config()["instance"]
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
@@ -1011,10 +1012,14 @@ class Service:
                 "SELECT count(*) AS queued FROM jobs WHERE stage='experiment' AND status='queued'")["queued"],
         }
 
-    def host_view(self, page, experiments):
+    def distributed_experiments(self):
         active = sum("cluster" in job for job, _ in self.active.values())
         queued = self.store.one(
             "SELECT count(*) AS queued FROM jobs WHERE cluster IS NOT NULL AND status='queued'")["queued"]
+        return active, queued
+
+    def host_view(self, page, experiments):
+        active, queued = self.distributed_experiments()
         if page == "build-hosts":
             builders = self.build_hosts.snapshot()
             for host in builders:
@@ -1078,12 +1083,17 @@ class Service:
             if self.closing:
                 raise ShuttingDown("Server is shutting down")
             version = self.version(page)
+            if page == "dashboard":
+                runtime = self.api_activity.snapshot()
+                runtime["scheduler_alive"] = self.scheduler.is_alive()
+                if version == data.get("after"):
+                    return {"version": version, "dashboard": {"runtime": runtime}}
             if version == data.get("after"):
                 return {"version": version}
             experiments = self.experiment_status()
             config = self.store.config() | self.server_info | experiments
             repository = None
-            if data.get("repo") is not None:
+            if page != "dashboard" and data.get("repo") is not None:
                 selector = nonempty(data["repo"], "repo")
                 # Another client may unregister the checkout while a filtered view is open.
                 if not self.store.rows("SELECT 1 FROM repositories WHERE path=? AND registered=0", selector):
@@ -1093,7 +1103,15 @@ class Service:
             detail = None
             missing_task = None
             host_info = {"build_slots": self.build_slots}
-            if page in ("build-hosts", "clusters"):
+            if page == "dashboard":
+                active, queued = self.distributed_experiments()
+                dashboard = self.store.dashboard()
+                dashboard.update(runtime=runtime, effective_build_slots=self.effective_build_slots(config),
+                                 active_distributed=active, queued_distributed=queued)
+                host_info["dashboard"] = dashboard
+                counts = {"queued": dashboard["turns"].get("queued", 0),
+                          "waiting": dashboard["turns"].get("waiting_input", 0)}
+            elif page in ("build-hosts", "clusters"):
                 host_info.update(self.host_view(page, experiments))
             else:
                 tasks = self.store.command("list", {**scope, "include_merged": data.get("include_merged", False)},
@@ -1119,14 +1137,16 @@ class Service:
             self.describe_clusters(jobs)
             if detail:
                 self.describe_clusters(detail["turns"])
+            if page != "dashboard":
+                counts = self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
+                                           count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
+                                           WHERE (? IS NULL OR repository=?)""", repository, repository)
             return {"version": version, "tasks": tasks, "detail": detail, "config": config,
                     "missing_task": missing_task,
                     "repositories": self.store.repositories(), "repo": repository,
                     "repository_version": self.repository_version,
                     "repository_versions": dict(self.repository_versions),
-                    "counts": self.store.one("""SELECT count(*) FILTER (WHERE status='queued') AS queued,
-                                                count(*) FILTER (WHERE status='waiting_input') AS waiting FROM jobs
-                                                WHERE (? IS NULL OR repository=?)""", repository, repository),
+                    "counts": counts,
                     "active": len(self.active),
                     "thread": self.store.chat(detail["id"]) if page == "tasks" and detail else [],
                     "helper": self.store.chat(None) if page == "helper" else [],
@@ -1142,6 +1162,7 @@ class Service:
                     # A turn can be requeued before its worker releases its control and slots.
                     checked_at = time()
                     active_stages = [job["stage"] for job, _ in self.active.values() if not job.get("cluster")]
+                    before_claim = self.store.db.total_changes
                     with self.store.db:
                         job = self.store.claim(self.effective_build_slots(config), active_stages,
                                                deleting=self.deleting, active_ids=self.active, config=config,
@@ -1153,6 +1174,10 @@ class Service:
                                          name=f"turn-{job['id']}").start()
                         self.notify()
                         continue
+                    # An expired Prorab batch can enqueue a submission even when
+                    # the autonomous limit prevents claiming it on this wake.
+                    if self.store.db.total_changes != before_claim:
+                        self.notify()
                     retry_at = self.store.next_retry_at(deleting=self.deleting, active_ids=self.active, after=checked_at)
                     deadlines = [due for due in (retry_at, prorab.next_wake(self.store, checked_at)) if due is not None]
                     if deadlines:

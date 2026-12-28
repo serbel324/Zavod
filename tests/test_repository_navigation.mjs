@@ -4525,3 +4525,87 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
   await refresh();
   assertTaskDetail(workspace, task.title, "overview");
 });
+
+test("Dashboard shows global state, samples runtime in place and reconnects across restarts", async () => {
+  const html = readFileSync(new URL("../zavod/web/index.html", import.meta.url), "utf8");
+  for (const selector of ['class="workspace-nav"', 'id="workspace-menu"']) {
+    assert.match(html.split(selector)[1].split("</nav>")[0], /<button type="button" data-page="dashboard">/);
+  }
+  const repo = "/source";
+  const {element, views, requests, timers, clickButton, renderView, history, document} = mockWorkspace([repo]);
+  assert.equal(views.at(-1).request.page, "tasks");
+  await renderView();
+  await clickButton({page: "turns"});
+  await renderView();
+  element("#repo-filter").listeners.get("change")({target: {value: repo}});
+  await renderView();
+  await clickButton({page: "dashboard"});
+  assert.equal(views.at(-1).request.repo, null);
+  const config = {parallelism: 4, halted: 1, allow_local_builds: false, active_experiments: 3, queued_experiments: 7,
+    server_started_at: "2026-03-10T09:30:45+00:00", server_revision: "a".repeat(40)};
+  const runtime = {uptime_seconds: 90061, scheduler_alive: true, requests: 12, "2xx": 10, "4xx": 1, "5xx": 1,
+    mean_command_ms: 2.25};
+  const dashboard = {runtime, effective_build_slots: 0, active_distributed: 2, queued_distributed: 3, manual_cleanup: 2,
+    tasks: {draft: 3, merged: 4}, turns: {waiting_input: 1, failed: 2, done: 9},
+    stages: {code_review: {failed: 2, done: 9}, human_code_review: {waiting_input: 1}}};
+  await renderView(undefined, [repo], {config, dashboard, active: 3, build_slots: 2});
+  const content = element("#content");
+  assert.equal(element("#page-title").textContent, "Dashboard");
+  assert.equal(element("#scope-label").hidden, true);
+  assert.match(content.innerHTML, /Halted/);
+  assert.match(content.innerHTML, /0 effective · 2 configured/);
+  assert.match(content.innerHTML, /Local<\/th><td>1<\/td>\s*<td>4<\/td>/);
+  assert.match(content.innerHTML, /Distributed<\/th><td>2<\/td><td>3<\/td>/);
+  assert.match(content.innerHTML, /Tasks<strong>7<\/strong>/);
+  assert.match(content.innerHTML, /Code review<\/th>(<td>0<\/td>){3}<td>2<\/td><td>9<\/td>/);
+  for (const page of ["turns", "clusters", "build-hosts"]) assert.ok(content.innerHTML.includes(`data-page="${page}"`));
+  assert.equal(element("#uptime").textContent, "1d 01:01:01");
+  assert.equal(element("#scheduler-thread").textContent, "Alive");
+  assert.equal(element("#api-mean").textContent, "2.3 ms");
+  const link = {dataset: {page: "clusters", dashboardLink: ""}};
+  document.activeElement = link;
+  const originalQuery = content.querySelector;
+  content.querySelector = selector => selector === '[data-page="clusters"]' ? element("#content clusters") : originalQuery(selector);
+  await renderView(undefined, [repo], {config, dashboard, active: 3, build_slots: 2});
+  assert.equal(document.activeElement, element("#content clusters"));
+  content.querySelector = originalQuery;
+  const poll = views.at(-1);
+  const version = poll.request.after;
+  assert.ok(version);
+  const marker = element("#content marker");
+  poll.resolve({ok: true, json: () => ({version, dashboard: {runtime: {...runtime, requests: 13, scheduler_alive: false}}})});
+  await setImmediate();
+  assert.equal(element("#content marker"), marker);
+  assert.equal(element("#api-requests").textContent, 13);
+  assert.equal(element("#scheduler-thread").textContent, "Stopped");
+  assert.equal(views.at(-1).request.after, version);
+  // Only the existing quota footer can request data outside the view.
+  assert.deepEqual(requests.filter(path => path !== "/api/view"), ["/api/provider-quotas"]);
+
+  views.at(-1).reject(new Error("Disconnected"));
+  await setImmediate();
+  assert.match(element("#notice").textContent, /Reconnecting/);
+  timers.shift().callback();
+  await setImmediate();
+  assert.equal(views.at(-1).request.page, "dashboard");
+  await renderView(undefined, [], {build_slots: 0,
+    config: {...config, server_revision: null, active_experiments: 0, queued_experiments: 0},
+    dashboard: {tasks: {}, turns: {}, stages: {}, manual_cleanup: 0, effective_build_slots: 0,
+      active_distributed: 0, queued_distributed: 0, runtime: {...runtime, requests: 0, mean_command_ms: null}}});
+  assert.equal(element("#notice").hidden, true);
+  assert.equal(element("#api-mean").textContent, "Unavailable");
+  assert.match(content.innerHTML, /No turns yet/);
+  assert.doesNotMatch(content.innerHTML, /NaN|Infinity|undefined|max="0"/);
+  const stale = views.at(-1);
+  await clickButton({page: "turns", dashboardLink: ""});
+  assert.equal(views.at(-1).request.repo, null);
+  await renderView();
+  stale.resolve({ok: true, json: () => ({version, dashboard: {runtime}})});
+  await setImmediate();
+  assert.equal(element("#page-title").textContent, "Turns");
+  assert.equal(element("#api-requests").textContent, 0);
+  history.back();
+  assert.equal(views.at(-1).request.page, "dashboard");
+  await renderView();
+  assert.match(content.innerHTML, /Restart the server/);
+});

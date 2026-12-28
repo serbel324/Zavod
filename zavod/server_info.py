@@ -4,9 +4,35 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
+from time import monotonic
 
 from .protocol import Invalid
 from .workspace import git
+
+
+class ApiActivity:
+    """Process-local totals. Recording a response must never wake view polls."""
+
+    def __init__(self):
+        self.started = monotonic()
+        self.lock = threading.Lock()
+        self.responses = {"2xx": 0, "4xx": 0, "5xx": 0}
+        self.commands = 0
+        self.elapsed = 0.0
+
+    def record(self, code, duration):
+        with self.lock:
+            self.responses[f"{code // 100}xx"] += 1
+            if duration is not None:
+                self.commands += 1
+                self.elapsed += duration
+
+    def snapshot(self):
+        with self.lock:
+            return {"uptime_seconds": int(monotonic() - self.started),
+                    "requests": sum(self.responses.values()), **self.responses,
+                    "mean_command_ms": self.elapsed * 1000 / self.commands if self.commands else None}
 
 
 def startup_revision():

@@ -11,6 +11,7 @@ import re
 import secrets
 import signal
 import sys
+from time import monotonic
 
 from .protocol import DRAFT_FIELDS, Invalid
 from .runner import Runner
@@ -73,6 +74,16 @@ class ApiServer(ThreadingHTTPServer):
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 15
+    command_started = None
+
+    def send_response(self, code, message=None):
+        if getattr(self, "path", "").startswith("/api/"):
+            # Include rejected requests, but never mix long polls into command latency.
+            duration = None
+            if self.command_started is not None and self.path != "/api/view":
+                duration = monotonic() - self.command_started
+            self.server.service.api_activity.record(code, duration)
+        super().send_response(code, message)
 
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
@@ -110,6 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             pass  # The browser can leave an outstanding long poll during navigation.
 
     def do_POST(self):
+        self.command_started = monotonic()
         auth = self.headers.get("Authorization", "").encode()
         if not hmac.compare_digest(auth, f"Bearer {self.server.token}".encode()):
             self.respond(401, {"error": "Valid bearer token required"})

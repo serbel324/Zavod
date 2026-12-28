@@ -398,6 +398,24 @@ class ProrabTest(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.command("schedule", finding=1, version=1)
 
+    def test_expired_release_notifies_dashboard_even_without_a_claim(self):
+        self.service.command("config", dict(limit=2, prorab_limit=1))
+        self.enable(submit=True, release_size=2, release_wait=10)
+        self.plan(answer("submit", finding=FINDING))
+        self.command("run")
+        busy = self.claim()
+        self.service.active[busy["id"]] = (busy, Control())
+        before = self.service.view({"page": "dashboard"})
+        self.now += 10
+        # Stop after dispatch reaches its first idle wait with one free worker.
+        with patch.object(self.service.changed, "wait", side_effect=StopIteration), self.assertRaises(StopIteration):
+            self.service.dispatch()
+        after = self.service.view({"page": "dashboard"})
+        self.assertNotEqual(after["version"], before["version"])
+        self.assertEqual(after["active"], 1)
+        self.assertEqual(after["dashboard"]["tasks"], {"draft": 1})
+        self.assertEqual(after["dashboard"]["stages"]["prorab_submit"], {"queued": 1})
+
     def test_expired_release_progresses_on_task_deletion_without_planning(self):
         self.enable(submit=True, release_size=2, release_wait=10)
         self.plan(answer("propose", finding=FINDING))
