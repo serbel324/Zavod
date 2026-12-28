@@ -131,6 +131,11 @@ class Store:
                 human_design_review INTEGER NOT NULL DEFAULT 0,
                 human_code_review INTEGER NOT NULL DEFAULT 0
             );
+            CREATE TABLE IF NOT EXISTS review_files (
+                task INTEGER NOT NULL REFERENCES tasks ON DELETE CASCADE,
+                base TEXT NOT NULL, revision TEXT NOT NULL, files TEXT NOT NULL,
+                PRIMARY KEY(task, base, revision)
+            );
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY, task INTEGER REFERENCES tasks, stage TEXT NOT NULL,
                 revision TEXT, request TEXT NOT NULL DEFAULT '', pass_condition TEXT NOT NULL DEFAULT '',
@@ -892,6 +897,11 @@ class Store:
     def job(self, job_id):
         return load_turn(self.one("SELECT * FROM jobs WHERE id=?", job_id))
 
+    def review_files(self, task):
+        row = self.db.execute("SELECT files FROM review_files WHERE task=? AND base=? AND revision=?",
+                              (task["id"], task["base"], task["revision"])).fetchone()
+        return json.loads(row["files"]) if row else []
+
     def latest_author_report(self, task_id):
         # A submission can create a commit (including a merge) after the agent replies.
         row = self.db.execute("""SELECT id,result_revision,author_checks FROM jobs
@@ -1649,6 +1659,11 @@ class Store:
         if job["merge_target"] and action != "input":
             # Review the resolved task against the target it now includes.
             self.db.execute("UPDATE tasks SET base=? WHERE id=?", (job["merge_target"], task))
+        if stage == "implement" and action == "submit":
+            # Use the checkpoint and effective base, including any reconciliation above.
+            self.db.execute("""INSERT OR REPLACE INTO review_files(task,base,revision,files)
+                               SELECT id,base,revision,? FROM tasks WHERE id=?""",
+                            (json.dumps(result.get("review_files", [])), task))
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",

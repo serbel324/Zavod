@@ -12,8 +12,8 @@ import threading
 from .codex_rpc import query_codex
 from .guard import guarded_command
 from .models import active_profile, printable_choice, read_config, valid_model_id
-from .protocol import (ACTIONS, MAX_CHECK_DETAIL, MAX_CHECK_NAME, MAX_CHECKS, ROLES, Invalid, result_schema,
-                       validate_result)
+from .protocol import (ACTIONS, MAX_CHECK_DETAIL, MAX_CHECK_NAME, MAX_CHECKS, MAX_REVIEW_FILES, ROLES, Invalid,
+                       result_schema, validate_result)
 from .workspace import git
 
 
@@ -62,6 +62,13 @@ DIRECTIONS = {
         "Use blocked for an unmet prerequisite and omitted for a skipped check. Put the reason in the detail field "
         f"(up to {MAX_CHECK_DETAIL} characters, empty allowed for completed checks). If nothing ran, report why. "
         "Keep scheduled experiment results separate. For other actions leave author_checks empty.\n\n"
+        "On every submit, including rework, list the entire task diff against turn.merge_target or task.base "
+        f"in review_files (up to {MAX_REVIEW_FILES} files). Use exact repository-relative paths, destinations for "
+        "renames and original paths for deletions. Order interfaces and contracts first, then core behavior, "
+        "integration, test infrastructure and tests. Use kind test for tests and test_support for dedicated "
+        "fixtures, mocks, runners and test-only build files. Use production for everything else, including "
+        "shared, mixed-purpose or uncertain files and documentation. Keep this markup private to Zavod, out of "
+        "messages, repository files, commits and PRs. For other actions leave review_files empty.\n\n"
         "If your change involves a delayed or concurrent write, trace the resource, revision, or value "
         "the user acted on through to the write and its recorded result. Before handoff, walk through "
         "one plausible intervening change. Check that the write respects the user's intent and the "

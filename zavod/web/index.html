@@ -8,6 +8,7 @@
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="preload" href="/fonts/barlow-condensed-800.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/app.css">
+  <script defer src="/highlight.min.js"></script>
   <script defer src="/app.js"></script>
 </head>
 <body>
@@ -53,6 +54,7 @@
         <button type="button" data-repository-page="prorab">Prorab</button>
       </nav>
       <nav class="workspace-nav" aria-label="Workspace">
+        <button type="button" data-page="tasks" id="return-to-tasks">Tasks</button>
         <button type="button" data-page="dashboard">
           <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M3 3h7v10H3zM14 3h7v6h-7zM3 17h7v4H3zM14 13h7v8h-7z"/>
@@ -65,18 +67,6 @@
           </svg>
           Turns
         </button>
-        <button type="button" data-page="build-hosts">
-          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h.5M7 17h.5"/>
-          </svg>
-          Build Hosts
-        </button>
-        <button type="button" data-page="clusters">
-          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M9 3h6v6H9zM3 15h6v6H3zM15 15h6v6h-6zM12 9v3M6 15v-3h12v3"/>
-          </svg>
-          Clusters
-        </button>
         <button type="button" data-page="helper">
           <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M4 3h16q1 0 1 1v12q0 1-1 1H9l-6 4V4q0-1 1-1ZM7 8h10M7 12h6"/>
@@ -85,17 +75,20 @@
         </button>
       </nav>
       <details id="workspace-menu" data-popup>
-        <summary aria-label="Workspace menu">
+        <summary aria-label="Operations and workspace menu">
           <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          <span>Operations</span>
         </summary>
         <nav class="menu" aria-label="Workspace actions">
-          <button type="button" data-page="repositories">Repositories</button>
-          <button type="button" data-page="dashboard">Dashboard</button>
-          <button type="button" data-page="turns">Turns</button>
+          <button type="button" class="compact-nav" data-page="tasks">Tasks</button>
+          <button type="button" class="compact-nav" data-page="dashboard">Dashboard</button>
+          <button type="button" class="compact-nav" data-page="turns">Turns</button>
+          <button type="button" class="compact-nav" data-page="helper">Helper</button>
+          <span class="menu-label">Operations</span>
+          <button type="button" data-action="config">Scheduler</button>
           <button type="button" data-page="build-hosts">Build Hosts</button>
           <button type="button" data-page="clusters">Clusters</button>
-          <button type="button" data-page="helper">Helper</button>
-          <button type="button" data-action="config">Scheduler</button>
+          <button type="button" data-page="repositories">Repositories</button>
           <button type="button" data-action="disconnect">Disconnect</button>
         </nav>
       </details>
@@ -130,7 +123,7 @@
       </section>
     </footer>
   </div>
-  <dialog id="dialog">
+  <dialog id="dialog" aria-labelledby="dialog-title">
     <form id="editor">
       <div class="dialog-head"><h2 id="dialog-title"></h2><button class="icon" type="button" aria-label="Close dialog" data-action="close">×</button></div>
       <div id="fields"></div>

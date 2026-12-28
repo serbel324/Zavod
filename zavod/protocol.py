@@ -14,6 +14,8 @@ ROLES = {
 }
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
 CHECK_OUTCOMES = ("passed", "failed", "blocked", "omitted")
+REVIEW_KINDS = ("production", "test", "test_support")
+MAX_REVIEW_FILES = 1000
 MAX_CHECKS = 6
 MAX_CHECK_NAME = 120
 MAX_CHECK_DETAIL = 240
@@ -139,6 +141,10 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
     if "input" in actions:
         fields["input_options"] = {"type": "array", "items": {"type": "string"}}
     if stage == "implement":
+        fields["review_files"] = {"type": "array", "items": {
+            "type": "object", "properties": {
+                "path": {"type": "string"}, "kind": {"type": "string", "enum": list(REVIEW_KINDS)}},
+            "required": ["path", "kind"], "additionalProperties": False}}
         fields["author_checks"] = {"type": "array", "items": {
             "type": "object", "properties": {
                 "check": {"type": "string"},
@@ -192,6 +198,20 @@ def integer(value, name):
     return value
 
 
+def validate_review_files(files, action):
+    if not isinstance(files, list) or len(files) > MAX_REVIEW_FILES:
+        raise Invalid(f"Provide an array of at most {MAX_REVIEW_FILES} review files")
+    if files and action != "submit":
+        raise Invalid("Review files belong to implementation submissions only")
+    for entry in files:
+        if not isinstance(entry, dict) or set(entry) != {"path", "kind"} or entry["kind"] not in REVIEW_KINDS:
+            raise Invalid("Invalid review file")
+        path = entry["path"]
+        if (not isinstance(path, str) or "\0" in path or re.search(r"[\ud800-\udfff]", path)
+                or len(path.encode()) > 4096 or any(part in ("", ".", "..") for part in path.split("/"))):
+            raise Invalid("Expected a repository-relative review path")
+
+
 def validate_author_checks(checks, action):
     if not isinstance(checks, list) or len(checks) > MAX_CHECKS:
         raise Invalid(f"Provide an array of at most {MAX_CHECKS} author checks")
@@ -241,6 +261,7 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
         if action != "experiment" and result["pass_condition"]:
             raise Invalid("Unexpected pass condition")
     if stage == "implement":
+        validate_review_files(result["review_files"], result["action"])
         validate_author_checks(result["author_checks"], result["action"])
     if "input_options" in result:
         options = result["input_options"]

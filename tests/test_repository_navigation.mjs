@@ -5,7 +5,8 @@ import {setImmediate} from "node:timers/promises";
 import test from "node:test";
 import {runInNewContext} from "node:vm";
 
-const source = readFileSync(new URL("../zavod/web/app.js", import.meta.url), "utf8");
+const source = ["highlight.min.js", "app.js"].map(file =>
+  readFileSync(new URL("../zavod/web/" + file, import.meta.url), "utf8")).join("\n");
 
 function browserHistory(initialUrl) {
   const location = new URL(initialUrl);
@@ -40,7 +41,8 @@ function browserHistory(initialUrl) {
     listeners.get("pagehide")?.({persisted: false});
     listeners.clear();
   }
-  return {location, history, followFragment, unload, addEventListener: (type, handler) => listeners.set(type, handler)};
+  return {location, history, followFragment, unload, matchMedia: () => ({matches: false, addEventListener() {}}),
+    addEventListener: (type, handler) => listeners.set(type, handler)};
 }
 
 function taskRow(html, id) {
@@ -95,6 +97,8 @@ function mockWorkspace(repositories, tasks = [], {
     if (!elements.has(selector)) {
       let html = "";
       elements.set(selector, {
+        value: "",
+        style: {},
         checked: false,
         disabled: false,
         inert: false,
@@ -260,7 +264,8 @@ function mockWorkspace(repositories, tasks = [], {
         return new Promise(resolve => scheduleChanges.push({command: path.slice(5),
           finish: () => resolve(response({}))}));
       }
-      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "merge-pr", "sync-fork"].includes(path.slice(5))) {
+      if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "update-pr", "merge-pr",
+        "merge-branch", "resolve-conflicts", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
       }
       if (path === "/api/checkout-status") {
@@ -726,7 +731,7 @@ test("startup retries only the bookmarked view after a network failure and 503",
   await retryAfterFailure(2);
   for (const {request, headers} of views) {
     assert.equal(headers.Authorization, "Bearer test-token");
-    assert.deepEqual(request, {page: "tasks", task: 4, exact_task: true, repo: null, include_merged: false});
+    assert.deepEqual(request, {page: "tasks", task: 4, exact_task: true, repo: null, include_merged: false, prefer_attention: false});
   }
   await workspace.renderView();
   assertTaskDetail(workspace, task.title, "issues");
@@ -1662,7 +1667,7 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.equal(workspace.location.search, "?task=4&tab=code_review");
   assert.match(main(), /Branch diff.*topic\/&lt;fix&gt;.*aaaaaaaaaaaa → bbbbbbbbbbbb.*Loading changes/s);
   assert.doesNotMatch(main(), /Review history|Feedback|data-sort-order|discussion-panel|toggle-discussion/);
-  assert.deepEqual(diffs[0].request, {task: 4, base: task.base, revision: task.revision});
+  assert.deepEqual(diffs[0].request, {task: 4, base: task.base, revision: task.revision, structured: true});
   await renderView();
   assert.equal(diffs.length, 1);
   task.revision = "c".repeat(40);
@@ -1690,13 +1695,171 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   assert.match(main(), /<aside class="discussion-panel"/);
 });
 
+test("Code review searches by path, tracks viewed files and shows only current checks and open blockers", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: [],
+    author_report: {revision: "b", turn: 8, checks: [{check: "Compile <client>", outcome: "passed"}]},
+    issues: [{id: 1, state: "open", body: "Handle <input>"}, {id: 2, state: "resolved", body: "Former blocker"}]};
+  const messages = [{speaker: "scheduler", body: "Scheduled"}, {speaker: "author", body: "Please review <new>"}];
+  const {renderView, diffs, element} = mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review",
+    threads: new Map([[task.id, messages]])});
+  const diff = ["src/<file>.js", "test/file.js"].map(path =>
+    `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`).join("");
+  element(".task-main").clientWidth = 1000;
+  await renderView();
+  diffs[0].finish({diff});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /class="diff-tools".*0 of 2 viewed.*Context.*1 open.*Handle &lt;input&gt;.*Compile &lt;client&gt;.*Please review &lt;new&gt;/s);
+  assert.doesNotMatch(content.innerHTML, /Former blocker|Scheduled/);
+  assert.match(content.innerHTML, /id="filter-files".*<summary>src\/<\/summary>.*data-jump-file="0".*&lt;file&gt;\.js/s);
+  const buttons = ["0", "1"].map(jumpFile => ({dataset: {jumpFile}}));
+  const hint = {};
+  const folder = {querySelector: () => !buttons[0].hidden};
+  const tree = {querySelector: () => hint, querySelectorAll: selector => selector === "details" ? [folder] : buttons};
+  const filter = value => content.listeners.get("input")({target: {id: "filter-files", value, closest: () => tree}});
+  filter(" TEST/ ");
+  assert.deepEqual(buttons.map(button => button.hidden), [true, false]);
+  assert.equal(folder.hidden, true);
+  filter("missing");
+  assert.equal(hint.hidden, false);
+  filter("");
+  assert.equal(hint.hidden, true);
+  assert.equal(folder.hidden, false);
+  const viewed = {checked: true, dataset: {viewed: "0"}, closest: () => ({})};
+  await content.listeners.get("change")({target: viewed});
+  assert.match(element(".diff-progress").innerHTML, /1 of 2 viewed/);
+  assert.equal(element('[data-jump-file="0"] .file-mark').hidden, false);
+  task.revision = "c";
+  await renderView();
+  diffs[1].finish({diff});
+  await setImmediate();
+  assert.doesNotMatch(content.innerHTML, /Compile &lt;client&gt;/);
+  assert.match(content.innerHTML, /No author report for this revision/);
+});
+
+test("Review order, marks and comments survive new annotations at the same checkpoint and scope changes", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, submitForm, diffs, element, codeReviews} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const content = element("#content");
+  const file = (path, kind = "production") => ({kind,
+    diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`});
+  const all = {files: 5, added: 5, removed: 5};
+  const files = [file("a/api"), file("b/core"), file("a/wiring"), file("runner", "test_support"), file("tests/x", "test")];
+  await renderView();
+  diffs[0].finish({files: [files[4], ...files.slice(0, 4)], totals: {all, production: all}});
+  await setImmediate();
+  await clickButton({reviewLine: "1"});
+  await submitForm({action: "review", message: "Review this test"});
+  await renderView();
+  await content.listeners.get("change")({target: {dataset: {viewed: "0"}, checked: true, closest: () => ({})}});
+  content.querySelector = selector => [".diff-tools", ".tabs", ".detail-head"].includes(selector)
+    && content.innerHTML.includes('class="diff-tools"') ? element(selector) : null;
+  task.author_report = {revision: "b", turn: 8, checks: [{check: "Build", outcome: "passed"}]};
+  await renderView();
+  assert.equal(diffs.length, 2);
+  assert.deepEqual(diffs[1].request, diffs[0].request);
+  diffs[1].finish({files, totals: {all, production: {files: 3, added: 3, removed: 3}}});
+  await setImmediate();
+  const html = () => content.innerHTML;
+  assert.match(html(), /All changes.*5 files.*\+5<.*−5<.*Production only.*3 files.*\+3<.*−3</s);
+  assert.match(html(), /class="file-list".*?title="a\/api".*?title="b\/core".*?title="a\/wiring".*?<\/nav>/s);
+  assert.match(html(), /id="diff-jump".*?a\/api.*?b\/core.*?a\/wiring.*?<\/select>/s);
+  assert.match(html(), /1 of 5 viewed.*Test support<.*Test<.*Viewed tests\/x" checked/s);
+  await clickButton({action: "diff-production"});
+  assert.match(html(), /diff-production" aria-pressed="true".*0 of 3 viewed.*1 pending/s);
+  assert.doesNotMatch(html(), /runner|data-viewed="3"|title="tests\/x"/);
+  await clickButton({action: "diff-all"});
+  assert.match(html(), /1 of 5 viewed.*Viewed tests\/x" checked/s);
+  await clickButton({action: "diff-production"});
+  await clickButton({action: "review-code"});
+  assert.match(element("#fields").innerHTML, /all changes.*tests\/x:1.*Review this test/s);
+  await submitForm({decision: "changes", message: ""});
+  assert.deepEqual(codeReviews[0].comments, [{path: "tests/x", side: "revision", line: 1, message: "Review this test"}]);
+  assert.equal(diffs.length, 2);
+});
+
+test("Review totals cover hidden lines and distinguish test-only changes from unavailable classification", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  await renderView();
+  const diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1,10001 @@\n";
+  const totals = {all: {files: 1, added: 10001, removed: 0}, production: {files: 0, added: 0, removed: 0}};
+  diffs[0].finish({files: [{kind: "test", diff: diff + "+x\n".repeat(10000) + "+invisible\n"}], totals});
+  await setImmediate();
+  const html = () => element("#content").innerHTML;
+  assert.match(html(), /\+10001<.*0 files.*partial diff.*Counts may be incomplete/s);
+  assert.doesNotMatch(html(), /invisible/);
+  await clickButton({action: "diff-production"});
+  assert.match(html(), /No production changes/);
+  assert.doesNotMatch(html(), /partial diff|data-viewed|diff-jump/);
+  task.revision = "c";
+  await renderView();
+  diffs[1].finish({diff: diff + "+visible", unclassified: true});
+  await setImmediate();
+  assert.match(html(), /original Git diff without filtering.*visible/s);
+  assert.doesNotMatch(html(), /Production only/);
+});
+
+test("Unmatched patches show complete path totals without offering a production filter", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const deletion = "diff --git a/file b/file\n--- a/file\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+  const link = "diff --git a/file b/file\n--- /dev/null\n+++ b/file\n@@ -0,0 +1 @@\n+target\n";
+  const testFile = "diff --git a/test_api.py b/test_api.py\n--- a/test_api.py\n+++ b/test_api.py\n@@ -1 +1,2 @@\n-before\n+after\n+more\n";
+  const totals = {all: {files: 2, added: 3, removed: 2}, production: {files: 1, added: 1, removed: 1}};
+  for (const [revision, diff, truncated, label] of [
+    ["b", deletion + link + testFile, false, "3 sections"],
+    ["c", deletion, true, "1 section shown"],
+    ["d", deletion + link + "metadata\n".repeat(10000) + testFile, false, "2 sections shown"],
+  ]) {
+    task.revision = revision;
+    await renderView();
+    diffs.at(-1).finish({diff, totals, truncated, unclassified: true});
+    await setImmediate();
+    const html = element("#content").innerHTML;
+    assert.match(html, /All changes.*2 files.*\+3<.*−2<.*Production only.*1 file.*\+1<.*−1</s);
+    assert.doesNotMatch(html, /data-action="diff-production"|3 files/);
+    assert.ok(html.includes(`<strong>${label}</strong>`));
+    assert.match(html, /original Git diff.*old/s);
+    assert.equal(html.includes("Showing a partial diff"), revision !== "b");
+    assert.equal(html.includes("Viewed test_api.py"), revision === "b");
+  }
+});
+
+test("Syntax tokens respect each side of the hunk and leave escaped raw text for comments and fallback", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const files = [["x.cpp", "-/* open\n+int value = 2;\n return 1;\n-*/\n+return \"<script>&\";"],
+    ["x.proto", "+message Hello {}"], ["x.unknown", "+return <script>"], ["x.py", "+return " + "x".repeat(2001)]]
+    .map(([path, body]) => ({kind: "production",
+      diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n${body}\n`}));
+  await renderView();
+  const all = {files: 4, added: 5, removed: 2};
+  diffs[0].finish({files, totals: {all, production: all}});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /syntax-keyword">return<.*syntax-string">&quot;&lt;script&gt;&amp;&quot;<.*syntax-keyword">message</s);
+  assert.match(content.innerHTML, /class="added">return &lt;script&gt;.*class="added">return x{2001}/s);
+  assert.doesNotMatch(content.innerHTML, /<script>/);
+  const body = element("#cpp");
+  document.querySelectorAll = selector => selector === ".task-diff" ? [body] : [];
+  await content.listeners.get("change")({target: {id: "diff-layout", value: "split"}});
+  assert.match(body.innerHTML, /class="base".*syntax-comment">return 1;.*class="revision".*syntax-keyword">return</s);
+  await clickButton({reviewLine: "4"});
+  assert.match(element("#fields").innerHTML, /class="review-snippet">return &quot;&lt;script&gt;&amp;&quot;;<\/pre>/);
+});
+
 test("Code review switches layouts without mixing source text, line actions or hunks", async () => {
   const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
   const {renderView, clickButton, diffs, element, document} =
     mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
   const diff = [
     "diff --git a/x b/x", "--- a/x", "+++ b/x", "@@ -8,4 +10,3 @@",
-    "   start", "---old", "-\tmore", "+++new", "", "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
+    "   start\r", "---old\r", "-\tmore", "+++new\r", "", "@@ -42 +52 @@", "-gone", "\\ No newline at end of file", "+last",
     "diff --git a/y b/y", "--- /dev/null", "+++ b/y", "@@ -0,0 +1,2 @@", "+", "+  <tag>",
   ].join("\n");
   await renderView();
@@ -2098,6 +2261,23 @@ test("a late submission preserves a newer line edit saved on retry", async () =>
   await reopened.open(line, message);
 });
 
+test("a line reply resolving before the next task loads must not navigate back to the old review", async () => {
+  for (const action of ["helper", "issue"]) {
+    let finish;
+    const reviewGate = new Promise(resolve => { finish = resolve; });
+    const review = await reviewWorkspace({reviewGate});
+    await review.open({reviewLine: "1"});
+    const pending = review.submitForm({action, message: "Check this path"});
+    await review.clickButton({task: "3"});
+    finish();
+    await pending;
+    assert.equal(review.lineReviews[0].task, 4);
+    assert.equal(review.views.at(-1).request.task, 3);
+    await review.renderView();
+    assert.equal(review.location.search, "?task=3&tab=overview");
+  }
+});
+
 test("a late line submission leaves an identical new edit from another document intact", async () => {
   const url = "http://localhost/?task=4&tab=code_review";
   let finish;
@@ -2464,6 +2644,14 @@ test("Dragging + previews and submits only the selected side of the displayed hu
   assert.equal(element("#dialog").open, false);
   await clickButton({removeComment: "0"});
 
+  // Split view renders context on both sides, with the single-line + only on the revision.
+  rows[1].parentElement = {};
+  rows[4].parentElement = {};
+  press(1);
+  send("pointerup", 4);
+  assert.equal(element("#dialog").open, false);
+  rows[4].parentElement = rows[1].parentElement;
+  rows[4].querySelector = selector => selector === "[data-base-line]" ? {dataset: {baseLine: "4"}} : null;
   press(1);
   send("pointerup", 4);
   assert.match(fields(), /old:9 · base aaa.*>gone\nafter<\/pre>/s);
@@ -2564,6 +2752,68 @@ test("Code review bookmarks handle drafts, unchanged revisions and removed check
   await workspace.renderView(undefined, []);
   assert.match(content.innerHTML, /Add the repository again/);
   assert.equal(workspace.diffs.length, 0);
+});
+
+test("Activity follows review handoffs in message order and keeps filtered actions during refresh", async () => {
+  const repository = "/checkouts/source";
+  const turn = (id, stage, outcome) => ({id, task: 4, repository, stage, outcome, status: "done"});
+  const turns = [turn(12, "implement", "submit"), turn(17, "code_review", "changes"),
+    {...turn(19, "sceptic", "assess"), review_batch: {stage: "code_review", turn: 17}},
+    {...turn(21, "implement"), status: "failed", attempts: 2}];
+  const issues = [{id: 5, opener: "reviewer", body: "Handle <empty>", state: "open"},
+    {id: 6, opener: "user", body: "Keep API", state: "resolved", decision_message: 4}];
+  const task = {id: 4, title: "Mixed activity", repository, state: "active", turns, issues};
+  const messages = [];
+  function add(job, speaker, body) {
+    messages.push({id: messages.length + 1, job, speaker, body, created: "2026-12-10 10:00:00"});
+  }
+  add(null, "user", "First standalone");
+  add(12, "scheduler", "Queued implementation");
+  add(12, "author", "[submit] Implemented <change>");
+  add(17, "reviewer", "[changes] Fix the boundary case");
+  add(19, "sceptic", "Opened issue #5: Handle <empty>");
+  add(19, "sceptic", "[assess] Confirmed");
+  add(21, "scheduler", "Queued implementation");
+  add(26, "helper", "[reply] Historical turn without metadata");
+  const workspace = mockWorkspace([repository], [task], {
+    url: "http://localhost/?task=4&tab=activity", threads: new Map([[task.id, messages]]),
+  });
+  const {element, renderView, clickButton} = workspace;
+  const content = element("#content");
+  const filter = (key, value) => content.listeners.get("change")({target: {dataset: {activityFilter: key}, value}});
+  const rows = () => [...content.innerHTML.matchAll(/data-discussion-message="(\d+)"/g)].map(match => Number(match[1]));
+  await renderView();
+  assertTaskDetail(workspace, task.title, "activity");
+  assert.deepEqual(rows(), [8, 7, 6, 5, 4, 3, 2, 1]);
+  assert.doesNotMatch(content.innerHTML, /discussion-panel|<change>|<empty>|data-activity-turn="26"/);
+  await filter("order", "oldest");
+  assert.match(content.innerHTML, /Author.*?Submitted.*?Reviewer.*?Blockers proposed.*?Sceptic.*?on review #17.*?Blockers assessed.*?Author.*?Failed/s);
+  await filter("type", "reviews");
+  assert.deepEqual(rows(), [4, 5, 6]);
+  await filter("role", "reviewer");
+  assert.deepEqual(rows(), [4]);
+  add(17, "user", "New reply");
+  await renderView();
+  assert.deepEqual(rows(), [4, 9]);
+  await filter("type", "messages");
+  assert.match(content.innerHTML, /Fix the boundary case/);
+  assert.doesNotMatch(content.innerHTML, /New reply|Confirmed/);
+  await filter("type", "issues");
+  assert.match(content.innerHTML, /Handle &lt;empty&gt;.*?data-issue="5" data-decision="resolve"/s);
+  assert.doesNotMatch(content.innerHTML, /Keep API|data-decision="dismiss"/);
+  await filter("role", "user");
+  assert.match(content.innerHTML, /Keep API.*?data-tab="discussion" data-message="4"/s);
+  await filter("type", "turns");
+  assert.match(content.innerHTML, /No activity matches/);
+  await filter("role", "author");
+  assert.match(content.innerHTML, /Turn #12.*?Turn #21.*?data-retry="21" data-attempt="2"/s);
+  assert.doesNotMatch(content.innerHTML, /Turn #17/);
+  await filter("type", "");
+  assert.match(content.innerHTML, /data-tab="turns" data-activity-turn="21"/);
+  await clickButton({tab: "turns", activityTurn: "21"});
+  assertTaskDetail(workspace, task.title, "turns");
+  assert.equal(workspace.document.activeElement, element("#turn-21"));
+  assert.match(content.innerHTML, /Turn #21.*?Turn #17.*?Turn #12/s);
 });
 
 test("Discussion groups interleaved turns and preserves each original message in either order", async () => {
@@ -2995,7 +3245,7 @@ test("the work order targets each blocked turn and Turns also accepts custom ans
   const {element, views, replies, retries, clickButton, renderView} = workspace;
   const content = element("#content");
   await renderView();
-  assert.match(taskRow(content.innerHTML, task.id), /Implementation · Waiting for input/);
+  assert.match(taskRow(content.innerHTML, task.id), /Answer author/);
   assert.match(content.innerHTML, /Needs attention.*?Keep the &lt;old&gt; interface\?.*?existing callers/s);
   assert.match(content.innerHTML, /data-answer="7" data-choice="0">Keep &lt;old&gt;<\/button>/);
   assert.match(content.innerHTML, /data-answer="7" data-choice="1">Adopt the new interface<\/button>/);
@@ -3110,6 +3360,17 @@ test("a slow Overview links delivered tasks and shows local facts before enablin
   await clickLink(workspace, taskLink(workspace, task.id));
   await renderView();
   assertTaskDetail(workspace, "Reviewed &lt;change&gt;", "overview");
+
+  // The pending Overview refresh must not authorize the task's explicit check.
+  await clickButton({action: "check-merge"});
+  assert.equal(repositoryStatuses.length, 2);
+  repositoryStatuses[1]({connection: "local", base: "main", branches: [task]});
+  await setImmediate();
+  assert.match(content.innerHTML, /Checking merge readiness/);
+  assert.doesNotMatch(content.innerHTML, /data-integrate/);
+  repositoryStatuses[2]({connection: "local", base: "main", branches: [], conflicts: [task]});
+  await setImmediate();
+  assert.match(content.innerHTML, /data-resolve-conflicts="4"/);
 });
 
 test("Overview keeps delivered links on remote errors and ignores superseded or late checkout facts", async () => {
@@ -3302,6 +3563,131 @@ test("a token handoff isolates pending Overview requests for the same checkout",
   repositoryStatuses[2]();
   await setImmediate();
   assert.match(element("#content").innerHTML, /Local only/);
+});
+
+test("Delivery checks are explicit and a late, stale or failed check cannot offer a merge", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Approved task", repository, branch: "topic", revision: "approved",
+    state: "delivered", turns: []};
+  const repos = ["/checkouts/other", repository];
+  const {element, clickButton, renderView, overviews, repositoryStatuses} =
+    mockWorkspace(repos, [task], {deferRepositoryStatus: true});
+  const content = element("#content");
+  const check = () => clickButton({action: "check-merge"});
+  const finish = async result => { repositoryStatuses.at(-1)(result); await setImmediate(); };
+  await renderView();
+  assert.match(content.innerHTML, /Check merge readiness/);
+  assert.deepEqual(overviews, []);
+  await check();
+  await check();
+  await renderView();
+  assert.deepEqual(overviews, [repository]);
+  assert.match(content.innerHTML, /Checking merge readiness/);
+  const status = {base: "main", connection: "local", branches: [{...task}]};
+  task.revision = "reapproved";
+  await renderView();
+  await finish(status);
+  assert.doesNotMatch(content.innerHTML, /data-integrate|data-resolve-conflicts/);
+  assert.deepEqual(overviews, [repository]);
+  await check();
+  await finish({...status, conflicts: [{...task, id: 8}]});
+  assert.doesNotMatch(content.innerHTML, /data-integrate|data-resolve-conflicts/);
+  await clickButton({integrate: "7"});
+  assert.ok(!element("#dialog").open);
+  await check();
+  await finish(new Error("Cannot fetch <origin>"));
+  assert.match(content.innerHTML, /Cannot fetch &lt;origin&gt;/);
+  await renderView();
+  assert.equal(overviews.length, 3);
+  await check();
+  await finish({destination_error: "Original unavailable", branches: [{...task}]});
+  assert.match(content.innerHTML, /Original unavailable/);
+  assert.doesNotMatch(content.innerHTML, /data-integrate/);
+  await renderView(undefined, [repos[0]]);
+  assert.doesNotMatch(content.innerHTML, /data-action="check-merge"|data-integrate/);
+});
+
+test("All tasks checks its own checkout and confirms the current approval before merging locally", async () => {
+  const repository = "/checkouts/source";
+  const task = {id: 7, title: "Delivered", repository, state: "delivered", branch: "topic",
+    revision: "approved", turns: []};
+  const actions = [];
+  const repositoryApi = (command, request) => {
+    actions.push({command, request});
+    if (command === "repository-status") return {connection: "local", base: "main", branches: [{...task}]};
+    return {revision: request.revision, hook_error: "Hook failed <details>"};
+  };
+  const {element, clickButton, renderView, submitForm} =
+    mockWorkspace(["/checkouts/other", repository], [task], {repositoryApi});
+  const content = element("#content");
+  async function confirm() {
+    await clickButton({action: "check-merge"});
+    await setImmediate();
+    assert.match(content.innerHTML, /topic → source\/main.*data-integrate="7">Merge/s);
+    await clickButton({integrate: "7"});
+    assert.equal(element("#dialog-title").textContent, "Merge branch?");
+    assert.ok(element("#fields").innerHTML.includes(task.revision));
+  }
+  await renderView();
+  await confirm();
+  await renderView();
+  assert.deepEqual(actions, [{command: "repository-status", request: {repo: repository}}]);
+  task.revision = "updated";
+  await renderView();
+  await submitForm({});
+  assert.equal(actions.length, 1);
+  assert.match(element("#form-error").textContent, /Check merge readiness again/);
+  await clickButton({action: "close"});
+  await confirm();
+  await submitForm({});
+  assert.deepEqual(actions.at(-1), {command: "merge-branch",
+    request: {repo: repository, task: 7, revision: "updated", base: "main"}});
+  task.state = "merged";
+  await renderView();
+  assert.match(content.innerHTML, /Merged topic into local main.*Hook failed &lt;details&gt;/);
+  assert.doesNotMatch(content.innerHTML, /data-action="check-merge"|data-integrate/);
+});
+
+test("Delivery keeps the verified PR destination and head for updates and conflict repairs", async () => {
+  const repository = "/checkouts/fork";
+  const task = {id: 7, title: "Delivered", repository, state: "delivered", branch: "topic", revision: "approved", turns: []};
+  const destination = {base: "stable", project: "github.com/team/project", source_project: "github.com/team/fork",
+    origin_confirmation: "github.com/1"};
+  const branch = {...task, branch: "fork/topic", pull: {number: 17, revision: "previous"}};
+  let status = {branches: [branch]};
+  const writes = [];
+  const repositoryApi = (command, request) => {
+    if (command === "repository-status") return {connection: "network", ...destination, ...status};
+    writes.push({command, request});
+    return {number: 17};
+  };
+  const {element, clickButton, renderView, submitForm} = mockWorkspace([repository], [task], {repositoryApi});
+  const content = element("#content");
+  const check = async () => { await clickButton({action: "check-merge"}); await setImmediate(); };
+  await renderView();
+  await check();
+  assert.match(content.innerHTML, /fork\/topic → github.com\/team\/project\/stable.*data-integrate="7">Update PR/s);
+  assert.match(content.innerHTML, /href="https:\/\/github.com\/team\/project\/pull\/17"/);
+  await clickButton({integrate: "7"});
+  assert.match(element("#fields").innerHTML, /verified <code>origin<\/code>/);
+  assert.equal(writes.length, 0);
+  await submitForm({});
+  const common = {repo: repository, task: 7, revision: "approved", ...destination};
+  assert.deepEqual(writes, [{command: "update-pr", request: {...common, number: 17, pull_revision: "previous"}}]);
+  await renderView();
+  status = {branches: [], conflicts: [branch]};
+  await check();
+  assert.match(content.innerHTML, /data-resolve-conflicts="7"/);
+  await clickButton({resolveConflicts: "7"});
+  assert.equal(writes.length, 1);
+  await submitForm({});
+  assert.deepEqual(writes.at(-1), {command: "resolve-conflicts", request: common});
+  await renderView();
+  status = {branches: [], pulls: [{head: "topic", number: 19, revision: task.revision, base: "stable"}]};
+  await check();
+  assert.match(content.innerHTML, /PR #19/);
+  assert.doesNotMatch(content.innerHTML, /data-integrate|data-merge-pr|data-resolve-conflicts/);
+  assert.match(content.innerHTML, /data-repository="\/checkouts\/fork">Repo overview/);
 });
 
 test("Overview displays a post-merge hook failure alongside the landed merge", async () => {
@@ -3588,6 +3974,40 @@ test("registering and removing a checkout from its Overview preserves its task h
   assert.match(element("#content").innerHTML, /<h2>Saved checkout history<\/h2>/);
 });
 
+test("the inbox opens a lone code decision on its diff and keeps competing actions together", async () => {
+  const repository = "/checkouts/source";
+  const gate = {stage: "human_code_review", status: "waiting_input", count: 1};
+  const failure = {stage: "experiment", status: "failed", count: 1};
+  const review = {id: 5, repository, title: "Check changes", state: "active", base: "a", revision: "b",
+    turns: [{id: 21, ...gate}], turn_summary: [gate]};
+  const mixed = {id: 4, repository, title: "Resolve problems", state: "active", turns: [
+    {id: 19, task: 4, ...gate}, {id: 20, ...failure, attempts: 3, error: "Unexpected <value>"},
+  ], turn_summary: [gate, failure]};
+  const draft = {id: 6, repository, title: "An unrelated draft", state: "draft", turns: []};
+  const workspace = mockWorkspace([repository], [mixed, review, draft]);
+  const {views, renderView, clickButton, element} = workspace;
+  assert.equal(views[0].request.prefer_attention, true);
+  await renderView(views[0], [repository], {detail: review});
+  assertTaskDetail(workspace, review.title, "code_review");
+  assert.equal(views.at(-1).request.task, review.id);
+  assert.equal(views.at(-1).request.prefer_attention, false);
+  const content = element("#content");
+  assert.match(content.innerHTML, /Needs you <span class="count">2</);
+  assert.match(content.innerHTML, /data-group="draft" aria-expanded="false"/);
+  await clickButton({action: "next-decision"});
+  assert.equal(views.at(-1).request.task, mixed.id);
+  await renderView();
+  assertTaskDetail(workspace, mixed.title, "overview");
+  assert.match(content.innerHTML, /Attempt 3.*Unexpected &lt;value&gt;.*data-retry="20".*Review code/s);
+  await clickButton({action: "next-decision"});
+  await renderView();
+  assertTaskDetail(workspace, review.title, "code_review");
+  const bookmarked = mockWorkspace([repository], [review], {url: "http://localhost/?task=5&tab=overview"});
+  await bookmarked.renderView();
+  assertTaskDetail(bookmarked, review.title, "overview");
+  assert.doesNotMatch(bookmarked.element("#content").innerHTML, /data-action="next-decision"/);
+});
+
 test("All tasks and repository Tasks show current work and concurrent problems on the corresponding rows", async () => {
   const repository = "/checkouts/first";
   const other = "/checkouts/second";
@@ -3603,9 +4023,8 @@ test("All tasks and repository Tasks show current work and concurrent problems o
   const content = element("#content");
   function checkMixed() {
     const row = taskRow(content.innerHTML, mixed.id);
-    assert.match(row, />Active</);
-    assert.match(row, /Design review · Waiting for input/);
-    assert.match(row, /Helper · Failed/);
+    assert.match(row, /Answer · Design review/);
+    assert.match(row, /Inspect failure · Helper/);
     assert.match(row, /Helper · Running/);
     assert.doesNotMatch(row, /Automatic merge|Implementation/);
   }
@@ -3670,7 +4089,7 @@ test("design feedback targets the proposal shown when the editor opened", async 
 
 test("empty task queues keep their scope-specific guidance", async () => {
   const repository = "/checkouts/empty";
-  const {element, clickButton, renderView} = mockWorkspace([repository], [
+  const {document, element, clickButton, renderView} = mockWorkspace([repository], [
     {id: 1, title: "Already merged", repository, state: "merged", turns: []},
   ]);
   const content = element("#content");
@@ -3681,8 +4100,20 @@ test("empty task queues keep their scope-specific guidance", async () => {
 
   await renderView();
   checkEmpty();
-  assert.match(content.innerHTML, /Select a repository to draft a task/);
-  assert.doesNotMatch(content.innerHTML, /data-action="new"/);
+  assert.match(content.innerHTML, /Create a task/);
+  assert.match(content.innerHTML, /data-action="new"/);
+  await clickButton({action: "new"});
+  assert.match(element("#fields").innerHTML, /<option value="\/checkouts\/empty"[^>]* selected>/);
+  assert.equal(document.activeElement, element("#fields [name=description]"));
+  const description = document.activeElement;
+  Object.assign(description, {clientHeight: 288, offsetHeight: 290, scrollHeight: 430});
+  description.listeners.get("input")();
+  assert.equal(description.style.height, "432px");
+  description.clientHeight = 500;
+  description.style.height = "502px";
+  description.listeners.get("input")();
+  assert.equal(description.style.height, "502px");
+  await clickButton({action: "close"});
   await clickButton({repository});
   await renderView();
   await clickButton({repositoryPage: "tasks"});
@@ -3774,6 +4205,26 @@ test("Show merged works in All tasks and keeps the selected checkout on Tasks", 
   assert.equal(element("#repo-tools").hidden, false);
   assert.equal(element("#merged-label").hidden, true);
   assert.equal(element("#scope-label").hidden, false);
+});
+
+test("New task in All tasks requires a checkout and summarizes overrides while editing", async () => {
+  const {element, clickButton, renderView} = mockWorkspace(["/work/first", "/work/second"]);
+  await renderView();
+  await clickButton({action: "new"});
+  const markup = element("#fields").innerHTML;
+  assert.match(markup, /<select name="repo" required><option value="">Choose checkout<\/option>/);
+  assert.doesNotMatch(markup, /<option [^>]* selected>/);
+  assert.match(element("#draft-review-plan").textContent, /Automated code review · Manual merge/);
+  assert.equal(element("#draft-git-plan").textContent, "Latest local main → Generated branch · Priority 0");
+  for (const name of ["human_design_review", "human_code_review", "auto_merge"]) {
+    element(`#fields [name=${name}]`).checked = true;
+  }
+  element("#fields [name=revision]").value = " stable ";
+  element("#fields [name=branch]").value = "area/parsing/feature";
+  element("#fields [name=priority]").value = "7";
+  element("#fields .draft-options").listeners.get("input")();
+  assert.match(element("#draft-review-plan").textContent, /You approve the design · You review code first · Auto-merge after approval/);
+  assert.equal(element("#draft-git-plan").textContent, "stable → area/parsing/feature · Priority 7");
 });
 
 test("saving a new draft opens its chosen checkout when the Overview poll resolves at the same time", async () => {
@@ -4678,7 +5129,7 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
 test("Dashboard shows global state, samples runtime in place and reconnects across restarts", async () => {
   const html = readFileSync(new URL("../zavod/web/index.html", import.meta.url), "utf8");
   for (const selector of ['class="workspace-nav"', 'id="workspace-menu"']) {
-    assert.match(html.split(selector)[1].split("</nav>")[0], /<button type="button" data-page="dashboard">/);
+    assert.match(html.split(selector)[1].split("</nav>")[0], /<button type="button"(?: class="compact-nav")? data-page="dashboard">/);
   }
   const repo = "/source";
   const {element, views, requests, timers, clickButton, renderView, history, document} = mockWorkspace([repo]);

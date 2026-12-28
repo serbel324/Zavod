@@ -95,6 +95,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+                  "/highlight.min.js": ("highlight.min.js", "text/javascript"),
                   "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml"),
                   "/fonts/barlow-condensed-800.woff2": ("fonts/barlow-condensed-800.woff2", "font/woff2")}
         asset = assets.get(self.path.partition("?")[0])
