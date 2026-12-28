@@ -5402,6 +5402,25 @@ signal.pause()
         self.assertEqual(pending.exception.retry_at, 1150)
         self.assertIsNone(interrupted.exception.retry_at)
 
+    def test_checkout_status_does_not_wait_for_remote_checks_or_run_recovery(self):
+        git(self.repo, "remote", "add", "origin", "https://user:fixture@github.com/team/project.git")
+        git(self.repo, "remote", "add", "upstream", "git@github.com:original/project.git")
+        (self.repo / "notes").write_text("unfinished")
+        with (ThreadPoolExecutor(1) as pool, self.service.repository_locks[str(self.repo)],
+              patch.object(Repository, "configure_destination") as discover,
+              patch("zavod.service.recover_local_publication") as recover):
+            preview = pool.submit(self.cmd, "checkout-status", repo="source").result(timeout=5)
+        discover.assert_not_called()
+        recover.assert_not_called()
+        self.assertEqual(preview, {
+            "connection": "network", "remote": "origin", "remotes": ["origin", "upstream"],
+            "host": "github.com", "source_project": "github.com/team/project",
+            "checkout_branch": "main", "dirty": True,
+        })
+        self.cmd("remove-repo", repo="source")
+        with self.assertRaises(Invalid):
+            self.cmd("checkout-status", repo=str(self.repo))
+
     def test_remote_status_retains_checkout_details_when_github_is_unavailable(self):
         git(self.repo, "remote", "add", "origin", "https://user:fixture@github.com/team/project.git")
         with patch.object(Repository, "github", side_effect=Invalid("GitHub unavailable")):

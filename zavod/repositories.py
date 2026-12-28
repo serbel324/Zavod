@@ -1475,6 +1475,15 @@ class Repository:
             result.ready.sort(key=lambda ready: ready.entry["id"], reverse=True)
             result.conflicts.sort(key=lambda task: task["id"], reverse=True)
 
+    def checkout_status(self, *, run_git=git):
+        return {
+            "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
+            "host": self.host, "source_project": self.source_project,
+            "checkout_branch": run_git(self.path, "symbolic-ref", "--quiet", "--short", "HEAD", absent_status=1),
+            "dirty": bool(run_git(self.path, "--no-optional-locks", "status", "--porcelain",
+                                  "--untracked-files=normal", "--ignore-submodules=none")),
+        }
+
     def status(self, tasks, *, history_start=None, upstream_id=None, fork_identity=None, origin_confirmation=None):
         result = BranchStatus(next_history_start=history_start)
         destination_error = None
@@ -1486,13 +1495,8 @@ class Repository:
             destination_error = str(error)
         if origin_confirmation is not None and (destination_error or origin_confirmation != self.origin_confirmation):
             raise Invalid("The verified origin changed. Refresh before confirming merged tasks.")
-        status = {
-            "connection": self.connection, "remote": self.remote, "remotes": self.remotes,
-            "host": self.host, "project": self.project if destination_error is None else None,
-            "source_project": self.source_project,
-            "checkout_branch": git(self.path, "symbolic-ref", "--quiet", "--short", "HEAD", absent_status=1),
-            "dirty": bool(git(self.path, "--no-optional-locks", "status", "--porcelain",
-                              "--untracked-files=normal", "--ignore-submodules=none")),
+        status = self.checkout_status() | {
+            "project": self.project if destination_error is None else None,
             "base": None, "pulls": [], "branches": [], "conflicts": [],
         }
         if self.discovery_warning:
