@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8">
-<title>Discussion refresh regression</title>
-<h1>Discussion refresh regression</h1>
+<title>Activity refresh regression</title>
+<h1>Activity refresh regression</h1>
 <p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/discussion_refresh.html</code>.</p>
 <p>To exercise native keyboard activation, <a href="?keyboard">run the keyboard check</a> and follow the prompts at each width.</p>
 <pre id="result">Running…</pre>
@@ -121,8 +121,28 @@ async function exercise(width, markup) {
   const displayFonts = await doc.fonts.load('800 1rem "Barlow Condensed"');
   check(displayFonts.length > 0, "Board display font should load before measuring positions");
   check(win.innerWidth === width, `Expected viewport width ${width}, got ${win.innerWidth}`);
-  const discussionTab = () => doc.querySelector('[data-tab="discussion"]');
-  discussionTab().click();
+  const activityTab = () => doc.querySelector('[data-tab="activity"]');
+  activityTab().click();
+  check(!doc.querySelector(".discussion-panel, .tabs [data-tab=turns], .tabs [data-tab=discussion]"),
+    "Activity should replace both history tabs and use the full workspace");
+  check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Activity toolbar overflowed");
+  const changeView = value => {
+    const select = doc.querySelector("#activity-type");
+    select.focus();
+    select.value = value;
+    select.dispatchEvent(new win.Event("change", {bubbles: true}));
+    check(doc.activeElement.id === "activity-type", "View selection lost keyboard focus");
+  };
+  changeView("messages");
+  original().focus();
+  original().scrollIntoView();
+  win.scrollBy(0, 170);
+  const readingTop = original().getBoundingClientRect().top;
+  add(null, "user", "Newer standalone message");
+  await refresh();
+  check(doc.activeElement === original() && Math.abs(original().getBoundingClientRect().top - readingTop) <= 1,
+    "Flat transcript lost its reading position or focus");
+  changeView("");
 
   // The note crosses the top edge while the reader is looking at the helper request below it.
   for (const openNote of [false, true]) {
@@ -140,7 +160,7 @@ async function exercise(width, markup) {
       await openSummary(helperSummary(), "Enter", "Press Enter to open the helper below the expanded note.");
     } else {
       helperSummary().click();
-      discussionTab().focus();
+      activityTab().focus();
     }
     const noteRow = openNote ? doc.getElementById(`message-${noteId}`) : note();
     win.scrollBy(0, noteRow.getBoundingClientRect().bottom - 8);
@@ -155,7 +175,7 @@ async function exercise(width, markup) {
     await refresh();
     check(helperSummary().parentElement.nextElementSibling === note().parentElement, "Helper reply should move the turn above the note");
     check(helperSummary().parentElement.open && note().parentElement.open === openNote, "Helper or note expansion changed");
-    check(doc.activeElement === (openNote ? helperSummary() : discussionTab()), "Focus moved on refresh");
+    check(doc.activeElement === (openNote ? helperSummary() : activityTab()), "Focus moved on refresh");
     const updatedTop = request().getBoundingClientRect().top;
     check(Math.abs(updatedTop - requestTop) <= 1, `Helper request moved from ${requestTop} to ${updatedTop}`);
   }
@@ -235,11 +255,11 @@ async function exercise(width, markup) {
     turns.push(nextTurn);
     add(nextTurn.id, "scheduler", "Queued implementation turn.");
   });
-  const sort = doc.querySelector('[data-sort-order="discussion"]');
+  const sort = doc.querySelector('[data-activity-filter="order"]');
   sort.focus();
   sort.value = "oldest";
   sort.dispatchEvent(new win.Event("change", {bubbles: true}));
-  check(doc.activeElement.dataset.sortOrder === "discussion", "Lost sort focus");
+  check(doc.activeElement.dataset.activityFilter === "order", "Lost sort focus");
   summary().focus();
   let humanMessage;
   await checkPosition(original, -170, () => {
@@ -248,8 +268,38 @@ async function exercise(width, markup) {
   });
   check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, "Horizontal overflow");
 
+  // Oldest first: claiming the first helper removes the only visible message from Queued.
+  function queueHelper(request) {
+    const turn = {id: turns.length + 1, stage: "help", status: "queued", repository: task.repository, request};
+    turns.push(turn);
+    add(turn.id, "scheduler", "Queued helper turn.");
+    const message = add(turn.id, "user", request);
+    return {turn, summary: () => doc.getElementById(`discussion-turn-${turn.id}`),
+      message: () => doc.getElementById(`message-${message}`)};
+  }
+  const first = queueHelper("Check the first change.\n".repeat(75));
+  const remaining = queueHelper("Check the second change.\n".repeat(75));
+  await refresh();
+  doc.querySelector("#activity-queued").click();
+  first.summary().click();
+  await openSummary(remaining.summary(), "Enter", "Press Enter to open the second queued helper.");
+  win.scrollBy(0, first.message().getBoundingClientRect().bottom - 8);
+  const tail = first.message().getBoundingClientRect();
+  const remainingTop = remaining.summary().getBoundingClientRect().top;
+  const transcript = doc.getElementById(`turn-${remaining.turn.id}`).nextElementSibling;
+  check(tail.top < 0 && tail.bottom > 0 && remainingTop > tail.bottom && remainingTop < win.innerHeight &&
+    transcript.getBoundingClientRect().top >= win.innerHeight, "Expected only the first helper's message tail above the request");
+  first.turn.status = "running";
+  await refresh();
+  check(!first.summary() && remaining.summary().parentElement.open && doc.activeElement === remaining.summary(),
+    "Claiming the first helper should leave the second expanded and focused");
+  const newTop = remaining.summary().getBoundingClientRect().top;
+  check(Math.abs(newTop - remainingTop) <= 1, `Queued helper moved from ${remainingTop} to ${newTop}`);
+
   for (const id of [reviewMessage, humanMessage]) {
-    doc.querySelector('[data-tab="issues"]').click();
+    changeView("turns");
+    doc.querySelector("#activity-waiting_input, #activity-queued").click();
+    doc.querySelector("#activity-issues").click();
     doc.querySelector(`[data-message="${id}"]`).click();
     const target = () => doc.getElementById(`message-${id}`);
     check(target().closest("details").open, "Issue link left its message collapsed");
@@ -282,7 +332,7 @@ async function exercise(width, markup) {
   await refresh([...drafts, task]);
   doc.querySelector(`[data-task="${draftA.id}"]`).click();
   await refresh(drafts, []);
-  discussionTab().click();
+  activityTab().click();
   check(doc.querySelector(`[data-discussion-task="${draftA.id}"]`), "Expected draft A's discussion");
   submitButton().focus();
   draftA.title = "Updated draft A";
@@ -335,7 +385,7 @@ async function exercise(width, markup) {
   // Another client deletes A. Its permalink should stay selected even with draft B in the queue.
   await refresh([draftB], []);
   const route = new URLSearchParams(win.location.search);
-  check(route.get("task") === String(draftA.id) && route.get("tab") === "discussion", "Lost the deleted draft's URL");
+  check(route.get("task") === String(draftA.id) && route.get("tab") === "activity", "Lost the deleted draft's URL");
   check(doc.querySelector(".work-order h2").textContent === `Task #${draftA.id} is unavailable`,
     "Expected the missing draft's work order");
   check(doc.querySelector(`[data-task="${draftB.id}"][aria-pressed="false"]`) && !submitButton(),

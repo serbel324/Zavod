@@ -83,7 +83,7 @@ When Zavod detects a GitHub fork and its original among a checkout’s remotes, 
 
 Choose **New task** from **All tasks**. Zavod fills in the checkout when there’s only one or when you start from a checkout’s **Tasks** page. The description grows as you type or paste. Use **Review and merge** for approval settings and **Git and priority** to set a branch, starting revision or priority.
 
-You can save a draft with its acceptance criteria. Use **Ask helper** on that draft to request advice or ask for specific edits. Requested edits appear in the saved draft and the helper summarizes them in **Discussion**. If you submit the draft or change a field the helper was editing, its proposed edits appear in the thread for review.
+You can save a draft with its acceptance criteria. Use **Ask helper** on that draft to request advice or ask for specific edits. Requested edits appear in the saved draft and the helper summarizes them in **Activity**. If you submit the draft or change a field the helper was editing, its proposed edits appear in the thread for review.
 
 Set an optional **Priority** while drafting. Higher numbers run first and a blank priority defaults to 0. Choose **Submit task** in the **New task** form to queue it immediately, or **Save draft** to submit it later from the task details. A blank **Starting revision** uses the latest commit on the checkout’s local `main` branch at the moment you submit. You can also enter a branch, tag or commit. If the repository has no usable commit, the task stays a draft. Select **Start with a design review** to request a proposal first.
 
@@ -97,15 +97,17 @@ Expand **Details** on **Overview** to see a task’s branch, revision and settin
 
 To merge an active task automatically after code approval, choose **Enable auto-merge** in the **…** menu beside the task title or run `python3 -m zavod enable-auto-merge TASK_ID`. The current turn continues. If review requires changes, Zavod waits for approval of the revised code.
 
-When a task is **Waiting for input**, its question appears at the top of **Overview**. Choose a suggested answer or use **Write a custom answer** to resume that turn. You can also answer from **Turns**. Human design and code reviews require a separate decision.
+When a task is **Waiting for input**, its question appears at the top of **Overview**. Choose a suggested answer or use **Write a custom answer** to resume that turn. You can also answer from the expanded turn in **Activity** or from the workspace **Turns** page. Human design and code reviews require a separate decision.
 
-To answer one question from the CLI, run `show TASK` and find the `waiting_input` turn with that question in `input_request`. Use its `id` and `attempts` together in `reply TASK MESSAGE --job TURN_ID --attempt ATTEMPT`. If that attempt is no longer waiting, the reply fails. Sending a message in **Discussion** or using `reply TASK MESSAGE` without these options resumes all agents waiting for answers on that task. If no agent is waiting, the helper replies.
+To answer one question from the CLI, run `show TASK` and find the `waiting_input` turn with that question in `input_request`. Use its `id` and `attempts` together in `reply TASK MESSAGE --job TURN_ID --attempt ATTEMPT`. If that attempt is no longer waiting, the reply fails. Using **Add message** in **Activity** or using `reply TASK MESSAGE` without these options resumes all agents waiting for answers on that task. If no agent is waiting, the helper replies.
 
-**Activity** groups messages by turn. Filter by event type or role, or open a turn to see its attempts and actions.
+**Activity** shows the newest exchanges first. Select a count at the top to see all turns waiting for input, failed, running or queued across the task. Expand a turn to answer a question, retry a failure or inspect its messages, revision, model settings and experiment details. **Clear filters** returns to the full history.
 
-The **Discussion** panel shows recent messages beside the task. The reply field shows who will receive your message. If the waiting turns change while you type, check the new destination before sending again. Select a message to open it in context, or select the panel heading for the full history. On narrow screens or with the panel hidden, use the **Discussion** tab.
+**All activity** groups messages by turn and keeps standalone messages in place. **Reviews** follows review proposals and Sceptic assessments. Both views list turns without messages separately. **Messages** shows the transcript in message order and filters by speaker. **Turns only** sorts by turn number. You can filter turn views by role and status, and reverse the order in any view.
 
-Discussion includes design proposals, review feedback, experiment results and user replies. A read-only **Sceptic** checks each proposed blocker against the task and the reviewed design or code. Its verdicts appear in Discussion. **Block** opens a reviewer-owned issue. **Duplicate** links the evidence to an open issue. **Advisory** records a nonblocking observation and **Reject** explains why a claim lacks support.
+The **Discussion** panel shows recent messages beside **Overview** and **Issues**. The reply field shows who will receive your message. If the waiting turns change while you type, check the new destination before sending again. Select a message to open it in context, or select the panel heading for the full history. On narrow screens or with the panel hidden, use the **Activity** tab.
+
+A read-only **Sceptic** checks each proposed blocker against the task and the reviewed design or code. Its verdicts appear in **Activity** alongside the number of the review it assessed. **Block** opens a reviewer-owned issue. **Duplicate** links the evidence to an open issue. **Advisory** records a nonblocking observation and **Reject** explains why a claim lacks support.
 
 The first code review covers the full change. Subsequent reviews focus on the latest edits, affected callers and outstanding issues. Each review still checks the overall result against the acceptance criteria. A round counts against the **Review budget** in **Details** only when the automated review sends code back for rework after any Sceptic assessment. Retries, experiments and manual reviews do not use up rounds.
 
@@ -121,9 +123,9 @@ To keep automation from finishing while you review, enable **Ask me to review co
 
 Before a manual merge, you can also **Submit review** on a delivered task, even if you skipped the initial human review. **Approve** keeps the revision ready to merge. **Request changes** requires a comment or summary, withdraws the delivery and sends the issues to the author. In the CLI, use `review-code TASK_ID changes --delivery-version VERSION --base BASE --revision REVISION --message "Feedback"`. Read `delivery_version`, `base` and `revision` from `show TASK_ID` for each review. Approval and redelivery both change the version, even at the same commit.
 
-**Issues** records who opened each finding and its disposition. Human issues go directly to the issue list. Open draft issues apply to the first review stage. General issues opened during design are design issues. Inline comments submitted as issues and code review requests for changes always create code issues. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved. **Turns** shows assignments, errors, retries and pinned revisions.
+**Issues** records each finding’s opener and disposition. Use **All openers** to filter by who opened the issue. Human issues go directly to the issue list. Open draft issues apply to the first review stage. General issues opened during design are design issues. Inline comments submitted as issues and code review requests for changes always create code issues. Only the opener can dismiss a finding. Reviewers can mark verified fixes resolved.
 
-On the workspace **Turns** page, follow **Task #…** to see that task’s turns. In **Repo overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Anyone opening the link needs access to the same Zavod instance.
+On the workspace **Turns** page, follow **Task #…** to open **Activity** with **Turns only** selected. In **Repo overview**, an approved branch title opens the task overview. Select any task detail tab and copy the address bar URL to share or bookmark it. Activity links include the selected view. Old Discussion and task Turns bookmarks open **All activity** and **Turns only**, respectively. Anyone opening the link needs access to the same Zavod instance.
 
 Use **Delete task** in the **…** menu beside the task title or run `python3 -m zavod delete TASK_ID` to interrupt that task’s active turns and permanently remove its queue entries, discussion and issues. Any Git branch and worktree created for the task stay on the server.
 
@@ -135,7 +137,7 @@ Resolved changes go through code review again. For an automatic repair of an ope
 
 In **Scheduler**, choose a model, reasoning effort and fast mode for each role. The model list and default hints come from the server’s Codex CLI. Choose **Custom model** to enter a model ID manually. With **Codex default**, Codex resolves the model in the checkout where the turn runs. You can still set reasoning effort and fast mode independently. These choices apply across repositories and persist after restart. The author settings cover design and implementation, and the reviewer settings cover both kinds of review.
 
-**Turns** shows the latest attempt’s settings, including the model Codex selected in the checkout when its startup output reports it. Each agent reply in **Discussion** keeps its own settings across retries and restarts. When Codex reports a different setting from the role’s selection, both are shown. Fast mode Off disables the fast tier and preserves a configured flex tier. Earlier history and Codex versions with different startup output can lack reported settings.
+**Turns** shows the latest attempt’s settings, including the model Codex selected in the checkout when its startup output reports it. Each agent reply in **Activity** keeps its own settings across retries and restarts. When Codex reports a different setting from the role’s selection, both are shown. Fast mode Off disables the fast tier and preserves a configured flex tier. Earlier history and Codex versions with different startup output can lack reported settings.
 
 In the CLI, run `python3 -m zavod model-catalog` to list models and their options, or `python3 -m zavod config` to see the saved role settings. For example, `python3 -m zavod config --author-model MODEL --author-reasoning-effort high --author-fast-mode on` configures the author. Use `--author-model ''`, `--author-reasoning-effort ''` or `--author-fast-mode default` to restore the corresponding Codex default.
 
@@ -196,7 +198,7 @@ To disable scheduled experiments for a task, clear **Allow experiments** in the 
 
 **Clusters** manages dedicated YDB installations. Each cluster owns its machines exclusively. **Build Hosts** remains a separate inventory for shared build and test servers.
 
-Follow the [YDB deployment instructions](scripts/README.md) to prepare a slice, enable automatic builds or stage a pinned binary, and register the dedicated hosts. From the Zavod checkout, queue an update and a smoke query on the named slice with `scripts/deploy-ydb.sh TASK_ID FULL_DELIVERED_REVISION SLICE_NAME`. Check **Turns** and **Discussion** for the result.
+Follow the [YDB deployment instructions](scripts/README.md) to prepare a slice, enable automatic builds or stage a pinned binary, and register the dedicated hosts. From the Zavod checkout, queue an update and a smoke query on the named slice with `scripts/deploy-ydb.sh TASK_ID FULL_DELIVERED_REVISION SLICE_NAME`. Check **Activity** for the assignment and result.
 
 For a custom experiment, choose **Schedule experiment → Run on → YDB cluster** and enter literal YQL, or use the CLI.
 
@@ -218,4 +220,4 @@ node --test tests/test_repository_navigation.mjs
 
 The tests use temporary Git repositories, a deterministic substitute for the Codex executable, and a loopback HTTP server. They cover a restart at the review handoff, process death during an active turn, halt and resume, concurrency limits, issue ownership, design review, revision-bound experiments and client authentication.
 
-For browser checks, run `python3 -m http.server --bind 127.0.0.1` from the repository root and open [Review focus](http://127.0.0.1:8000/tests/review_focus.html), [draft creation and recovery](http://127.0.0.1:8000/tests/draft_creation.html), [discussion refresh](http://127.0.0.1:8000/tests/discussion_refresh.html) and [quota footer](http://127.0.0.1:8000/tests/quota_footer.html).
+For browser checks, run `python3 -m http.server --bind 127.0.0.1` from the repository root and open [Review focus](http://127.0.0.1:8000/tests/review_focus.html), [draft creation and recovery](http://127.0.0.1:8000/tests/draft_creation.html), [Activity refresh](http://127.0.0.1:8000/tests/discussion_refresh.html), [merge retry](http://127.0.0.1:8000/tests/merge_retry.html), [experiment recovery](http://127.0.0.1:8000/tests/experiment_submission.html) and [quota footer](http://127.0.0.1:8000/tests/quota_footer.html).

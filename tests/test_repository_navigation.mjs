@@ -337,6 +337,9 @@ function mockWorkspace(repositories, tasks = [], {
           return Promise.resolve(request.waiting.length === waiting.length ? response(task) : failure("Question changed"));
         }
         const turn = task.turns.find(candidate => candidate.id === request.job);
+        if (turn?.status !== "waiting_input" || turn.attempts !== request.attempt) {
+          return Promise.resolve(failure("Question changed"));
+        }
         turn.status = "queued";
         turn.input_request = null;
         task.waiting_input = false;
@@ -447,7 +450,7 @@ function assertTaskDetail(workspace, title, tab) {
   assert.ok(isTaskTabSelected(html, tab), `Expected the selected tab to be ${tab}`);
 }
 
-test("Turn links open the task’s Turns tab and Back and Forward restore both detail and source", async () => {
+test("Turn links open the task’s Turns only view and Back and Forward restore both detail and source", async () => {
   const repository = "/checkouts/source";
   const task = {id: 4, title: "Repair storage", state: "active", repository, turns: [], issues: []};
   const other = {id: 5, title: "Different draft", state: "draft", repository, turns: []};
@@ -463,7 +466,7 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   await workspace.renderView();
   const link = taskLink(workspace, task.id);
   assert.match(link.label, /Task #4/);
-  assert.equal(new URL(link.href).searchParams.get("tab"), "turns");
+  assert.equal(new URL(link.href).search, "?task=4&tab=activity&view=turns");
   const entries = workspace.element("#content").innerHTML.match(/<article\b.*?<\/article>/gs);
   const taskEntry = entries.find(entry => entry.includes("Turn #20"));
   assert.match(taskEntry, /data-task-link="turn-20"/);
@@ -476,12 +479,12 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   await content.listeners.get("change")({target: {dataset: {selectTurn: "20"}, checked: true}});
   const retryButton = () => workspace.element('[data-action="retry-selected"]');
   assert.equal(retryButton().textContent, "Retry selected (1)");
-  const turnsTab = {dataset: {tab: "turns"}, focus(options) {
+  const activityTab = {dataset: {tab: "activity"}, focus(options) {
     workspace.document.activeElement = this;
     tabFocus.push(options?.preventScroll ?? false);
   }};
   content.querySelector = selector => selector === '[data-tab][aria-current="true"]' &&
-    isTaskTabSelected(content.innerHTML, "turns") ? turnsTab : null;
+    isTaskTabSelected(content.innerHTML, "activity") ? activityTab : null;
 
   const sourcePoll = workspace.views.at(-1);
   for (const modifiedClick of [{metaKey: true}, {ctrlKey: true}, {shiftKey: true}, {altKey: true}, {button: 1}]) {
@@ -493,7 +496,8 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   await workspace.renderView(sourcePoll);
   assert.deepEqual(tabFocus, []);
   await workspace.renderView();
-  assertTaskDetail(workspace, task.title, "turns");
+  assertTaskDetail(workspace, task.title, "activity");
+  assert.match(content.innerHTML, /value="turns" selected>Turns only/);
   assert.match(taskRow(content.innerHTML, task.id), /aria-pressed="true"/);
   assert.match(taskRow(content.innerHTML, other.id), /aria-pressed="false"/);
   assert.equal(workspace.location.href, link.href);
@@ -501,17 +505,20 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   await workspace.renderView();
   assert.deepEqual(tabFocus, [false, true]);
 
-  await workspace.clickButton({tab: "discussion"});
+  await content.listeners.get("change")({target: {dataset: {activityFilter: "type"}, value: "messages"}});
   await workspace.renderView();
-  const discussionUrl = workspace.location.href;
-  assertTaskDetail(workspace, task.title, "discussion");
-  const reload = mockWorkspace([repository], [task, other], {url: discussionUrl});
+  assert.equal(workspace.location.search, "?task=4&tab=activity&view=messages");
+  const activityUrl = workspace.location.href;
+  assertTaskDetail(workspace, task.title, "activity");
+  const reload = mockWorkspace([repository], [task, other], {url: activityUrl});
   await reload.renderView();
-  assertTaskDetail(reload, task.title, "discussion");
+  assertTaskDetail(reload, task.title, "activity");
+  assert.match(reload.element("#content").innerHTML, /value="messages" selected>Messages/);
 
   workspace.history.back();
   await workspace.renderView();
-  assertTaskDetail(workspace, task.title, "turns");
+  assertTaskDetail(workspace, task.title, "activity");
+  assert.match(content.innerHTML, /value="turns" selected>Turns only/);
   workspace.history.back();
   assert.equal(workspace.views.at(-1).request.repo, repository);
   await workspace.renderView();
@@ -520,18 +527,19 @@ test("Turn links open the task’s Turns tab and Back and Forward restore both d
   assert.match(workspace.element("#content").innerHTML, /Turn #21/);
   workspace.history.forward();
   await workspace.renderView();
-  assertTaskDetail(workspace, task.title, "turns");
+  assertTaskDetail(workspace, task.title, "activity");
+  assert.match(content.innerHTML, /value="turns" selected>Turns only/);
   workspace.history.forward();
   await workspace.renderView();
-  assertTaskDetail(workspace, task.title, "discussion");
-  assert.equal(workspace.location.href, discussionUrl);
+  assertTaskDetail(workspace, task.title, "activity");
+  assert.equal(workspace.location.href, activityUrl);
   await workspace.clickButton({task: String(other.id)});
   await workspace.renderView();
   assertTaskDetail(workspace, other.title, "overview");
   assert.equal(workspace.location.searchParams.get("task"), String(other.id));
   workspace.history.back();
   await workspace.renderView();
-  assertTaskDetail(workspace, task.title, "discussion");
+  assertTaskDetail(workspace, task.title, "activity");
 });
 
 test("a draft edit finishing after Back preserves the earlier task and its Forward entry", async () => {
@@ -539,7 +547,7 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   const earlier = {id: 1, title: "Earlier task", repository, state: "active", turns: []};
   const draft = {id: 2, title: "Editable draft", repository, state: "draft", turns: [],
     revision: null, priority: 0};
-  const url = "http://localhost/?task=1&tab=discussion";
+  const url = "http://localhost/?task=1&tab=activity";
   const workspace = mockWorkspace([repository], [earlier, draft], {url});
   await workspace.renderView();
   await workspace.clickButton({task: String(draft.id)});
@@ -555,12 +563,12 @@ test("a draft edit finishing after Back preserves the earlier task and its Forwa
   workspace.history.back();
   await workspace.renderView();
   assert.equal(workspace.element("#dialog").open, false);
-  assertTaskDetail(workspace, earlier.title, "discussion");
+  assertTaskDetail(workspace, earlier.title, "activity");
   edit.save(updatedTitle);
   await saving;
   await workspace.renderView();
   assert.equal(workspace.location.href, url);
-  assertTaskDetail(workspace, earlier.title, "discussion");
+  assertTaskDetail(workspace, earlier.title, "activity");
 
   workspace.history.forward();
   await workspace.renderView();
@@ -574,8 +582,8 @@ test("a draft edit finishing during a redundant All tasks refresh keeps Forward 
   const workspace = mockWorkspace([repository], [draft]);
   await workspace.renderView();
   const overviewUrl = workspace.location.href;
-  await workspace.clickButton({tab: "discussion"});
-  const discussionUrl = workspace.location.href;
+  await workspace.clickButton({tab: "activity"});
+  const activityUrl = workspace.location.href;
   await workspace.clickButton({action: "edit"});
   const updatedTitle = "Renamed draft";
   const saving = workspace.submitForm({title: updatedTitle, revision: "", branch: "", priority: "0"},
@@ -597,8 +605,8 @@ test("a draft edit finishing during a redundant All tasks refresh keeps Forward 
 
   workspace.history.forward();
   await workspace.renderView();
-  assert.equal(workspace.location.href, discussionUrl);
-  assertTaskDetail(workspace, updatedTitle, "discussion");
+  assert.equal(workspace.location.href, activityUrl);
+  assertTaskDetail(workspace, updatedTitle, "activity");
 });
 
 test("Halt finishing after Back keeps the replacement draft editor open", async () => {
@@ -606,7 +614,7 @@ test("Halt finishing after Back keeps the replacement draft editor open", async 
   const task = {id: 1, title: "Editable draft", repository, state: "draft", turns: [], priority: 0};
   const workspace = mockWorkspace([repository], [task]);
   await workspace.renderView();
-  await workspace.clickButton({tab: "discussion"});
+  await workspace.clickButton({tab: "activity"});
   await workspace.clickButton({action: "config"});
   const halting = workspace.clickButton({schedule: "halt"});
   const [change] = workspace.scheduleChanges;
@@ -775,7 +783,7 @@ test("history navigation cancels a startup retry and ignores a late authenticati
   views[0].resolve({ok: false, status: 401, json: async () => ({error: "Unauthorized"})});
   await renderView();
   assert.equal(storage.get("zavod.token"), "test-token");
-  assert.equal(location.search, "?task=5&tab=turns");
+  assert.equal(location.search, "?task=5&tab=activity&view=turns");
   assert.equal(history.length, 2);
   assert.equal(views.length, 4);
 });
@@ -805,15 +813,15 @@ test("auth handoff preserves linked discussion for a merged task from a removed 
   const repository = "/checkouts/current";
   const current = {id: 6, title: "Current draft", state: "draft", repository, turns: []};
   const merged = {id: 3, title: "Archived change", state: "merged", repository: "/checkouts/removed", turns: []};
-  const target = "http://localhost/?task=3&tab=discussion";
+  const target = "http://localhost/?task=3&tab=activity";
   const workspace = mockWorkspace([repository], [merged, current], {
-    url: target + "#token=handoff-secret", storedToken: null,
+    url: "http://localhost/?task=3&tab=discussion&view=reviews#token=handoff-secret", storedToken: null,
     threads: new Map([[merged.id, [{id: 1, body: "Historical message", speaker: "user", created: "2026-12-10"}]]]),
   });
   assert.equal(workspace.location.href, target);
   assert.equal(workspace.views[0].headers.Authorization, "Bearer handoff-secret");
   await workspace.renderView();
-  assertTaskDetail(workspace, merged.title, "discussion");
+  assertTaskDetail(workspace, merged.title, "activity");
   assert.match(workspace.element("#content").innerHTML, /Historical message/);
   assert.match(workspace.element("#content").innerHTML, /Repository removed/);
   assert.equal(workspace.storage.get("zavod.token"), "handoff-secret");
@@ -837,14 +845,14 @@ test("auth handoff preserves linked discussion for a merged task from a removed 
   connect("manually-entered-secret");
   assert.equal(opened.views.at(-1).headers.Authorization, "Bearer manually-entered-secret");
   await opened.renderView();
-  assertTaskDetail(opened, merged.title, "discussion");
+  assertTaskDetail(opened, merged.title, "activity");
   assert.equal(opened.location.href, target);
 
   opened.followFragment("#token=replacement-secret");
   assert.equal(opened.location.href, target);
   assert.equal(opened.views.at(-1).headers.Authorization, "Bearer replacement-secret");
   await opened.renderView();
-  assertTaskDetail(opened, merged.title, "discussion");
+  assertTaskDetail(opened, merged.title, "activity");
 });
 
 test("missing and malformed task links show unavailable while other tasks exist", async () => {
@@ -878,7 +886,7 @@ test("a bookmark shows a restart hint when a legacy server substitutes a task or
   const hidden = {id: 4, title: "Merged change", state: "merged", repository, turns: []};
   const other = {id: 9, title: "Another draft", state: "draft", repository, turns: []};
   const tasks = [hidden, other];
-  const url = "http://localhost/?task=4&tab=discussion";
+  const url = "http://localhost/?task=4&tab=activity";
   const workspace = mockWorkspace([repository], tasks, {url, legacyTaskLookup: true,
     threads: new Map([[other.id, [{id: 1, body: "Message for another draft", speaker: "user", created: "2026-12-10"}]]])});
   const content = workspace.element("#content");
@@ -963,7 +971,7 @@ test("Back during All tasks navigation restores the source tab and Forward retri
   await workspace.renderView();
   await workspace.clickButton({task: String(older.id)});
   await workspace.renderView();
-  await workspace.clickButton({tab: "discussion"});
+  await workspace.clickButton({tab: "activity"});
   const sourceUrl = workspace.location.href;
 
   await workspace.clickButton({action: "all-tasks"});
@@ -973,7 +981,7 @@ test("Back during All tasks navigation restores the source tab and Forward retri
   await workspace.renderView(pending);
   await workspace.renderView();
   assert.equal(workspace.location.href, sourceUrl);
-  assertTaskDetail(workspace, older.title, "discussion");
+  assertTaskDetail(workspace, older.title, "activity");
   workspace.history.forward();
   await workspace.renderView();
   assertTaskDetail(workspace, newer.title, "overview");
@@ -994,15 +1002,15 @@ test("returning through Turns and Repositories restores the selected repository 
   await navigate({repository});
   await navigate({repositoryPage: "tasks"});
   await navigate({task: String(older.id)});
-  await workspace.clickButton({tab: "discussion"});
-  assertTaskDetail(workspace, older.title, "discussion");
-  const discussionUrl = workspace.location.href;
+  await workspace.clickButton({tab: "activity"});
+  assertTaskDetail(workspace, older.title, "activity");
+  const activityUrl = workspace.location.href;
 
   await navigate({page: "turns"});
   await navigate({page: "repositories"});
   await navigate({repositoryPage: "tasks"});
-  assertTaskDetail(workspace, older.title, "discussion");
-  assert.equal(workspace.location.href, discussionUrl);
+  assertTaskDetail(workspace, older.title, "activity");
+  assert.equal(workspace.location.href, activityUrl);
 
   workspace.history.back();
   await workspace.renderView();
@@ -1015,8 +1023,8 @@ test("returning through Turns and Repositories restores the selected repository 
   await workspace.renderView();
   assert.equal(workspace.element("#page-title").textContent, "source");
   await navigate({repositoryPage: "tasks"});
-  assertTaskDetail(workspace, older.title, "discussion");
-  assert.equal(workspace.location.href, discussionUrl);
+  assertTaskDetail(workspace, older.title, "activity");
+  assert.equal(workspace.location.href, activityUrl);
 });
 
 test("Opening Scheduler reports server identity without updating settings", async () => {
@@ -1535,7 +1543,7 @@ test("saving untouched local build settings preserves a concurrent change", asyn
   assert.equal(element("#dialog").open, false);
 });
 
-test("Discussion, Issues and Turns default to newest first and retain sort choices during live refreshes", async () => {
+test("Activity, Issues and Turns default to newest first and retain sort choices during live refreshes", async () => {
   const repository = "/checkouts/source";
   const other = "/checkouts/other";
   const message = (id, body) => ({id, body, speaker: "user", created: "2026-12-10 10:00:00"});
@@ -1557,20 +1565,22 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
     }
   }
   function checkSort(kind, value, ...entries) {
-    assert.match(content.innerHTML, new RegExp(`<select data-sort-order="${kind}">.*?<option value="${value}" selected>`, "s"));
+    const attribute = kind === "activity" ? 'data-activity-filter="order"' : `data-sort-order="${kind}"`;
+    assert.match(content.innerHTML, new RegExp(`<select [^>]*${attribute}>.*?<option value="${value}" selected>`, "s"));
     checkOrder(...entries);
   }
   function changeSort(kind, value) {
     const requests = views.length;
-    content.listeners.get("change")({target: {dataset: {sortOrder: kind}, value}});
+    const dataset = kind === "activity" ? {activityFilter: "order"} : {sortOrder: kind};
+    content.listeners.get("change")({target: {dataset, value}});
     assert.equal(views.length, requests);
   }
 
   await renderView();
-  await clickButton({tab: "discussion"});
-  checkSort("discussion", "newest", "Second message", "First message");
-  changeSort("discussion", "oldest");
-  checkSort("discussion", "oldest", "First message", "Second message");
+  await clickButton({tab: "activity"});
+  checkSort("activity", "newest", "Second message", "First message");
+  changeSort("activity", "oldest");
+  checkSort("activity", "oldest", "First message", "Second message");
   assert.match(content.innerHTML, /data-action="reply"/);
 
   await clickButton({tab: "issues"});
@@ -1579,26 +1589,23 @@ test("Discussion, Issues and Turns default to newest first and retain sort choic
   checkSort("issues", "oldest", "Issue #4", "Issue #8");
   assert.match(content.innerHTML, /data-issue="8" data-decision="resolve"/);
 
-  await clickButton({tab: "turns"});
-  checkSort("turns", "newest", "Turn #18", "Turn #12");
-  changeSort("turns", "oldest");
-  checkSort("turns", "oldest", "Turn #12", "Turn #18");
-
   await clickButton({tab: "overview"});
   assert.doesNotMatch(content.innerHTML, /data-sort-order/);
   checkOrder("Turn #18", "Turn #12");
 
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   messages.push(message(11, "Third message"));
   await renderView();
-  checkSort("discussion", "oldest", "First message", "Second message", "Third message");
-  changeSort("discussion", "newest");
-  checkSort("discussion", "newest", "Third message", "Second message", "First message");
+  checkSort("activity", "oldest", "First message", "Second message", "Third message");
+  changeSort("activity", "newest");
+  checkSort("activity", "newest", "Third message", "Second message", "First message");
   await clickButton({tab: "issues"});
   checkSort("issues", "oldest", "Issue #4", "Issue #8");
 
   await clickButton({page: "turns"});
   await renderView();
+  checkSort("turns", "newest", "Turn #23", "Turn #18", "Turn #12");
+  changeSort("turns", "oldest");
   checkSort("turns", "oldest", "Turn #12", "Turn #18", "Turn #23");
   element("#repo-filter").listeners.get("change")({target: {value: repository}});
   await renderView();
@@ -1642,7 +1649,7 @@ test("Overview shows only checks reported by the author for the exact revision",
   await renderView();
   assert.match(overview(), /No author report for this revision/);
   assert.doesNotMatch(overview(), /Blocked|Missing|Author-reported checks/);
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   assert.match(element("#content").innerHTML, /Experiment result.*Tests passed/s);
 });
 
@@ -1680,8 +1687,9 @@ test("Code review dedicates the tab to the branch diff and follows the displayed
   await setImmediate();
   assert.match(main(), /aaaaaaaaaaaa → cccccccccccc.*partial diff.*class="removed">removed.*class="added">&lt;script&gt;/s);
   assert.doesNotMatch(main(), /stale|<script>/);
-  await clickButton({tab: "discussion"});
-  assert.match(main(), /Turn #4.*Sceptic.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
+  assert.match(main(), /id="review-context".*?data-tab="activity" data-message="4".*?Feedback &lt;4&gt;/s);
+  await clickButton({tab: "activity", allActivity: ""});
+  assert.match(main(), /Sceptic.*Turn #4.*Feedback &lt;4&gt;.*Turn #3.*Changes requested.*Feedback &lt;3&gt;.*Turn #2.*Turn #1/s);
   workspace.history.back();
   await renderView();
   assertTaskDetail(workspace, task.title, "code_review");
@@ -2528,7 +2536,7 @@ test("Code review counts only hunk lines and binds feedback to the displayed fil
   assert.deepEqual(lineReviews[2], {task: 4, base: "aaa", revision: "ccc", path: "<new>",
     side: "revision", line: 52, action: "helper", message: "Explain"});
   await renderView();
-  assert.ok(isTaskTabSelected(element("#content").innerHTML, "discussion"));
+  assert.ok(isTaskTabSelected(element("#content").innerHTML, "activity"));
 });
 
 test("Dragging + previews and submits only the selected side of the displayed hunk", async () => {
@@ -2662,11 +2670,12 @@ test("Dragging + previews and submits only the selected side of the displayed hu
     side: "base", line: 9, end_line: 10, action: "helper", message: "Why?"}]);
 });
 
-test("Discussion asks the helper during human review and pins the questions shown in the editor", async () => {
+test("Activity asks the helper during human review and pins the questions shown in the editor", async () => {
   const task = {id: 4, title: "Changes", repository: "/source", state: "active", issues: [],
     turns: [{id: 11, task: 4, stage: "human_code_review", repository: "/source", status: "waiting_input"}]};
   const {renderView, clickButton, submitForm, element, replies} = mockWorkspace(["/source"], [task]);
   await renderView();
+  await clickButton({tab: "activity"});
   assert.match(element("#content").innerHTML, /tab=code_review.*Review code/);
   assert.doesNotMatch(element("#content").innerHTML, /Write a custom answer/);
   await clickButton({action: "reply"});
@@ -2811,7 +2820,7 @@ test("Human review batches same-side ranges and keeps stale comments off a newer
   await renderView();
   assert.deepEqual(codeReviews[1].comments, [{path: "new", side: "revision", line: 10, message: "Nice"}]);
   assert.equal(codeReviews[1].revision, "ccc");
-  assert.ok(isTaskTabSelected(content.innerHTML, "discussion"));
+  assert.ok(isTaskTabSelected(content.innerHTML, "activity"));
   await clickButton({tab: "code_review"});
   assert.match(content.innerHTML, /Submit review \(0\)/);
 });
@@ -2875,28 +2884,129 @@ test("Activity follows review handoffs in message order and keeps filtered actio
   add(17, "user", "New reply");
   await renderView();
   assert.deepEqual(rows(), [4, 9]);
+  assert.match(content.innerHTML, /data-activity-status="failed"[^>]*>\s*<span class="badge failed">1</);
+  assert.doesNotMatch(content.innerHTML, /data-activity-status="queued"/);
+  await clickButton({activityStatus: "failed"});
+  assert.deepEqual(rows(), [7]);
+  assert.match(content.innerHTML, /Turn #21.*?data-retry="21" data-attempt="2"/s);
+  assert.doesNotMatch(content.innerHTML, /Turn #17|View turn|data-tab="turns"|data-tab="discussion"/);
+  workspace.history.back();
+  await renderView();
+  assert.equal(workspace.location.search, "?task=4&tab=activity&view=reviews");
+  assert.deepEqual(rows(), [4, 9]);
+  workspace.history.forward();
+  await renderView();
+  assert.deepEqual(rows(), [7]);
+  await filter("role", "reviewer");
+  assert.match(content.innerHTML, /No activity matches/);
   await filter("type", "messages");
+  assert.deepEqual(rows(), [4]);
+  assert.doesNotMatch(content.innerHTML, /activity-filter="status"|discussion-entry/);
   assert.match(content.innerHTML, /Fix the boundary case/);
   assert.doesNotMatch(content.innerHTML, /New reply|Confirmed/);
-  await filter("type", "issues");
+  await filter("role", "");
+  assert.deepEqual(rows(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  await filter("role", "helper");
+  assert.deepEqual(rows(), [8]);
+  await filter("type", "turns");
+  assert.deepEqual(rows(), [2, 3, 4, 9, 5, 6, 7]);
+  assert.match(content.innerHTML, /Turn #12.*?Turn #17.*?Turn #19.*?Turn #21.*?data-retry="21" data-attempt="2"/s);
+  await filter("role", "author");
+  assert.deepEqual(rows(), [2, 3, 7]);
+  await clickButton({activityStatus: ""});
+  assert.deepEqual(rows(), [1, 2, 3, 4, 9, 5, 6, 7, 8]);
+  assert.equal(workspace.location.search, "?task=4&tab=activity");
+  assert.match(content.innerHTML, /data-tab="issues" data-all-issues>Issues · 1 open/);
+  await clickButton({tab: "issues", allIssues: ""});
+  const opener = value => content.listeners.get("change")({target: {id: "issue-opener", value}});
+  await opener("reviewer");
   assert.match(content.innerHTML, /Handle &lt;empty&gt;.*?data-issue="5" data-decision="resolve"/s);
   assert.doesNotMatch(content.innerHTML, /Keep API|data-decision="dismiss"/);
-  await filter("role", "user");
-  assert.match(content.innerHTML, /Keep API.*?data-tab="discussion" data-message="4"/s);
-  await filter("type", "turns");
-  assert.match(content.innerHTML, /No activity matches/);
-  await filter("role", "author");
-  assert.match(content.innerHTML, /Turn #12.*?Turn #21.*?data-retry="21" data-attempt="2"/s);
-  assert.doesNotMatch(content.innerHTML, /Turn #17/);
-  await filter("type", "");
-  assert.match(content.innerHTML, /data-tab="turns" data-activity-turn="21"/);
-  await clickButton({tab: "turns", activityTurn: "21"});
-  assertTaskDetail(workspace, task.title, "turns");
-  assert.equal(workspace.document.activeElement, element("#turn-21"));
-  assert.match(content.innerHTML, /Turn #21.*?Turn #17.*?Turn #12/s);
+  await opener("user");
+  assert.match(content.innerHTML, /Keep API.*?data-tab="activity" data-message="4"/s);
 });
 
-test("Discussion groups interleaved turns and preserves each original message in either order", async () => {
+test("Activity keeps actions and execution details on turns without messages and isolates task filters", async () => {
+  const repository = "/source";
+  const revision = "abcdef0123456789";
+  const turn = {task: 4, repository, revision, attempts: 2, stage: "experiment"};
+  const task = {id: 4, title: "Test a change", repository, state: "active", turns: [
+    {...turn, id: 1, status: "running", request: "SELECT <42>", pass_condition: "One row",
+      cluster: {deployment: "ydb", min_hosts: 1, labels: ["ssd"]},
+      assignment: {name: "Slice A", hosts: 3, attempt: 2, build: 72}},
+    {...turn, id: 2, status: "queued", waiting: "Waiting for a free host"},
+    {...turn, id: 3, stage: "human_design_review", status: "waiting_input", request_message: 5, proposal: "[submit] Plan"},
+    {...turn, id: 4, stage: "implement", status: "failed", error: "Missing input"},
+  ]};
+  const empty = {id: 5, title: "New task", repository, state: "draft", turns: []};
+  const messages = [{id: 1, job: 1, body: "Started", speaker: "scheduler", created: "2026-12-10 10:00:00"}];
+  const workspace = mockWorkspace([repository], [task, empty], {
+    url: "http://localhost/?task=4&tab=activity", threads: new Map([[task.id, messages]]),
+  });
+  const {renderView, clickButton, element, retries, designDecisions} = workspace;
+  const content = element("#content");
+  const html = () => content.innerHTML.split('<div class="order-body">').at(-1);
+  const filter = (key, value) => content.listeners.get("change")({target: {dataset: {activityFilter: key}, value}});
+  await renderView();
+  const tabs = [...content.innerHTML.matchAll(/data-tab="(\w+)" aria-current/g)].map(match => match[1]);
+  assert.deepEqual(tabs, ["overview", "activity", "code_review", "issues"]);
+  assert.match(html(), /Turn #1.*abcdef012345.*Attempt 2.*SELECT &lt;42&gt;.*Pass condition · One row.*Slice A · 3 hosts · attempt 2.*Build #72.*Started/s);
+  assert.match(html(), /Turns without messages.*Turn #4.*Missing input.*data-retry="4".*Turn #3.*Plan.*Approve design.*Turn #2.*Waiting for a free host/s);
+  assert.doesNotMatch(html().split("Turns without messages")[1], /<time|Invalid Date/);
+  assert.doesNotMatch(html(), /data-select-turn|retry-selected/);
+  await clickButton({retry: "4", attempt: "2"});
+  assert.deepEqual(retries, [{job: 4, attempt: 2}]);
+  await filter("type", "reviews");
+  assert.match(html(), /Turns without messages.*Turn #3/s);
+  assert.doesNotMatch(html(), /Turn #1|Turn #2|Turn #4/);
+  await clickButton({reviewDesign: "3", designDecision: "approve"});
+  assert.deepEqual(designDecisions, [{task: 4, job: 3, decision: "approve"}]);
+  await filter("type", "turns");
+  assert.match(html(), /Turn #4.*Turn #3.*Turn #2.*Turn #1.*Started/s);
+  assert.doesNotMatch(html(), /Turns without messages/);
+  await filter("order", "oldest");
+  await filter("status", "running");
+  await renderView();
+  assert.match(html(), /Turn #1/);
+  assert.doesNotMatch(html(), /Turn #[234]/);
+  await clickButton({task: "5"});
+  await renderView();
+  await clickButton({tab: "activity"});
+  assert.match(html(), /value="" selected>All activity.*value="newest" selected.*Add message.*Ask helper.*No activity yet/s);
+  assert.doesNotMatch(html(), /Clear filters/);
+  await renderView(undefined, []);
+  assert.doesNotMatch(html(), /Ask helper/);
+  assert.match(html(), /Add message/);
+});
+
+test("Activity answers stay bound to the displayed attempt if the same turn asks again", async () => {
+  const repository = "/source";
+  const turn = {id: 7, task: 1, attempts: 2, repository, stage: "implement", status: "waiting_input",
+    input_request: {question: "Which format?", options: ["CSV", "JSON"]}};
+  const task = {id: 1, title: "Format", repository, state: "active", turns: [turn]};
+  const messages = [{id: 10, job: 7, speaker: "author", body: "Prior transcript", created: "2026-12-10 10:00:00"}];
+  const {renderView, element, clickButton, submitForm, replies} = mockWorkspace([repository], [task], {
+    url: "http://localhost/?task=1&tab=activity", threads: new Map([[1, messages]]),
+  });
+  await renderView();
+  await clickButton({activityStatus: "waiting_input"});
+  assert.match(element("#content").innerHTML, /Which format\?.*data-answer="7".*Prior transcript/s);
+  await clickButton({answer: "7"});
+  task.turns[0] = {...turn, attempts: 3, input_request: {question: "Which delimiter?", options: ["Comma", "Tab"]}};
+  await renderView();
+  await submitForm({message: "CSV with a header"});
+  assert.deepEqual(replies, [{task: 1, job: 7, attempt: 2, message: "CSV with a header"}]);
+  assert.equal(element("#dialog").open, true);
+  assert.equal(task.turns[0].status, "waiting_input");
+  await clickButton({action: "close"});
+  await clickButton({answer: "7", choice: "1"});
+  assert.deepEqual(replies[1], {task: 1, job: 7, attempt: 3, message: "Tab"});
+  await renderView();
+  assert.match(element("#content").innerHTML, /No activity matches/);
+  assert.doesNotMatch(element("#content").innerHTML, /data-answer="7"/);
+});
+
+test("Activity groups interleaved turns and preserves each original message in either order", async () => {
   const repository = "/checkouts/source";
   const turn = (id, stage, outcome) => ({id, stage, outcome, status: "done"});
   const task = {id: 4, title: "Mixed history", repository, state: "active",
@@ -2939,25 +3049,25 @@ test("Discussion groups interleaved turns and preserves each original message in
       groups.push(ids);
     }
     assert.deepEqual(groups, expected);
-    assert.match(summaries.get("discussion-turn-12"), /Turn #12.*?Implementation.*?Submitted.*?Implemented &lt;change&gt;/s);
-    assert.match(summaries.get("discussion-turn-17"), /Turn #17.*?Code review.*?Changes requested.*?Fix the boundary case/s);
-    assert.match(summaries.get("discussion-turn-19"), /Turn #19.*?Code review.*?Approved.*?Boundary case covered/s);
-    assert.match(summaries.get("discussion-turn-26"), /Turn #26.*?Helper.*?Historical turn without metadata/s);
+    assert.match(summaries.get("discussion-turn-12"), /Implementation.*?Turn #12.*?Submitted.*?Implemented &lt;change&gt;/s);
+    assert.match(summaries.get("discussion-turn-17"), /Code review.*?Turn #17.*?Changes requested.*?Fix the boundary case/s);
+    assert.match(summaries.get("discussion-turn-19"), /Code review.*?Turn #19.*?Approved.*?Boundary case covered/s);
+    assert.match(summaries.get("discussion-turn-26"), /Helper.*?Turn #26.*?Historical turn without metadata/s);
   }
 
   await renderView();
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   checkRows([[10], [9], [8], [7], [6, 5, 3], [4, 2], [1]]);
-  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "oldest"}});
+  content.listeners.get("change")({target: {dataset: {activityFilter: "order"}, value: "oldest"}});
   checkRows([[1], [2, 4], [3, 5, 6], [7], [8], [9], [10]]);
   add(12, "user", "Follow-up in the earlier turn");
   await renderView();
   checkRows([[1], [2, 4, 11], [3, 5, 6], [7], [8], [9], [10]]);
-  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "newest"}});
+  content.listeners.get("change")({target: {dataset: {activityFilter: "order"}, value: "newest"}});
   checkRows([[11, 4, 2], [10], [9], [8], [7], [6, 5, 3], [1]]);
 });
 
-test("resumed discussion turns preview the answer linked to the latest question", async () => {
+test("resumed activity turns preview the answer linked to the latest question", async () => {
   const repository = "/checkouts/source";
   const turn = {id: 12, stage: "implement", outcome: "input", status: "queued"};
   const task = {id: 4, title: "Resume after input", repository, state: "active", turns: [turn]};
@@ -2978,14 +3088,14 @@ test("resumed discussion turns preview the answer linked to the latest question"
     assert.ok(summary.includes(`class="discussion-excerpt">${excerpt}</span>`));
   }
   await renderView();
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   checkSummary("queued", "Use main");
   assert.ok(content.innerHTML.includes("<p>[input] Which branch?</p>"));
   add(turn.id, "scheduler", "Turn #12 failed: Worker timed out");
   add(turn.id, "user", "Retry turn #12.", null);
   turn.status = "running";
   await renderView();
-  content.listeners.get("change")({target: {dataset: {sortOrder: "discussion"}, value: "oldest"}});
+  content.listeners.get("change")({target: {dataset: {activityFilter: "order"}, value: "oldest"}});
   checkSummary("running", "Use main");
 
   add(turn.id, "author", "[input] Which target?");
@@ -2998,7 +3108,7 @@ test("resumed discussion turns preview the answer linked to the latest question"
   checkSummary("queued", "Which target?");
 });
 
-test("a failed discussion turn shows its current error and keeps the answered question on expansion", async () => {
+test("a failed activity turn shows its current error and keeps the answered question on expansion", async () => {
   const repository = "/checkouts/source";
   const turn = {id: 12, repository, stage: "implement", outcome: "input", status: "failed", error: "Worker timed out"};
   const task = {id: 4, title: "Resume after input", repository, state: "active", turns: [turn]};
@@ -3009,7 +3119,7 @@ test("a failed discussion turn shows its current error and keeps the answered qu
   ].map((message, index) => ({...message, id: index + 1, job: turn.id, created: "2026-12-10 10:00:00"}));
   const {element, clickButton, renderView} = mockWorkspace([repository], [task], {threads: new Map([[task.id, messages]])});
   await renderView();
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   const markup = element("#content").innerHTML;
   assert.match(markup, /<span class="discussion-excerpt">Worker timed out<\/span>/);
   for (const {body} of messages) assert.ok(markup.includes(`<p>${body}</p>`));
@@ -3134,7 +3244,7 @@ test("a failed retry request keeps its selection and a late response stays in it
   assert.doesNotMatch(content.innerHTML, /Connection interrupted|Retry results/);
 });
 
-test("Turns and Discussion show the model settings recorded for each run", async () => {
+test("Turns and Activity show the model settings recorded for each run", async () => {
   const repository = "/checkouts/source";
   const initial = {model: null, effective_model: "provider/<first>", reasoning_effort: "high", fast_mode: true,
     effective_reasoning_effort: "high", effective_fast_mode: false};
@@ -3161,27 +3271,26 @@ test("Turns and Discussion show the model settings recorded for each run", async
   });
   const content = element("#content");
   await renderView();
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   const entries = [...content.innerHTML.matchAll(/<article\b[^>]*id="message-(\d+)"[^>]*>(.*?)<\/article>/gs)];
   const discussion = new Map(entries.map(([, id, html]) => [id, html]));
   assert.match(discussion.get("10"), /Model Codex default \(provider\/&lt;first&gt;\) · Reasoning high · Fast mode off \(on requested\)/);
   assert.doesNotMatch(discussion.get("11"), /Model|Fast mode/);
   assert.match(discussion.get("12"), /Model provider\/second · Reasoning low · Fast mode off/);
   assert.match(discussion.get("13"), /Model Codex default · Reasoning Codex default · Fast mode default/);
-  function checkTurns() {
+  function checkTurns(expected) {
     assert.match(content.innerHTML, /Model provider\/second · Reasoning low · Fast mode off/);
     assert.match(content.innerHTML, /Model Codex default \(provider\/reviewer\) · Reasoning Codex default \(medium\) · Fast mode Codex default \(on\)/);
     assert.match(content.innerHTML, /Model Codex default · Reasoning Codex default · Fast mode default/);
-    assert.equal(content.innerHTML.match(/Fast mode/g).length, 3);
+    assert.equal(content.innerHTML.match(/Fast mode/g).length, expected);
   }
-  await clickButton({tab: "turns"});
-  checkTurns();
+  checkTurns(6);
   await clickButton({page: "turns"});
   await renderView();
-  checkTurns();
+  checkTurns(3);
 });
 
-test("Issues shows each decision maker and opens the exact review or human reason in Discussion", async () => {
+test("Issues shows each decision maker and opens the exact review or human reason in Activity", async () => {
   const repository = "/checkouts/source";
   const issues = [
     {id: 1, body: "First finding", opener: "user", state: "resolved", decision_message: 12},
@@ -3202,17 +3311,20 @@ test("Issues shows each decision maker and opens the exact review or human reaso
   });
   const content = element("#content");
   await renderView();
+  await clickButton({tab: "activity"});
+  await content.listeners.get("change")({target: {dataset: {activityFilter: "type"}, value: "reviews"}});
+  assert.match(content.innerHTML, /No activity matches/);
   await clickButton({tab: "issues"});
   const cards = new Map([...content.innerHTML.matchAll(/<article class="entry"><div class="item-head"><strong>Issue #(\d+)<\/strong>([\s\S]*?)<\/article>/g)]
     .map(([, id, body]) => [id, body]));
   assert.match(cards.get("1"), /Opened by user · Resolved by reviewer/);
   assert.match(cards.get("2"), /Opened by reviewer · Dismissed by reviewer/);
   for (const id of ["1", "2"]) {
-    assert.match(cards.get(id), /data-tab="discussion" data-message="12">View review from turn #9</);
+    assert.match(cards.get(id), /data-tab="activity" data-message="12">View review from turn #9</);
   }
   assert.match(cards.get("3"), /Dismissed by user/);
   assert.ok(cards.get("3").includes("<p>Issue #3 dismissed:   Keep &lt;old&gt; &amp; new.\n  Signed.  </p>"));
-  assert.match(cards.get("3"), /data-tab="discussion" data-message="15"/);
+  assert.match(cards.get("3"), /data-tab="activity" data-message="15"/);
   assert.doesNotMatch(cards.get("4"), /Resolved by|data-message/);
   // The adjacent discussion preview links to the message without copying its text into each finding.
   assert.doesNotMatch([...cards.values()].join(""), /Both findings verified/);
@@ -3229,10 +3341,11 @@ test("Issues shows each decision maker and opens the exact review or human reaso
     };
     target.focus = () => { focused = disclosure.open; };
     target.scrollIntoView = () => { scrolled = disclosure.open; };
-    await clickButton({tab: "discussion", message: String(id)});
+    await clickButton({tab: "activity", message: String(id)});
     assert.equal(location.searchParams.get("task"), String(task.id));
-    assert.equal(location.searchParams.get("tab"), "discussion");
-    assert.match(content.innerHTML, /data-tab="discussion" aria-current="true"/);
+    assert.equal(location.searchParams.get("tab"), "activity");
+    assert.equal(location.searchParams.has("view"), false);
+    assert.match(content.innerHTML, /data-tab="activity" aria-current="true"/);
     assert.ok(content.innerHTML.includes(`id="message-${id}" tabindex="-1"`));
     assert.ok(content.innerHTML.includes(`Message #${id} ·`));
     assert.ok(content.innerHTML.includes("Issue #4 resolved: Historical reason"));
@@ -3286,7 +3399,7 @@ test("live refresh keeps only the same pending answer across reordered turns", a
   const target = turns[0];
   const button = choice => content.querySelectorAll('[data-answer="7"]').find(item => item.dataset.choice === choice);
   await renderView();
-  for (const route of [null, {tab: "turns"}, {page: "turns"}]) {
+  for (const route of [null, {tab: "activity"}, {page: "turns"}]) {
     if (route) await clickButton(route);
     if (route?.page) await renderView();
     for (const choice of ["1", "0", undefined]) {
@@ -4804,11 +4917,11 @@ test("immediate and saved draft submissions guard the displayed automatic merge 
   assert.equal(tasks[0].state, "active");
 });
 
-test("a draft cannot silently lose human code review while Discussion is open", async () => {
+test("a draft cannot silently lose human code review while Activity is open", async () => {
   const task = {id: 1, title: "Check review", repository: "/source", state: "draft", turns: [], human_code_review: 1};
   const {element, submissions, clickButton, renderView} = mockWorkspace(["/source"], [task]);
   await renderView();
-  await clickButton({tab: "discussion"});
+  await clickButton({tab: "activity"});
   task.human_code_review = 0;
   await renderView();
   await clickButton({action: "submit"});
@@ -4816,7 +4929,7 @@ test("a draft cannot silently lose human code review while Discussion is open", 
   assert.match(element("#content").innerHTML, /code review setting on Overview/);
 });
 
-test("a live update on Discussion requires review of a changed automatic merge setting", async () => {
+test("a live update on Activity requires review of a changed automatic merge setting", async () => {
   const repository = "/checkouts/source";
   for (const displayed of [false, true]) {
     const tasks = [{id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: displayed}];
@@ -4827,10 +4940,10 @@ test("a live update on Discussion requires review of a changed automatic merge s
     // The operator must be able to see the expectation without expanding Details.
     const visibleOverview = () => content.innerHTML.split('<details class="task-facts">')[0];
     assert.ok(visibleOverview().includes(setting(displayed)));
-    await clickButton({tab: "discussion"});
+    await clickButton({tab: "activity"});
     tasks[0] = {...tasks[0], auto_merge: !displayed};
     await renderView();
-    assert.match(content.innerHTML, /data-tab="discussion" aria-current="true"/);
+    assert.match(content.innerHTML, /data-tab="activity" aria-current="true"/);
     assert.match(content.innerHTML, /data-action="submit"/);
     await clickButton({action: "submit"});
     assert.deepEqual(submissions, []);
@@ -4839,7 +4952,7 @@ test("a live update on Discussion requires review of a changed automatic merge s
 
     await clickButton({tab: "overview"});
     assert.ok(visibleOverview().includes(setting(!displayed)));
-    await clickButton({tab: "discussion"});
+    await clickButton({tab: "activity"});
     await renderView();
     await clickButton({action: "submit"});
     assert.deepEqual(submissions, [{task: 1, expected_auto_merge: !displayed}]);
@@ -4847,13 +4960,13 @@ test("a live update on Discussion requires review of a changed automatic merge s
   }
 });
 
-test("cancelling Edit draft on Discussion keeps the automatic merge setting shown in the editor", async () => {
+test("cancelling Edit draft on Activity keeps the automatic merge setting shown in the editor", async () => {
   const repository = "/checkouts/source";
   for (const original of [false, true]) {
     const tasks = [{id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: original}];
     const {element, submissions, clickButton, renderView} = mockWorkspace([repository], tasks);
     await renderView();
-    await clickButton({tab: "discussion"});
+    await clickButton({tab: "activity"});
     tasks[0] = {...tasks[0], auto_merge: !original};
     await renderView();
     await clickButton({action: "edit"});
@@ -4875,14 +4988,14 @@ test("cancelling Edit draft on Discussion keeps the automatic merge setting show
   }
 });
 
-test("closing a pending edit on Discussion requires review if another client reverses the save", async () => {
+test("closing a pending edit on Activity requires review if another client reverses the save", async () => {
   const repository = "/checkouts/source";
   for (const original of [false, true]) {
     const draft = {id: 1, title: "Check merge", repository, state: "draft", turns: [], auto_merge: Number(original)};
     const tasks = [draft];
     const {element, edits, submissions, clickButton, submitForm, renderView} = mockWorkspace([repository], tasks);
     await renderView();
-    await clickButton({tab: "discussion"});
+    await clickButton({tab: "activity"});
     await clickButton({action: "edit"});
     const fields = {title: draft.title, priority: "", revision: "", branch: ""};
     if (!original) fields.auto_merge = "on";
@@ -4894,7 +5007,7 @@ test("closing a pending edit on Discussion requires review if another client rev
     await pending;
     assert.equal(element("#notice").textContent, "");
     await renderView();
-    assert.match(element("#content").innerHTML, /data-tab="discussion" aria-current="true"/);
+    assert.match(element("#content").innerHTML, /data-tab="activity" aria-current="true"/);
 
     // Another client restores the setting that was shown when the editor opened.
     tasks[0] = {...draft};

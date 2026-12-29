@@ -190,16 +190,21 @@ summary { cursor: pointer; color: var(--dim) }
   color: var(--dim); font-size: .8125rem }
 .discussion-messages { margin: 8px 0 10px 8px; padding-left: 15px; border-left: 2px solid var(--line) }
 [data-discussion-message]:focus { scroll-margin-top: 12px }
-.activity .list-tools { gap: 8px }
-.activity .list-tools button { margin-left: auto }
+.activity-summary, .activity .list-tools, .activity .list-tools .actions { gap: 7px }
+.activity-summary { margin-bottom: 12px }
+.activity-summary button { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px }
+.activity-summary button[aria-pressed="true"] { border-color: var(--brand); background: var(--mark) }
+.activity-summary [data-tab], .activity .list-tools .actions { margin-left: auto }
+.activity .list-tools select, #issue-opener { padding: 5px 7px; font-size: .8125rem }
 .activity .discussion-entry > summary { padding-block: 12px; row-gap: 5px }
 .activity .discussion-heading { gap: 5px 10px }
-.activity .discussion-heading .meta:last-child { margin-left: auto; font-variant-numeric: tabular-nums }
+.activity .discussion-heading time { margin-left: auto; font-variant-numeric: tabular-nums }
 .activity-speaker { display: inline-flex; gap: 7px; align-items: center }
 .activity .speaker.sceptic { background: var(--tint); color: var(--attention) }
 .activity .discussion-excerpt { padding-left: 28px }
 .activity .discussion-messages { margin-left: 34px }
-.activity .discussion-messages button, .activity > h3 { margin-top: 12px }
+.activity > h3 { margin: 20px 0 6px }
+.activity .discussion-messages .entry:empty { display: none }
 .activity .discussion-entry[open] .discussion-excerpt { display: none }
 .activity .entry > .meta { overflow-wrap: anywhere }
 .error { color: var(--red); margin-top: 10px; white-space: pre-wrap; overflow-wrap: anywhere }
@@ -407,15 +412,19 @@ label.check { display: flex; align-items: center; gap: 9px }
 
 .review-layout { flex: 1; min-width: 0 }
 .task-main { container: task / inline-size; min-width: 0; width: 100%; max-width: 980px; margin-inline: auto }
-.task-main:has(.branch-diff) { max-width: none }
+.task-main:has(.branch-diff, .activity) { max-width: none }
 .tabs, .panel-title { min-height: 36px; border-bottom: 1px solid var(--line) }
 .tabs { padding: 0 var(--gutter); gap: 0 clamp(10px, 2.2cqw, 22px) }
 @container task (max-width: 560px) {
+  .activity .list-tools select { flex: 1 1 40% }
+  .activity .list-tools .actions, .activity-summary [data-tab] { margin-left: 0 }
+  .activity .discussion-messages { margin-left: 4px; padding-left: 10px }
+  .activity .discussion-excerpt { padding-left: 0 }
   .tabs .count { display: none }
   .tabs { gap: 0 10px; padding-inline: 12px }
 }
 @media (max-width: 420px) {
-  .tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0; padding-inline: 8px }
+  .tabs { justify-content: space-between; gap: 0 5px; padding-inline: 10px }
   .tabs button { justify-content: center }
 }
 .tabs button[data-tab], .panel-title [data-action="open-discussion"] { display: inline-flex; align-items: center;
@@ -609,7 +618,6 @@ label.check { display: flex; align-items: center; gap: 9px }
 @media (min-width: 701px) {
   .with-discussion { display: grid; grid-template-columns: minmax(0, 1fr) min(38%, 600px) }
   .with-discussion .task-main { max-width: none }
-  .with-discussion .tabs [data-tab="discussion"] { display: none }
 }
 .discussion-panel { min-width: 0; border-left: 1px solid var(--divider); background: var(--base) }
 .panel-content { position: sticky; top: 0 }
