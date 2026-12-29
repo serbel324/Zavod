@@ -1041,8 +1041,12 @@ function committedChanges(task) {
 }
 
 function reviewTarget(task) {
-  const {id, base, revision} = task;
-  if (task.state !== "active" || !view.repositories.includes(task.repository)) return null;
+  const {id, base, revision, delivery_version} = task;
+  if (!view.repositories.includes(task.repository)) return null;
+  if (task.state === "delivered" && !task.auto_merge && Number.isSafeInteger(delivery_version)) {
+    return {task: id, base, revision, delivery_version};
+  }
+  if (task.state !== "active") return null;
   const job = task.turns.find(turn => turn.stage === "human_code_review" && turn.status === "waiting_input")?.id;
   if (!job && (task.human_code_review || !base || base === revision)) return null;
   return {task: id, base, revision, job};
@@ -1054,7 +1058,12 @@ function reviewKey(task) {
 
 function sameReview(saved, target) {
   return target && saved.task === target.task && saved.base === target.base &&
-    saved.revision === target.revision && saved.job === target.job;
+    saved.revision === target.revision && saved.job === target.job && saved.delivery_version === target.delivery_version;
+}
+
+function reviewEditorVersion(target) {
+  if (target?.delivery_version !== undefined) return ["delivery", target.delivery_version];
+  return target?.job;
 }
 
 function reviewDraft(task) {
@@ -1146,6 +1155,7 @@ function reviewContext(task) {
 function reviewStatus(task) {
   const target = reviewTarget(task);
   if (!target) return "";
+  if (target.delivery_version !== undefined) return "Delivered for manual merge.";
   return target.job ? "Waiting for your review. Approval starts automated review." : "Automated work continues while you review.";
 }
 
@@ -3261,11 +3271,12 @@ function reviewLine({path, side, line, lines, offset}, through = line, button) {
   const {key, target, stale} = reviewDraft(view.detail);
   const canAdd = target && !stale && !pendingReviews.has(key);
   const repository = selectedRepository;
-  const choice = hasApprovedRevision(view.detail) ? "" :
+  const active = view.detail.state === "active";
+  const choice = !active && !canAdd ? "" :
     `<label>Action<select name="action">
       ${canAdd ? '<option value="review">Add to pending review</option>' : ""}
       <option value="helper">Ask helper</option>
-      <option value="issue">Open issue (blocks approval)</option></select></label>`;
+      ${active ? '<option value="issue">Open issue (blocks approval)</option>' : ""}</select></label>`;
   const last = line + lines.length - offset - 1;
   const snippet = end => lines.slice(offset, offset + (end - line + 1)).join("\n");
   const fields = `<p class="mono prose">${escapeHTML(path)}:${line} · ${side} ${escapeHTML(view.detail[side].slice(0, 12))}</p>
@@ -3273,7 +3284,7 @@ function reviewLine({path, side, line, lines, offset}, through = line, button) {
       <input id="review-end" name="end_line" type="number" min="${line}" max="${last}" value="${through}" required></label>` : ""}
     <pre class="review-snippet">${escapeHTML(snippet(through))}</pre>
     ${field("message", "Comment", "", "textarea", true)}${choice}`;
-  const messageKey = end => JSON.stringify([key, base, revision, target?.job, path, side, line, end]);
+  const messageKey = end => JSON.stringify([key, base, revision, reviewEditorVersion(target), path, side, line, end]);
   const validEnd = end => Number.isInteger(end) && end >= line && end <= last;
   async function submitLine(form, submitter, isCurrent) {
     const action = form.get("action") || "helper";
@@ -3315,6 +3326,9 @@ function submitReview() {
   const {key, target, stale, comments} = reviewDraft(view.detail);
   if (!target || stale || pendingReviews.has(key)) return;
   const repository = selectedRepository;
+  const delivered = target.delivery_version !== undefined;
+  let approval = target.job ? "Start automated review." : "Automated review still applies.";
+  if (delivered) approval = "Keep this revision ready for manual merge.";
   const fields = `<p class="mono">${escapeHTML(target.base)} → ${escapeHTML(target.revision)}</p>
     <p class="hint">This review covers all changes, including tests and test support.</p>
     ${reviewComments(comments, false)}
@@ -3322,16 +3336,17 @@ function submitReview() {
     <fieldset class="review-decision">
       <legend>Decision</legend>
       <label class="check"><input type="radio" name="decision" value="approve" required>
-        <span>Approve<small>${target.job ? "Start automated review." : "Automated review still applies."} Share feedback without opening issues.</small></span></label>
+        <span>Approve<small>${approval} Share feedback without opening issues.</small></span></label>
       <label class="check"><input type="radio" name="decision" value="changes" required>
-        <span>Request changes<small>Open a blocking issue for each comment and any summary.</small></span></label>
+        <span>Request changes<small>${delivered ? "Withdraw this delivery and send it back to the author. " : ""}Open a blocking issue for each comment and any summary.</small></span></label>
     </fieldset>`;
-  const messageKey = JSON.stringify([key, target.base, target.revision, target.job]);
+  const messageKey = JSON.stringify([key, target.base, target.revision, reviewEditorVersion(target)]);
   reviewModal(messageKey, "Submit code review", fields, "Submit review", async (form, submitter, isCurrent) => {
     pendingReviews.add(key);
     try {
       await api("review-code", {...target, comments, ...Object.fromEntries(form)});
-      sessionStorage.removeItem(key);
+      const saved = JSON.parse(sessionStorage.getItem(key));
+      if (saved && sameReview(saved, target)) sessionStorage.removeItem(key);
       if (isCurrent()) selectTasks(repository, target.task, "discussion");
     } finally {
       pendingReviews.delete(key);

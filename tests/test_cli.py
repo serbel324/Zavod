@@ -589,6 +589,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual((code, stderr, bodies), (0, "", [dict(task=5, job=12, base="a", revision="b",
                                                               decision="changes", comments=[comment])]))
 
+    def test_cli_reviews_the_displayed_delivery(self):
+        for decision, version in (("approve", 0), ("changes", 37)):
+            code, _, error, bodies = self.run_cli(
+                "review-code", "5", decision, "--delivery-version", str(version), "--base", "a", "--revision", "b",
+                "--message", "Feedback", responses=[{}], commands=["review-code"])
+            self.assertEqual((code, error, bodies), (0, "", [dict(task=5, delivery_version=version, base="a",
+                                                                  revision="b", decision=decision, message="Feedback")]))
+
     def test_retry_selected_turns_returns_each_result_in_both_output_modes(self):
         turns = [{"id": 5, "attempts": 2, "status": "failed"},
                  {"id": 3, "attempts": 1, "status": "running"},
