@@ -231,10 +231,10 @@ def main():
         action, message = "assess", "Assessed the review findings."
         result["verdicts"] = []
         for number, candidate in enumerate(job["review_batch"]["candidates"], 1):
-            decision, reason = "filter", "The requested behavior is independent of this cleanup."
+            decision, reason = "reject", "The requested behavior is independent of this cleanup."
             if candidate == PARSER_REGRESSION:
-                decision, reason = "keep", "On empty input parse() now reads tokens[0] and raises instead of returning []."
-            result["verdicts"].append({"candidate": number, "decision": decision, "reason": reason})
+                decision, reason = "block", "On empty input parse() now reads tokens[0] and raises instead of returning []."
+            result["verdicts"].append({"candidate": number, "decision": decision, "issue": None, "reason": reason})
     elif stage == "experiment":
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         assert revision == job["revision"]
@@ -308,7 +308,13 @@ def main():
                 checks.append({"check": "Focused tests", "outcome": "blocked", "detail": "Missing libc++"})
     else:
         result.update(open_issues=[], blocking_issues=[], resolve_issues=[], dismiss_issues=[])
-        if stage == "code_review" and title == "cycle" and not context["issues"]:
+        if stage == "code_review" and title == "redesign" and not task["redesign_count"]:
+            action, message = "changes", "Empty input still fails"
+            if context["issues"]:
+                result["blocking_issues"] = [context["issues"][0]["id"]]
+            else:
+                result["open_issues"] = [PARSER_REGRESSION]
+        elif stage == "code_review" and title == "cycle" and not context["issues"]:
             action, message = "changes", "Empty input regressed. A module rename could also clarify the API."
             result["open_issues"] = ["Rename the parser module", PARSER_REGRESSION]
         elif "experiment" in fields["action"]["enum"] and stage == "code_review" and title == "cycle" and not any(
@@ -322,7 +328,8 @@ def main():
                 assert author[-1]["revision"] == job["revision"]
                 assert author[-1]["body"].endswith("Implementation ready for review")
             action, message = "approve", "Reviewed the revision and verified the fixes"
-            result["resolve_issues"] = [i["id"] for i in context["issues"] if i["state"] == "open"]
+            result["resolve_issues"] = [i["id"] for i in context["issues"]
+                                        if i["state"] == "open" and i["scope"] == stage.removesuffix("_review")]
             if title == "cycle" and "followup_scenario" in fields:
                 result.update(followup_scenario="Re-run after delivery", pass_condition="passes again")
     result.update(action=action, message=message)

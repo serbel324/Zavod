@@ -9,8 +9,8 @@ from time import time
 
 from . import builder, clusters, prorab
 from .models import role_overrides
-from .protocol import (AGENT_ROLES, MODEL_FIELDS, ROLES, Invalid, allows_repository, cluster_request, draft_values,
-                       integer, nonempty)
+from .protocol import (AGENT_ROLES, MODEL_FIELDS, REVIEW_BUDGET, ROLES, Invalid, allows_repository, cluster_request,
+                       draft_values, integer, nonempty)
 from .ssh_hosts import host_key, host_values
 
 
@@ -195,6 +195,15 @@ class Store:
             self.db.execute("""CREATE INDEX IF NOT EXISTS issue_decisions ON issues(decision_message)
                                WHERE decision_message IS NOT NULL""")
             task_columns = {row["name"] for row in self.rows("PRAGMA table_info(tasks)")}
+            if "failed_code_reviews" not in task_columns:
+                # Existing turns start with a fresh budget. Old review outcomes alone cannot
+                # tell us whether the final handoff was rework, approval or reconciliation.
+                self.db.execute("ALTER TABLE tasks ADD COLUMN failed_code_reviews INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("ALTER TABLE tasks ADD COLUMN redesign_count INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("""ALTER TABLE tasks ADD COLUMN approved_design_message INTEGER
+                                   REFERENCES messages(id) ON DELETE SET NULL""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS approved_design_messages ON tasks(approved_design_message)
+                               WHERE approved_design_message IS NOT NULL""")
             if "draft_version" not in task_columns:
                 self.db.execute("ALTER TABLE tasks ADD COLUMN draft_version INTEGER NOT NULL DEFAULT 1")
             if "finding" not in task_columns:
@@ -225,6 +234,15 @@ class Store:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
             if "review_batch" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN review_batch TEXT")
+            if "scope" not in {row["name"] for row in self.rows("PRAGMA table_info(issues)")}:
+                self.db.execute("ALTER TABLE issues ADD COLUMN scope TEXT NOT NULL DEFAULT 'code'")
+                # Preserve a pending initial design gate. When a task has already submitted
+                # code, keep legacy issues for verification against an implementation.
+                for row in self.rows("""SELECT DISTINCT task FROM issues WHERE state='open'
+                                        AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.task=issues.task
+                                                        AND stage='implement' AND outcome='submit')"""):
+                    if self.design_pending(row["task"]):
+                        self.db.execute("UPDATE issues SET scope='design' WHERE task=? AND state='open'", (row["task"],))
             if "model_info" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN model_info TEXT")
             if "model_info" not in {row["name"] for row in self.rows("PRAGMA table_info(messages)")}:
@@ -699,7 +717,8 @@ class Store:
 
     def task(self, task_id):
         return self.one("""SELECT id,title,description,criteria,design,priority,state,branch,base,revision,repository,
-                                  experiments,auto_merge,human_design_review,human_code_review,finding,autonomous
+                                  experiments,auto_merge,human_design_review,human_code_review,finding,autonomous,
+                                  failed_code_reviews,redesign_count,approved_design_message
                            FROM tasks WHERE id=?""", integer(task_id, "task"))
 
     def list_tasks(self, selector, include_merged):
@@ -860,7 +879,13 @@ class Store:
         task_id = task["id"]
         self.db.execute("""UPDATE tasks SET state='active',priority=?,base=?,revision=?,branch=?,auto_merge=?,
                            branch_reservation=NULL WHERE id=?""", (priority, revision, revision, branch, auto_merge, task_id))
-        self.enqueue(task_id, "design" if task["design"] or task["human_design_review"] else "implement", revision)
+        if task["design"] or task["human_design_review"]:
+            # The initial stage can change while a draft is being edited. Existing
+            # draft issues must still block that first approval.
+            self.db.execute("UPDATE issues SET scope='design' WHERE task=? AND state='open'", (task_id,))
+            self.enqueue(task_id, "design", revision)
+        else:
+            self.enqueue(task_id, "implement", revision)
         return self.task(task_id)
 
     def set_publication_branch(self, task, branch, *, target, head, previous_publications=()):
@@ -1023,6 +1048,17 @@ class Store:
     def issues(self, task_id):
         return self.rows("SELECT * FROM issues WHERE task=? ORDER BY id", task_id)
 
+    def design_pending(self, task_id):
+        for turn in self.rows("SELECT stage,resume_stage,review_batch FROM jobs WHERE task=? AND status!='done'", task_id):
+            stage = turn["stage"]
+            if stage == "sceptic":
+                stage = json.loads(turn["review_batch"])["stage"]
+            elif stage == "experiment":
+                stage = turn["resume_stage"]
+            if stage in ("design", "design_review", "human_design_review"):
+                return True
+        return False
+
     def chat(self, task_id, *, helper_turn=None, include_model_info=True):
         condition = "m.task IS ?"
         args = [task_id]
@@ -1087,15 +1123,18 @@ class Store:
         self.message(task_id, "scheduler", message, revision, job_id)
         return job_id
 
-    def new_issue(self, task, opener, body, job=None, *, speaker=None, revision=None):
+    def new_issue(self, task, opener, body, job=None, *, speaker=None, revision=None, scope="code"):
         body = nonempty(body, "issue")
-        issue = self.db.execute("INSERT INTO issues(task,opener,body) VALUES(?,?,?)",
-                                (task, opener, body)).lastrowid
+        issue = self.db.execute("INSERT INTO issues(task,opener,body,scope) VALUES(?,?,?,?)",
+                                (task, opener, body, scope)).lastrowid
         self.message(task, speaker or opener, f"Opened issue #{issue}: {body}", revision, job)
         return issue
 
-    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None, skip_closed=False):
+    def close_issue(self, task, issue, speaker, state, reason, job=None, *, decision_message=None, skip_closed=False,
+                    scope=None):
         row = self.one("SELECT * FROM issues WHERE task=? AND id=?", task, integer(issue, "issue"))
+        if scope is not None and row["scope"] != scope:
+            raise Invalid(f"Issue #{issue} is outside this review's scope")
         if row["state"] != "open":
             if skip_closed:
                 # Preserve a human decision made while publication was deferred.
@@ -1113,6 +1152,10 @@ class Store:
             raise Invalid("This task belongs to a different repository")
         return task
 
+    def approve_design(self, task, revision, proposal):
+        self.db.execute("UPDATE tasks SET failed_code_reviews=0,approved_design_message=? WHERE id=?", (proposal, task))
+        self.enqueue(task, "implement", revision, f"Implement the approved design proposal in message #{proposal}.")
+
     def review_design(self, task, data):
         task_id = task["id"]
         turn = self.job(integer(data.get("job"), "job"))
@@ -1124,21 +1167,22 @@ class Store:
         decision = data.get("decision")
         proposal = f"design proposal in message #{turn['request_message']}"
         if decision == "approve":
-            if self.has_open_issues(task_id):
+            if self.open_blockers(task_id, design=True):
                 raise Invalid("Open issues block design approval. Resolve them or request design changes.")
             message = f"Approved {proposal}."
-            stage, request = "implement", f"Implement the approved {proposal}."
         elif decision == "changes":
             feedback = nonempty(data.get("message"), "design feedback")
             message = f"Requested changes to {proposal}."
-            issue = self.new_issue(task_id, "user", feedback, turn["id"])
-            stage, request = "design", f"Address open issue #{issue} while revising the {proposal}."
+            issue = self.new_issue(task_id, "user", feedback, turn["id"], scope="design")
         else:
             raise Invalid("Choose approve or changes for the design decision.")
         self.message(task_id, "user", message, revision, turn["id"])
         self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=? WHERE id=?",
                         (decision, revision, turn["id"]))
-        self.enqueue(task_id, stage, revision, request)
+        if decision == "approve":
+            self.approve_design(task_id, revision, turn["request_message"])
+        else:
+            self.enqueue(task_id, "design", revision, f"Address open issue #{issue} while revising the {proposal}.")
         return self.job(turn["id"])
 
     def draft_version(self, task_id):
@@ -1263,7 +1307,7 @@ class Store:
         if cmd == "show":
             if task["state"] == "draft":
                 task["draft_version"] = self.draft_version(task_id)
-            return {**task, "author_report": self.author_report(task_id, task["revision"]),
+            return {**task, "review_budget": REVIEW_BUDGET, "author_report": self.author_report(task_id, task["revision"]),
                     "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
             return self.chat(task_id)
@@ -1347,7 +1391,8 @@ class Store:
     def open_user_issue(self, task, body, *, revision=None):
         if task["state"] in ("delivered", "merged"):
             raise Invalid("Open a new task for findings after delivery")
-        return self.new_issue(task["id"], "user", body, revision=revision)
+        scope = "design" if revision is None and self.design_pending(task["id"]) else "code"
+        return self.new_issue(task["id"], "user", body, revision=revision, scope=scope)
 
     def check_comparison(self, task, data):
         # Check both ends of the displayed comparison in the same transaction as the write.
@@ -1543,6 +1588,27 @@ class Store:
             context["previous_author_report"] = self.latest_author_report(task_id)
         elif job["stage"] == "code_review":
             context["author_report"] = self.author_report(task_id, job["revision"])
+            task = context["task"]
+            context["review_mode"] = "initial"
+            if task["failed_code_reviews"]:
+                # An experiment can resume a review at the same revision. Compare with
+                # the previous decision, not an intermediate request for evidence.
+                previous = self.db.execute("""SELECT revision FROM jobs WHERE task=? AND stage='code_review'
+                                              AND status='done' AND outcome IN ('approve','changes')
+                                              ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
+                if previous:
+                    context["review_mode"] = "focused"
+                    context["previous_review_revision"] = previous["revision"]
+            elif task["redesign_count"]:
+                context["review_mode"] = "redesigned"
+        elif job["stage"] == "sceptic":
+            # Keep the candidates, prior decisions and user clarifications, without
+            # priming this independent assessment with the reviewer's conclusions.
+            batch = job["review_batch"]
+            context["thread"] = [msg for msg in history
+                                 if msg["job"] != batch["turn"] or msg["speaker"] != "reviewer"]
+            if batch["stage"] == "code_review":
+                context["author_report"] = self.author_report(task_id, job["revision"])
         return context
 
     def finish_auto_merge(self, job, outcome, message=None):
@@ -1607,17 +1673,37 @@ class Store:
                         dict(deadline=retry_at, reason=reason, id=job["id"],
                              review=json.dumps(pending_review) if pending_review else None))
 
+    def open_blockers(self, task, *, design=False):
+        # A design can plan a fix, but only code review can verify it. Delivery
+        # always checks every open issue, irrespective of how it was reported.
+        return [row["id"] for row in self.rows("SELECT id,scope FROM issues WHERE task=? AND state='open' ORDER BY id", task)
+                if not design or row["scope"] == "design"]
+
     def has_open_issues(self, task, *, after_review=None):
         closing = set()
         if after_review is not None:
             if after_review.get("open_issues") or any(
-                verdict["decision"] == "keep" for verdict in after_review.get("verdicts", ())
+                verdict["decision"] == "block" for verdict in after_review.get("verdicts", ())
             ):
                 return True
             closing.update(after_review.get("resolve_issues", ()))
             closing.update(after_review.get("dismiss_issues", ()))
-        return any(issue["id"] not in closing
-                   for issue in self.rows("SELECT id FROM issues WHERE task=? AND state='open'", task))
+        return any(issue not in closing for issue in self.open_blockers(task))
+
+    def request_rework(self, task, revision, blockers, *, design):
+        issues = ", ".join(f"#{issue}" for issue in blockers)
+        if not design:
+            # Charge only the final handoff, after any Sceptic assessment. Commit
+            # the count and next assignment together so resuming can't charge twice.
+            failures = self.task(task)["failed_code_reviews"] + 1
+            self.db.execute("UPDATE tasks SET failed_code_reviews=? WHERE id=?", (failures, task))
+            if failures == REVIEW_BUDGET:
+                self.db.execute("UPDATE tasks SET redesign_count=redesign_count+1 WHERE id=?", (task,))
+                reason = f"Reconsider the design after {failures} unsuccessful code reviews. Open code issues {issues}."
+                self.message(task, "scheduler", reason, revision)
+                self.enqueue(task, "design", revision, reason)
+                return
+        self.enqueue(task, "design" if design else "implement", revision, f"Address open issues {issues}.")
 
     def completed_reconciliations(self, task):
         return self.rows("""SELECT revision, merge_target, result_revision FROM jobs
@@ -1635,6 +1721,9 @@ class Store:
         action = result["action"]
         message = result["message"]
         role = ROLES[stage]
+        if stage in ("design_review", "code_review", "sceptic") and not self.rows(
+                "SELECT 1 FROM jobs WHERE id=? AND status='running' AND attempts=?", turn, job["attempts"]):
+            raise Invalid("This review attempt is no longer running")
         if action == "edit_draft":
             if stage != "help" or not draft_snapshot or draft_snapshot["id"] != task or draft_snapshot["state"] != "draft":
                 raise Invalid("Only a helper working on the specified draft can edit it")
@@ -1650,14 +1739,23 @@ class Store:
         thread_message = message
         if stage == "sceptic":
             batch = job["review_batch"]
+            scope = batch["stage"].removesuffix("_review")
             for candidate, verdict in zip(batch["candidates"], result["verdicts"], strict=True):
                 reason = verdict["reason"].strip()
-                if verdict["decision"] == "keep":
-                    issue = self.new_issue(task, "reviewer", reason, turn, speaker=role)
-                    decision = f"Keep as issue #{issue}"
+                if verdict["decision"] == "block":
+                    issue = self.new_issue(task, "reviewer", reason, turn, speaker=role, scope=scope)
+                    decision = f"Block as issue #{issue}"
+                elif verdict["decision"] == "duplicate":
+                    decision = f"Duplicate of issue #{verdict['issue']}"
                 else:
-                    decision = "Filter"
+                    decision = verdict["decision"].capitalize()
                 thread_message += f"\n\n{decision} — {candidate}\n{reason}"
+            # A pre-upgrade approval deferred by checkout contention can still
+            # carry "filter". Preserve it in Discussion without inventing a
+            # classification in the new structured verdict history.
+            if not any(verdict["decision"] == "filter" for verdict in result["verdicts"]):
+                self.db.execute("UPDATE jobs SET review_batch=? WHERE id=?",
+                                (json.dumps({**batch, "verdicts": result["verdicts"]}), turn))
         if action == "input":
             options = [option.strip() for option in result["input_options"]]
             request = json.dumps({"question": message, "options": options})
@@ -1690,7 +1788,8 @@ class Store:
         for key, state in (("resolve_issues", "resolved"), ("dismiss_issues", "dismissed")):
             for issue in result.get(key, []):
                 self.close_issue(task, issue, role, state, f"See review in message #{message_id} (turn #{turn}).",
-                                 turn, decision_message=message_id, skip_closed="pending_review" in job)
+                                 turn, decision_message=message_id, skip_closed="pending_review" in job,
+                                 scope=stage.removesuffix("_review"))
         if action == "input":
             self.db.execute("UPDATE jobs SET status='waiting_input',revision=?,input_request=? WHERE id=?",
                             (revision, request, turn))
@@ -1713,17 +1812,19 @@ class Store:
         elif action in ("changes", "approve", "assess"):
             review_stage = job["review_batch"]["stage"] if stage == "sceptic" else stage
             # Recheck at handoff. A human can change the open issues during either read-only turn.
-            blockers = self.rows("SELECT id FROM issues WHERE task=? AND state='open' ORDER BY id", task)
+            design = review_stage == "design_review"
+            blockers = self.open_blockers(task, design=design)
             if blockers:
-                issue_ids = ", ".join(f"#{row['id']}" for row in blockers)
-                self.enqueue(task, "design" if review_stage == "design_review" else "implement", revision,
-                             f"Address open issues {issue_ids}.")
-            elif review_stage == "design_review":
+                self.request_rework(task, revision, blockers, design=design)
+                return
+            if design:
                 if self.task(task)["human_design_review"]:
                     self.enqueue(task, "human_design_review", revision, request_message=job["request_message"])
                 else:
-                    self.enqueue(task, "implement", revision)
-            elif delivery_conflict_target is not None:
+                    self.approve_design(task, revision, job["request_message"])
+                return
+            self.db.execute("UPDATE tasks SET failed_code_reviews=0 WHERE id=?", (task,))
+            if delivery_conflict_target is not None:
                 message = f"The delivery check requires reconciliation with local main at commit {delivery_conflict_target}."
                 self.message(task, "scheduler", message, revision, turn)
                 return self.enqueue(task, "implement", revision, f"{message} Integrate this commit and verify the result.",

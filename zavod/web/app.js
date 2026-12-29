@@ -400,10 +400,14 @@ function overview(task) {
     ["Branch", task.branch], ["Revision", task.state === "draft" ? task.revision || "Latest main at submission" : task.revision],
     ["Repository", task.repository],
     ["Priority", task.priority],
-    ["Design review", designReview],
+    ["Initial design review", designReview],
     ["Experiments", task.experiments ? "Allowed" : "Disabled"],
   ].filter(([, value]) => value != null);
   const draft = task.state === "draft";
+  if (task.state === "active" && task.failed_code_reviews != null && task.review_budget != null) {
+    refs.push(["Review budget", `${task.failed_code_reviews} of ${task.review_budget} used before redesign`]);
+  }
+  if (!draft && task.redesign_count != null) refs.push(["Redesigns", task.redesign_count]);
   const approvalSettings = `<dt>Automatic merge</dt><dd class="mono">${task.auto_merge ? "Enabled" : "Disabled"}</dd>
     <dt>Code review</dt><dd class="mono">${task.human_code_review ? "Human approval before automated review" : "Automated"}</dd>`;
   const pending = task.turns.filter(turn => ["waiting_input", "failed"].includes(turn.status));
@@ -1115,6 +1119,13 @@ function reviewControls(task) {
       <div><h3>Pending in this tab</h3>${reviewComments(comments, true)}</div></details>` : ""}`;
 }
 
+function issueTitle(issue) {
+  const number = `#${issue.id}`;
+  if (issue.scope === "design") return `Design issue ${number}`;
+  if (issue.scope === "code") return `Code issue ${number}`;
+  return `Issue ${number}`;
+}
+
 function reviewContext(task) {
   const blockers = (task.issues ?? []).filter(issue => issue.state === "open");
   const count = blockers.length;
@@ -1123,7 +1134,7 @@ function reviewContext(task) {
     <summary>${reviewIcon("panel")} Context ${count ? badge("blocked", `${count} open`) : ""}</summary>
     <div>
       <section><h3>Open issues · ${count}</h3>
-        ${blockers.map(issue => `<p class="prose"><strong>#${issue.id}</strong> ${escapeHTML(issue.body)}</p>`).join("")}
+        ${blockers.map(issue => `<p class="prose"><strong>${escapeHTML(issueTitle(issue))}</strong> ${escapeHTML(issue.body)}</p>`).join("")}
         ${count ? '<button data-tab="issues">Manage issues</button>' : ""}</section>
       ${authorChecks(task)}
       <section><h3>Recent discussion</h3>
@@ -1194,7 +1205,7 @@ function issues(entries) {
     const decision = messages.get(issue.decision_message);
     let attribution = `Opened by ${escapeHTML(issue.opener)}`;
     if (decision) attribution += ` · ${escapeHTML(label(issue.state))} by ${escapeHTML(decision.speaker)}`;
-    html += `<article class="entry"><div class="item-head"><strong>Issue #${issue.id}</strong>${badge(issue.state)}</div>
+    html += `<article class="entry"><div class="item-head"><strong>${escapeHTML(issueTitle(issue))}</strong>${badge(issue.state)}</div>
       <p>${escapeHTML(issue.body)}</p><span class="meta">${attribution}</span>`;
     if (issue.state === "open") {
       html += `<div class="actions"><button data-issue="${issue.id}" data-decision="resolve">Resolve</button>`;
