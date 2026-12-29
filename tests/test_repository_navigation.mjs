@@ -3165,6 +3165,25 @@ test("Issues shows each decision maker and opens the exact review or human reaso
   }
 });
 
+test("task details track the current review budget and distinguish design and code issues", async () => {
+  const task = {id: 1, title: "Handle empty input", repository: "/repo", state: "active", turns: [],
+    issues: [{id: 5, opener: "reviewer", state: "open", scope: "code", body: "Reject an empty list"},
+      {id: 6, opener: "reviewer", state: "open", scope: "design", body: "Specify a fallback"}]};
+  const {element, clickButton, renderView} = mockWorkspace([task.repository], [task]);
+  const content = element("#content");
+  await renderView();
+  assert.doesNotMatch(content.innerHTML, /Review budget|Redesigns/);
+  Object.assign(task, {review_budget: 3, failed_code_reviews: 3, redesign_count: 1});
+  await renderView();
+  assert.match(content.innerHTML, /Review budget.*3 of 3 used before redesign.*Redesigns.*>1</s);
+  task.failed_code_reviews = 0;
+  await renderView();
+  assert.match(content.innerHTML, /Review budget.*0 of 3 used before redesign.*Redesigns.*>1</s);
+  await clickButton({tab: "issues"});
+  assert.match(content.innerHTML, /Code issue #5/);
+  assert.match(content.innerHTML, /Design issue #6/);
+});
+
 test("the task details show a deferred remote branch check after submission", async () => {
   const repository = "/checkouts/source";
   const task = {id: 1, title: "TRIM", repository, state: "draft", turns: []};

@@ -130,13 +130,12 @@ class ImplementationPrompt(unittest.TestCase):
 
 
 class ReviewPrompt(unittest.TestCase):
-    def assert_full_code_review(self, instructions):
-        self.assertIn("On every code review, inspect the entire committed change", instructions)
-        self.assertIn("`git diff <base> <revision>`", instructions)
-        self.assertIn("task.base and turn.revision", instructions)
-        self.assertIn("Before relying on prior conclusions or passing examples, independently try to "
-                      "disprove each required outcome on this pinned diff", instructions)
-        self.assertIn("whether any cited limitation contradicts a requirement, even if previously accepted", instructions)
+    def assert_code_review(self, instructions):
+        self.assertIn("Decide only code issues", instructions)
+        self.assertIn("Before returning approve or changes, check the whole change against the acceptance criteria",
+                      instructions)
+        self.assertIn("verify integration across affected paths", instructions)
+        self.assertIn("material regressions at any round", instructions)
         self.assertIn("For a confirmed defect, check related supported paths for the same cause in this pass",
                       instructions)
         self.assertIn("Report concrete evidence from affected paths together, without speculation or duplicate issues",
@@ -147,6 +146,15 @@ class ReviewPrompt(unittest.TestCase):
         self.assertIn("4. Tests", instructions)
         self.assertIn("Reassess existing open findings using their IDs", instructions)
 
+    def assert_full_code_review(self, instructions):
+        self.assert_code_review(instructions)
+        self.assertIn("Inspect the entire committed change", instructions)
+        self.assertIn("`git diff <base> <revision>`", instructions)
+        self.assertIn("task.base and turn.revision", instructions)
+        self.assertIn("disprove each required outcome on this pinned diff", instructions)
+        self.assertIn("whether any cited limitation contradicts a requirement, even if previously accepted", instructions)
+        self.assertNotIn("Focus on the delta", instructions)
+
     def test_code_review_covers_the_pinned_diff_in_four_passes(self):
         context = {
             "task": {"base": "base-commit", "experiments": True},
@@ -156,12 +164,12 @@ class ReviewPrompt(unittest.TestCase):
         instructions, serialized = prompt(context).rsplit("\n", 1)
         self.assertEqual(json.loads(serialized), context)
         self.assert_full_code_review(instructions)
-        self.assertIn("Make the first code review self-contained", instructions)
+        self.assertIn("Make the review self-contained", instructions)
         self.assertIn("nonblocking follow-up experiment", instructions)
         self.assertIn("Justify the follow-up against prior results and host capabilities", instructions)
         self.assertIn("followup_scenario and pass_condition together", instructions)
 
-    def test_re_review_reports_fixes_and_reconsiders_prior_observations(self):
+    def test_focused_re_review_checks_fixes_and_integration(self):
         prior_review = {"job": 129, "speaker": "reviewer", "revision": "preview-v1",
                         "body": "Issue #7: preview lowercases the branch. Accepted limitation: preview can show "
                                 "a stale cached target."}
@@ -174,20 +182,67 @@ class ReviewPrompt(unittest.TestCase):
                     "task": {"base": "base-commit", "experiments": False,
                              "criteria": "Preview and publication must use the current target."},
                     "turn": {"stage": "code_review", "revision": revision},
+                    "review_mode": "focused", "previous_review_revision": prior_review["revision"],
                     "thread": [prior_review, {"speaker": "author", "revision": revision, "body": update}],
                     "issues": [{"id": 7, "state": "open", "body": "Preview lowercases the branch"}],
                 }
                 instructions, serialized = prompt(context).rsplit("\n", 1)
                 self.assertEqual(json.loads(serialized), context)
-                self.assert_full_code_review(instructions)
-                self.assertIn("compare each pass with prior code reviews in the thread", instructions)
-                self.assertIn("evidence and consequences for new findings, regressions, and changes in impact",
-                              instructions)
+                self.assert_code_review(instructions)
+                self.assertIn("Focus on the delta from previous_review_revision to turn.revision", instructions)
+                self.assertIn("open code issues and affected callers", instructions)
                 self.assertIn("For verified fixes, cite the code or assertions", instructions)
-                self.assertIn("For unchanged nonblocking observations, give only a brief reference to the prior "
-                              "turn or revision", instructions)
-                self.assertIn("new evidence establishes a blocker for a previously settled concern", instructions)
-                self.assertIn("open an issue unless one is already open for it", instructions)
+                self.assertIn("For a settled concern, explain the new evidence", instructions)
+                self.assertNotIn("Inspect the entire committed change", instructions)
+
+    def test_full_review_after_redesign_or_without_a_prior_revision(self):
+        for mode in ("initial", "redesigned", "focused"):
+            with self.subTest(mode=mode):
+                context = {"task": {"experiments": False, "approved_design_message": 19},
+                           "turn": {"stage": "code_review"}, "review_mode": mode}
+                if mode == "redesigned":
+                    context["previous_review_revision"] = "old-approach"
+                instructions, _ = prompt(context).rsplit("\n", 1)
+                self.assert_full_code_review(instructions)
+                self.assertIn("last approved design is in message #19", instructions)
+                self.assertEqual("Verify the approved redesign" in instructions, mode == "redesigned")
+
+    def test_mandatory_redesign_reconsiders_the_solution_without_external_waits(self):
+        for stage in ("design", "design_review"):
+            for count in (1, 2, 3, 4):
+                with self.subTest(stage=stage, count=count):
+                    context = {"task": {"experiments": True, "failed_code_reviews": 3, "redesign_count": count,
+                                        "approved_design_message": 19 if count > 1 else None},
+                               "turn": {"stage": stage, "request_message": 42}, "clusters": [],
+                               "issues": [{"id": 7, "state": "open", "scope": "code"}]}
+                    instructions, serialized = prompt(context).rsplit("\n", 1)
+                    self.assertEqual(json.loads(serialized), context)
+                    self.assertIn(f"Redesign #{count} follows 3 unsuccessful code reviews", instructions)
+                    self.assertIn("patterns across open and resolved issues", instructions)
+                    self.assertIn("invariants", instructions)
+                    self.assertIn("keep, replace and remove", instructions)
+                    self.assertIn("For each open code issue ID, identify the planned remedy", instructions)
+                    self.assertEqual("last approved design is in message #19" in instructions, count > 1)
+                    self.assertEqual("structurally different alternative" in instructions, count >= 2)
+                    self.assertEqual("Derive a solution from the original requirements" in instructions, count >= 3)
+                    self.assertNotIn("Use input", instructions)
+                    self.assertNotIn("request a focused experiment", instructions)
+                    self.assertNotIn("pass_condition", instructions)
+                    if stage == "design":
+                        self.assertIn("Rethink the whole solution", instructions)
+                        self.assertNotIn("Limit review-driven rework", instructions)
+                    else:
+                        self.assertIn("proposal under review is in message #42", instructions)
+                        self.assertIn("Code issues are read-only", instructions)
+                        self.assertIn("Approve only a feasible redesign", instructions)
+
+    def test_implementation_follows_approved_plan(self):
+        context = {"task": {"experiments": False, "failed_code_reviews": 0, "redesign_count": 1,
+                            "approved_design_message": 42}, "turn": {"stage": "implement"}}
+        instructions, _ = prompt(context).rsplit("\n", 1)
+        self.assertIn("last approved design is in message #42", instructions)
+        self.assertIn("Follow that plan, including replacements and removals", instructions)
+        self.assertNotIn("Rethink the whole solution", instructions)
 
     def test_both_review_stages_route_findings_and_evidence_through_harness(self):
         for stage in ("design_review", "code_review"):
@@ -201,6 +256,7 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertIn("requirement or supported behavior, triggering conditions, location, evidence and consequence",
                               instructions)
                 self.assertIn("Separate genuinely distinct failures", instructions)
+                self.assertIn("Group variants with a common cause", instructions)
                 self.assertIn("Leave optional remedies, implementation preferences and test plans out", instructions)
                 self.assertIn("resolve_issues only for verified fixes", instructions)
                 self.assertIn("dismiss_issues only for findings opened by the reviewer", instructions)
@@ -235,11 +291,16 @@ class ReviewPrompt(unittest.TestCase):
                 self.assertIn("evidence proves an unmet requirement or a material regression", instructions)
                 self.assertIn("Narrow overstated claims to the proven failure", instructions)
                 self.assertIn("no filtering quota", instructions)
-                self.assertIn("Never drop a real blocker because it is costly to fix", instructions)
+                self.assertIn("Never waive a serious defect because it is rare or costly to fix", instructions)
                 self.assertIn("one verdict per candidate in order", instructions)
                 self.assertIn("Do not prescribe a fix", instructions)
                 self.assertIn("trigger, location, decisive evidence and consequence", instructions)
                 self.assertIn("failed premise or decisive counterevidence", instructions)
+                self.assertIn("Include issue in every verdict, null except for duplicate", instructions)
+                self.assertIn("existing open issue in the same scope", instructions)
+                self.assertIn("group the evidence into one block and mark the remaining variants advisory", instructions)
+                self.assertIn("Choose advisory for a valid nonblocking observation", instructions)
+                self.assertIn("Choose reject for unsupported claims", instructions)
 
     def test_requesters_reconsider_a_loopback_run_previously_blocked_at_the_same_commit(self):
         revision = "reviewed-commit"
@@ -412,7 +473,8 @@ class ReviewProtocol(unittest.TestCase):
                 validate_result("implement", dict(response, cluster=cluster), clusters=True)
 
     def test_changes_requires_new_candidates_or_open_issue_ids(self):
-        issues = [{"id": 7, "state": "open"}, {"id": 8, "state": "resolved"}]
+        issues = [{"id": 7, "state": "open", "scope": "design"}, {"id": 8, "state": "resolved", "scope": "design"},
+                  {"id": 9, "state": "open", "scope": "code"}]
         review = dict(action="changes", message="Review complete", input_options=[], pass_condition="",
                       open_issues=[], blocking_issues=[7], resolve_issues=[], dismiss_issues=[])
         validate_result("design_review", review, issues=issues)
@@ -424,13 +486,34 @@ class ReviewProtocol(unittest.TestCase):
                 validate_result("design_review", dict(review, **edits), issues=issues)
 
     def test_sceptic_must_decide_each_candidate_once_with_a_reason(self):
-        first = dict(candidate=1, decision="keep", reason="Breaks empty input")
-        second = dict(candidate=2, decision="filter", reason="Outside the requested change")
+        first = dict(candidate=1, decision="block", issue=None, reason="Breaks empty input")
+        second = dict(candidate=2, decision="reject", issue=None, reason="Outside the requested change")
+        validate_result("sceptic", dict(action="assess", message="Done", verdicts=[first, second]),
+                        candidates=["Empty input", "Unrelated cleanup"])
         for verdicts in ([first], [second, first], [first, first], [first, dict(second, reason=" ")],
-                         [first, dict(second, decision="open")]):
+                         [first, dict(second, decision="open")], [dict(first, issue=7), second],
+                         [first, dict(second, decision="duplicate")]):
             with self.subTest(verdicts=verdicts), self.assertRaises(Invalid):
                 validate_result("sceptic", dict(action="assess", message="Done", verdicts=verdicts),
                                 candidates=["Empty input", "Unrelated cleanup"])
+
+    def test_duplicates_must_link_to_an_open_issue_in_the_reviewed_scope(self):
+        issues = [dict(id=1, scope="code", state="open"), dict(id=2, scope="code", state="resolved"),
+                  dict(id=3, scope="design", state="open")]
+        verdict = dict(candidate=1, decision="duplicate", issue=1, reason="Same failure on empty input")
+        options = dict(issues=issues, candidates=["Missing token"], review_stage="code_review")
+        result = dict(action="assess", message="Already reported", verdicts=[verdict])
+        validate_result("sceptic", result, **options)
+        for issue in (True, 2, 3, 4):
+            with self.subTest(issue=issue), self.assertRaises(Invalid):
+                validate_result("sceptic", dict(result, verdicts=[dict(verdict, issue=issue)]), **options)
+
+    def test_mandatory_design_cannot_pause_for_input_or_unscheduled_experiments(self):
+        for stage, actions in (("design", ["submit"]), ("design_review", ["approve", "changes"])):
+            schema = result_schema(stage, redesign=True, clusters=True)
+            self.assertEqual(schema["properties"]["action"]["enum"], actions)
+            for field in ("input_options", "pass_condition", "cluster"):
+                self.assertNotIn(field, schema["required"])
 
 
 class ExperimentProtocol(unittest.TestCase):
@@ -11437,6 +11520,25 @@ signal.pause()
             previous = self.store.context(resumed)["previous_author_report"]
             self.assertEqual(previous, {"turn": author["id"], "revision": "a" * 40, "checks": checks})
 
+    def test_redesign_runs_in_the_same_worktree_without_user_input_or_experiment_slots(self):
+        self.service.build_slots = 0
+        task = self.submit("redesign")
+        self.service.start()
+        self.wait_idle()
+        detail = self.cmd("show", task=task["id"])
+        self.assertEqual(detail["state"], "delivered", detail["turns"])
+        self.assertEqual((detail["review_budget"], detail["failed_code_reviews"], detail["redesign_count"]), (3, 0, 1))
+        turns = detail["turns"]
+        self.assertEqual([turn["stage"] for turn in turns], [
+            "implement", "code_review", "sceptic", "implement", "code_review", "implement", "code_review",
+            "design", "design_review", "implement", "code_review"])
+        self.assertEqual(detail["approved_design_message"], turns[8]["request_message"])
+        self.assertEqual({turn["revision"] for turn in turns[6:10]}, {turns[5]["result_revision"]})
+        issue, = detail["issues"]
+        decision, = [msg for msg in self.store.chat(task["id"]) if msg["id"] == issue["decision_message"]]
+        self.assertEqual((issue["scope"], issue["state"], decision["job"]), ("code", "resolved", turns[-1]["id"]))
+        self.assertEqual(git(self.repo, "rev-parse", task["branch"]), detail["revision"])
+
     def test_design_revision_cycle_and_both_experiment_paths(self):
         task = self.submit("cycle", design=True)
         self.service.start()
@@ -11449,8 +11551,8 @@ signal.pause()
                           "instead of returning []."))
         discussion = self.store.chat(task["id"])
         verdict, = [m["body"] for m in discussion if m["speaker"] == "sceptic" and m["body"].startswith("[assess]")]
-        self.assertIn("Filter — Rename the parser module\nThe requested behavior is independent of this cleanup.", verdict)
-        self.assertIn(f"Keep as issue #{blocker['id']} — parse() now raises on empty input, which previously "
+        self.assertIn("Reject — Rename the parser module\nThe requested behavior is independent of this cleanup.", verdict)
+        self.assertIn(f"Block as issue #{blocker['id']} — parse() now raises on empty input, which previously "
                       f"returned an empty list.\n{blocker['body']}", verdict)
         self.assertEqual([turn["stage"] for turn in state["turns"]],
                          ["design", "design_review", "implement", "code_review", "sceptic", "implement",
@@ -11653,7 +11755,7 @@ signal.pause()
                                             open_issues=["Rename the parser module"]), revision)
             sceptic = self.store.claim(1)
             self.store.finish(sceptic, dict(action="assess", message="Cleanup is unrelated",
-                                           verdicts=[dict(decision="filter", reason="No effect on the task")]), revision)
+                                           verdicts=[dict(decision="reject", issue=None, reason="No effect on the task")]), revision)
         gate = self.cmd("show", task=task["id"])["turns"][-1]
         self.assertEqual((gate["stage"], gate["status"], gate["request_message"]),
                          ("human_design_review", "waiting_input", review["request_message"]))

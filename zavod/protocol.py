@@ -15,6 +15,8 @@ ROLES = {
 AGENT_ROLES = tuple(dict.fromkeys(ROLES.values()))
 CHECK_OUTCOMES = ("passed", "failed", "blocked", "omitted")
 REVIEW_KINDS = ("production", "test", "test_support")
+REVIEW_BUDGET = 3
+VERDICTS = ("block", "duplicate", "advisory", "reject")
 MAX_REVIEW_FILES = 1000
 MAX_CHECKS = 6
 MAX_CHECK_NAME = 120
@@ -120,8 +122,12 @@ def cluster_request(value):
     return request
 
 
-def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False, clusters=False):
+def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conflicts=False, clusters=False,
+                  redesign=False):
     actions = [action for action in ACTIONS[stage] if experiments or action != "experiment"]
+    if redesign:
+        # A mandatory design discussion must progress without user input or a build slot.
+        actions = [action for action in actions if action not in ("input", "experiment")]
     fields = {
         "action": {"type": "string", "enum": actions},
         "message": {"type": "string"},
@@ -170,9 +176,9 @@ def result_schema(stage, *, editable_draft=False, experiments=True, resolve_conf
     if stage == "sceptic":
         fields["verdicts"] = {"type": "array", "items": {
             "type": "object", "properties": {
-                "candidate": {"type": "integer"}, "decision": {"type": "string", "enum": ["keep", "filter"]},
-                "reason": {"type": "string"}},
-            "required": ["candidate", "decision", "reason"], "additionalProperties": False}}
+                "candidate": {"type": "integer"}, "decision": {"type": "string", "enum": list(VERDICTS)},
+                "issue": {"type": ["integer", "null"]}, "reason": {"type": "string"}},
+            "required": ["candidate", "decision", "issue", "reason"], "additionalProperties": False}}
     if stage == "code_review" and experiments:
         fields["followup_scenario"] = {"type": "string"}
     if stage == "help" and editable_draft:
@@ -232,9 +238,9 @@ def validate_author_checks(checks, action):
 
 
 def validate_result(stage, result, *, editable_draft=False, experiments=True, resolve_conflicts=False,
-                    issues=(), candidates=(), clusters=False):
+                    issues=(), candidates=(), clusters=False, redesign=False, review_stage=None):
     schema = result_schema(stage, editable_draft=editable_draft, experiments=experiments,
-                           resolve_conflicts=resolve_conflicts, clusters=clusters)
+                           resolve_conflicts=resolve_conflicts, clusters=clusters, redesign=redesign)
     if not isinstance(result, dict) or set(result) != set(schema["required"]):
         raise Invalid("Agent response fields do not match the turn schema")
     if result["action"] not in schema["properties"]["action"]["enum"]:
@@ -326,15 +332,23 @@ def validate_result(stage, result, *, editable_draft=False, experiments=True, re
                 raise Invalid("A changes request must cite at least one new or existing blocker")
         elif result["open_issues"] or blockers:
             raise Invalid("Propose or cite blockers only in a changes request")
-        if set(blockers) - {issue["id"] for issue in issues if issue["state"] == "open"}:
-            raise Invalid("Existing blockers must reference open issues from this task")
+        if seen - {issue["id"] for issue in issues
+                   if issue["state"] == "open" and issue["scope"] == stage.removesuffix("_review")}:
+            raise Invalid("Review decisions must reference open issues in the current review scope")
     if stage == "sceptic":
+        scope = (review_stage or "code_review").removesuffix("_review")
+        open_issues = {issue["id"] for issue in issues if issue["state"] == "open" and issue["scope"] == scope}
         verdicts = result["verdicts"]
         if not isinstance(verdicts, list) or len(verdicts) != len(candidates):
             raise Invalid("Return one verdict per proposed blocker")
         for number, verdict in enumerate(verdicts, 1):
-            if not isinstance(verdict, dict) or set(verdict) != {"candidate", "decision", "reason"}:
+            if not isinstance(verdict, dict) or set(verdict) != {"candidate", "decision", "issue", "reason"}:
                 raise Invalid("Invalid sceptic verdict fields")
-            if integer(verdict["candidate"], "candidate") != number or verdict["decision"] not in ("keep", "filter"):
-                raise Invalid("Return keep or filter for each candidate in numbered order")
+            if integer(verdict["candidate"], "candidate") != number or verdict["decision"] not in VERDICTS:
+                raise Invalid("Return a valid verdict for each candidate in numbered order")
+            if verdict["decision"] == "duplicate":
+                if integer(verdict["issue"], "issue") not in open_issues:
+                    raise Invalid("Duplicate must reference an open issue in the current review scope")
+            elif verdict["issue"] is not None:
+                raise Invalid("Only a duplicate references an existing issue")
             nonempty(verdict["reason"], "verdict reason")
