@@ -1,11 +1,14 @@
 from collections import Counter
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+import ctypes
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 import re
 import shlex
+import struct
 import subprocess
+import sys
 from pathlib import Path, PurePosixPath
 from unicodedata import normalize
 from uuid import uuid4
@@ -130,6 +133,65 @@ def pinned_directory(path, *, dir_fd=None):
         os.close(directory)
 
 
+def apfs_identity(directory):
+    if sys.platform != "darwin":
+        return None
+
+    # Darwin sys/attr.h and getattrlist(2). The packed result begins with
+    # its byte length and the five ATTR_CMN_RETURNED_ATTRS bitmaps.
+    returned_attrs = 0x80000000
+    volume_info = 0x80000000
+    mount_flags = 0x00004000
+    volume_uuid = 0x00040000
+    fs_type_name = 0x00100000
+    creation_time = 0x00000200
+    local = 0x00001000  # MNT_LOCAL
+    header = struct.Struct("=6I")
+    fgetattrlist = ctypes.CDLL(None).fgetattrlist
+    fgetattrlist.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+    fgetattrlist.restype = ctypes.c_int
+
+    def attributes(common=0, volume=0):
+        common |= returned_attrs
+        # ATTR_VOL_INFO selects a volume query but has no output field.
+        request = struct.pack("=HH5I", 5, 0, common, volume | volume_info if volume else 0, 0, 0, 0)
+        buffer = ctypes.create_string_buffer(128)
+        if fgetattrlist(directory, request, buffer, len(buffer), 0):
+            return None
+        size, *returned = header.unpack_from(buffer)
+        if not header.size <= size <= len(buffer) or returned != [common, volume, 0, 0, 0]:
+            return None
+        return buffer[header.size:size]
+
+    volume = attributes(volume=mount_flags | volume_uuid | fs_type_name)
+    fixed = struct.Struct("=I16siI")
+    if not volume or len(volume) < fixed.size:
+        return None
+    flags, uuid, offset, length = fixed.unpack_from(volume)
+    # attrreference_t offsets are relative to the reference itself.
+    start = struct.calcsize("=I16s") + offset
+    if (not flags & local or not any(uuid) or start < fixed.size or start + length > len(volume)
+            or volume[start:start + length] != b"apfs\0"):
+        return None
+    created = attributes(common=creation_time)
+    if not created or len(created) != 16:
+        return None
+    seconds, nanos = struct.unpack("=qq", created)
+    if seconds <= 0 or not 0 <= nanos < 1_000_000_000:
+        return None
+    return uuid.hex(), seconds * 1_000_000_000 + nanos
+
+
+def ownership_error(checkout, reason):
+    return Invalid(
+        f"Cannot verify the original Zavod worktree at {checkout}. {reason} "
+        "Inspect git worktree list --porcelain and git status --ignored. "
+        "Back up commits and all edits, including untracked and ignored files. "
+        "Restore the original volume or, after verifying the checkout, move it aside with git worktree move "
+        "and run git switch --detach there to release the branch before retrying."
+    )
+
+
 def release_worktree_lock(path, stream):
     # Publication consumes the file. A later lock may already be
     # present, including in a replacement registration.
@@ -171,6 +233,15 @@ class WorktreeOwner:
     device: int
     inode: int
     token: str
+    volume_uuid: str | None = None
+    created_ns: int | None = None
+
+    def with_directory_identity(self, checkout_fd):
+        identity = apfs_identity(checkout_fd)
+        if identity is None:
+            return self
+        volume_uuid, created_ns = identity
+        return replace(self, volume_uuid=volume_uuid, created_ns=created_ns)
 
     def retired_registration(self):
         return Path(self.registration).parent.parent / f"zavod-removed-{self.token}"
@@ -181,32 +252,49 @@ class WorktreeOwner:
                 and marker.is_file() and marker.read_text() == self.token)
 
     def check_registration(self, checkout, registration, lock=None):
-        if not self.matches(registration) or registered_worktree(registration) != checkout:
-            raise Invalid(f"The worktree at {checkout} does not have its original Zavod registration.")
-        locked = registration / "locked"
-        if lock is not None:
-            if not os.path.samestat(locked.lstat(), os.fstat(lock.fileno())):
-                raise Invalid(f"The worktree lock at {checkout} was replaced.")
-        elif locked.exists():
-            raise Invalid(f"The worktree at {checkout} is locked.")
+        try:
+            if not self.matches(registration) or registered_worktree(registration) != checkout:
+                raise Invalid("The Git registration, token or backlink does not match.")
+            locked = registration / "locked"
+            if lock is not None:
+                if not os.path.samestat(locked.lstat(), os.fstat(lock.fileno())):
+                    raise Invalid("The worktree lock was replaced.")
+            elif locked.exists():
+                raise Invalid("The worktree is locked.")
+        except (OSError, ValueError) as error:
+            raise ownership_error(checkout, str(error)) from error
 
-    def check_directory(self, checkout):
-        info = checkout.lstat()
-        if (info.st_dev, info.st_ino) != (self.device, self.inode):
-            raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
+    def check_directory(self, checkout, checkout_fd=None):
+        context = pinned_directory(checkout) if checkout_fd is None else nullcontext(checkout_fd)
+        try:
+            with context as directory:
+                info = os.fstat(directory)
+                if info.st_ino != self.inode:
+                    raise Invalid("The directory inode changed.")
+                if self.volume_uuid is None:
+                    if info.st_dev != self.device:
+                        raise Invalid("The device changed without a recorded persistent identity.")
+                elif apfs_identity(directory) != (self.volume_uuid, self.created_ns):
+                    raise Invalid("The APFS volume UUID or directory creation time changed or is unavailable.")
+                # Only persisted evidence can span mounts. Live names must
+                # still refer to the exact directory held open by the caller.
+                if not os.path.samestat(info, checkout.lstat()):
+                    raise Invalid("The directory was replaced during verification.")
+        except (OSError, Invalid) as error:
+            raise ownership_error(checkout, str(error)) from error
 
-    def check_checkout(self, checkout, registration, lock=None):
+    def check_checkout(self, checkout, registration, lock=None, *, checkout_fd=None):
         self.check_registration(checkout, registration, lock)
-        self.check_directory(checkout)
+        self.check_directory(checkout, checkout_fd)
 
     @contextmanager
-    def lock_checkout(self, checkout):
+    def lock_checkout(self, checkout, checkout_fd=None):
         # Git's worktree lock excludes move, remove and prune. Claim it on
         # the recorded registration, then recheck both ends under the lock.
         registration = Path(self.registration)
-        self.check_checkout(checkout, registration)
+        self.check_checkout(checkout, registration, checkout_fd=checkout_fd)
         with worktree_lock_file(registration / "locked", b"Zavod merged worktree cleanup\n") as lock:
-            self.check_checkout(checkout, registration, lock)
+            self.check_checkout(checkout, registration, lock, checkout_fd=checkout_fd)
             if (registration / "modules").exists():
                 raise Invalid(f"The worktree at {checkout} has submodule data.")
             yield lock
@@ -215,7 +303,7 @@ class WorktreeOwner:
         # Both names are siblings, so even a relative .git link stays valid.
         # Publish the backlink only after capturing the expected directory.
         registration = Path(self.registration)
-        with self.lock_checkout(source) as lock:
+        with pinned_directory(source) as checkout_fd, self.lock_checkout(source, checkout_fd) as lock:
             backlink = registration / "gitdir"
             target = destination / ".git"
             if not os.path.isabs(backlink.read_bytes()):
@@ -226,7 +314,7 @@ class WorktreeOwner:
                     raise Invalid(f"The worktree destination {destination} is occupied.")
                 source.rename(destination)
                 try:
-                    self.check_directory(destination)
+                    self.check_directory(destination, checkout_fd)
                     self.check_registration(source, registration, lock)
                     pending.replace(backlink)
                 except Exception:
@@ -335,7 +423,7 @@ class Workspace:
 
     def read_worktree_owner(self, task, *, allow_pending=False, head=None, required_revision=None):
         try:
-            record = self.worktree_record(task).read_text()
+            record = self.worktree_record(task).read_bytes()
         except FileNotFoundError:
             return None
         if not record:
@@ -368,16 +456,42 @@ class Workspace:
                 f"{restore}Retry the turn. Do not delete the task branch."
             )
         try:
-            return WorktreeOwner(**json.loads(record))
-        except TypeError as error:
-            raise Invalid("Invalid Zavod worktree ownership record.") from error
+            fields = json.loads(record)
+            owner = WorktreeOwner(**fields)
+            if (not isinstance(owner.registration, str) or not isinstance(owner.token, str)
+                    or type(owner.device) is not int or type(owner.inode) is not int):
+                raise ValueError
+            if "volume_uuid" in fields or "created_ns" in fields:
+                if (not isinstance(owner.volume_uuid, str) or not re.fullmatch("[0-9a-f]{32}", owner.volume_uuid)
+                        or owner.volume_uuid == "0" * 32 or type(owner.created_ns) is not int or owner.created_ns <= 0):
+                    raise ValueError
+            return owner
+        except (TypeError, ValueError) as error:
+            raise ownership_error(self.task_worktree(task), "Invalid Zavod worktree ownership record.") from error
+
+    def publish_worktree_owner(self, task, owner, path, registration, checkout_fd, registration_fd, lock,
+                               *, previous=None):
+        record = self.worktree_record(task)
+        record.parent.mkdir(exist_ok=True)
+        temporary = record.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps({key: value for key, value in asdict(owner).items() if value is not None}))
+            owner.check_directory(path, checkout_fd)
+            owner.check_registration(path, registration, lock)
+            if not os.path.samestat(os.fstat(registration_fd), registration.lstat()):
+                raise ownership_error(path, "The Git registration was replaced.")
+            if previous is not None and self.read_worktree_owner(task) != previous:
+                raise ownership_error(path, "The ownership record changed during upgrade.")
+            temporary.replace(record)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def record_worktree(self, task, path, registration, checkout_fd, registration_fd, *, creation_lock=None):
         info = os.fstat(checkout_fd)
         owner = WorktreeOwner(str(registration), info.st_dev, info.st_ino, uuid4().hex)
 
         def check_identity():
-            owner.check_directory(path)
+            owner.check_directory(path, checkout_fd)
             if (not os.path.samestat(os.fstat(registration_fd), registration.lstat())
                     or registered_worktree(registration) != path):
                 raise Invalid(f"The original Git registration at {path} was replaced.")
@@ -389,16 +503,12 @@ class Workspace:
             check_identity()
             if not os.path.samestat((registration / "locked").lstat(), os.fstat(lock.fileno())):
                 raise Invalid(f"The worktree lock at {path} was replaced.")
-            record = self.worktree_record(task)
-            record.parent.mkdir(exist_ok=True)
+            owner = owner.with_directory_identity(checkout_fd)
             # Never follow a reused registration name when publishing the token.
             marker_fd = os.open("zavod-owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666, dir_fd=registration_fd)
             with os.fdopen(marker_fd, "w") as marker:
                 marker.write(owner.token)
-            owner.check_checkout(path, registration, lock)
-            temporary = record.with_suffix(".tmp")
-            temporary.write_text(json.dumps(asdict(owner)))
-            temporary.replace(record)
+            self.publish_worktree_owner(task, owner, path, registration, checkout_fd, registration_fd, lock)
         return owner
 
     def has_legacy_checkpoint(self, task, path, registration, run_git):
@@ -450,8 +560,25 @@ class Workspace:
                                                          turn_head, run_git)
                 else:
                     raise Invalid(f"Cannot verify the original Zavod worktree registration at {path}.")
+        elif owner.volume_uuid is None:
+            owner = self.upgrade_worktree_owner(task, owner, path, registration, run_git)
         owner.check_checkout(path, registration)
         return owner
+
+    def upgrade_worktree_owner(self, task, owner, path, registration, run_git):
+        with pinned_directory(path) as checkout_fd, pinned_directory(registration) as registration_fd:
+            # A newly observed UUID cannot prove a legacy device mismatch.
+            owner.check_checkout(path, registration, checkout_fd=checkout_fd)
+            upgraded = owner.with_directory_identity(checkout_fd)
+            if upgraded.volume_uuid is None:
+                return owner
+            with worktree_lock_file(registration / "locked", b"Zavod upgrading worktree ownership\n") as lock:
+                if Path(run_git(path, "rev-parse", "--absolute-git-dir")) != registration:
+                    raise ownership_error(path, "The Git registration changed during upgrade.")
+                owner.check_checkout(path, registration, lock, checkout_fd=checkout_fd)
+                self.publish_worktree_owner(task, upgraded, path, registration, checkout_fd, registration_fd,
+                                            lock, previous=owner)
+            return upgraded
 
     def check_worktree_absent(self, task, repo, path, run_git):
         # A failed move back can leave the directory, and a failed final

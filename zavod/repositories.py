@@ -2917,14 +2917,12 @@ def remove_worktree_files(checkout, branch, revision, run_git, owner, worktree_l
     gitfile = checkout / ".git"
     link = gitfile.read_bytes()
     with pinned_directory(checkout) as checkout_fd, ExitStack() as cleanup:
-        info = os.fstat(checkout_fd)
-        if (info.st_dev, info.st_ino) != (owner.device, owner.inode):
-            raise Invalid(f"The original Zavod worktree directory at {checkout} was replaced.")
+        owner.check_directory(checkout, checkout_fd)
         # Keep the real index available for recovery and exclude concurrent staging.
         index = Path(run_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
 
         def check_registration(candidate):
-            owner.check_checkout(checkout, index.parent, worktree_lock)
+            owner.check_checkout(checkout, index.parent, worktree_lock, checkout_fd=checkout_fd)
             if candidate.is_symlink() or candidate.read_bytes() != link:
                 raise Invalid("The worktree registration changed during cleanup.")
 
