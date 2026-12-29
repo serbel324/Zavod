@@ -43,8 +43,7 @@ class BuilderTest(unittest.TestCase):
         self.sample = {"status": "connected", "machine": self.machine, "checked_at": time()}
         self.fixtures.enter_context(patch.object(cluster_hosts, "probe_host", self.probe))
         self.fixtures.enter_context(patch.object(build_hosts, "probe_host", return_value=self.sample))
-        helper = self.root / "helper.py"
-        source = build_transport.HELPER.read_text()
+        source = build_transport.HELPER
         for original, replacement in (
             ('platform.system()', '"Linux"'),
             ('platform.machine()', '"x86_64"'), ('os.getloadavg()[0]', '0'),
@@ -54,10 +53,9 @@ class BuilderTest(unittest.TestCase):
         ):
             self.assertEqual(source.count(original), 1, original)
             source = source.replace(original, replacement)
-        helper.write_text(source)
         machine = f"def machine_id(): return {self.machine!r}\n"
         self.fixtures.enter_context(patch.object(ssh_hosts, "REMOTE_MACHINE", machine))
-        self.fixtures.enter_context(patch.object(build_transport, "HELPER", helper))
+        self.fixtures.enter_context(patch.object(build_transport, "HELPER", source))
         self.fixtures.enter_context(patch.object(ssh_hosts, "ssh_transport", return_value=["/bin/sh", "-c"]))
         if sys.platform == "darwin":
             for name in ("mv", "stat", "sha256sum"):
@@ -1030,17 +1028,14 @@ sys.addaudithook(fail_record)
         host = dict(self.service.builder.hosts(str(self.repo))[0], slot=0, claim=1)
         attempt = dict(host=host, instance=self.service.instance, token="a" * 32,
                        revision=self.revision, repository=str(self.repo))
-        helper = build_transport.HELPER
-        original = helper.read_text()
+        original = build_transport.HELPER
 
         def interrupt(operation, statement):
             self.assertEqual(original.count(statement), 1)
-            helper.write_text(original.replace(statement, statement + "; os._exit(9)"))
-            try:
+            interrupted = original.replace(statement, statement + "; os._exit(9)")
+            with patch.object(build_transport, "HELPER", interrupted):
                 with self.assertRaises(OSError):
                     build_transport.remote(Control(), attempt, operation)
-            finally:
-                helper.write_text(original)
 
         interrupt("prepare", "staging.mkdir(mode=0o700)")
         self.assertFalse(self.pool.exists())
@@ -1140,11 +1135,9 @@ if sys.argv[1] == "cleanup":
         host = dict(self.service.builder.hosts(str(self.repo))[0], slot=0, claim=1, remote_token="a" * 32)
         attempt = dict(host=host, instance=self.service.instance, token="a" * 32,
                        revision=self.revision, repository=str(self.repo))
-        helper = build_transport.HELPER
-        original = helper.read_text()
         # Restrict only workspace allocations. The simulated interactive pool
         # lives on an independent filesystem and has plenty of free inodes.
-        helper.write_text(f"""
+        limit = f"""
 import os
 import sys
 
@@ -1158,9 +1151,9 @@ def limit_inodes(event, args):
         raise OSError(28, "No free inodes")
 
 sys.addaudithook(limit_inodes)
-""" + original)
+"""
         control = Control()
-        try:
+        with patch.object(build_transport, "HELPER", limit + build_transport.HELPER):
             answer = build_transport.remote(control, attempt, "prepare")
             self.assertEqual(answer["status"], "space")
             self.assertFalse(answer["unclaimed"])
@@ -1183,8 +1176,6 @@ sys.addaudithook(limit_inodes)
             self.assertFalse(work.exists())
             self.assertFalse(self.pool.exists())
             self.assertEqual((root / "retired-0").read_text(), "2")
-        finally:
-            helper.write_text(original)
         host.update(claim=3, remote_token="c" * 32)
         self.assertEqual(build_transport.remote(control, attempt, "prepare")["status"], "prepared")
         self.assertEqual(build_transport.remote(control, attempt, "cleanup")["status"], "clean")
@@ -1208,7 +1199,7 @@ exec sleep 20
         cache = next(self.remote.glob("*/git-*"))
         work = cache.parent / ("attempt-" + token)
         ref = "refs/zavod/" + token
-        command = build_transport.command(attempt, "compile", recipe=build_transport.RECIPE.read_text())
+        command = build_transport.command(attempt, "compile", recipe=build_transport.RECIPE)
         pipe = os.open(marker, os.O_RDWR | os.O_NONBLOCK)
         try:
             with subprocess.Popen(command, env=build_transport.environment(), stdout=subprocess.PIPE) as recipe:

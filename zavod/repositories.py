@@ -2829,7 +2829,14 @@ def scratch_merge_config(config, checkout, deferred_hooks, *, run_hooks):
     return "".join(entries)
 
 
-def check_merge_checkout(checkout, base, *, run_git=git):
+def check_index_flags(checkout, run_git):
+    # Status can hide edits to assume-unchanged and skip-worktree entries.
+    entries = run_git(checkout, "ls-files", "-v", "-z", preserve_output=True)
+    if any(not entry.startswith("H ") for entry in entries.split("\0") if entry):
+        raise Invalid("The worktree index may hide local edits. Check assume-unchanged and skip-worktree flags.")
+
+
+def clean_checkout_head(checkout, base, *, run_git=git):
     base_ref = f"refs/heads/{base}"
     if run_git(checkout, "symbolic-ref", "--quiet", "HEAD", absent_status=1) != base_ref:
         raise Invalid(f"The {base} worktree changed. Refresh before merging.")
@@ -2840,7 +2847,11 @@ def check_merge_checkout(checkout, base, *, run_git=git):
     if run_git(checkout, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all",
                "--ignore-submodules=none"):
         raise DirtyMergeCheckout(checkout)
-    head = run_git(checkout, "rev-parse", "HEAD")
+    return run_git(checkout, "rev-parse", "HEAD")
+
+
+def check_merge_checkout(checkout, base, *, run_git=git):
+    head = clean_checkout_head(checkout, base, run_git=run_git)
     return head, untracked_paths(checkout, run_git)
 
 

@@ -11,7 +11,9 @@ import re
 import secrets
 import signal
 import sys
+import threading
 from time import monotonic
+from types import MappingProxyType
 
 from .protocol import DRAFT_FIELDS, Invalid
 from .runner import Runner
@@ -21,6 +23,19 @@ from .workspace import Workspace
 
 DEFAULT_STATE = Path.home() / ".local" / "state" / "zavod"
 JS_MAX_SAFE_INTEGER = 2**53 - 1
+
+# Serve the client that matches this API until the process actually restarts.
+ASSETS = MappingProxyType({
+    route: ((Path(__file__).with_name("web") / filename).read_bytes(), mime)
+    for route, filename, mime in (
+        ("/", "index.html", "text/html"),
+        ("/app.js", "app.js", "text/javascript"),
+        ("/highlight.min.js", "highlight.min.js", "text/javascript"),
+        ("/app.css", "app.css", "text/css"),
+        ("/mark.svg", "mark.svg", "image/svg+xml"),
+        ("/fonts/barlow-condensed-800.woff2", "fonts/barlow-condensed-800.woff2", "font/woff2"),
+    )
+})
 
 
 def token_at(path):
@@ -68,6 +83,7 @@ class ApiServer(ThreadingHTTPServer):
     def __init__(self, address, service, token):
         self.service = service
         self.token = token
+        self.restart_lock = threading.Lock()
         self.restart_requested = False
         super().__init__(address, Handler)
 
@@ -94,16 +110,11 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
 
     def do_GET(self):
-        assets = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
-                  "/highlight.min.js": ("highlight.min.js", "text/javascript"),
-                  "/app.css": ("app.css", "text/css"), "/mark.svg": ("mark.svg", "image/svg+xml"),
-                  "/fonts/barlow-condensed-800.woff2": ("fonts/barlow-condensed-800.woff2", "font/woff2")}
-        asset = assets.get(self.path.partition("?")[0])
+        asset = ASSETS.get(self.path.partition("?")[0])
         if not asset:
             self.respond(404, {"error": "Unknown endpoint"})
             return
-        filename, mime = asset
-        content = (Path(__file__).with_name("web") / filename).read_bytes()
+        content, mime = asset
         self.send_response(200)
         self.send_header("Content-Type", f"{mime}; charset=utf-8" if mime.startswith("text/") else mime)
         self.send_header("Content-Length", str(len(content)))
@@ -159,10 +170,20 @@ class Handler(BaseHTTPRequestHandler):
                 # The task may have been submitted since the old tab opened its dialog.
                 raise Invalid("This confirmation is out of date. Close the dialog, reload the page, "
                               "and review the current task before choosing Delete task again.")
-            elif self.path == "/api/restart":
-                self.server.restart_requested = True
-                self.server.shutdown()
-                self.respond(202, {"restarting": True})
+            elif self.path in ("/api/restart", "/api/update-server"):
+                if not self.server.restart_lock.acquire(blocking=False):
+                    raise Invalid("A server update or restart is already in progress.")
+                try:
+                    if self.server.restart_requested:
+                        raise ShuttingDown("Server is restarting")
+                    result = {"restarting": True}
+                    if self.path == "/api/update-server":
+                        result["revision"] = self.server.service.update_server(data)
+                    self.server.restart_requested = True
+                    self.server.shutdown()
+                    self.respond(202, result)
+                finally:
+                    self.server.restart_lock.release()
                 return
             else:
                 result = self.server.service.command(self.path[5:], data)

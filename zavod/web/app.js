@@ -3578,7 +3578,10 @@ async function reviewDesign(button) {
 
 function paintServerIdentity(config) {
   const identity = $("#fields").querySelector("#server-identity");
-  if (identity) identity.innerHTML = serverIdentity(config);
+  if (!identity) return;
+  const update = config.server_update_project ? action("update-server", "Update server") : "";
+  identity.innerHTML = serverIdentity(config) +
+    `<div class="actions">${action("restart", "Restart server")}${update}</div>`;
 }
 
 function serverIdentity({server_started_at, server_revision}) {
@@ -3897,7 +3900,7 @@ function schedulerForm() {
     ${conflictSetting}
     ${modelSettings}
     <div class="actions"><button type="button" data-schedule="${halted ? "resume" : "halt"}">
-    ${halted ? "Resume work" : "Halt work"}</button>${action("restart", "Restart server")}</div>
+    ${halted ? "Resume work" : "Halt work"}</button></div>
     <p class="hint">Halting interrupts active turns. Resume continues from their saved worktrees.</p>`,
     models || supportsAutoResolution ? "Save settings" : "Save limit", async form => {
       const settings = {};
@@ -4104,10 +4107,16 @@ function handleAction(id) {
   if (id === "reply" || id === "issue") return messageForm(id, task);
   if (id === "experiment") return experimentForm(view.detail);
   if (id === "config") return schedulerForm();
-  if (id === "restart") {
-    modal("Restart server?", "<p>Restarting interrupts active turns across all repositories. " +
-      "The server retries them when scheduling is enabled.</p>", "Restart server", async () => {
-        await api("restart", {});
+  if (id === "restart" || id === "update-server") {
+    const update = id === "update-server";
+    const {server_update_project, server_started_at} = view.config;
+    const title = update ? "Update server" : "Restart server";
+    const details = update ? `<p>Fast-forward the server's clean main branch to the latest main from
+      <strong>${escapeHTML(server_update_project)}</strong>, then restart.</p>` : "";
+    modal(title + "?", details + "<p>Restarting interrupts active turns across all repositories. " +
+      "The server retries local turns when scheduling is enabled. " +
+      "Interrupted YDB runs require manual recovery in Clusters.</p>", title, async () => {
+        await api(id, update ? {server_started_at} : {});
         notice("Server restarting. Reconnecting…");
       });
   }

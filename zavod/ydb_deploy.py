@@ -21,6 +21,12 @@ UPDATE_TIMEOUT = 1200
 READY_TIMEOUT = 120
 QUERY_TIMEOUT = 300
 
+# The adapter runs in new interpreters, possibly after a server update.
+# Keep its complete local import tree from this process's startup.
+SSH_PACKAGE = tuple((name, Path(__file__).with_name(name).read_bytes()) for name in (
+    "__init__.py", "slice_ssh.py", "cluster_hosts.py", "ssh_hosts.py", "protocol.py", "guard.py",
+))
+
 
 def slice_settings(description, hosts):
     """The same single-file v1 description is used to provision and update a slice."""
@@ -157,13 +163,18 @@ def prepare(directory, job, snapshot, control, ydb_root):
     config.write_text(json.dumps(description, allow_nan=False))
     # ydbd_slice calls ssh directly and via rsync. Both must use the same
     # reservation checks, even when a host alias changes during a run.
+    package = directory / "zavod"
+    package.mkdir(mode=0o700)
+    for name, content in SSH_PACKAGE:
+        (package / name).write_bytes(content)
     wrapper = directory / "ssh"
     wrapper.write_text(f"""#!{sys.executable} -I
 from pathlib import Path
 import sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
+directory = Path(__file__).resolve().parent
+sys.path.insert(0, str(directory))
 from zavod.slice_ssh import main
-sys.exit(main(Path(__file__).parent))
+sys.exit(main(directory))
 """)
     wrapper.chmod(0o700)
     env = {key: os.environ[key] for key in ("HOME", "USER", "SSH_AUTH_SOCK") if key in os.environ}
