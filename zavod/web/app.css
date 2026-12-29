@@ -521,7 +521,9 @@ label.check { display: flex; align-items: center; gap: 9px }
   .diff-row:not(:hover) .line-action button:not(:focus-visible) { opacity: 0 }
 }
 .diff-row:hover .line-action button, .line-action button:focus-visible { background: var(--brand); color: var(--on-brand) }
-.task-diff .hunk { color: var(--blue); background: var(--sky) }
+.task-diff .hunk, .diff-gap { color: var(--blue); background: var(--sky) }
+.diff-gap { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 3px 8px }
+.work-order .diff-gap button { min-height: 0; padding: 3px 8px; font-size: inherit; color: inherit; border-color: transparent }
 .diff-row.added { color: var(--green); background: var(--sage) }
 .diff-row.removed { color: var(--red); background: color-mix(in srgb, var(--red) 10%, var(--paper)) }
 .syntax-keyword { color: var(--purple) }

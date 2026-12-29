@@ -701,7 +701,30 @@ function highlightLines(path, lines) {
   } catch { /* Leave the escaped source intact if tokenization fails. */ }
 }
 
-function diffFile(lines, locations) {
+function sourceRow(panel, before, after, kind, left, right, hunkLines, source) {
+  if (kind !== "added") hunkLines.base.push(source);
+  if (kind !== "removed") hunkLines.revision.push(source);
+  const removed = kind === "removed";
+  const side = removed ? "base" : "revision";
+  const number = removed ? left : right;
+  const path = removed ? before : after;
+  let control = "";
+  let position;
+  if (path && path !== "/dev/null") {
+    const lines = hunkLines[side];
+    const location = {path, side, line: number, lines, offset: lines.length - 1};
+    // Context defaults to the revision, but can also bound a range of removed lines.
+    if (kind === "context" && before && before !== "/dev/null") {
+      location.base = {path: before, side: "base", line: left, lines: hunkLines.base, offset: hunkLines.base.length - 1};
+    }
+    position = panel.locations.push(location) - 1;
+    control = `<button type="button" data-review-line="${position}" aria-label="Review ${side} line ${number}"
+      title="Review this line or drag to select a range">+</button>`;
+  }
+  return {kind, left, right, control, position, text: escapeHTML(source)};
+}
+
+function diffFile(lines, panel, lineCounts, clipped) {
   const header = lines[0];
   const file = {header, added: 0, removed: 0};
   const headers = [];
@@ -713,6 +736,15 @@ function diffFile(lines, locations) {
   let hunkLines;
   const rows = [];
   let hunkStart;
+  let blob;
+  function addGap(end, trailing = false) {
+    const right = newLine ?? 1;
+    if (!lineCounts?.[blob] || end <= right) return;
+    const gap = {id: panel.gaps.length, blob, before, after, left: oldLine ?? 1, right, count: end - right,
+      up: !trailing, down: Boolean(hunkLines), rows};
+    panel.gaps.push(gap);
+    rows.push(gap);
+  }
   function finishHunk() {
     if (!hunkLines) return;
     const base = highlightLines(before, hunkLines.base);
@@ -727,11 +759,14 @@ function diffFile(lines, locations) {
     }
   }
   for (const line of lines) {
-    const hunk = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    const hunk = line.match(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
     if (hunk) {
       finishHunk();
-      oldLine = Number(hunk[1]);
-      newLine = Number(hunk[2]);
+      // An empty side of a zero-context hunk names the line before the change.
+      const next = Number(hunk[3]) + (hunk[4] === "0" ? 1 : 0);
+      addGap(next);
+      oldLine = Number(hunk[1]) + (hunk[2] === "0" ? 1 : 0);
+      newLine = next;
       hunkLines = {base: [], revision: []};
       hunkStart = rows.length;
       rows.push(`<div class="hunk">${escapeHTML(line)}</div>`);
@@ -740,6 +775,7 @@ function diffFile(lines, locations) {
     if (oldLine === undefined) {
       // Git's full index identifies both blobs, including binary changes. Keep paths and modes too.
       metadata.push(line);
+      if (line.startsWith("index ")) blob = line.match(/^index [a-f0-9]+\.\.([a-f0-9]+)/)?.[1];
       if (line.startsWith("--- ")) before = diffPath(line);
       else if (line.startsWith("+++ ")) after = diffPath(line);
       else if (line.startsWith("rename from ")) before = line.slice(12);
@@ -756,30 +792,12 @@ function diffFile(lines, locations) {
       if (removed) file.removed++;
       const left = added ? "" : oldLine++;
       const right = removed ? "" : newLine++;
-      const side = removed ? "base" : "revision";
-      const number = removed ? left : right;
-      const path = removed ? before : after;
       // Rows already supply the line break. A CR left by splitting on LF becomes another newline in HTML.
       const source = line.slice(1).replace(/\r$/, "");
-      if (!added) hunkLines.base.push(source);
-      if (!removed) hunkLines.revision.push(source);
-      let control = "";
-      let position;
-      if (path && path !== "/dev/null") {
-        const lines = hunkLines[side];
-        const location = {path, side, line: number, lines, offset: lines.length - 1};
-        // Context defaults to the revision, but can also bound a range of removed lines.
-        if (!added && !removed && before && before !== "/dev/null") {
-          location.base = {path: before, side: "base", line: left, lines: hunkLines.base, offset: hunkLines.base.length - 1};
-        }
-        position = locations.push(location) - 1;
-        control = `<button type="button" data-review-line="${position}" aria-label="Review ${side} line ${number}"
-          title="Review this line or drag to select a range">+</button>`;
-      }
       let kind = "context";
       if (added) kind = "added";
       if (removed) kind = "removed";
-      rows.push({kind, left, right, control, position, text: escapeHTML(source)});
+      rows.push(sourceRow(panel, before, after, kind, left, right, hunkLines, source));
       continue;
     }
     const meta = `<div class="diff-meta">${escapeHTML(line)}</div>`;
@@ -788,6 +806,7 @@ function diffFile(lines, locations) {
     else rows.push(meta);
   }
   finishHunk();
+  if (hunkLines && !clipped) addGap(lineCounts?.[blob] + 1, true);
   const fallback = header.replace(/^diff --git a\/(.*) b\/\1$/, "$1");
   file.name = after && after !== "/dev/null" ? after : before || fallback;
   if (before && after && before !== after && before !== "/dev/null" && after !== "/dev/null") {
@@ -810,8 +829,75 @@ function diffRow({kind, left, right, control, position, text, baseText, note = "
   return `<div class="diff-row ${kind}">${numbers}<span class="line-action">${control}</span><span class="${kind}">${text}</span>${note}</div>`;
 }
 
+const contextStep = 30;
+
+function diffSeparator(gap) {
+  if (typeof gap === "string") return gap;
+  const button = (direction, label) => `<button type="button" data-expand-gap="${gap.id}"
+    data-direction="${direction}"${gap.loading ? " disabled" : ""}>${label}</button>`;
+  let controls = "";
+  if (gap.count <= contextStep) {
+    controls = button(gap.down ? "down" : "up", "Show lines");
+  } else {
+    if (gap.down) controls += button("down", `↓ Show ${contextStep} below`);
+    if (gap.up) controls += button("up", `↑ Show ${contextStep} above`);
+  }
+  return `<div class="diff-gap" id="diff-gap-${gap.id}">${controls}
+    <span role="status">${gap.loading ? "Loading…" : `${gap.count} unchanged line${gap.count === 1 ? "" : "s"} hidden`}</span>
+    ${gap.error ? `<span class="error" role="alert">${escapeHTML(gap.error)}</span>` : ""}</div>`;
+}
+
+async function expandGap(panel, gap, direction) {
+  if (gap.loading || !gap.count) return;
+  const count = Math.min(contextStep, gap.count);
+  const offset = direction === "up" ? gap.count - count : 0;
+  const context = {blob: gap.blob, start: gap.right + offset, count};
+  const selector = `#diff-gap-${gap.id}`;
+  gap.loading = true;
+  gap.error = "";
+  $(selector).outerHTML = diffSeparator(gap);
+  let lines;
+  try {
+    const {task, base, revision} = panel;
+    ({lines} = await api("task-diff", {task, base, revision, context}));
+    if (lines?.length !== count) throw new Error("Missing lines. Refresh the comparison.");
+  } catch (error) {
+    gap.error = error.message;
+  }
+  if (panel !== taskDiff) return;
+  gap.loading = false;
+  // The layout or scope may have changed during the fetch. Only replace the
+  // gap, keeping existing review markers and any open editor mounted.
+  const target = $(selector);
+  if (gap.error) {
+    if (target) target.outerHTML = diffSeparator(gap);
+    return;
+  }
+  const hunk = {base: [], revision: []};
+  const highlighted = highlightLines(gap.after, lines);
+  const added = lines.map((source, index) => {
+    const row = sourceRow(panel, gap.before, gap.after, "context", gap.left + offset + index,
+      context.start + index, hunk, source);
+    if (highlighted) row.text = highlighted[index];
+    return row;
+  });
+  gap.count -= count;
+  if (direction === "down") {
+    gap.left += count;
+    gap.right += count;
+  }
+  const index = gap.rows.indexOf(gap);
+  if (gap.count) added.splice(direction === "up" ? 0 : added.length, 0, gap);
+  gap.rows.splice(index, 1, ...added);
+  if (target) {
+    target.outerHTML = diffRows(added);
+    panel.noteVersion = null;
+    paintReviewNotes(view.detail);
+  }
+}
+
 function diffRows(rows) {
-  if (diffLayout === "unified") return rows.map(row => row.kind ? diffRow(row) : row).join("");
+  if (diffLayout === "unified") return rows.map(row => row.kind ? diffRow(row) : diffSeparator(row)).join("");
 
   // Keep each side contiguous in the DOM so copying multiple lines stays on that side.
   const parts = [];
@@ -826,7 +912,7 @@ function diffRows(rows) {
   for (const row of rows) {
     if (!row.kind) {
       flush();
-      parts.push(row);
+      parts.push(diffSeparator(row));
       continue;
     }
     if (row.kind === "context") {
@@ -928,7 +1014,7 @@ function prepareDiff(result, panel) {
   panel.totals = result.totals;
   panel.unclassified = result.unclassified;
   panel.allFiles = groups.map(({lines, kind, clipped}) => {
-    const file = diffFile(lines, panel.locations);
+    const file = diffFile(lines, panel, result.line_counts, clipped);
     const key = panel.viewPrefix + file.header;
     // A clipped file can expose more source when the reading order changes at the same commit.
     const version = file.version + (clipped ? `\npartial ${panel.revision} ${lines.length} ${lines.at(-1).length}` : "");
@@ -1023,21 +1109,21 @@ function committedChanges(task) {
   const key = comparisonKey(task);
   const submission = task.author_report?.turn;
   if (taskDiff?.key !== key || (!taskDiff.redraw && taskDiff.submission !== submission)) {
-    const panel = {key, submission, revision, locations: [], viewPrefix, scope: "all",
+    const panel = {key, submission, task: id, base, revision, locations: [], gaps: [], viewPrefix, scope: "all",
       html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision, structured: true})
       .then(result => {
         if (taskDiff !== panel) return;
         prepareDiff(result, panel);
-        panel.html = diffMarkup(panel);
+        panel.html = null;
       })
       .catch(error => {
         panel.html = `<p class="error" role="alert">${escapeHTML(error.message)}</p>${action("retry-diff", "Retry")}`;
       })
       .finally(() => { if (taskDiff === panel) paint(); });
   }
-  return taskDiff.html;
+  return taskDiff.html ?? diffMarkup(taskDiff);
 }
 
 function reviewTarget(task) {
@@ -3814,7 +3900,6 @@ function handleAction(id) {
     leaveReviewLine();
     taskDiff.scope = scope;
     taskDiff.noteVersion = null;
-    taskDiff.html = diffMarkup(taskDiff);
     taskDiff.redraw = true;
     try {
       paint();
@@ -4122,6 +4207,7 @@ document.addEventListener("click", async event => {
       else paint();
     } else if (data.action === "retry-selected") await retrySelectedTurns();
     else if (data.jumpFile !== undefined) jumpToFile(data.jumpFile);
+    else if (data.expandGap !== undefined) expandGap(taskDiff, taskDiff.gaps[data.expandGap], data.direction);
     else if (data.reviewLine !== undefined) reviewLine(taskDiff.locations[data.reviewLine], undefined, control);
     else if (data.removeComment !== undefined) {
       const key = reviewKey(view.detail);

@@ -649,6 +649,46 @@ class Harness(unittest.TestCase):
         with self.assertRaises(Invalid):
             self.cmd("task-diff", **request)
 
+    def test_diff_context_reads_only_the_displayed_revision_after_a_rename(self):
+        source = b"x" * 1024 + b"\r\n".join([b"line %d" % number for number in range(1, 50)] + [b"", b"last\xff"])
+        (self.repo / "before").write_bytes(source)
+        git(self.repo, "add", "before")
+        git(self.repo, "commit", "-qm", "Base")
+        task = self.submit("Read context")
+        git(self.repo, "switch", task["branch"])
+        name = "after\tname"
+        git(self.repo, "mv", "before", name)
+        (self.repo / name).write_bytes(source.replace(b"line 25", b"inserted\r\nchanged"))
+        git(self.repo, "commit", "-qam", "Rename and edit")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+        request = dict(task=task["id"], base=task["base"], revision=revision)
+        blob = git(self.repo, "rev-parse", f"{revision}:{name}")
+        preview = self.cmd("task-diff", structured=True, **request)
+        self.assertEqual(preview["line_counts"], {blob: 52})
+        self.assertNotIn("line 48", preview["files"][0]["diff"])
+        with patch("zavod.service.review_line_counts", side_effect=Invalid("Git timed out")), self.assertLogs("zavod.service"):
+            self.assertEqual(self.cmd("task-diff", structured=True, **request)["files"], preview["files"])
+
+        (self.repo / name).write_text("later change")
+        git(self.repo, "commit", "-qam", "Branch moved")
+        (self.repo / name).write_text("unsaved work")
+        context = dict(blob=blob, start=49, count=4)
+        self.assertEqual(self.cmd("task-diff", context=context, **request),
+                         {"lines": ["line 48", "line 49", "", "last\ufffd"]})
+        with patch("zavod.service.TASK_DIFF_LIMIT", 512):
+            with self.assertRaises(Invalid):
+                self.cmd("task-diff", context=dict(blob=blob, start=1, count=1), **request)
+            self.assertEqual(self.cmd("task-diff", context=dict(blob=blob, start=2, count=1), **request),
+                             {"lines": ["line 2"]})
+        for invalid in [dict(blob=git(self.repo, "rev-parse", f"HEAD:{name}")),
+                        dict(start=0), dict(start=53), dict(count=31), dict(count=True)]:
+            with self.assertRaises(Invalid):
+                self.cmd("task-diff", context={**context, **invalid}, **request)
+        with self.assertRaises(Invalid):
+            self.cmd("task-diff", context=context, **{**request, "revision": "HEAD"})
+
     def test_structured_diff_uses_git_paths_full_totals_and_private_submission_order(self):
         for name in ("before", "removed", "mode"):
             (self.repo / name).write_text(name + "\n")
@@ -725,8 +765,9 @@ class Harness(unittest.TestCase):
         totals = dict(all=dict(files=2, added=3, removed=2), production=dict(files=1, added=1, removed=1))
         original = self.cmd("task-diff", **request)
         self.assertEqual(original["diff"].count("diff --git "), 3)
+        blob = git(self.repo, "rev-parse", f"{revision}:test_api.py")
         self.assertEqual(self.cmd("task-diff", structured=True, **request),
-                         dict(original, unclassified=True, totals=totals))
+                         dict(original, unclassified=True, totals=totals, line_counts={blob: 2}))
         with patch("zavod.service.TASK_DIFF_LIMIT", 40):
             self.assertEqual(self.cmd("task-diff", structured=True, **request),
                              dict(diff=original["diff"][:40], truncated=True, unclassified=True, totals=totals))
