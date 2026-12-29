@@ -1,6 +1,7 @@
 """Stop a POSIX command group when the server closes its control pipe."""
 from contextlib import contextmanager
 import os
+from pathlib import Path
 import select
 import selectors
 import signal
@@ -11,11 +12,12 @@ import threading
 
 @contextmanager
 def guarded_command(kind, args, *, pass_fds=()):
+    # Only the server holds the write end. Cancellation and server death both
+    # signal EOF, including when either races with starting the guard.
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb") as writer:
-        # Only the server holds the write end. Cancellation and server death both
-        # signal EOF, including when either races with starting the guard.
-        command = [sys.executable, __file__, str(reader.fileno()), kind, *args]
+        # Isolate -c so the command's working directory cannot supply guard imports.
+        command = [sys.executable, "-I", "-c", _GUARD_SOURCE, str(reader.fileno()), kind, *args]
         yield command, (*pass_fds, reader.fileno()), writer
 
 
@@ -90,3 +92,7 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+else:
+    # A self-update can replace this file while any worker is launching a command.
+    # Keep every launch on the running server's version until restart.
+    _GUARD_SOURCE = Path(__file__).read_text(encoding="utf-8")

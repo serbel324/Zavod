@@ -15,8 +15,9 @@ from . import repositories, ssh_hosts
 from .protocol import Invalid
 
 
-HELPER = Path(__file__).with_name("build_remote.py")
-RECIPE = HELPER.parents[1] / "scripts/build-ydbd.sh"
+# A self-update can replace both files between operations of the same attempt.
+HELPER = Path(__file__).with_name("build_remote.py").read_text(encoding="utf-8")
+RECIPE = (Path(__file__).parents[1] / "scripts/build-ydbd.sh").read_text(encoding="utf-8")
 
 
 class CommandFailed(OSError):
@@ -31,7 +32,7 @@ def command(attempt, operation, **options):
     config.update(instance=attempt["instance"], token=host.get("remote_token", attempt["token"]),
                   legacy="remote_token" not in host, revision=attempt["revision"],
                   repository=hashlib.sha256(attempt["repository"].encode()).hexdigest(), **options)
-    source = ssh_hosts.REMOTE_MACHINE + HELPER.read_text()
+    source = ssh_hosts.REMOTE_MACHINE + HELPER
     remote = shlex.join(("exec", "python3", "-I", "-c", f"exec({source!r})", operation, json.dumps(config)))
     return [*ssh_hosts.ssh_transport(host, log_level="ERROR"), remote]
 
@@ -58,7 +59,7 @@ def run(control, args, timeout, *, env=None, kind="probe", pass_fds=()):
 
 
 def remote(control, attempt, operation):
-    options = {"recipe": RECIPE.read_text()} if operation == "compile" else {}
+    options = {"recipe": RECIPE} if operation == "compile" else {}
     output = run(control, command(attempt, operation, **options), 21700 if options else 60)
     try:
         answer = json.loads(output)

@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from zavod import repositories
+from zavod import guard, repositories
 from zavod.protocol import DRAFT_FIELDS, Invalid, result_schema, validate_result
 from zavod.repositories import (VERIFIED_FETCH_REF_PREFIX, VERIFIED_REMOTE_PREFIX, GitHubError, GitHubTimeout,
                                 GitRemoteTimeout, MergePending, Repository, check_merge_checkout, hosted_project,
@@ -1517,10 +1517,10 @@ class Harness(unittest.TestCase):
                          expected={"title": "Parser", **retry.exception.conflicts})
         self.assertEqual(saved, {**first, "title": "New", "criteria": ""})
 
-    def post(self, command, status=200, *, headers=None, **data):
+    def post(self, command, status=200, *, headers=None, server=None, **data):
         body = json.dumps(data).encode()
         handler = Handler.__new__(Handler)
-        handler.server = SimpleNamespace(service=self.service, token="test")
+        handler.server = server or SimpleNamespace(service=self.service, token="test")
         handler.headers = {"Authorization": "Bearer test", "Content-Length": str(len(body)), **(headers or {})}
         handler.path = "/api/" + command
         handler.request_version = "HTTP/1.1"
@@ -12823,6 +12823,233 @@ signal.pause()
         self.wait_idle()
         self.assertEqual((self.store.job(turn["id"])["status"], self.store.job(turn["id"])["attempts"]), ("done", 2))
 
+    def server_update_fixture(self):
+        source = self.make_repo("server")
+        package = source / "zavod"
+        package.mkdir()
+        (package / "server.py").write_text("# original\n")
+        shutil.copyfile(guard.__file__, package / "guard.py")
+        git(source, "add", "zavod")
+        git(source, "commit", "-qm", "original")
+        remote = self.root / "upstream"
+        git(source, "clone", "-q", str(source), str(remote))
+        git(source, "remote", "add", "origin", "git@github.com:example/Zavod.git")
+        (remote / "zavod/server.py").write_text("# updated\n")
+        git(remote, "mv", "zavod/guard.py", "zavod/renamed_guard.py")
+        git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "update")
+        helper = patch.object(guard, "__file__", str(package / "guard.py"))
+        helper.start()
+        self.addCleanup(helper.stop)
+        location = patch("zavod.server_info.__file__", str(package / "server_info.py"))
+        location.start()
+        self.addCleanup(location.stop)
+        self.close_store()
+        self.open_store()
+        shutdowns = []
+        server = SimpleNamespace(service=self.service, token="test", restart_requested=False,
+                                 restart_lock=threading.Lock(), shutdown=lambda: shutdowns.append(True))
+        config = self.post("view")["config"]
+        self.assertEqual(config["server_update_project"], "github.com/example/Zavod")
+        return source, remote, server, shutdowns, config["server_started_at"]
+
+    def test_update_server_fast_forwards_only_its_own_main_before_restart(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        tip = git(remote, "rev-parse", "HEAD")
+        managed_head = git(self.repo, "rev-parse", "HEAD")
+        self.service.start()
+
+        def fetch(checkout, *args, **options):
+            self.assertEqual(checkout, source)
+            self.assertEqual(transport_endpoint(options["environment"]), "git@github.com:example/Zavod.git")
+            self.assertFalse(server.restart_requested)
+            self.post("restart", 400, server=server)
+            return git_with_bare_remote(remote, checkout, *args, **options)
+
+        with patch("zavod.repositories.network_git", fetch):
+            result = self.post("update-server", 202, server=server, server_started_at=started, repo=str(self.repo))
+        self.assertEqual(result, {"restarting": True, "revision": tip})
+        self.assertTrue(server.restart_requested)
+        self.assertEqual(shutdowns, [True])
+        self.assertEqual(git(source, "rev-parse", "main"), tip)
+        self.assertEqual((source / "zavod/server.py").read_text(), "# updated\n")
+        self.assertFalse((source / "zavod/guard.py").exists())
+        self.assertEqual(git(source, "for-each-ref", VERIFIED_FETCH_REF_PREFIX), "")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), managed_head)
+        self.service.close()
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.cmd("config")["server_revision"], tip)
+
+    def test_update_server_recovers_lost_commit_acknowledgement_after_guard_rename(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        tip = git(remote, "rev-parse", "HEAD")
+
+        @contextmanager
+        def lose_acknowledgement(*args):
+            with prepare_ref_update(*args):
+                yield
+            raise Invalid("Lost commit acknowledgement")
+
+        with (patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)),
+              patch("zavod.repositories.prepare_ref_update", lose_acknowledgement)):
+            result = self.post("update-server", 202, server=server, server_started_at=started)
+        self.assertEqual(result, {"restarting": True, "revision": tip})
+        self.assertEqual(shutdowns, [True])
+        self.assertEqual(git(source, "rev-parse", "HEAD"), tip)
+        self.assertEqual(git(source, "status", "--porcelain"), "")
+        self.assertEqual(git(source, "for-each-ref", VERIFIED_FETCH_REF_PREFIX), "")
+
+    def test_update_server_retries_after_an_edit_during_guard_replacement(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        task = self.submit("Unrelated local change")
+        tip = git(remote, "rev-parse", "HEAD")
+        entry = source / "zavod/server.py"
+        update = partial(self.post, "update-server", server=server, server_started_at=started)
+
+        def publish_then_edit(*args):
+            repositories.publish_checkout(*args)
+            entry.write_text("# local edit\n")
+
+        with patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)):
+            with patch("zavod.server_info.publish_checkout", publish_then_edit):
+                update(400)
+            self.assertEqual(shutdowns, [])
+            self.assertEqual(git(source, "rev-parse", "HEAD"), tip)
+            self.assertEqual(entry.read_text(), "# local edit\n")
+            # The old process still schedules turns while the operator resolves the edit.
+            self.service.start()
+            self.wait_idle()
+            detail = self.cmd("show", task=task["id"])
+            self.assertEqual(detail["state"], "delivered", detail["turns"])
+            self.assertEqual(git(self.repo, "show", detail["branch"] + ":feature"), "implemented")
+            git(source, "restore", "zavod/server.py")
+            self.assertEqual(update(202), {"restarting": True, "revision": tip})
+        self.assertEqual(shutdowns, [True])
+
+    def test_update_server_checks_for_edits_after_fetch_ref_cleanup(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        tip = git(remote, "rev-parse", "HEAD")
+        entry = source / "zavod/server.py"
+        hook = source / git(source, "rev-parse", "--git-path", "hooks/reference-transaction")
+        hook.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = committed ] || exit 0\n'
+            "while read -r old new ref; do\n"
+            '  case "$new" in *[!0]*) continue;; esac\n'
+            '  case "$ref" in refs/zavod/fetch/*) echo "# local edit" > zavod/server.py;; esac\n'
+            "done\n")
+        hook.chmod(0o700)
+        update = partial(self.post, "update-server", server=server, server_started_at=started)
+        with patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)):
+            # The first attempt fast-forwards main. The retry starts at the same tip.
+            for _ in range(2):
+                update(400)
+                self.assertEqual(git(source, "rev-parse", "HEAD"), tip)
+                self.assertEqual(git(source, "for-each-ref", VERIFIED_FETCH_REF_PREFIX), "")
+                self.assertEqual(entry.read_text(), "# local edit\n")
+                self.assertFalse(server.restart_requested)
+                self.assertFalse(self.service.closing)
+                self.assertEqual(shutdowns, [])
+                git(source, "restore", "zavod/server.py")
+            hook.unlink()
+            self.assertEqual(update(202), {"restarting": True, "revision": tip})
+        self.assertEqual(shutdowns, [True])
+
+    def test_update_server_rejects_hidden_edits_before_and_during_fetch(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        original = git(source, "rev-parse", "HEAD")
+        # A fast-forward that leaves server.py alone need not conflict with its hidden edit.
+        git(remote, "restore", "--source=HEAD^", "zavod/server.py")
+        git(remote, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qam", "keep entry")
+        entry = source / "zavod/server.py"
+        update = partial(self.post, "update-server", server=server, server_started_at=started)
+
+        def fetch_then_edit(checkout, *args, **options):
+            result = git_with_bare_remote(remote, checkout, *args, **options)
+            git(source, "update-index", "--skip-worktree", "zavod/server.py")
+            entry.write_text("# hidden edit\n")
+            return result
+
+        git(source, "update-index", "--assume-unchanged", "zavod/server.py")
+        entry.write_text("# hidden edit\n")
+        self.assertEqual(git(source, "status", "--porcelain"), "")
+        with patch("zavod.repositories.network_git", wraps=partial(git_with_bare_remote, remote)) as fetch:
+            update(400)
+            fetch.assert_not_called()
+        self.assertEqual(entry.read_text(), "# hidden edit\n")
+        git(source, "update-index", "--no-assume-unchanged", "zavod/server.py")
+        git(source, "restore", "zavod/server.py")
+
+        def reject_during_fetch():
+            with patch("zavod.repositories.network_git", fetch_then_edit):
+                update(400)
+            self.assertEqual(git(source, "rev-parse", "HEAD"), original)
+            self.assertEqual(git(source, "status", "--porcelain"), "")
+            self.assertEqual(entry.read_text(), "# hidden edit\n")
+            self.assertFalse(server.restart_requested)
+            self.assertFalse(self.service.closing)
+            self.assertEqual(shutdowns, [])
+            git(source, "update-index", "--no-skip-worktree", "zavod/server.py")
+            git(source, "restore", "zavod/server.py")
+
+        reject_during_fetch()
+        git(remote, "reset", "--hard", original)
+        reject_during_fetch()
+        with patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)):
+            self.assertEqual(update(202), {"restarting": True, "revision": original})
+        self.assertEqual(shutdowns, [True])
+
+    def test_update_server_retries_a_failed_fetch_and_restarts_when_current(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        git(remote, "reset", "--hard", "HEAD^")
+        update = partial(self.post, "update-server", server=server, server_started_at=started)
+        with (self.service.repository_locks[str(source)],
+              patch("zavod.repositories.network_git", side_effect=AssertionError)):
+            update(400)
+        with patch("zavod.repositories.network_git", side_effect=GitRemoteTimeout("Timed out")):
+            update(400)
+        self.assertFalse(server.restart_requested)
+        self.assertEqual(shutdowns, [])
+        with patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)):
+            self.assertEqual(update(202), {"restarting": True, "revision": git(source, "rev-parse", "HEAD")})
+        self.assertEqual(shutdowns, [True])
+
+    def test_update_server_rejects_stale_or_unsafe_updates_without_restarting(self):
+        source, remote, server, shutdowns, started = self.server_update_fixture()
+        original = git(source, "rev-parse", "main")
+        entry = source / "zavod/server.py"
+        update = partial(self.post, "update-server", 400, server=server, server_started_at=started)
+        with patch("zavod.repositories.network_git", side_effect=AssertionError):
+            self.post("update-server", 401, headers={"Authorization": ""}, server=server, server_started_at=started)
+            update(server_started_at="previous process")
+            git(source, "remote", "set-url", "origin", "https://github.com/other/Zavod.git")
+            update()
+            git(source, "remote", "set-url", "origin", "git@github.com:example/Zavod.git")
+            entry.write_text("# local edit\n")
+            update()
+            self.assertEqual(entry.read_text(), "# local edit\n")
+            git(source, "restore", "zavod/server.py")
+
+        def switch_during_fetch(checkout, *args, **options):
+            result = git_with_bare_remote(remote, checkout, *args, **options)
+            git(source, "switch", "-qc", "other")
+            return result
+
+        with patch("zavod.repositories.network_git", switch_during_fetch):
+            update()
+        self.assertEqual(git(source, "branch", "--show-current"), "other")
+        self.assertEqual(git(source, "rev-parse", "HEAD"), original)
+        self.assertEqual(git(source, "rev-parse", "main"), original)
+        git(source, "switch", "-q", "main")
+        git(source, "commit", "--allow-empty", "-qm", "diverge")
+        local = git(source, "rev-parse", "HEAD")
+        with patch("zavod.repositories.network_git", partial(git_with_bare_remote, remote)):
+            update()
+        self.assertEqual(git(source, "rev-parse", "HEAD"), local)
+        self.assertFalse(server.restart_requested)
+        self.assertEqual(shutdowns, [])
+        self.assertEqual(self.post("view")["config"]["server_started_at"], started)
+
     def test_server_reports_the_revision_of_its_checkout_at_startup(self):
         source = self.make_repo("server")
         (source / "zavod").mkdir()
@@ -12890,6 +13117,7 @@ signal.pause()
                     self.open_store()
                     self.service.start()
                     self.assertEqual(self.cmd("config")["server_revision"], expected)
+                    self.assertIsNone(self.cmd("config")["server_update_project"])
 
     def test_model_settings_are_persistent_and_invalid_updates_are_atomic(self):
         self.cmd("config", models={"author": " provider/author:v2 ", "reviewer": "review-test"})

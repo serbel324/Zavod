@@ -18,7 +18,7 @@ from .repositories import (GitHubError, MergePending, Repository, guarded_local_
                            recover_temporary_refs, retry_github_reads)
 from .review_diff import decode_task_diff, review_preview
 from .runner import AgentExit, Control, Interrupted
-from .server_info import ApiActivity, server_info
+from .server_info import ApiActivity, server_checkout, server_info, update_checkout
 from .ssh_hosts import HostMonitor, host_key
 from .workspace import alternate_task_branch, git, local_branches
 
@@ -50,7 +50,8 @@ class Service:
         self.workspace = workspace
         self.build_slots = build_slots
         self.api_activity = ApiActivity()
-        self.server_info = server_info()
+        self.server_checkout = server_checkout()
+        self.server_info = server_info(self.server_checkout)
         self.instance = store.config()["instance"]
         self.merge_target_prefix = f"refs/zavod/merge-targets/{self.instance}/"
         self.provider_quotas = ProviderQuotas(runner.codex)
@@ -653,10 +654,7 @@ class Service:
                 raise Invalid("The worktree changed since approval.")
             if untracked:
                 raise Invalid(f"The worktree contains extra files, including {min(untracked)!r}.")
-            # Status can hide edits to assume-unchanged and skip-worktree entries.
-            entries = run_git(checkout, "ls-files", "-v", "-z", preserve_output=True)
-            if any(not entry.startswith("H ") for entry in entries.split("\0") if entry):
-                raise Invalid("The worktree index may hide local edits.")
+            repositories.check_index_flags(checkout, run_git)
 
         check_checkout(path)
         owner = self.workspace.worktree_owner(task, path, run_git)
@@ -1814,8 +1812,31 @@ class Service:
                 result = {"action": "inconclusive", "message": "Evidence evaluation timed out."}
         return {**result, "message": f"{title} · " + result["message"]}, evidence.get("recovery_required", False)
 
-    def close(self):
+    def update_server(self, data):
+        project = self.server_info["server_update_project"]
+        if not project:
+            raise Invalid("Updating requires a native Zavod checkout with a GitHub origin.")
+        if data.get("server_started_at") != self.server_info["server_started_at"]:
+            raise Invalid("The server has restarted. Reopen Scheduler to review the current server.")
         with self.changed:
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            lock = self.repository_locks[str(self.server_checkout)]
+            if not lock.acquire(blocking=False):
+                raise Invalid("The Zavod checkout is busy. Retry when the repository operation finishes.")
+        # Zavod can itself be a managed repository. Stop scheduling before
+        # releasing its checkout to any waiting publication.
+        try:
+            revision = update_checkout(self.server_checkout, project)
+            self.begin_shutdown()
+            return revision
+        finally:
+            lock.release()
+
+    def begin_shutdown(self):
+        with self.changed:
+            if self.closing:
+                return
             self.closing = True
             self.builder.cancel()
             self.pull_control.cancel()
@@ -1824,6 +1845,10 @@ class Service:
             self.changed.notify_all()
             self.build_hosts_changed.notify_all()
             self.cluster_hosts_changed.notify_all()
+
+    def close(self):
+        self.begin_shutdown()
+        with self.changed:
             self.changed.wait_for(lambda: not self.active and not self.submissions and not self.builder.active)
         self.scheduler.join()
         self.pull_monitor.join()

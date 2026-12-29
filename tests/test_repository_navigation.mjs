@@ -77,6 +77,7 @@ function mockWorkspace(repositories, tasks = [], {
   const clusterWrites = [];
   const hostWrites = [];
   const scheduleChanges = [];
+  const restarts = [];
   const overviews = [];
   const repositoryStatuses = [];
   const checkoutStatuses = [];
@@ -265,6 +266,10 @@ function mockWorkspace(repositories, tasks = [], {
         return new Promise(resolve => scheduleChanges.push({command: path.slice(5),
           finish: () => resolve(response({}))}));
       }
+      if (path === "/api/update-server" || path === "/api/restart") {
+        return new Promise(resolve => restarts.push({path, request: JSON.parse(body),
+          finish: error => resolve(error ? failure(error) : response({restarting: true}))}));
+      }
       if (repositoryApi && ["repository-status", "set-pr-target", "create-pr", "update-pr", "merge-pr",
         "merge-branch", "resolve-conflicts", "sync-fork"].includes(path.slice(5))) {
         return Promise.resolve(response(repositoryApi(path.slice(5), JSON.parse(body))));
@@ -400,7 +405,7 @@ function mockWorkspace(repositories, tasks = [], {
   }
   return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
     lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, checkoutStatuses, timers, skips, deletions,
-    document, clickButton, submitForm, renderView, click, storage, location: browser.location, history: browser.history,
+    document, clickButton, submitForm, renderView, click, storage, restarts, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
 }
 
@@ -1041,6 +1046,42 @@ test("Opening Scheduler reports server identity without updating settings", asyn
   }
   assert.deepEqual(configWrites, []);
   assert.equal(requests.includes("/api/restart"), false);
+  assert.equal(requests.includes("/api/update-server"), false);
+});
+
+test("Scheduler confirms the displayed GitHub update and keeps plain restart independent", async () => {
+  const {element, clickButton, submitForm, renderView, restarts} = mockWorkspace([]);
+  const config = {parallelism: 1, server_started_at: "2026-03-10T09:30:45+00:00", server_update_project: null};
+  await renderView(undefined, [], {config});
+  await clickButton({action: "config"});
+  const identity = () => element("#fields").querySelector("#server-identity").innerHTML;
+  assert.doesNotMatch(identity(), /Update server/);
+  assert.match(identity(), /Restart server/);
+  const started = "2026-03-11T09:30:45+00:00";
+  await renderView(undefined, [], {config: {...config, server_started_at: started, server_update_project: "github.com/example/Zavod"}});
+  assert.match(identity(), /data-action="update-server".*>Update server/);
+  await clickButton({action: "update-server"});
+  assert.match(element("#fields").innerHTML, /github.com\/example\/Zavod/);
+  assert.match(element("#fields").innerHTML, /interrupts active turns/);
+  assert.match(element("#fields").innerHTML, /retries local turns/);
+  assert.match(element("#fields").innerHTML, /YDB runs require manual recovery/);
+  assert.equal(restarts.length, 0);
+  await renderView(undefined, [], {config});
+  const update = submitForm({}, element("#save"));
+  assert.equal(restarts[0].path, "/api/update-server");
+  assert.deepEqual(restarts[0].request, {server_started_at: started});
+  restarts[0].finish("Server changed");
+  await update;
+  assert.equal(element("#form-error").textContent, "Server changed");
+  await clickButton({action: "close"});
+  await clickButton({action: "config"});
+  await clickButton({action: "restart"});
+  const restart = submitForm({}, element("#save"));
+  assert.equal(restarts[1].path, "/api/restart");
+  assert.deepEqual(restarts[1].request, {});
+  restarts[1].finish();
+  await restart;
+  assert.match(element("#notice").textContent, /Reconnecting/);
 });
 
 test("Scheduler refreshes the running server after reconnect and preserves an unsaved limit", async () => {

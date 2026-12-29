@@ -143,6 +143,8 @@ Before restarting, open **Scheduler** or run `python3 -m zavod config` to read t
 
 Choose **Restart server** in **Scheduler** or run `python3 -m zavod restart` to restart the process with its current settings. The browser reconnects at the same address. Interrupted local turns return to the queue with their worktrees intact. Interrupted YDB runs require recovery in **Clusters**. A halted scheduler stays halted.
 
+For a native Zavod checkout with a GitHub `origin`, **Update server** in **Scheduler** fetches `main` from the project shown in the confirmation. It fast-forwards the server's own clean `main` branch and restarts, including when already up to date. A failed fetch, local changes or divergent history prevent restart. If a local edit arrives during the update, `main` may already have advanced. Resolve the edit and retry. The running server keeps its original helpers and browser assets until restart. For Docker Compose, rebuild the image using the startup command above.
+
 Open **Build Hosts** to monitor shared servers used for builds and tests. Zavod never selects these connections for deployment, runtime checks or cluster cleanup. Agents must never format disks or change the shared environment. Scheduled local experiments still run on the Zavod server.
 
 To add a build host, choose **Add build host**. Enter a display name and a hostname, IP address, or SSH config alias. An optional user or port overrides the server account’s SSH defaults. Install the OpenSSH client on the Zavod server and set up the server account’s SSH credentials and trusted host keys. The Compose image includes OpenSSH and stores the server account’s SSH configuration under `/home/node/.ssh`.

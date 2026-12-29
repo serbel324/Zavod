@@ -907,10 +907,11 @@ print("up 2 days\\n1024 20%\\nzavod-ydb-ready")
         self.slice_path.write_text(json.dumps(self.description))
         self.calls = self.root / "calls"
         (self.root / "bin").mkdir()
-        for tool in ("ydbd_slice", "ydb"):
+        for tool in ("ydbd_slice", "ydb", "ssh", "rsync"):
             path = self.root / "bin" / tool
             path.write_text(f"#!{sys.executable}\n" + Path(__file__).with_name("fake_ydb.py").read_text())
             path.chmod(0o700)
+        self.fixtures.enter_context(patch.dict(os.environ, PATH=f"{self.root}/bin:{os.environ['PATH']}"))
 
     def staged_job(self, *, dynamic=True):
         self.create(1, 2)
