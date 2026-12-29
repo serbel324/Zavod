@@ -1904,6 +1904,94 @@ test("Code review switches layouts without mixing source text, line actions or h
   assert.match(content.innerHTML, /value="split" selected.*diff-split/s);
 });
 
+test("Code review expands gaps in both directions and keeps revision comments across layouts and scopes", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element, document, submitForm, lineReviews} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const blob = "b".repeat(40);
+  const diff = ["diff --git a/old b/new", `index ${"a".repeat(40)}..${blob} 100644`, "--- a/old", "+++ b/new",
+    "@@ -3 +3,2 @@", " three", "+inserted", "@@ -70 +71 @@", "-old", "+new"].join("\n");
+  const stats = {files: 1, added: 2, removed: 1};
+  await renderView();
+  diffs[0].finish({files: [{kind: "production", diff}], totals: {all: stats, production: stats}, line_counts: {[blob]: 72}});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /2 unchanged lines hidden.*three.*66 unchanged lines hidden.*new.*1 unchanged line hidden/s);
+  const expand = (expandGap, direction) => clickButton({expandGap, direction});
+  await expand("1", "up");
+  await expand("1", "down");
+  assert.equal(diffs.length, 2);
+  assert.deepEqual(diffs[1].request, {task: 4, base: "a", revision: "b", context: {blob, start: 41, count: 30}});
+  const body = element("#body");
+  document.querySelectorAll = selector => selector === ".task-diff" ? [body] : [];
+  const layout = value => content.listeners.get("change")({target: {id: "diff-layout", value}});
+  await layout("split");
+  assert.match(body.innerHTML, /Loading…/);
+  const lines = Array.from({length: 30}, (_, index) => `row ${41 + index}`);
+  lines[0] = "<tag>&";
+  diffs[1].finish({lines});
+  await setImmediate();
+  const gap = element("#diff-gap-1");
+  assert.match(gap.outerHTML, /36 unchanged lines hidden.*class="base".*gutter">40<.*&lt;tag&gt;&amp;.*class="revision".*gutter">41<.*&lt;tag&gt;&amp;/s);
+  await expand("1", "down");
+  assert.deepEqual(diffs[2].request.context, {blob, start: 5, count: 30});
+  diffs[2].finish({lines: Array.from({length: 30}, (_, index) => `row ${5 + index}`)});
+  await setImmediate();
+  await expand("1", "down");
+  assert.deepEqual(diffs[3].request.context, {blob, start: 35, count: 6});
+  diffs[3].finish({lines: ["35", "36", "37", "38", "39", "40"]});
+  await setImmediate();
+  await layout("unified");
+  assert.match(body.innerHTML, /inserted.*row 5<.*row 34<.*35<.*40<.*&lt;tag&gt;&amp;.*row 70<.*@@ -70/s);
+  assert.doesNotMatch(body.innerHTML, /diff-gap-1|<tag>/);
+  await expand("0", "up");
+  assert.deepEqual(diffs[4].request.context, {blob, start: 1, count: 2});
+  diffs[4].finish({lines: ["one", "two"]});
+  await setImmediate();
+  await expand("2", "down");
+  assert.deepEqual(diffs[5].request.context, {blob, start: 72, count: 1});
+  diffs[5].finish({lines: ["last"]});
+  await setImmediate();
+  await clickButton({action: "diff-production"});
+  assert.match(content.innerHTML, /one<.*two<.*three<.*row 70<.*gutter">71<.*gutter">72<.*last</s);
+  assert.doesNotMatch(content.innerHTML, /data-expand-gap/);
+  await clickButton({reviewLine: "4"});
+  assert.match(element("#fields").innerHTML, /new:41 · revision b.*&lt;tag&gt;&amp;/s);
+  await submitForm({action: "issue", message: "Check context"});
+  assert.deepEqual(lineReviews[0], {task: 4, base: "a", revision: "b", path: "new", side: "revision",
+    line: 41, message: "Check context", action: "issue"});
+});
+
+test("Code review retries context, ignores stale replies and never expands past a clipped hunk", async () => {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const {renderView, clickButton, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review"});
+  const diff = "diff --git a/x b/x\nindex abc..def 100644\n--- a/x\n+++ b/x\n@@ -3,0 +4 @@\n+new\n";
+  await renderView();
+  diffs[0].finish({diff, unclassified: true, truncated: true, line_counts: {def: 12}});
+  await setImmediate();
+  const content = element("#content");
+  assert.match(content.innerHTML, /partial diff.*3 unchanged lines hidden/s);
+  assert.doesNotMatch(content.innerHTML, /diff-gap-1/);
+  const expand = () => clickButton({expandGap: "0", direction: "up"});
+  await expand();
+  diffs[1].reject("Unavailable <blob>");
+  await setImmediate();
+  const gap = element("#diff-gap-0");
+  assert.match(gap.outerHTML, /Show lines.*Unavailable &lt;blob&gt;/s);
+  await expand();
+  assert.deepEqual(diffs[2].request, diffs[1].request);
+  task.revision = "c";
+  await renderView();
+  diffs[3].finish({diff, line_counts: {def: 4}});
+  await setImmediate();
+  gap.outerHTML = "current";
+  diffs[2].finish({lines: ["stale", "two", "three"]});
+  await setImmediate();
+  assert.equal(gap.outerHTML, "current");
+  assert.doesNotMatch(content.innerHTML, /stale|diff-gap-1/);
+});
+
 test("Code review keeps collapsed files across live polls and opens a jump target", async () => {
   const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
   const {renderView, clickButton, diffs, element, document} =

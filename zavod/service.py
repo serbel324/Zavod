@@ -16,7 +16,7 @@ from .protocol import MODEL_FIELDS, Invalid, draft_values, integer, nonempty
 from .quotas import ProviderQuotas
 from .repositories import (GitHubError, MergePending, Repository, guarded_local_git, recover_local_publication,
                            recover_temporary_refs, retry_github_reads)
-from .review_diff import decode_task_diff, review_preview
+from .review_diff import decode_task_diff, review_blobs, review_context, review_line_counts, review_preview
 from .runner import AgentExit, Control, Interrupted
 from .server_info import ApiActivity, server_info
 from .ssh_hosts import HostMonitor, host_key
@@ -265,7 +265,7 @@ class Service:
             if data.get("base") != task["base"] or data.get("revision") != task["revision"]:
                 raise Invalid("The task comparison has changed. Refresh the task.")
 
-            structured = data.get("structured") is True
+            structured = data.get("structured") is True or "context" in data
             annotations = self.store.review_files(task) if structured else []
 
         # Compare the saved commits outside the scheduler lock. Neither checkout needs to be clean.
@@ -278,7 +278,17 @@ class Service:
                     "--ignore-submodules=none", "--submodule=short", f"--output={output.name}",
                     task["base"], task["revision"], "--")
             if structured:
-                return review_preview(output, annotations, TASK_DIFF_LIMIT)
+                preview = review_preview(output, annotations, TASK_DIFF_LIMIT)
+                blobs = review_blobs(preview)
+                if "context" in data:
+                    return review_context(checkout, blobs, data["context"], TASK_DIFF_LIMIT)
+                if blobs:
+                    try:
+                        preview["line_counts"] = review_line_counts(checkout, run_git, blobs)
+                    except Invalid as error:
+                        # A failed context lookup must not hide the patch itself.
+                        logging.getLogger(__name__).warning("Could not count review lines: %s", error)
+                return preview
             patch = output.read(TASK_DIFF_LIMIT + 1)
         return {"diff": decode_task_diff(patch[:TASK_DIFF_LIMIT]), "truncated": len(patch) > TASK_DIFF_LIMIT}
 
