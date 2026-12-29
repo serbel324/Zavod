@@ -848,6 +848,554 @@ class Harness(unittest.TestCase):
         self.assertEqual([msg["body"] for msg in self.store.chat(task) if msg["speaker"] == "user"],
                          ["Explain this task", "A"])
 
+    def test_review_pr_comments_active_external_pull_and_paginated_feedback(self):
+        (self.repo / "file").write_text("before\n")
+        git(self.repo, "add", "file")
+        git(self.repo, "commit", "-qm", "Base")
+        task = self.submit("External PR")
+        (self.repo / "file").write_text("after\nnext\n")
+        git(self.repo, "commit", "-qam", "Changes")
+        revision = git(self.repo, "rev-parse", "HEAD")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), revision)
+        target = dict(task=task["id"], base=task["base"], revision=revision)
+        self.assertNotIn("hosted", self.cmd("task-diff", **target, structured=True))
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        pull = dict(number=7, head=task["branch"], title="External", state="OPEN", base="main",
+                    revision=revision, base_revision=task["base"], source=dict(databaseId=1), author=None)
+        unrelated = [dict(pull, number=8, state="CLOSED"), dict(pull, number=9, state="MERGED"),
+                     dict(pull, number=10, source=dict(databaseId=2)), dict(pull, number=11, revision=task["base"])]
+        pulls = unrelated.copy()
+        url = "https://github.com/team/project/pull/7#discussion_r1"
+        inline = dict(id=1, node_id="C1", author="ana", html_url=url, body="Check this", path="file", position=3,
+                      commit_id=revision, side="RIGHT", start_side="RIGHT", start_line=1, line=2)
+        reply = dict(inline, id=2, node_id="C2", body="Reply", side="LEFT", start_line=None, line=1)
+        outdated = dict(inline, id=3, node_id="C3", position=None, line=None, original_line=4, original_start_line=3)
+        file_note = dict(inline, id=4, node_id="C4", line=None, subject_type="file")
+        pages = {
+            "pulls/7/reviews": [[dict(id=1, node_id="R1", body="Verdict", html_url=url, submitted_at="today",
+                                      state="COMMENTED"),
+                                 dict(id=2, body="Private", state="PENDING")]],
+            "pulls/7/comments": [[inline, reply], [reply, outdated, file_note, dict(inline, id=5, body=" "),
+                                                   dict(inline, id=6, pull_request_review_id=2)]],
+            "issues/7/comments": [[dict(id=1, node_id="I1", author=None, html_url=url, body="Conversation")]],
+        }
+        run = subprocess.run
+        reads = []
+        latest = pull
+        feedback_nodes = [dict(repository=dict(databaseId=1)) for _ in range(6)]
+
+        def github(command, **options):
+            if command[0] != "gh":
+                return run(command, **options)
+            self.assertFalse(self.service.changed._is_owned())
+            self.assertEqual(command[:4], ["gh", "api", "--hostname", "github.com"])
+            self.assertGreater(options["timeout"], 0)
+            endpoint = command[4]
+            if endpoint == "graphql" and "ZavodFeedbackRepositories" in " ".join(command):
+                self.assertEqual(reads, list(pages))
+                self.assertIn('nodes(ids: ["R1", "C1", "C2", "C3", "C4", "I1"])', " ".join(command))
+                self.assertIn("... on RepositoryNode { repository { databaseId } }", " ".join(command))
+                output = json.dumps(dict(data=dict(nodes=feedback_nodes)))
+            elif endpoint == "graphql":
+                if "pullRequest(number: 7)" in " ".join(command):
+                    self.assertEqual(reads, list(pages))
+                    node = dict(databaseId=1, pr0=latest)
+                else:
+                    self.assertIn(f'headRefName: "{task["branch"]}"', " ".join(command))
+                    node = dict(databaseId=1, pr0=dict(nodes=pulls, pageInfo=dict(hasNextPage=False)))
+                output = json.dumps(dict(data=dict(node=node)))
+            elif endpoint == "repos/team/project":
+                output = json.dumps(dict(id=1, node_id="R_project", base="main"))
+            else:
+                self.assertIn("--paginate", command)
+                self.assertIn("--include", command)
+                self.assertNotIn("--method", command)
+                self.assertIn("node_id", command[-1])
+                key = endpoint.removeprefix("repos/team/project/").removesuffix("?per_page=100")
+                reads.append(key)
+                output = "".join("HTTP/2 200 OK\n\n" + "".join(json.dumps(item) + "\n" for item in page)
+                                 for page in pages[key])
+            return subprocess.CompletedProcess(command, 0, stdout=output, stderr="")
+
+        with (patch.object(Repository, "query_overview_pulls", QUERY_OVERVIEW_PULLS),
+              patch("zavod.repositories.subprocess.run", side_effect=github)):
+            preview = self.cmd("task-diff", **target, structured=True)
+            self.assertTrue(preview["hosted"])
+            self.assertEqual(self.cmd("review-pr-comments", **target), {"pulls": []})
+            self.assertFalse(reads)
+            pulls.append(pull)
+            result = self.cmd("review-pr-comments", **target)
+            # The selected PR is unchanged, but the old repository name now
+            # resolves to another repository with its own issue or PR #7.
+            for index in (0, 3, 5):
+                with self.subTest(replaced=index):
+                    reads.clear()
+                    feedback_nodes[index] = dict(repository=dict(databaseId=2))
+                    with self.assertRaises(Invalid):
+                        self.cmd("review-pr-comments", **target, pull=result["pull"])
+                    self.assertEqual(reads, list(pages))
+                    feedback_nodes[index] = dict(repository=dict(databaseId=1))
+            for change in (dict(state="CLOSED"), dict(state="MERGED"), dict(revision="c" * 40),
+                           dict(source=dict(databaseId=2)), dict(head="other"), dict(base_revision="d" * 40)):
+                with self.subTest(change=change):
+                    reads.clear()
+                    latest = dict(pull, **change)
+                    with self.assertRaises(Invalid):
+                        self.cmd("review-pr-comments", **target, pull=result["pull"])
+                    self.assertEqual(reads, list(pages))
+            reads.clear()
+            latest = None
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **target)
+            self.assertEqual(reads, list(pages))
+            latest = pull
+            reads.clear()
+            self.assertEqual(self.cmd("review-pr-comments", **target), result)
+        self.assertEqual(reads, list(pages))
+        self.assertEqual(result["pull"]["number"], 7)
+        review, right, left, old, file, conversation = result["comments"]
+        self.assertEqual(right["blob"], git(self.repo, "rev-parse", revision + ":file"))
+        self.assertEqual(preview["line_counts"], {right["blob"]: 2})
+        self.assertEqual(left["blob"], git(self.repo, "rev-parse", task["base"] + ":file"))
+        self.assertEqual((right["line"], right["end_line"]), (1, 2))
+        self.assertNotIn("blob", old)
+        self.assertIn("file:3–4 RIGHT", old["source"]["label"])
+        self.assertNotIn("blob", file)
+        self.assertEqual([conversation["message"], review["message"]], ["Conversation", "Verdict"])
+        self.assertEqual(len({item["source"]["key"] for item in result["comments"]}), 6)
+        self.assertEqual(right["source"]["key"], "github.com/1/7/inline/1")
+        self.assertFalse(self.store.issues(task["id"]))
+
+    def test_review_pr_comments_require_a_verified_repository_in_every_batch(self):
+        repository = Repository(self.repo)
+        ids = [f"C{index}" for index in range(101)]
+        verified = dict(repository=dict(databaseId=1))
+        first = json.dumps(dict(data=dict(nodes=[verified] * 100)))
+        for tail in ([], [None], [dict(repository=dict(databaseId=2))]):
+            last = json.dumps(dict(data=dict(nodes=tail)))
+            with self.subTest(tail=tail), patch.object(repository, "github_api", side_effect=[first, last]) as read:
+                with self.assertRaises(Invalid):
+                    repository.check_feedback_repository(1, ids)
+                self.assertIn('nodes(ids: ["C100"])', read.call_args.args[-1])
+
+    def test_review_pr_comments_keep_external_pull_after_pre_delivery_rework(self):
+        task_id = self.cmd("draft", title="External review", human_code_review=True)["id"]
+        task = self.cmd("submit", task=task_id)
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        previous = "a" * 40
+        current = "b" * 40
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Ready"), previous)
+        pending = self.store.turns(task=task_id)[-1]
+        self.cmd("review-code", task=task_id, base=task["base"], revision=previous, job=pending["id"],
+                 decision="changes", message="Revise")
+        with self.store.db:
+            self.store.finish(self.store.claim(1), dict(action="submit", message="Revised"), current)
+        self.close_store()
+        self.open_store()
+        pending = self.store.turns(task=task_id)[-1]
+        pull = dict(number=7, head=task["branch"], base_id=1, source_id=1, revision=previous, title="External")
+        comment = dict(id=1, node_id="I1", body="Feedback",
+                       html_url="https://github.com/team/project/pull/7#issuecomment-1")
+        verified = dict(data=dict(nodes=[dict(repository=dict(databaseId=1))]))
+        with (patch.object(Repository, "repository_details", return_value=dict(id=1, base="main")),
+              patch.object(Repository, "open_pulls", return_value=[pull]),
+              patch.object(Repository, "github_api", return_value=json.dumps(verified)),
+              patch.object(Repository, "github", side_effect=["", "", json.dumps(comment)])):
+            result = self.cmd("review-pr-comments", task=task_id, base=task["base"], revision=current, job=pending["id"])
+        self.assertEqual(result["pull"]["revision"], previous)
+        self.assertEqual(result["comments"][0]["message"], "Feedback")
+        self.assertEqual(self.store.delivered_tasks(str(self.repo), include_publications=True), [])
+
+    def test_review_pr_comments_fork_selection_and_previous_publications(self):
+        task = self.submit("Publish")
+        target = self.review_delivery(task["id"])
+        path = str(self.repo)
+        delivery = self.store.delivered_task(task["id"], path, target["revision"])
+        _, details, _ = self.configure_fork_remotes()
+        squash = "b" * 40
+        head = "zavod-upstream/1/alternate"
+        pin = dict(host="github.com", repository_id=1, number=6, revision=squash, base="stable")
+        with self.store.db:
+            self.store.set_publication_branch(delivery, "alternate", target="original", head=head)
+            self.store.remember_pr_commit(delivery, squash)
+            self.store.remember_pull(delivery, pin)
+            self.store.set_pr_target(path, 1, "github.com/2")
+        self.cmd("review-code", **target, decision="changes", message="Revise")
+        current = self.review_delivery(task["id"])
+        pull = dict(number=7, head=head, base_id=1, source_id=2, revision=squash, title="Squashed")
+        pulls = [pull, dict(pull, number=6, head="old-name"), dict(pull, number=8, revision=target["revision"]),
+                 dict(pull, number=9, source_id=3), dict(pull, number=10, base_id=2),
+                 dict(pull, number=11, head=task["branch"], revision=current["revision"]),
+                 dict(pull, number=12, head=task["branch"], revision=target["revision"]),
+                 dict(pull, number=13, head=task["branch"], revision=target["revision"], source_id=3),
+                 dict(pull, number=14, head=task["branch"], revision=task["base"])]
+        reads = []
+
+        def github(repository, endpoint="", *args, project=None, **options):
+            if not endpoint:
+                return json.dumps(details[(project or repository.project).casefold()])
+            reads.append((repository.project.casefold(), endpoint))
+            return ""
+
+        with (patch.object(Repository, "github", autospec=True, side_effect=github),
+              patch.object(Repository, "open_pulls", return_value=pulls)):
+            choices = self.cmd("review-pr-comments", **current)["pulls"]
+            self.assertEqual([choice["number"] for choice in choices], [7, 6, 8, 11, 12])
+            self.assertFalse(reads)
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **current, pull=dict(choices[0], repository_id=2))
+            self.assertEqual(self.cmd("review-pr-comments", **current, pull=choices[1])["comments"], [])
+            self.assertEqual(len(reads), 3)
+            self.assertTrue(all(project == "github.com/team/project" and "/6/" in endpoint
+                                for project, endpoint in reads))
+            self.assertEqual(self.cmd("review-pr-comments", **current, pull=choices[-1])["pull"]["number"], 12)
+            with self.store.db:
+                self.store.set_pr_target(path, None, "github.com/2")
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **current, pull=choices[1])
+            pulls[:] = [dict(pull, base_id=2, head=task["branch"], revision=current["revision"])]
+            self.assertEqual(self.cmd("review-pr-comments", **current)["pull"]["repository_id"], 2)
+            self.assertEqual(reads[-1][0], "github.com/team/fork")
+
+            # An external Fork PR can reuse the prefixed ref published for Original.
+            external = dict(pull, base_id=2, number=10)
+            pulls[:] = [external, dict(external, number=6, head="unrelated"), dict(external, number=15, source_id=3),
+                        dict(external, number=16, revision=task["base"]), pull]
+            result = self.cmd("review-pr-comments", **current)
+            self.assertEqual((result["pull"]["repository_id"], result["pull"]["number"]), (2, 10))
+            self.assertTrue(all(project == "github.com/team/fork" and "/10/" in endpoint
+                                for project, endpoint in reads[-3:]))
+
+            previous = dict(host="github.com", repository_id=1, source_id=2, head=head, revision=squash)
+            recovered = dict(previous, host=None, source_id=None, head="zavod-upstream/1/" + task["branch"])
+            other_fork = dict(previous, source_id=3, head="zavod-upstream/1/other")
+            with self.store.db:
+                delivery = self.store.delivered_task(task["id"], path, current["revision"])
+                self.store.set_publication_branch(delivery, "replacement", target="original",
+                                                  head="zavod-upstream/1/replacement",
+                                                  previous_publications=[previous, recovered, other_fork])
+            self.close_store()
+            self.open_store()
+            pulls.extend([dict(external, number=17, head=recovered["head"]),
+                          dict(external, number=18, head=other_fork["head"]),
+                          dict(external, number=19, revision=current["revision"])])
+            choices = self.cmd("review-pr-comments", **current)["pulls"]
+            self.assertEqual([choice["number"] for choice in choices], [10, 17])
+            self.assertEqual(self.cmd("review-pr-comments", **current, pull=result["pull"]), result)
+
+    def test_review_pr_comments_original_from_alternate_fork_branch(self):
+        task = self.submit("Publish from alternate fork ref")
+        target = self.review_delivery(task["id"])
+        path = str(self.repo)
+        delivery = self.store.delivered_task(task["id"], path, target["revision"])
+        _, details, _ = self.configure_fork_remotes()
+        alternate = task["branch"] + "-2"
+        pin = dict(host="github.com", repository_id=2, number=6, revision=target["revision"], base="fork-main")
+        with self.store.db:
+            self.store.set_publication_branch(delivery, alternate, target="fork", head=alternate)
+            self.store.remember_pull(delivery, pin)
+            self.store.set_pr_target(path, 1, "github.com/2")
+        pull = dict(number=7, head=alternate, base_id=1, source_id=2, revision=target["revision"], title="External")
+        pulls = [pull, dict(pull, number=6, head="unrelated"), dict(pull, number=8, source_id=3),
+                 dict(pull, number=9, revision=task["base"]), dict(pull, number=10, base_id=2)]
+        comment = dict(id=1, node_id="I1", body="From Original", html_url="https://github.com/team/project/pull/7")
+
+        def github(repository, endpoint="", *args, project=None, **options):
+            if not endpoint:
+                return json.dumps(details[(project or repository.project).casefold()])
+            self.assertEqual(repository.project.casefold(), "github.com/team/project")
+            return json.dumps(comment) if endpoint.startswith("/issues/7/comments") else ""
+
+        verified = dict(data=dict(nodes=[dict(repository=dict(databaseId=1))]))
+        with (patch.object(Repository, "github", autospec=True, side_effect=github),
+              patch.object(Repository, "github_api", return_value=json.dumps(verified)),
+              patch.object(Repository, "open_pulls", return_value=pulls)):
+            result = self.cmd("review-pr-comments", **target)
+            self.assertEqual(result["comments"][0]["source"]["key"], "github.com/1/7/conversation/1")
+            replacement = task["branch"] + "-3"
+            previous = dict(host="github.com", repository_id=2, source_id=2, head=alternate, revision=target["revision"])
+            recovered = dict(previous, host=None, repository_id=None, source_id=None, head=alternate + "-old")
+            with self.store.db:
+                self.store.set_publication_branch(delivery, replacement, target="fork", head=replacement,
+                                                  previous_publications=[previous, recovered])
+            self.close_store()
+            self.open_store()
+            pulls.append(dict(pull, number=11, head=recovered["head"]))
+            choices = self.cmd("review-pr-comments", **target)["pulls"]
+            self.assertEqual([choice["number"] for choice in choices], [7, 11])
+            self.assertEqual(self.cmd("review-pr-comments", **target, pull=result["pull"]), result)
+
+    def test_review_pr_comments_after_original_collision_and_reset_to_named_fork(self):
+        task = self.submit("Publish before reset")
+        target = self.review_delivery(task["id"])
+        remotes, details, _ = self.configure_fork_remotes("fork")
+        fork, original = "github.com/team/fork", "github.com/team/project"
+        mirror = "github.com/unrelated/project"
+        git(self.repo, "remote", "add", "mirror", f"https://{mirror}.git")
+        details[mirror] = dict(id=3, base="main", owner="unrelated")
+        occupied = "zavod-upstream/1/" + task["branch"]
+        alternate = occupied + "-2"
+        git(remotes["fork"], "update-ref", "refs/heads/" + occupied, task["base"])
+        reads = []
+        comment = dict(id=1, node_id="I1", body="Feedback", html_url="https://github.com/team/fork/pull/10")
+
+        def github(repository, endpoint="", *args, project=None, **options):
+            project = (project or repository.project).casefold()
+            if not endpoint:
+                return json.dumps(details[project])
+            if endpoint.startswith("/pulls?") or "state=closed" in args:
+                return ""
+            if endpoint == "/pulls":
+                self.assertEqual(project, original)
+                self.assertIn("POST", args)
+                self.assertIn(f"head=team:{alternate}", args)
+                return "6"
+            self.assertEqual(project, fork)
+            reads.append(endpoint)
+            return json.dumps(comment) if endpoint.startswith("/issues/10/comments") else ""
+
+        with patch.object(Repository, "github", autospec=True, side_effect=github):
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=original)
+            created = self.cmd("create-pr", repo="source", task=task["id"], revision=target["revision"],
+                               source_project=fork, project=original, base="stable")
+            self.assertEqual(created, {"number": 6, "branch": alternate})
+            revision = git(remotes["fork"], "rev-parse", alternate)
+            self.assertEqual(revision, target["revision"])
+            git(self.repo, "remote", "remove", "canonical")
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **target)
+            self.cmd("set-pr-target", repo="source", source_project=fork, project=fork)
+            self.close_store()
+            self.open_store()
+            self.assertEqual(self.store.pr_target(str(self.repo)), (None, "github.com/2"))
+            delivery = self.store.delivered_task(task["id"], str(self.repo), revision)
+            self.assertEqual([(pin["repository_id"], pin["number"]) for pin in delivery["pull_pins"]], [(1, 6)])
+
+            # Original #6 closed. Fork #10 reuses its head, while Fork #6 is unrelated.
+            external = dict(number=10, head=alternate, base_id=2, source_id=2, revision=revision, title="External")
+            pulls = [external, dict(external, number=6, head="unrelated")]
+            verified = dict(data=dict(nodes=[dict(repository=dict(databaseId=2))]))
+            with (patch.object(Repository, "query_overview_pulls", autospec=True,
+                               side_effect=fixture_overview_pulls) as query,
+                  patch.object(Repository, "open_pulls", return_value=pulls),
+                  patch.object(Repository, "github_api", return_value=json.dumps(verified))):
+                result = self.cmd("review-pr-comments", **target)
+                repository, heads, numbers, _ = query.call_args_list[0].args
+                self.assertEqual((repository.remote, repository.source_details["id"]), ("fork", 2))
+                self.assertIn(alternate, heads)
+                self.assertEqual(numbers, [])
+                self.assertEqual(result["pull"]["number"], 10)
+                self.assertEqual(result["comments"][0]["source"]["key"], "github.com/2/10/conversation/1")
+                self.assertEqual(reads, ["/pulls/10/reviews?per_page=100", "/pulls/10/comments?per_page=100",
+                                         "/issues/10/comments?per_page=100"])
+
+    def test_review_pr_comments_query_and_accept_only_verified_heads_and_pins(self):
+        _, details, _ = self.configure_fork_remotes()
+        prefix = "zavod-upstream/1/"
+        original_pin = dict(host="github.com", repository_id=1, number=6, revision="original-pin")
+        fork_pin = dict(original_pin, repository_id=2, number=7, revision="fork-pin")
+        retired = dict(host="github.com", source_id=2, repository_id=1, head=prefix + "old", revision="previous")
+        task = dict(branch="task", revision="current", rework_revisions=["previous"], pr_commits={"squash": "previous"},
+                    publication_branches=dict(fork="fork-alt", original="original-alt"), legacy_publication_branch="legacy",
+                    conflict_pull=None, pull_pins=[original_pin, fork_pin,
+                                                  dict(original_pin, host="other.com", number=8, revision="foreign"),
+                                                  dict(original_pin, repository_id=3, number=9, revision="other")],
+                    retired_publications=[
+                        retired, dict(retired, host=None, source_id=None, head=prefix + "recovered"),
+                        dict(retired, repository_id=2, head="old-fork"),
+                        dict(retired, source_id=1, head="direct"),
+                        dict(retired, source_id=1, head="direct", revision=None),
+                        dict(retired, repository_id=2, head="direct", revision="current"),
+                        dict(retired, repository_id=2, head="unversioned", revision="unrelated"),
+                        dict(retired, source_id=1, head="unversioned", revision=None),
+                        dict(retired, source_id=None, repository_id=None, legacy_original=True, head="old-direct"),
+                        dict(retired, source_id=3, head=prefix + "other-fork"),
+                        dict(retired, host="other.com", head=prefix + "foreign"),
+                        dict(retired, repository_id=3, head=prefix + "wrong-destination"),
+                        dict(retired, source_id=None, head="zavod-upstream/3/wrong-original"),
+                        dict(retired, source_id=3, repository_id=None, head="wrong-source"),
+                        dict(retired, revision="unrelated", head=prefix + "unrelated"),
+                    ])
+
+        def metadata(*, project, **options):
+            return details[project.casefold()]
+
+        for mode in ("original", "fork", "reset", "unknown-original"):
+            with self.subTest(mode=mode):
+                if mode == "reset":
+                    git(self.repo, "remote", "remove", "canonical")
+                if mode == "unknown-original":
+                    details["github.com/team/fork"].pop("source")
+                repository = Repository(self.repo)
+                upstream = 1 if mode == "original" else None
+                with patch.object(repository, "repository_details", side_effect=metadata):
+                    repository.configure_destination(upstream, "github.com/2")
+                destination = upstream or 2
+                pin, counterpart = (original_pin, fork_pin) if upstream else (fork_pin, original_pin)
+
+                def pull(number, head, revision="current", source=2, base=destination):
+                    return dict(number=number, head=head, revision=revision, source_id=source, base_id=base)
+
+                heads = {"task", "fork-alt", "old-fork", "direct"}
+                expected = [pull(10, "task", "previous"), pull(11, "fork-alt", "squash"),
+                            pull(12, "old-fork", "previous"), pull(pin["number"], "pinned", pin["revision"]),
+                            pull(31, "direct")]
+                rejected = [pull(counterpart["number"], "unrelated"), pull(13, "task", "foreign"),
+                            pull(14, "task", "other"), pull(15, "old-fork"), pull(16, "fork-alt", source=3),
+                            pull(17, "task", base=3), pull(18, "direct", "previous"), pull(19, "old-direct", "previous"),
+                            pull(20, prefix + "old"), pull(21, prefix + "recovered", "previous", source=3)]
+                prefixed = [pull(22, prefix + "original-alt", counterpart["revision"]),
+                            pull(23, prefix + "old", "previous"), pull(24, prefix + "recovered", "previous"),
+                            pull(25, "task", counterpart["revision"])]
+                if mode == "unknown-original":
+                    rejected.extend(prefixed)
+                else:
+                    heads.update(row["head"] for row in prefixed)
+                    expected.extend(prefixed)
+                if upstream:
+                    heads.update(("legacy", "old-direct", "unversioned"))
+                    expected.extend([pull(26, "legacy", source=1), pull(27, "direct", "previous", source=1),
+                                     pull(28, "old-direct", "previous", source=1), pull(29, "unversioned", source=1)])
+                    rejected.append(pull(30, "direct", source=1))
+                with patch.object(repository, "query_overview_pulls", return_value=expected + rejected) as query:
+                    self.assertEqual(repository.review_pulls(task), expected)
+                    self.assertEqual(query.call_args.args[:2], (sorted(heads), [pin["number"]]))
+                    mismatches = [dict(source_id=3), dict(revision="unrelated"), dict(head="old-fork")]
+                    if mode != "unknown-original":
+                        mismatches.append(dict(head=prefix + "unrelated"))
+                    for mismatch in mismatches:
+                        query.return_value = [dict(pull(pin["number"], "pinned"), **mismatch)]
+                        self.assertEqual(repository.review_pulls(task), [])
+
+    def test_review_pr_comments_sole_fork_and_legacy_destination_pin(self):
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/fork.git")
+        repository = Repository(self.repo)
+        repository.configure_destination(None, None)
+        details = dict(id=2, base="main", source=dict(id=1, name="team/project"))
+        with patch.object(repository, "repository_details", return_value=details):
+            repository.integration_target(use_discovery=True)
+        pin = dict(host="github.com", repository_id=1, number=6, revision="published")
+        task = dict(branch="task", revision="current", rework_revisions=[], pr_commits={}, retired_publications=[],
+                    publication_branches=dict(fork=None, original=None), legacy_publication_branch=None,
+                    conflict_pull=None, pull_pins=[pin])
+        external = dict(number=10, head="zavod-upstream/1/task", revision="published", base_id=2, source_id=2)
+        legacy = dict(external, number=11, head="old-name", revision="previous")
+        with patch.object(repository, "query_overview_pulls", return_value=[external, legacy]) as query:
+            self.assertEqual(repository.review_pulls(task), [external])
+            self.assertEqual(query.call_args.args[:2], (["task", external["head"]], []))
+            task["conflict_pull"] = dict(project="github.com/team/previous-name", number=11, revision="previous")
+            with patch.object(repository, "github", side_effect=GitHubTimeout("Unavailable")):
+                with self.assertRaises(GitHubTimeout):
+                    repository.review_pulls(task)
+            query.assert_called_once()
+            with patch.object(repository, "github", return_value="2") as verify:
+                self.assertEqual(repository.review_pulls(task), [external, legacy])
+                self.assertEqual(query.call_args.args[1], [11])
+                self.assertGreater(verify.call_args.kwargs["timeout"], 0)
+
+            # A modern Fork pin supersedes only a legacy Fork pin. A legacy
+            # Original pin may still supply a revision, never a Fork PR number.
+            fork_pin = dict(pin, repository_id=2, number=12, revision="current")
+            task.update(pull_pins=[fork_pin], conflict_pull=dict(project="github.com/team/project", number=11,
+                                                                revision="published"))
+            with patch.object(repository, "github", side_effect=GitHubTimeout("Unavailable")):
+                self.assertEqual(repository.review_pulls(task), [])
+            with patch.object(repository, "github", return_value="1"):
+                self.assertEqual(repository.review_pulls(task), [external])
+                self.assertEqual(query.call_args.args[1], [12])
+            task.update(pull_pins=[], conflict_pull=pin)
+            self.assertEqual(repository.review_pulls(task), [external])
+            self.assertEqual(query.call_args.args[1], [])
+            with self.assertRaises(repositories.PullDestinationMismatch):
+                repository.review_pulls(dict(task, conflict_pull=dict(pin, host="other.com")))
+
+    def test_review_pr_comments_sole_fork_with_legacy_original_pin(self):
+        task = self.submit("Keep fork feedback after removing Original")
+        target = self.review_delivery(task["id"])
+        _, details, _ = self.configure_fork_remotes()
+        original = "github.com/team/project"
+        pin = dict(project=original, base="stable", number=7, revision="previous")
+        with self.store.db:
+            self.store.db.execute("UPDATE tasks SET conflict_pull=? WHERE id=?", (json.dumps(pin), task["id"]))
+        git(self.repo, "remote", "remove", "canonical")
+        self.close_store()
+        self.open_store()
+        self.assertEqual(self.store.pr_target(str(self.repo)), (None, None))
+        external = dict(number=10, head=task["branch"], revision=target["revision"], base_id=2, source_id=2, title="Fork")
+        pulls = [external, dict(external, number=11, revision="previous"), dict(external, number=7, head="unrelated")]
+        comment = dict(id=1, node_id="I1", body="Feedback", html_url="https://github.com/team/fork/pull/10")
+
+        def github(repository, endpoint="", *args, project=None, **options):
+            if project:
+                self.assertEqual(project, original)
+                return "1"
+            self.assertEqual(repository.project.casefold(), "github.com/team/fork")
+            return json.dumps(comment) if endpoint.startswith("/issues/10/comments") else ""
+
+        verified = dict(data=dict(nodes=[dict(repository=dict(databaseId=2))]))
+        with (patch.object(Repository, "repository_details", return_value=details["github.com/team/fork"]),
+              patch.object(Repository, "github", autospec=True, side_effect=github),
+              patch.object(Repository, "github_api", return_value=json.dumps(verified)),
+              patch.object(Repository, "query_overview_pulls", autospec=True, side_effect=fixture_overview_pulls) as query,
+              patch.object(Repository, "open_pulls", return_value=pulls)):
+            choices = self.cmd("review-pr-comments", **target)["pulls"]
+            self.assertEqual(query.call_args.args[2], [])
+            self.assertEqual([choice["number"] for choice in choices], [10, 11])
+            result = self.cmd("review-pr-comments", **target, pull=choices[0])
+            self.assertEqual(result["comments"][0]["source"]["key"], "github.com/2/10/conversation/1")
+            with (patch.object(Repository, "github", return_value="3"),
+                  self.assertRaises(repositories.PullDestinationMismatch)):
+                self.cmd("review-pr-comments", **target)
+
+    def test_review_pr_comments_failures_and_same_revision_stale_delivery(self):
+        task = self.submit("Stale import")
+        target = self.review_delivery(task["id"])
+        git(self.repo, "remote", "add", "origin", "git@github.com:team/project.git")
+        pull = dict(number=7, head=task["branch"], base_id=1, source_id=1, revision=target["revision"], title="PR")
+        with (patch.object(Repository, "repository_details", return_value=dict(id=1, base="main")),
+              patch.object(Repository, "open_pulls", return_value=[pull]),
+              patch.object(Repository, "github", side_effect=["", GitHubTimeout("Unavailable")])):
+            with self.assertRaises(GitHubTimeout):
+                self.cmd("review-pr-comments", **target)
+        self.assertEqual(self.store.delivery_version(task["id"]), target["delivery_version"])
+
+        def approve(*args):
+            self.cmd("review-code", **target, decision="approve")
+            return {"comments": []}
+
+        with patch.object(Repository, "review_pr_comments", side_effect=approve) as read:
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **target)
+            with self.assertRaises(Invalid):
+                self.cmd("review-pr-comments", **target)
+            read.assert_called_once()
+
+    def test_general_review_comments_preserve_feedback_and_delivery_rules(self):
+        task = self.submit("Review comments")["id"]
+        target = self.review_delivery(task)
+        source = dict(key="github.com/1/7/review/1", label="#7 · @ana", url="https://github.com/team/project/pull/7")
+        general = dict(general=True, message="Edited", source=source)
+        inline = dict(path="file", side="revision", line=4, message="Local", source=source)
+        for invalid in [dict(message="No location"), dict(general, message=" "), dict(general, line=1)]:
+            with self.assertRaises(Invalid):
+                self.cmd("review-code", **target, decision="changes", comments=[general, invalid])
+        self.cmd("review-code", **target, decision="approve", comments=[general, inline])
+        self.assertFalse(self.store.issues(task))
+        body = self.store.chat(task)[-1]["body"]
+        self.assertIn("Edited", body)
+        self.assertEqual(body.count(source["url"]), 2)
+        target["delivery_version"] = self.store.delivery_version(task)
+        self.cmd("review-code", **target, decision="changes", comments=[general, inline], message="Summary")
+        summary, issue, line = self.store.issues(task)
+        self.assertEqual(summary["body"], "Summary")
+        self.assertIn("Edited", issue["body"])
+        self.assertIn(source["label"], issue["body"])
+        self.assertIn("file:4", line["body"])
+        self.assertEqual(self.store.task(task)["state"], "active")
+        self.assertEqual(self.store.turns(task=task)[-1]["stage"], "implement")
+
     def test_review_batch_during_automated_review_uses_the_existing_issue_handoff(self):
         task = self.submit("Review during automation")
         revision = "b" * 40
@@ -8610,10 +9158,15 @@ signal.pause()
                 self.assertIn("state=closed", args)
                 return ""
             self.assertEqual(project, original)
-            release = dict(number=8, head=head, base="release", source_id=1, base_id=1, draft=False,
+            release = dict(number=8, head=head, base="release", source_id=1, base_id=1, draft=False, title="Release",
                            revision=git(remotes["origin"], "rev-parse", head))
             if endpoint == "/pulls/8":
                 return json.dumps(dict(release, state="open", mergeable=True))
+            if endpoint.startswith(("/pulls/8/", "/issues/8/")):
+                if endpoint.startswith("/issues/8/comments"):
+                    return json.dumps(dict(id=1, node_id="I1", body="Release feedback",
+                                           html_url="https://github.com/team/project/pull/8"))
+                return ""
             if endpoint.startswith("/pulls?"):
                 return "\n".join(map(json.dumps, [release, dict(release, number=9, source_id=2),
                                                    dict(release, number=10, base_id=3),
@@ -8689,6 +9242,15 @@ signal.pause()
                     git(self.repo, "remote", "add", "origin", original_url)
                 self.cmd("set-pr-target", repo="source", project=original, source_project=fork)
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
+
+            target = dict(task=task["id"], base=base, revision=approved,
+                          delivery_version=self.store.delivery_version(task["id"]))
+            choices = self.cmd("review-pr-comments", **target)["pulls"]
+            self.assertEqual([choice["number"] for choice in choices], [8, 9])
+            verified = dict(data=dict(nodes=[dict(repository=dict(databaseId=1))]))
+            with patch.object(Repository, "github_api", return_value=json.dumps(verified)):
+                result = self.cmd("review-pr-comments", **target, pull=choices[0])
+            self.assertEqual(result["comments"][0]["source"]["key"], "github.com/1/8/conversation/1")
 
             advanced = git(self.repo, "commit-tree", approved + "^{tree}", "-p", approved, "-m", "Advance release PR")
             git(self.repo, "push", str(remotes["origin"]), f"{advanced}:refs/heads/{head}")

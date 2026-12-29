@@ -785,23 +785,37 @@ class Store:
             task["rework_revisions"] = task.pop("revisions").split(",")
         return tasks
 
-    def delivered_tasks(self, repository, *, include_publications=False, include_retired=False):
-        if include_publications:
+    def delivered_tasks(self, repository, *, include_publications=False, include_retired=False, review_task=None):
+        if include_publications or review_task is not None:
             # Only conflict jobs need the original message. Their revision can change on pause.
+            scope = """state IN ('delivered','merged') OR rework.task IS NOT NULL
+                       OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL"""
+            history_scope = ""
+            checkpoints = ""
+            arguments = [repository, repository]
+            if review_task is not None:
+                # External PRs can stay at an earlier submission even before the first delivery.
+                scope = "tasks.id=?"
+                history_scope = "AND task=?"
+                checkpoints = """UNION ALL
+                                 SELECT task, result_revision FROM jobs
+                                 WHERE repository=? AND task=? AND stage='implement' AND status='done' AND outcome='submit'"""
+                arguments = [repository, review_task] * 3
             tasks = self.rows(f"""WITH approvals AS (
                                      SELECT task, CASE WHEN delivery_event='withdrawn' THEN result_revision
                                          ELSE (SELECT revision FROM messages WHERE job=jobs.id ORDER BY id LIMIT 1)
                                      END AS approved
                                      FROM jobs WHERE repository=? AND (merge_target IS NOT NULL OR delivery_event='withdrawn')
+                                     {history_scope}
+                                     {checkpoints}
                                  ), rework AS (
                                      SELECT task, group_concat(DISTINCT approved) AS revisions
                                      FROM approvals WHERE approved IS NOT NULL GROUP BY task
                                  )
                                  SELECT {UPDATE_COLUMNS}, retired_publications, coalesce(rework.revisions, '') AS rework_revisions
                                  FROM tasks LEFT JOIN rework ON rework.task=tasks.id
-                                 WHERE repository=? AND (state IN ('delivered','merged') OR rework.task IS NOT NULL
-                                     OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL) ORDER BY id DESC""",
-                              repository, repository)
+                                 WHERE repository=? AND ({scope}) ORDER BY id DESC""",
+                              *arguments)
             for task in tasks:
                 revisions = task["rework_revisions"]
                 task["rework_revisions"] = revisions.split(",") if revisions else []
@@ -1457,7 +1471,7 @@ class Store:
             raise Invalid("Choose whether to ask the helper or open an issue.")
         return {"issue": self.open_user_issue(task, body, revision=task["revision"])}
 
-    def review_code(self, task, data):
+    def check_review_target(self, task, data):
         self.check_comparison(task, data)
         task_id = task["id"]
         revision = task["revision"]
@@ -1477,13 +1491,34 @@ class Store:
                 raise Invalid("This code review is no longer pending.")
         elif data.get("job") is not None or task["base"] == revision:
             raise Invalid("Review the current task diff.")
+        return delivered, turn_id
 
+    def review_comment(self, task, comment):
+        if isinstance(comment, dict) and comment.get("general") is True:
+            if comment.keys() & {"path", "side", "line", "end_line"}:
+                raise Invalid("A general comment cannot have a diff location.")
+            body = nonempty(comment.get("message"), "message")
+        else:
+            body = self.line_comment(task, comment)
+        if "source" in comment:
+            source = comment["source"]
+            if not isinstance(source, dict):
+                raise Invalid("Expected a comment source.")
+            label = nonempty(source.get("label"), "source label")
+            url = nonempty(source.get("url"), "source URL")
+            body += f"\n\nGitHub: {label} · {url}"
+        return body
+
+    def review_code(self, task, data):
+        delivered, turn_id = self.check_review_target(task, data)
+        task_id = task["id"]
+        revision = task["revision"]
         decision = data.get("decision")
         comments = data.get("comments", [])
         summary = data.get("message", "")
         if decision not in ("approve", "changes") or not isinstance(comments, list) or not isinstance(summary, str):
             raise Invalid("Choose approve or changes and provide a list of comments and a text summary.")
-        feedback = [self.line_comment(task, comment) for comment in comments]
+        feedback = [self.review_comment(task, comment) for comment in comments]
         if summary.strip():
             feedback.insert(0, summary.strip())
         if decision == "changes" and not feedback:

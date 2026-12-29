@@ -133,6 +133,8 @@ class Service:
             return self.submit(data)
         if name == "task-diff":
             return self.task_diff(data)
+        if name == "review-pr-comments":
+            return self.review_pr_comments(data)
         if name == "review-code" and "delivery_version" in data:
             with self.changed:
                 path = self.store.command_task(data)["repository"]
@@ -254,6 +256,26 @@ class Service:
             self.release_deleted_merge_targets(deleted_jobs)
         return result
 
+    def review_pr_comments(self, data):
+        def snapshot():
+            if self.closing:
+                raise ShuttingDown("Server is shutting down")
+            task = self.store.command_task(data)
+            self.store.check_review_target(task, data)
+            path = task["repository"]
+            publication, = self.store.delivered_tasks(path, review_task=task["id"])
+            return path, self.store.pr_target(path), publication
+
+        with self.changed:
+            path, preference, publication = snapshot()
+        repository = Repository(self.workspace.checkout(path))
+        repository.configure_destination(*preference)
+        result = repository.review_pr_comments(publication, data["base"], data.get("pull"))
+        with self.changed:
+            if snapshot() != (path, preference, publication):
+                raise Invalid("The publication changed. Refresh the pull request list.")
+        return result
+
     def task_diff(self, data):
         with self.changed:
             if self.closing:
@@ -289,6 +311,12 @@ class Service:
                     except Invalid as error:
                         # A failed context lookup must not hide the patch itself.
                         logging.getLogger(__name__).warning("Could not count review lines: %s", error)
+                # Only inspect local remote URLs here. Authentication and discovery are on demand.
+                try:
+                    if Repository(checkout, run_git=run_git).hosted_remotes(run_git=run_git):
+                        preview["hosted"] = True
+                except ValueError:
+                    pass  # A broken remote must not prevent reviewing the local comparison.
                 return preview
             patch = output.read(TASK_DIFF_LIMIT + 1)
         return {"diff": decode_task_diff(patch[:TASK_DIFF_LIMIT]), "truncated": len(patch) > TASK_DIFF_LIMIT}
