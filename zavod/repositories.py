@@ -501,6 +501,7 @@ class BranchStatus:
     conflict_pins: dict[int, dict] = field(default_factory=dict)
     merged: list[dict] = field(default_factory=list)
     published_heads: list[tuple[dict, dict]] = field(default_factory=list)
+    recovered_updates: list[tuple[dict, dict]] = field(default_factory=list)
     tip: str | None = None
     repository_id: int | None = None
     check_error: Invalid | None = None
@@ -894,6 +895,43 @@ class Repository:
         return [{**pull, "same_repository": same_repository(pull)}
                 for pull in map(json.loads, filter(None, rows.split("\n")))]
 
+    def publication_heads(self, task, repository_id, source_id):
+        # Additional heads identify publications without participating in branch readiness.
+        yield (source_id, self.delivery_head(task)), None, False
+        legacy_head = task["legacy_publication_branch"]
+        if self.original_target:
+            if legacy_head:
+                yield (repository_id, legacy_head), None, False
+            # The checkout may have published directly before adopting its fork.
+            direct_head = task["publication_branches"]["fork"] or task["branch"]
+            if direct_head != legacy_head:
+                yield (repository_id, direct_head), None, True
+        for publication in task.get("retired_publications", ()):
+            recorded_host = publication["host"]
+            if recorded_host is not None and recorded_host != self.host:
+                continue
+            revision = publication["revision"]
+            if publication.get("legacy_original"):
+                if self.original_target and publication.get("fork_id", source_id) == source_id:
+                    yield (repository_id, publication["head"]), revision, True
+                continue
+            recorded_destination = publication["repository_id"]
+            recorded_source = publication["source_id"]
+            if (self.original_target and recorded_host == self.host
+                    and recorded_destination == recorded_source == source_id):
+                # Older reservations kept the displaced name only under Fork.
+                # The verified Original may still have a direct PR on that head.
+                recorded_destination = recorded_source = repository_id
+            elif recorded_destination is None and not self.original_target:
+                # An unprefixed reservation without a pin can only match within the publishing repository.
+                recorded_destination = source_id
+                recorded_source = source_id
+            elif recorded_source is None and self.original_target and self.fork_identity:
+                recorded_source = source_id
+            # Direct publication to Original can predate the checkout's fork.
+            if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
+                yield (recorded_source, publication["head"]), revision, True
+
     def overview_pulls(self, tasks):
         repository_id = self.destination_details()["id"]
         source_id = self.source_details["id"]
@@ -925,46 +963,12 @@ class Repository:
                 revisions.add(task["revision"])
             if not revisions:
                 continue
-            head = self.delivery_head(task)
-            revisions_by_head.setdefault((source_id, head), set()).update(revisions)
-            legacy_head = task["legacy_publication_branch"]
-            if self.original_target and legacy_head:
-                revisions_by_head.setdefault((repository_id, legacy_head), set()).update(revisions)
-            if self.original_target:
-                # The checkout may have published directly before adopting its fork.
-                direct_head = task["publication_branches"]["fork"] or task["branch"]
-                if direct_head != legacy_head:
-                    additional_revisions_by_head.setdefault((repository_id, direct_head), set()).update(revisions)
-            for publication in task.get("retired_publications", ()):
-                recorded_host = publication["host"]
-                if recorded_host is not None and recorded_host != self.host:
-                    continue
-                revision = publication["revision"]
-                matching_revisions = revisions if revision is None else revisions.intersection((revision,))
-                if not matching_revisions:
-                    continue
-                if publication.get("legacy_original"):
-                    if self.original_target and publication.get("fork_id", source_id) == source_id:
-                        key = (repository_id, publication["head"])
-                        additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
-                    continue
-                recorded_destination = publication["repository_id"]
-                recorded_source = publication["source_id"]
-                if (self.original_target and recorded_host == self.host
-                        and recorded_destination == recorded_source == source_id):
-                    # Older reservations kept the displaced name only under Fork.
-                    # The verified Original may still have a direct PR on that head.
-                    recorded_destination = recorded_source = repository_id
-                elif recorded_destination is None and not self.original_target:
-                    # An unprefixed reservation without a pin can only match within the publishing repository.
-                    recorded_destination = source_id
-                    recorded_source = source_id
-                elif recorded_source is None and self.original_target and self.fork_identity:
-                    recorded_source = source_id
-                # Direct publication to Original can predate the checkout's fork.
-                if recorded_destination == repository_id and recorded_source in (source_id, repository_id):
-                    key = (recorded_source, publication["head"])
-                    additional_revisions_by_head.setdefault(key, set()).update(matching_revisions)
+            for key, revision, additional in self.publication_heads(task, repository_id, source_id):
+                heads = additional_revisions_by_head if additional else revisions_by_head
+                if revision is None:
+                    heads.setdefault(key, set()).update(revisions)
+                elif revision in revisions:
+                    heads.setdefault(key, set()).add(revision)
 
         heads = sorted({head for _, head in revisions_by_head.keys() | additional_revisions_by_head.keys()})
         candidates = []
@@ -1261,6 +1265,27 @@ class Repository:
             heads.update(sha for sha, reviewed in task["pr_commits"].items() if reviewed == revision)
         return heads
 
+    def is_withdrawn_update(self, task, pin, pull):
+        # A push can succeed before we save its pin. Withdrawal can then
+        # supersede the reviewed revision before the next refresh sees it.
+        head = pull["revision"]
+        reviewed = task["pr_commits"].get(head, head)
+        return (head != pin["revision"] and reviewed != task["revision"]
+                and reviewed in task["withdrawn_revisions"])
+
+    def can_update_pull(self, task, pin, pull, push_destination, run_git):
+        head = pull["revision"]
+        if head != pin["revision"]:
+            if not self.is_withdrawn_update(task, pin, pull):
+                return False
+            # Squashed updates advance the PR ref separately from the reviewed
+            # branch. Reject rewinds even when the older revision is known.
+            self.ensure_pr_commit(pull["head"], head, push_destination, run_git)
+            if run_git(self.path, "merge-base", "--is-ancestor", pin["revision"], head, absent_status=1) is None:
+                return False
+        previous = task["pr_commits"].get(head, head)
+        return run_git(self.path, "merge-base", "--is-ancestor", previous, task["revision"], absent_status=1) is not None
+
     def scan_branches(self, result, tasks, heads, base, published, open_pulls, legacy_original_pulls, has_conflicts,
                       conflicts_only, history_start, include_published, check_history, run_git, *,
                       retry_scan_reads, pin_errors):
@@ -1395,11 +1420,20 @@ class Repository:
                         continue
                     push_destination = self.fork.upstream
                 if pr["revision"] not in approved_heads:
-                    if pinned["base"] != base or pr["revision"] != pinned["revision"]:
+                    if pinned["base"] != base:
                         continue
-                    previous = task["pr_commits"].get(pinned["revision"], pinned["revision"])
-                    if run_git(self.path, "merge-base", "--is-ancestor", previous, revision, absent_status=1) is None:
+                    try:
+                        if not self.can_update_pull(task, pinned, pr, push_destination, run_git):
+                            continue
+                    except MergePending:
+                        raise
+                    except Invalid as error:
+                        if result.check_error is None:
+                            result.check_error = error
                         continue
+                    if pr["revision"] != pinned["revision"]:
+                        pinned = self.pull_pin(base, {"number": pr["number"], "revision": pr["revision"]})
+                        result.recovered_updates.append((task, pinned))
             else:
                 if pr is None and legacy_head:
                     pr = next((legacy_original_pulls[legacy_head, sha] for sha in approved_heads
@@ -1671,6 +1705,11 @@ class Repository:
             if pin:
                 pull = by_number.get(pin["number"])
                 if not pull or pin["base"] != base:
+                    continue
+                if self.is_withdrawn_update(task, pin, pull):
+                    # Recover the observed predecessor only. The old automatic
+                    # update lease does not authorize pushing the redelivery.
+                    candidates.append(task)
                     continue
                 if "auto_update" in pin:
                     if not self.matches_pending_update(pin, pull, base, approved_heads):
@@ -2100,20 +2139,43 @@ class Repository:
             raise Invalid("The pull request changed. Refresh and review it before merging.")
         return result["canBeRebased"]
 
+    def matches_publication(self, task, pull, *, require_pin_base):
+        destination = pull["base_id"]
+        details = self.destination_details()
+        if details and destination != details["id"]:
+            return False
+        if not self.is_delivery_pull(pull) and not self.is_legacy_original_pull(pull):
+            return False
+
+        # A pin selects the PR for updates. Other publications of the same
+        # reviewed change remain identifiable even after that pin is replaced.
+        source = self.source_details["id"] if self.original_target else destination
+        key = (pull["source_id"], pull["head"])
+        for head, revision, _ in self.publication_heads(task, destination, source):
+            if key == head and (revision is None or revision == pull["revision"]):
+                return True
+
+        # A direct Original pin cannot identify an unprefixed branch on the fork.
+        if self.original_target and pull["source_id"] == source and not pull["head"].startswith(self.upstream_head_prefix()):
+            return False
+        try:
+            pin = self.destination_pin(task, destination, timeout=GITHUB_TIMEOUT)
+        except PullDestinationMismatch:
+            return False
+        return (pin is not None and pin["number"] == pull["number"]
+                and (not require_pin_base or pin["base"] == pull["base"]))
+
     def pull_deliveries(self, pull, tasks):
         legacy = self.is_legacy_original_pull(pull)
-        if not legacy and not self.is_delivery_pull(pull):
-            return []
         deliveries = []
         revision = pull["revision"]
         for task in tasks:
-            head = task["legacy_publication_branch"] if legacy else self.delivery_head(task)
-            if pull["head"] != head:
+            if revision != task["revision"] and task["pr_commits"].get(revision) != task["revision"]:
+                continue
+            if not self.matches_publication(task, pull, require_pin_base=True):
                 continue
             if revision != task["revision"]:
-                if task["pr_commits"].get(revision) != task["revision"]:
-                    continue
-                self.ensure_pr_commit(head, revision, self.fork.upstream if legacy else None, git)
+                self.ensure_pr_commit(pull["head"], revision, self.fork.upstream if legacy else None, git)
                 with self.branch_tip(pull["base"]) as tip:
                     if tip != pull.get("base_revision"):
                         raise Invalid("The pull request target changed. Refresh before merging.")
@@ -2165,7 +2227,10 @@ class Repository:
             raise MergePending(f"The target of PR #{number} moved. Rechecking the published merge.")
         if pull["mergeable"] is False:
             raise Invalid("The pull request has merge conflicts.")
-        merged = self.pull_deliveries(pull, deliveries) if deliveries and base == settings["base"] else []
+        pull["number"] = number
+        merged = []
+        if deliveries and base == settings["base"]:
+            merged = self.pull_deliveries(pull, deliveries)
         if automatic and not enable_only:
             if pull.get("auto_merge"):
                 raise MergePending(f"Waiting for GitHub to auto-merge PR #{number}.")
@@ -2207,11 +2272,24 @@ class Repository:
             raise MergePending(f"GitHub did not confirm auto-merge for the approved head and target of PR #{number}. "
                                "Auto-merge may already be active. Check the PR on GitHub before retrying.")
 
+    def check_withdrawn_pull(self, pull, withdrawn):
+        revision = pull["revision"]
+        for task in withdrawn:
+            reviewed = task["pr_commits"].get(revision, revision)
+            if task["state"] in ("delivered", "merged") and reviewed == task["revision"]:
+                continue
+            # Withdrawal also protects release PRs and retargeted pins.
+            if reviewed in task["rework_revisions"] and self.matches_publication(task, pull, require_pin_base=False):
+                raise Invalid("This pull request contains a withdrawn delivery. Review the redelivery and update the PR.")
+
     def merge_pull(self, number, base, revision, *, expected_branch=None, repository_id=None, source_id=None,
-                   publish=nullcontext, automatic=False, single_commit=False, verified_tip=None, deliveries=()):
-        _, method, merged = self.prepare_pull_merge(
+                   publish=nullcontext, automatic=False, single_commit=False, verified_tip=None, deliveries=(),
+                   withdrawn=()):
+        pull, method, merged = self.prepare_pull_merge(
             number, base, revision, expected_branch=expected_branch, repository_id=repository_id, source_id=source_id,
             automatic=automatic, single_commit=single_commit, verified_tip=verified_tip, deliveries=deliveries)
+        if withdrawn:
+            self.check_withdrawn_pull(pull, withdrawn)
         endpoint = f"/pulls/{number}"
         # GitHub enforces the head SHA but has no conditional merge parameter for the base ref.
         unverified = f"GitHub reported merging PR #{number}. Unable to verify its target."

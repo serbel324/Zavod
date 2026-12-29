@@ -132,6 +132,21 @@ class Service:
             return self.submit(data)
         if name == "task-diff":
             return self.task_diff(data)
+        if name == "review-code" and "delivery_version" in data:
+            with self.changed:
+                path = self.store.command_task(data)["repository"]
+                lock = self.repository_locks[path]
+            # Publication may be committing a merge. Reread the task after it
+            # releases the checkout, without holding the scheduler lock while waiting.
+            with lock, self.changed:
+                if self.closing:
+                    raise ShuttingDown("Server is shutting down")
+                with self.store.db:
+                    result = self.store.command(name, data, self.workspace)
+                if result["decision"] == "changes":
+                    self.invalidate_repository(path)
+                self.notify()
+                return result
         if name == "checkout-status":
             with self.changed:
                 if self.closing:
@@ -452,7 +467,8 @@ class Service:
                     tasks = self.store.delivered_tasks(path, include_publications=True)
                     history_start = self.repository_history_starts.get(path)
                 elif name == "merge-pr":
-                    tasks = self.store.delivered_tasks(path)
+                    tasks = self.store.delivered_tasks(path, include_retired=True)
+                    withdrawn = self.store.withdrawn_publications(path)
                 elif name in ("merge-branch", "create-pr", "resolve-conflicts", "update-pr"):
                     task = self.store.delivered_task(data.get("task"), path, data.get("revision"))
             repository = Repository(self.workspace.checkout(path))
@@ -500,7 +516,8 @@ class Service:
                 revision = data.get("revision")
                 details = repository.destination_details()
                 result, merged = repository.merge_pull(
-                    number, base, revision, repository_id=details["id"] if details else None, deliveries=tasks)
+                    number, base, revision, repository_id=details["id"] if details else None, deliveries=tasks,
+                    withdrawn=withdrawn)
             else:
                 destination = None
                 enable_jobs = ()
@@ -533,7 +550,7 @@ class Service:
             with self.changed:
                 with self.store.db:
                     if name == "repository-status":
-                        for published_task, pin in branch_status.published_heads:
+                        for published_task, pin in branch_status.published_heads + branch_status.recovered_updates:
                             self.store.remember_pull(published_task, pin)
                     merged_tasks = []
                     for branch, revision in merged:
@@ -729,6 +746,13 @@ class Service:
             self.pull_history_starts[path] = status.next_history_start
             if status.check_error:
                 logging.getLogger(__name__).warning("Incomplete PR check in %s: %s", path, status.check_error)
+            if status.recovered_updates:
+                with self.changed:
+                    with self.store.db:
+                        for task, pin in status.recovered_updates:
+                            self.store.remember_pull(task, pin)
+                    self.invalidate_repository(path)
+                    self.notify()
             by_id = {task["id"]: task for task in tasks}
             candidates = [(by_id[task_id], pin) for task_id, pin in status.conflict_pins.items()]
             if candidates:

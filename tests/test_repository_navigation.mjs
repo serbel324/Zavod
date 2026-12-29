@@ -227,7 +227,8 @@ function mockWorkspace(repositories, tasks = [], {
         const request = JSON.parse(body);
         (path === "/api/review-code" ? codeReviews : lineReviews).push(request);
         const task = tasks.find(candidate => candidate.id === request.task);
-        return Promise.resolve(reviewGate).then(() => task.base === request.base && task.revision === request.revision
+        return Promise.resolve(reviewGate).then(() => task.base === request.base && task.revision === request.revision &&
+          (path === "/api/review-line" || task.delivery_version === request.delivery_version)
           ? response({}) : failure("Comparison changed"));
       }
       if (path === "/api/provider-quotas") return Promise.resolve(response({providers: []}));
@@ -2678,6 +2679,85 @@ test("Discussion asks the helper during human review and pins the questions show
   assert.match(element("#reply-hint").textContent, /resumes turn #11/);
   await submitForm({message: "Continue"});
   assert.deepEqual(replies[1].waiting, [{id: 11, attempts: 2}]);
+});
+
+test("manual deliveries offer both review decisions and helper requests without standalone issues", async () => {
+  for (const [human_code_review, decision] of [[0, "approve"], [1, "changes"]]) {
+    const {task, renderView, open, element, submitForm, codeReviews} = await reviewWorkspace();
+    Object.assign(task, {state: "delivered", auto_merge: 0, human_code_review, delivery_version: 0});
+    await renderView();
+    assert.match(element("#content").innerHTML, /Delivered for manual merge.*Submit review \(0\)/s);
+    await open({reviewLine: "1"});
+    assert.match(element("#fields").innerHTML, /Add to pending review.*Ask helper/s);
+    assert.doesNotMatch(element("#fields").innerHTML, /Open issue/);
+    await submitForm({action: "review", message: "Line feedback"});
+    await renderView();
+    await open({action: "review-code"});
+    assert.match(element("#fields").innerHTML, /Line feedback.*ready for manual merge.*Withdraw this delivery/s);
+    await submitForm({decision, message: "Summary"});
+    assert.deepEqual(codeReviews, [{task: 4, base: "aaa", revision: "bbb", delivery_version: 0, decision,
+      comments: [{path: "one", side: "revision", line: 1, message: "Line feedback"}], message: "Summary"}]);
+  }
+});
+
+test("delivery versions isolate open editors and pending comments across unchanged commits", async () => {
+  const {task, renderView, open, type, submitForm, clickButton, codeReviews, element} = await reviewWorkspace();
+  Object.assign(task, {state: "delivered", delivery_version: 10});
+  await renderView();
+  await open({reviewLine: "1"});
+  type("Stale line");
+  task.delivery_version++;
+  await renderView();
+  await submitForm({action: "review", message: "Stale line"});
+  assert.match(element("#form-error").textContent, /review changed/);
+  element("#dialog").close();
+  await open({reviewLine: "1"});
+  await submitForm({action: "review", message: "Pending"});
+  await renderView();
+  await open({action: "review-code"});
+  type("Stale summary");
+  task.delivery_version++;
+  await renderView();
+  await submitForm({decision: "changes", message: "Stale summary"});
+  assert.equal(codeReviews[0].delivery_version, 11);
+  assert.equal(element("#dialog").open, true);
+  assert.match(element("#content").innerHTML, /earlier review.*Pending/s);
+  element("#dialog").close();
+  await clickButton({removeComment: "0"});
+  await open({action: "review-code"});
+  await submitForm({decision: "approve", message: ""});
+  assert.equal(codeReviews[1].delivery_version, 12);
+  assert.deepEqual(codeReviews[1].comments, []);
+});
+
+test("a late approval cannot clear pending comments on the next delivery version", async () => {
+  let finish;
+  const reviewGate = new Promise(resolve => { finish = resolve; });
+  const first = await reviewWorkspace({reviewGate});
+  Object.assign(first.task, {state: "delivered", delivery_version: 10});
+  await first.renderView();
+  await first.open({action: "review-code"});
+  const pending = first.submitForm({decision: "approve", message: ""});
+  await first.submitForm({decision: "approve", message: ""});
+  assert.equal(first.codeReviews.length, 1);
+  const next = await reviewWorkspace({storage: first.storage});
+  Object.assign(next.task, {state: "delivered", delivery_version: 11});
+  await next.renderView();
+  await next.open({reviewLine: "1"});
+  await next.submitForm({action: "review", message: "New feedback"});
+  finish();
+  await pending;
+  await next.renderView();
+  assert.match(next.element("#content").innerHTML, /1 pending.*New feedback/s);
+});
+
+test("merged, automatic, unregistered and unversioned deliveries cannot submit reviews", async () => {
+  for (const change of [{state: "merged"}, {auto_merge: 1}, {delivery_version: undefined}, {removed: true}]) {
+    const {task, renderView, element} = await reviewWorkspace({url: "http://localhost/?task=4&tab=code_review"});
+    Object.assign(task, {state: "delivered", delivery_version: 5}, change);
+    await renderView(undefined, change.removed ? [] : [task.repository]);
+    assert.doesNotMatch(element("#content").innerHTML, /Submit review/);
+  }
 });
 
 test("Human review batches same-side ranges and keeps stale comments off a newer comparison", async () => {

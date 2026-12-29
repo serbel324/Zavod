@@ -16,12 +16,21 @@ from .ssh_hosts import host_key, host_values
 
 GENERATED_TITLE_CHARS = 80
 PUBLICATION_COLUMNS = {"fork": "publication_branch", "original": "upstream_publication_branch"}
+DELIVERY_COLUMNS = """id,title,state,branch,revision,autonomous,conflict_pull,pull_pins,pr_commits,
+                      publication_branch,upstream_publication_branch,legacy_publication_branch"""
+UPDATE_COLUMNS = DELIVERY_COLUMNS + """, (SELECT group_concat(DISTINCT result_revision) FROM jobs
+                                          WHERE task=tasks.id AND delivery_event='withdrawn') AS withdrawn_revisions"""
 SKIPPABLE_EXPERIMENT = """j.stage='experiment' AND j.status='queued' AND j.attempts=0
                           AND j.task IS NOT NULL AND j.revision IS NOT NULL AND j.resume_stage IS NULL
                           AND j.cluster IS NULL AND NOT EXISTS (SELECT 1 FROM reservations WHERE job=j.id)"""
 
 
 def load_delivery(task):
+    if "withdrawn_revisions" in task:
+        revisions = task["withdrawn_revisions"]
+        task["withdrawn_revisions"] = revisions.split(",") if revisions else []
+    if "retired_publications" in task:
+        task["retired_publications"] = json.loads(task["retired_publications"] or "[]")
     task["conflict_pull"] = json.loads(task["conflict_pull"] or "null")
     task["pr_commits"] = json.loads(task["pr_commits"] or "{}")
     task["pull_pins"] = json.loads(task["pull_pins"] or "[]")
@@ -229,9 +238,11 @@ class Store:
                                        SELECT max(task) FROM findings WHERE investigation=investigations.id)
                                    WHERE status='task' AND NOT EXISTS (
                                        SELECT 1 FROM jobs WHERE id=investigations.last_turn AND outcome='wait')""")
-            for column in ("cluster", "assignment", "author_checks", "pending_review"):
+            for column in ("cluster", "assignment", "author_checks", "pending_review", "delivery_event"):
                 if column not in job_columns:
                     self.db.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS task_delivery_events ON jobs(task,id)
+                               WHERE delivery_event IS NOT NULL""")
             if "review_batch" not in job_columns:
                 self.db.execute("ALTER TABLE jobs ADD COLUMN review_batch TEXT")
             if "scope" not in {row["name"] for row in self.rows("PRAGMA table_info(issues)")}:
@@ -758,20 +769,35 @@ class Store:
             by_id[task_id].setdefault("deferred_auto_merge", retry)
         return tasks
 
-    def delivered_tasks(self, repository, *, include_publications=False):
-        columns = """id,title,state,branch,revision,autonomous,conflict_pull,pull_pins,pr_commits,
-                     publication_branch,upstream_publication_branch,legacy_publication_branch"""
+    def delivery_version(self, task_id):
+        # Delivering the same commit again must invalidate the previous review.
+        return self.one("""SELECT coalesce(max(id), 0) AS version FROM jobs
+                           WHERE task=? AND delivery_event IS NOT NULL""", task_id)["version"]
+
+    def withdrawn_publications(self, repository):
+        tasks = self.rows(f"""SELECT {DELIVERY_COLUMNS}, retired_publications, withdrawals.revisions
+                              FROM tasks JOIN (
+                                  SELECT task, group_concat(DISTINCT result_revision) AS revisions FROM jobs
+                                  WHERE repository=? AND delivery_event='withdrawn' GROUP BY task
+                              ) withdrawals ON withdrawals.task=tasks.id WHERE repository=?""", repository, repository)
+        for task in tasks:
+            load_delivery(task)
+            task["rework_revisions"] = task.pop("revisions").split(",")
+        return tasks
+
+    def delivered_tasks(self, repository, *, include_publications=False, include_retired=False):
         if include_publications:
-            # The first message is written by enqueue and records the approved starting SHA.
-            # A conflict job's own revision can change when it pauses for input.
-            tasks = self.rows(f"""WITH rework AS (
-                                     SELECT j.task, group_concat(DISTINCT queued.revision) AS revisions
-                                     FROM jobs j JOIN messages queued ON queued.id=(
-                                         SELECT min(id) FROM messages WHERE job=j.id)
-                                     WHERE j.repository=? AND j.merge_target IS NOT NULL AND queued.revision IS NOT NULL
-                                     GROUP BY j.task
+            # Only conflict jobs need the original message. Their revision can change on pause.
+            tasks = self.rows(f"""WITH approvals AS (
+                                     SELECT task, CASE WHEN delivery_event='withdrawn' THEN result_revision
+                                         ELSE (SELECT revision FROM messages WHERE job=jobs.id ORDER BY id LIMIT 1)
+                                     END AS approved
+                                     FROM jobs WHERE repository=? AND (merge_target IS NOT NULL OR delivery_event='withdrawn')
+                                 ), rework AS (
+                                     SELECT task, group_concat(DISTINCT approved) AS revisions
+                                     FROM approvals WHERE approved IS NOT NULL GROUP BY task
                                  )
-                                 SELECT {columns}, retired_publications, coalesce(rework.revisions, '') AS rework_revisions
+                                 SELECT {UPDATE_COLUMNS}, retired_publications, coalesce(rework.revisions, '') AS rework_revisions
                                  FROM tasks LEFT JOIN rework ON rework.task=tasks.id
                                  WHERE repository=? AND (state IN ('delivered','merged') OR rework.task IS NOT NULL
                                      OR conflict_pull IS NOT NULL OR pull_pins IS NOT NULL) ORDER BY id DESC""",
@@ -779,10 +805,10 @@ class Store:
             for task in tasks:
                 revisions = task["rework_revisions"]
                 task["rework_revisions"] = revisions.split(",") if revisions else []
-                task["retired_publications"] = json.loads(task["retired_publications"] or "[]")
         else:
-            tasks = self.rows(f"""SELECT {columns} FROM tasks WHERE repository=? AND state='delivered'
-                                 ORDER BY id DESC""", repository)
+            columns = DELIVERY_COLUMNS + ", retired_publications" if include_retired else UPDATE_COLUMNS
+            tasks = self.rows(f"""SELECT {columns} FROM tasks
+                                 WHERE repository=? AND state='delivered' ORDER BY id DESC""", repository)
         return [load_delivery(task) for task in tasks]
 
     def periodic_pull_tasks(self, repository):
@@ -793,9 +819,8 @@ class Store:
         return [task for task in self.delivered_tasks(repository) if (task["id"], task["revision"]) not in merging]
 
     def delivered_task(self, task_id, repository, revision, *, allow_merged=False):
-        task = self.one("""SELECT id,title,description,state,branch,revision,repository,auto_merge,autonomous,conflict_pull,pull_pins,pr_commits,
-                                  publication_branch,upstream_publication_branch,legacy_publication_branch
-                           FROM tasks WHERE id=?""", integer(task_id, "task"))
+        task = self.one(f"""SELECT {UPDATE_COLUMNS}, description,repository,auto_merge
+                            FROM tasks WHERE id=?""", integer(task_id, "task"))
         states = ("delivered", "merged") if allow_merged else ("delivered",)
         if task["repository"] != repository or task["state"] not in states or task["revision"] != revision:
             raise Invalid("Choose a delivered branch at its approved revision in this repository.")
@@ -1112,7 +1137,7 @@ class Store:
             self.db.execute("UPDATE jobs SET cluster=? WHERE id=?", (json.dumps(cluster_request(cluster)), job_id))
             builder.request(self, repository, revision, job_id)
         if stage == "human_code_review":
-            if not task["human_code_review"]:
+            if not task["human_code_review"] or task["state"] == "delivered":
                 # An unsolicited review is completed in this transaction without a scheduling pause.
                 return job_id
             message = f"Waiting for human code review of revision {revision}."
@@ -1307,6 +1332,8 @@ class Store:
         if cmd == "show":
             if task["state"] == "draft":
                 task["draft_version"] = self.draft_version(task_id)
+            if task["state"] == "delivered" and not task["auto_merge"] and task["repository"] in self.repositories():
+                task["delivery_version"] = self.delivery_version(task_id)
             return {**task, "review_budget": REVIEW_BUDGET, "author_report": self.author_report(task_id, task["revision"]),
                     "issues": self.issues(task_id), "turns": self.turns(task=task_id)}
         if cmd == "chat":
@@ -1434,10 +1461,15 @@ class Store:
         self.check_comparison(task, data)
         task_id = task["id"]
         revision = task["revision"]
-        if task["state"] != "active":
-            raise Invalid("Only active tasks can receive code reviews.")
+        delivered = task["state"] == "delivered" and not task["auto_merge"]
         turn_id = None
-        if task["human_code_review"]:
+        if delivered:
+            version = integer(data.get("delivery_version"), "delivery_version")
+            if "job" in data or version != self.delivery_version(task_id):
+                raise Invalid("The delivery changed. Review the current delivery.")
+        elif task["state"] != "active" or "delivery_version" in data:
+            raise Invalid("This task is no longer available for that review.")
+        elif task["human_code_review"]:
             turn_id = integer(data.get("job"), "job")
             turn = self.job(turn_id)
             if (turn["task"] != task_id or turn["stage"] != "human_code_review"
@@ -1468,15 +1500,19 @@ class Store:
         else:
             message = "\n\n".join([f"Approved {comparison}.", *feedback])
         self.message(task_id, "user", message, revision, turn_id)
-        self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=? WHERE id=?",
-                        (decision, revision, turn_id))
-        # An optional review during normal processing goes through the existing issue handoff.
-        # Only a paused workflow needs a new turn here.
-        if task["human_code_review"]:
+        event = None
+        if delivered:
+            event = "withdrawn" if issues else "approved"
             if issues:
-                self.enqueue(task_id, "implement", revision, "Address the open issues from human code review.")
-            else:
-                self.enqueue(task_id, "code_review", revision)
+                self.db.execute("UPDATE tasks SET state='active' WHERE id=?", (task_id,))
+        self.db.execute("UPDATE jobs SET status='done',outcome=?,result_revision=?,delivery_event=? WHERE id=?",
+                        (decision, revision, event, turn_id))
+        # Optional active reviews use the existing issue handoff. Only a withdrawal
+        # or a paused workflow needs a new turn here.
+        if issues and (delivered or task["human_code_review"]):
+            self.enqueue(task_id, "implement", revision, "Address the open issues from human code review.")
+        elif not delivered and task["human_code_review"]:
+            self.enqueue(task_id, "code_review", revision)
         return {"decision": decision, "revision": revision, "issues": issues}
 
     def queue_helper(self, task, data, *, revision=None):
@@ -1831,6 +1867,7 @@ class Store:
                                     merge_target=delivery_conflict_target, job_id=reconciliation_job_id)
             else:
                 self.db.execute("UPDATE tasks SET state='delivered' WHERE id=?", (task,))
+                self.db.execute("UPDATE jobs SET delivery_event='delivered' WHERE id=?", (turn,))
                 prorab.task_event(self, task, "delivered", revision, turn)
                 self.message(task, "scheduler", "Delivered reviewed revision on the local task branch.", revision, turn)
                 if self.task(task)["auto_merge"]:
