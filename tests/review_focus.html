@@ -49,10 +49,18 @@ async function exercise(markup, width, eol = "\n") {
     if (path === "/api/task-diff") {
       const files = ["main.py", "tests/check.py"].map((path, index) => ({
         kind: index ? "test" : "production",
-        diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-return 1${eol}+return "<tag>"${eol}+  return 42${eol}`,
+        diff: `diff --git a/${path} b/${path}\nindex ${"a".repeat(40)}..${"b".repeat(40)} 100644\n` +
+          `--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-return 1${eol}+return "<tag>"${eol}+  return 42${eol}`,
       }));
       const totals = {all: {files: 2, added: 4, removed: 2}, production: {files: 1, added: 2, removed: 1}};
-      return Promise.resolve({ok: true, json: () => ({files, totals})});
+      return Promise.resolve({ok: true, json: () => ({files, totals, hosted: true})});
+    }
+    if (path === "/api/review-pr-comments") {
+      const source = {key: "inline", label: "@ana · main.py:1–2", url: "https://github.com/test/repo/pull/7"};
+      return Promise.resolve({ok: true, json: () => ({pull: {number: 7, title: "Test <PR>"}, comments: [
+        {message: "Check <range>", source, path: "main.py", blob: "b".repeat(40), side: "RIGHT", line: 1, end_line: 2},
+        {message: "General feedback", source: {...source, key: "general", label: "@sam"}},
+      ]})});
     }
     if (path === "/api/delete") {
       check(JSON.parse(options.body).expected_draft_version === 1, "Lost draft version");
@@ -220,6 +228,12 @@ async function exercise(markup, width, eol = "\n") {
   checkSourceCopy();
   const note = visible(".review-note .prose");
   check(copySelection(note, 0, note, note.childNodes.length) === null, "Copying a comment should use native selection");
+  click(".review-note [data-edit-comment]");
+  const editor = visible("#fields textarea");
+  check(doc.activeElement === editor && editor.value === "Check <this> before merging", "Edit lost text or focus");
+  editor.value = "Discard this";
+  click(".dialog-foot [data-action=close]");
+  check(note.textContent === "Check <this> before merging", "Cancel changed the note");
   layout.value = "unified";
   layout.dispatchEvent(new win.Event("change", {bubbles: true}));
   check(doc.querySelector("#dialog") === dialog, "A layout change detached the shared form");
@@ -229,6 +243,26 @@ async function exercise(markup, width, eol = "\n") {
   checkSourceCopy();
   click(".review-note [data-remove-comment]");
   check(!visible(".review-note") && !visible("#pending-review"), "Removing a comment left a stale note");
+  click('[data-action="import-comments"]');
+  await new Promise(resolve => win.requestAnimationFrame(resolve));
+  click("#select-comments");
+  check(doc.querySelectorAll('#fields input[name^="comment-"]:checked').length === 2, "Select all missed a comment");
+  poll = Promise.withResolvers();
+  click("#save");
+  await refresh(11);
+  check(visible(".review-note")?.textContent.includes("Check <range>"), "Imported range missing from diff");
+  click("#pending-review summary");
+  click('#pending-review [data-edit-comment="1"]');
+  check(visible("#fields textarea")?.value === "General feedback", "Wrong comment loaded for editing");
+  visible("#fields textarea").value = "Edited here";
+  poll = Promise.withResolvers();
+  click("#save");
+  await refresh(11);
+  click("#pending-review summary");
+  check(visible("#pending-review > div").textContent.includes("Edited here") &&
+    visible("#pending-review > div").textContent.includes("@sam"), "Edit lost imported text or attribution");
+  click('#pending-review [data-remove-comment="1"]');
+  click(".review-note [data-remove-comment]");
   click("#review-context > summary");
   click("#review-context [data-all-activity]");
   check(visible(".activity") && doc.activeElement === visible(activityTab), "Review context did not open Activity");

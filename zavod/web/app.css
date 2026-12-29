@@ -455,6 +455,11 @@ label.check { display: flex; align-items: center; gap: 9px }
 .diff-progress progress::-webkit-progress-value { border-radius: 4px; background: var(--brand) }
 .review-draft:empty { display: none }
 .review-draft [data-action="review-code"] { order: 1 }
+.pr-comments { max-height: 48dvh; overflow-y: auto; margin-top: 12px; border-block: 1px solid var(--divider) }
+.pr-comments .entry { padding: 12px 4px }
+.pr-comments .check { margin-top: 6px; cursor: pointer }
+.pr-comments .entry:has(:checked) { background: var(--mark) }
+#fields > a.meta { overflow-wrap: anywhere }
 .review-decision { min-width: 0; border: 0; margin: 16px 0 0; padding: 0 }
 .review-decision legend { font-weight: 600; padding: 0 }
 .review-decision label { margin-top: 6px; border-radius: 7px; padding: 10px 12px; cursor: pointer;

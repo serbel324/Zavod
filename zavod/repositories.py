@@ -462,6 +462,81 @@ def same_repository(pull):
     return pull["source_id"] is not None and pull["source_id"] == pull["base_id"]
 
 
+def original_head_prefix(original_id):
+    return f"zavod-upstream/{original_id}/"
+
+
+def retired_review_owner(publication, host, source_id, original_id, destination_id):
+    if publication["host"] not in (None, host):
+        return
+    recorded_source = publication["source_id"]
+    recorded_destination = publication["repository_id"]
+    original_target = destination_id == original_id
+    if publication.get("legacy_original"):
+        if (original_target and publication.get("fork_id", source_id) == source_id
+                and recorded_destination in (None, original_id) and recorded_source in (None, original_id)):
+            return original_id
+        return
+    if recorded_destination == recorded_source == source_id:
+        return source_id
+    if original_target and recorded_destination == recorded_source == original_id:
+        return original_id
+    if publication["head"].startswith("zavod-upstream/"):
+        # Older Original reservations can omit the fork ID. Only the verified
+        # fork's own Original namespace can supply that missing association.
+        if (original_id and publication["head"].startswith(original_head_prefix(original_id))
+                and recorded_destination == original_id and recorded_source in (None, source_id)):
+            return source_id
+    elif recorded_destination is None and recorded_source in (None, source_id):
+        return source_id
+
+
+def review_pull_lookup(task, host, source_id, original_id, destination_id, pin, counterpart_pin):
+    revisions = {task["revision"], *task["rework_revisions"], *task["pr_commits"]}
+    if counterpart_pin:
+        revisions.add(counterpart_pin["revision"])
+    pinned = {}
+    if pin:
+        revisions.add(pin["revision"])
+        pinned[pin["number"]] = revisions
+
+    # Both publication branches live on the publishing repository, regardless
+    # of the destination of an external PR or the remotes still configured.
+    branches = task["publication_branches"]
+    branch = task["branch"]
+    fork_head = branches["fork"] or branch
+    heads = {(source_id, branch): revisions, (source_id, fork_head): revisions}
+    if original_id:
+        head = original_head_prefix(original_id) + (branches["original"] or branch)
+        heads[source_id, head] = revisions
+    if destination_id == original_id:
+        heads[original_id, fork_head] = revisions
+        if task["legacy_publication_branch"]:
+            heads[original_id, task["legacy_publication_branch"]] = revisions
+
+    recorded = {}
+    fallback = {}
+    for publication in task["retired_publications"]:
+        owner = retired_review_owner(publication, host, source_id, original_id, destination_id)
+        if owner is None:
+            continue
+        head = publication["head"]
+        revision = publication["revision"]
+        recorded.setdefault((owner, head), set()).add(revision)
+        if (destination_id == original_id and owner == source_id and publication["host"] == host
+                and publication["repository_id"] == source_id):
+            # Older reservations kept only the Fork record. A separate direct
+            # Original record always takes precedence, even without a SHA.
+            fallback.setdefault((original_id, head), set()).add(revision)
+
+    for key, observed in (fallback | recorded).items():
+        # Missing revisions cannot widen an observed restriction. Keep empty
+        # restrictions so a pin cannot revive an unrelated collision.
+        allowed = revisions if observed == {None} else revisions & observed
+        heads.setdefault(key, allowed)
+    return heads, pinned
+
+
 @dataclass(frozen=True)
 class HostedRemote:
     name: str
@@ -768,7 +843,7 @@ class Repository:
 
     def upstream_head_prefix(self):
         # Original PRs have their own fork refs. Reopening a fork PR cannot attach it to these pushes.
-        return f"zavod-upstream/{self.fork.upstream.details['id']}/"
+        return original_head_prefix(self.fork.upstream.details["id"])
 
     @property
     def original_target(self):
@@ -795,42 +870,68 @@ class Repository:
         return {**pull, "base": base, "host": self.host, "repository_id": self.destination_details()["id"]}
 
     def destination_pin(self, task, repository_id, *, timeout):
-        # A newer publication supersedes any legacy pin for the same destination.
-        for pin in task["pull_pins"]:
-            if pin["host"] == self.host and pin["repository_id"] == repository_id:
-                return pin
+        pin, _ = self.resolve_pull_pins(task, repository_id, timeout=timeout)
+        return pin
 
+    def legacy_pin_id(self, pin, repository_id, *, timeout):
+        project = pin.get("project")
+        host = pin.get("host") or (project or "").split("/", 1)[0]
+        if host != self.host:
+            return None
+        if "repository_id" in pin:
+            return pin["repository_id"]
+        if not project:
+            return None
+        key = project.casefold()
+        if key == self.project.casefold():
+            return repository_id
+        if key in self.verified_details:
+            return self.verified_details[key]["id"]
+        if key in self.discovery_failures:
+            return None
+        # A legacy slug may redirect after a transfer. Verify its identity before reuse.
+        if key not in self.legacy_repository_ids:
+            self.legacy_repository_ids[key] = json.loads(self.github(
+                "", "--include", "--jq", ".id", project=project, timeout=timeout))
+        return self.legacy_repository_ids[key]
+
+    def resolve_pull_pins(self, task, repository_id, *, timeout, counterpart_id=None):
+        # Only review lookup requests the counterpart's revision. Its PR number
+        # belongs to a different repository, even when both refs live on the fork.
+        selected = None
+        counterpart = None
+        unmatched = False
+        for saved in task["pull_pins"]:
+            if saved["host"] == self.host and saved["repository_id"] == repository_id:
+                selected = selected or saved
+            elif counterpart_id and saved["host"] == self.host and saved["repository_id"] == counterpart_id:
+                counterpart = saved
+            else:
+                unmatched = True
+
+        # A newer publication supersedes a legacy pin for the same destination.
         pin = task["conflict_pull"]
-        if pin:
-            project = pin.get("project")
-            host = pin.get("host") or (project or "").split("/", 1)[0]
-            if host == self.host:
-                if "repository_id" in pin:
-                    if pin["repository_id"] == repository_id:
-                        return pin
-                elif project:
-                    key = project.casefold()
-                    if key == self.project.casefold():
-                        return pin
-                    if key in self.verified_details:
-                        old_id = self.verified_details[key]["id"]
-                    elif key in self.discovery_failures:
-                        old_id = None
-                    else:
-                        # A legacy slug may redirect after a transfer. Verify its identity before reuse.
-                        if key not in self.legacy_repository_ids:
-                            self.legacy_repository_ids[key] = json.loads(self.github(
-                                "", "--include", "--jq", ".id", project=project, timeout=timeout))
-                        old_id = self.legacy_repository_ids[key]
-                    if old_id == repository_id:
-                        return pin
-                    if self.fork and old_id is not None:
-                        other = self.fork.upstream.details if not self.original_target else self.source_details
-                        if old_id != other["id"]:
-                            raise PullDestinationMismatch()
-        if not self.fork_identity and (pin or task["pull_pins"]):
+        if pin and (not selected or (counterpart_id and not counterpart)):
+            try:
+                old_id = self.legacy_pin_id(pin, repository_id, timeout=timeout)
+            except (Invalid, json.JSONDecodeError):
+                if not selected:
+                    raise
+                # A failed optional lookup cannot invalidate a verified destination pin.
+                return selected, counterpart
+            if old_id == repository_id:
+                selected = selected or pin
+            elif counterpart_id and old_id == counterpart_id:
+                counterpart = counterpart or pin
+            else:
+                unmatched = True
+                if not selected and self.fork and old_id is not None and "repository_id" not in pin:
+                    other = self.fork.upstream.details if not self.original_target else self.source_details
+                    if old_id != other["id"]:
+                        raise PullDestinationMismatch()
+        if unmatched and not selected and not self.fork_identity:
             raise PullDestinationMismatch()
-        return None
+        return selected, counterpart
 
     def closed_pull(self, number, repository_id, *, timeout):
         pull = json.loads(self.github(f"/pulls/{number}", "--include", "--jq",
@@ -987,6 +1088,155 @@ class Repository:
                 visible.append(pull)
         return candidates, visible
 
+    def review_pulls(self, task):
+        destination_id = self.destination_details()["id"]
+        source_id = self.source_details["id"]
+        original_id = (self.source_details.get("source") or {}).get("id")
+        if not source_id or not destination_id or source_id == original_id:
+            raise Invalid("GitHub did not report a valid repository identity.")
+        if self.fork and self.fork.upstream.details["id"] != original_id:
+            raise Invalid("The fork's original repository changed. Refresh and retry.")
+        deadline = monotonic() + GITHUB_TIMEOUT
+        counterpart_id = source_id if self.original_target else original_id
+        pin, counterpart_pin = self.resolve_pull_pins(task, destination_id, timeout=pull_lookup_timeout(deadline),
+                                                      counterpart_id=counterpart_id)
+        lookup, pinned = review_pull_lookup(task, self.host, source_id, original_id, destination_id, pin, counterpart_pin)
+        heads = sorted({head for (_, head), revisions in lookup.items() if revisions})
+        matches = []
+        for pull in self.query_overview_pulls(heads, sorted(pinned), deadline):
+            if pull["base_id"] != destination_id or pull["source_id"] not in (source_id, destination_id):
+                continue
+            # A destination pin can identify a previous name, but cannot widen
+            # the recorded revisions of a retired head.
+            key = (pull["source_id"], pull["head"])
+            if pull["revision"] in lookup.get(key, pinned.get(pull["number"], ())):
+                matches.append(pull)
+        return matches
+
+    def review_pr_comments(self, task, base, selection):
+        self.check_destination()
+        if not self.project:
+            raise Invalid("PR comments require a GitHub remote.")
+        self.integration_target(use_discovery=True)
+        pulls = self.review_pulls(task)
+        destination = self.destination_details()["id"]
+        choices = [dict(host=self.host, repository_id=destination, number=pull["number"],
+                        revision=pull["revision"], title=pull["title"]) for pull in pulls]
+        if selection is None and len(choices) != 1:
+            return {"pulls": choices}
+        if selection is not None and selection not in choices:
+            raise Invalid("The selected pull request changed. Refresh the list and choose again.")
+        choice = selection or choices[0]
+        pull = pulls[choices.index(choice)]
+        number = pull["number"]
+        comments = []
+        node_ids = []
+        seen = set()
+        unpublished = set()
+        endpoints = [
+            ("review", f"/pulls/{number}/reviews"),
+            ("inline", f"/pulls/{number}/comments"),
+            ("conversation", f"/issues/{number}/comments"),
+        ]
+        for kind, endpoint in endpoints:
+            rows = self.github(endpoint + "?per_page=100", "--paginate", "--include", "--jq",
+                               ".[] | {id,node_id,body,html_url,author:.user.login,state,submitted_at,"
+                               "pull_request_review_id,path,subject_type,commit_id,side,start_side,line,start_line,"
+                               "original_line,original_start_line,position} | @json")
+            for row in filter(None, rows.split("\n")):
+                item = json.loads(row)
+                if kind == "review" and (item.get("state") == "PENDING" or not item.get("submitted_at")):
+                    unpublished.add(item["id"])
+                    continue
+                if kind == "inline" and item.get("pull_request_review_id") in unpublished:
+                    continue
+                message = (item.get("body") or "").strip()
+                key = f"{self.host}/{destination}/{number}/{kind}/{item['id']}"
+                if not message or key in seen:
+                    continue
+                seen.add(key)
+                url = item.get("html_url") or ""
+                if not url.startswith("https://") or urlsplit(url).netloc.lower() != self.host:
+                    raise Invalid("GitHub returned an invalid comment link.")
+                source = dict(key=key, label=f"#{number} · @{item.get('author') or 'ghost'}", url=url)
+                comment = dict(message=message, source=source)
+                if kind == "inline":
+                    self.review_location(comment, item, pull["revision"])
+                comments.append(comment)
+                node_ids.append(item.get("node_id"))
+        self.check_feedback_repository(destination, node_ids)
+        if any("path" in comment for comment in comments):
+            self.review_blobs(pull, base, comments)
+        # Comment endpoints are keyed by PR number, so their pages can outlive
+        # the open PR comparison used to select and map this feedback.
+        latest = self.query_overview_pulls([], [number], monotonic() + GITHUB_TIMEOUT)
+        fields = ("number", "base_id", "base", "base_revision", "source_id", "head", "revision", "title")
+        if not latest or any(latest[0].get(key) != pull.get(key) for key in fields):
+            raise Invalid("The selected pull request changed. Refresh the list and choose again.")
+        return {"pull": choice, "comments": comments}
+
+    def check_feedback_repository(self, destination, node_ids):
+        # A transferred repository's old name can be reused between REST pages.
+        # Resolve the returned objects themselves, even if the original PR is unchanged.
+        deadline = monotonic() + GITHUB_TIMEOUT
+        for offset in range(0, len(node_ids), 100):
+            batch = node_ids[offset:offset + 100]
+            if not all(isinstance(node_id, str) and node_id for node_id in batch):
+                raise Invalid("GitHub returned feedback without a node ID.")
+            query = ("query ZavodFeedbackRepositories { nodes(ids: " + json.dumps(batch) + ") { "
+                     "... on RepositoryNode { repository { databaseId } } } }")
+            result = json.loads(self.github_api("graphql", "--include", "-f", f"query={query}",
+                                                timeout=pull_lookup_timeout(deadline)))
+            data = result.get("data") if isinstance(result, dict) else None
+            expected = [{"repository": {"databaseId": destination}}] * len(batch)
+            if not isinstance(data, dict) or result.get("errors") or data.get("nodes") != expected:
+                raise Invalid("Could not verify the repository for all PR comments. Refresh and retry.")
+
+    @staticmethod
+    def review_location(comment, item, revision):
+        # Keep GitHub's location in the attribution even if the draft cannot anchor it.
+        label = f" · {item['path']}"
+        end = item.get("line") or item.get("original_line")
+        start = item.get("start_line") if item.get("line") else item.get("original_start_line")
+        if end:
+            lines = f"{start}–{end}" if start and start != end else str(end)
+            label += f":{lines} {item.get('side') or ''}"
+        comment["source"]["label"] += label
+        if (item.get("subject_type") == "file" or not item.get("line") or item.get("position") is None
+                or item.get("commit_id") != revision or (start and item.get("start_side") != item.get("side"))):
+            return
+        comment.update(path=item["path"], side=item.get("side"), line=start or end, end_line=end)
+
+    def review_blobs(self, pull, base, comments):
+        # A published squash or a withdrawn delivery can have a different tree.
+        # Compare full blob IDs with the displayed patch, never just path and line.
+        run_git = guarded_local_git(env={"GIT_NO_LAZY_FETCH": "1"})
+        head = pull["revision"]
+        tip = pull.get("base_revision")
+        merge_base = None
+        if tip:
+            try:
+                bases = run_git(self.path, "merge-base", "--all", tip, head).splitlines()
+                if len(bases) == 1:
+                    merge_base = bases[0]
+            except Invalid:
+                pass  # The target tip may not be present locally. Only RIGHT can be verified.
+        try:
+            raw = run_git(self.path, "diff", "--raw", "--no-abbrev", "--no-ext-diff", "--no-renames", "-z",
+                          merge_base or base, head, "--", preserve_output=True)
+        except Invalid:
+            return  # Pruned publication. Keep the original locations as general feedback.
+        fields = iter(raw.split("\0")[:-1])
+        blobs = {}
+        for header, path in zip(fields, fields):
+            _, _, before, after, status = header.split()
+            blobs[path, "RIGHT"] = after
+            if merge_base and status in ("M", "D"):
+                blobs[path, "LEFT"] = before
+        for comment in comments:
+            if "path" in comment:
+                comment["blob"] = blobs.get((comment["path"], comment["side"]))
+
     def delivery_pulls(self, tasks, *, pin_errors=None):
         if not self.project or not tasks:
             return []
@@ -1040,7 +1290,7 @@ class Repository:
                     "databaseId " + " ".join(fields) + " } } } "
                     "fragment OverviewPull on PullRequest { number title state draft: isDraft author { login } "
                     "head: headRefName revision: headRefOid source: headRepository { nameWithOwner databaseId } "
-                    "base: baseRefName }"
+                    "base: baseRefName base_revision: baseRefOid }"
                 )
                 try:
                     data = json.loads(self.github_api(

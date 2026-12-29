@@ -66,6 +66,7 @@ function mockWorkspace(repositories, tasks = [], {
   const deletions = [];
   const submissions = [];
   const diffs = [];
+  const imports = [];
   const lineReviews = [];
   const codeReviews = [];
   const replies = [];
@@ -204,7 +205,7 @@ function mockWorkspace(repositories, tasks = [], {
       removeItem(key) { delete this[key]; },
     },
     window: browser, ...browser,
-    AbortController, URL, URLSearchParams, TextDecoder, crypto, performance,
+    AbortController, URL, URLSearchParams, TextDecoder, TextEncoder, crypto, performance,
     setTimeout(callback, delay) {
       const timer = {callback, delay};
       timers.push(timer);
@@ -220,8 +221,9 @@ function mockWorkspace(repositories, tasks = [], {
     },
     fetch(path, {body, signal, headers}) {
       requests.push(path);
-      if (path === "/api/task-diff") {
-        return new Promise(resolve => diffs.push({request: JSON.parse(body),
+      if (path === "/api/task-diff" || path === "/api/review-pr-comments") {
+        const calls = path === "/api/task-diff" ? diffs : imports;
+        return new Promise(resolve => calls.push({request: JSON.parse(body),
           finish: result => resolve(response(result)), reject: error => resolve(failure(error))}));
       }
       if (path === "/api/review-line" || path === "/api/review-code") {
@@ -406,7 +408,7 @@ function mockWorkspace(repositories, tasks = [], {
     }));
     await setImmediate();
   }
-  return {element, requests, views, drafts, edits, submissions, diffs, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
+  return {element, requests, views, drafts, edits, submissions, diffs, imports, replies, designDecisions, retries, configWrites, prorabWrites, scheduleChanges,
     lineReviews, codeReviews, clusterWrites, hostWrites, overviews, repositoryStatuses, checkoutStatuses, timers, skips, deletions,
     document, clickButton, submitForm, renderView, click, storage, restarts, location: browser.location, history: browser.history,
     followFragment: browser.followFragment};
@@ -2214,14 +2216,14 @@ test("Viewed marks expire when a complete comparison omits a file", async t => {
   }
 });
 
-async function reviewWorkspace({paths = ["one", "two"], ...options} = {}) {
+async function reviewWorkspace({paths = ["one", "two"], hosted = false, ...options} = {}) {
   const task = {id: 4, title: "Changes", repository: "/source", state: "active", base: "aaa", revision: "bbb", turns: []};
   const workspace = mockWorkspace([task.repository], [{...task, id: 3}, task], options);
   const {renderView, clickButton, diffs, element, history} = workspace;
   async function loadDiff() {
     const diff = paths.map(path =>
-      `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-old\n+new\n+next`).join("\n");
-    diffs.at(-1).finish({diff});
+      `diff --git a/${path} b/${path}\nindex ${"a".repeat(40)}..${"b".repeat(40)} 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-old\n+new\n+next`).join("\n");
+    diffs.at(-1).finish({diff, hosted});
     await setImmediate();
   }
   async function roundTrip() {
@@ -2250,6 +2252,216 @@ async function reviewWorkspace({paths = ["one", "two"], ...options} = {}) {
   await loadDiff();
   return {...workspace, task, loadDiff, roundTrip, open, type, through};
 }
+
+const prSource = {key: "github.com/1/7/inline/1", label: "#7 · @ana · one:1–2 RIGHT",
+  url: "https://github.com/team/project/pull/7#discussion_r1"};
+const commentPicker = {action: "import-comments"};
+const pull = {number: 7, title: "Handle <input>", revision: "bbb", repository_id: 1, host: "github.com"};
+const rightComment = {path: "one", side: "RIGHT", line: 1, end_line: 2, message: "PR <note>",
+  source: prSource, blob: "b".repeat(40)};
+
+test("import selects verified ranges, keeps edited sources across reloads and permits reimport after removal", async () => {
+  const {element, clickButton, submitForm, renderView, storage, imports, codeReviews} = await reviewWorkspace({hosted: true});
+  const fields = () => element("#fields").innerHTML;
+  const content = () => element("#content").innerHTML;
+  assert.match(content(), /Import PR comments/);
+  assert.equal(imports.length, 0);
+  await clickButton({reviewLine: "1"});
+  await submitForm({action: "review", message: "Handwritten", end_line: "2"});
+  await renderView();
+  await clickButton({editComment: "0"});
+  assert.match(fields(), /Handwritten/);
+  await submitForm({message: "  "});
+  assert.match(element("#form-error").textContent, /Enter a comment/);
+  await clickButton({action: "close"});
+  await clickButton({editComment: "0"});
+  await submitForm({message: "New local text"});
+  await renderView();
+  assert.match(content(), /one:1–2 · revision.*New local text/s);
+  await clickButton(commentPicker);
+  assert.deepEqual(imports[0].request, {task: 4, base: "aaa", revision: "bbb"});
+  const other = {...pull, number: 8};
+  imports[0].finish({pulls: [other, pull]});
+  await setImmediate();
+  assert.match(fields(), /#8.*#7 · Handle &lt;input&gt;/s);
+  element("#choose-pr").listeners.get("change")({target: {value: "1"}});
+  assert.deepEqual(imports[1].request.pull, pull);
+  const items = [rightComment, {side: "LEFT", blob: "a".repeat(40), end_line: 1},
+    {blob: "c".repeat(40)}, {end_line: 4}, {path: "missing"}, {blob: null}].map((changes, index) => ({
+      ...rightComment, ...changes, source: {...prSource, key: "source-" + index},
+    }));
+  imports[1].finish({pull, comments: items});
+  await setImmediate();
+  assert.match(fields(), /#7 · Handle &lt;input&gt;.*PR &lt;note&gt;/s);
+  assert.equal(fields().match(/Inline comment/g).length, 2);
+  assert.equal(fields().match(/General comment/g).length, 4);
+  await submitForm({"comment-0": "on", "comment-1": "on", "comment-2": "on"});
+  await renderView();
+  assert.match(content(), /4 pending.*one:1–2 · revision.*@ana.*one:1 · base.*General/s);
+  await clickButton({editComment: "1"});
+  assert.match(fields(), /@ana.*PR &lt;note&gt;/s);
+  await submitForm({message: "My revision"});
+  await renderView();
+  assert.equal(codeReviews.length, 0);
+
+  const next = await reviewWorkspace({hosted: true, storage});
+  await next.clickButton(commentPicker);
+  next.imports[0].finish({pull, comments: items});
+  await setImmediate();
+  assert.equal(next.element("#fields").innerHTML.match(/Already imported/g).length, 3);
+  await next.submitForm({"comment-0": "on"});
+  assert.match(next.element("#form-error").textContent, /Select at least/);
+  await next.clickButton({action: "close"});
+  await next.clickButton({removeComment: "2"});
+  await next.clickButton(commentPicker);
+  next.imports[1].finish({pull, comments: items});
+  await setImmediate();
+  assert.equal(next.element("#fields").innerHTML.match(/Already imported/g).length, 2);
+  await next.submitForm({"comment-1": "on"});
+  await next.renderView();
+  await next.clickButton({action: "review-code"});
+  await next.submitForm({decision: "changes", message: ""});
+  const [local, right, general, left] = next.codeReviews[0].comments;
+  assert.deepEqual(local, {path: "one", side: "revision", line: 1, end_line: 2, message: "New local text"});
+  assert.deepEqual(right, {...local, message: "My revision", source: items[0].source});
+  assert.deepEqual(general, {general: true, source: items[2].source, message: "PR <note>"});
+  assert.deepEqual(left, {path: "one", side: "base", line: 1, source: items[1].source, message: "PR <note>"});
+});
+
+test("PR picker retries failures, distinguishes empty states and ignores late or stale responses", async () => {
+  const local = await reviewWorkspace();
+  assert.doesNotMatch(local.element("#content").innerHTML, /Import PR comments/);
+  const {task, element, clickButton, renderView, submitForm, storage, imports} = await reviewWorkspace({hosted: true});
+  const fields = () => element("#fields").innerHTML;
+  const before = [...storage];
+  await clickButton(commentPicker);
+  imports[0].reject("GitHub <failed>");
+  await setImmediate();
+  assert.match(fields(), /GitHub &lt;failed&gt;.*Retry/s);
+  element("#retry-comments").listeners.get("click")();
+  imports[1].finish({pulls: []});
+  await setImmediate();
+  assert.match(fields(), /No matching open pull request/);
+  await clickButton({action: "close"});
+  await clickButton(commentPicker);
+  imports[2].finish({pull, comments: []});
+  await setImmediate();
+  assert.match(fields(), /No comments on this pull request/);
+  await clickButton({action: "close"});
+  await clickButton(commentPicker);
+  await clickButton({action: "close"});
+  await clickButton({reviewLine: "1"});
+  imports[3].finish({pull, comments: [rightComment]});
+  await setImmediate();
+  assert.match(fields(), /Add to pending review/);
+  assert.doesNotMatch(fields(), /PR &lt;note&gt;/);
+  await clickButton({action: "close"});
+  Object.assign(task, {state: "delivered", delivery_version: 12});
+  await renderView();
+  await clickButton(commentPicker);
+  task.delivery_version++;
+  await renderView();
+  imports[4].finish({pull, comments: [rightComment]});
+  await setImmediate();
+  assert.match(fields(), /review changed/);
+  assert.equal(element("#save").disabled, true);
+  await clickButton({action: "close"});
+  await clickButton(commentPicker);
+  imports[5].finish({pull, comments: [rightComment]});
+  await setImmediate();
+  task.delivery_version++;
+  await renderView();
+  await submitForm({"comment-0": "on"});
+  assert.match(element("#form-error").textContent, /review changed/);
+  assert.deepEqual([...storage], before);
+});
+
+test("select all imports new feedback only and ranges cannot cross a hunk boundary", async () => {
+  const {task, clickButton, submitForm, renderView, imports, diffs, element, codeReviews} =
+    await reviewWorkspace({hosted: true});
+  task.revision = "ccc";
+  await renderView();
+  diffs.at(-1).finish({hosted: true, line_counts: {[rightComment.blob]: 10}, diff: `diff --git a/one b/one
+index ${"a".repeat(40)}..${"b".repeat(40)} 100644
+--- a/one
++++ b/one
+@@ -1 +1 @@
+-old
++new
+@@ -10 +10 @@
+-was
++now`});
+  await setImmediate();
+  await clickButton({expandGap: "0", direction: "down"});
+  diffs.at(-1).finish({lines: Array.from({length: 8}, (_, index) => String(index + 2))});
+  await setImmediate();
+  const comments = [{...rightComment, end_line: 10}, {...rightComment, line: 10, end_line: 10,
+    source: {...prSource, key: "other"}},
+    {...rightComment, line: 2, end_line: 9, source: {...prSource, key: "expanded-right"}},
+    {...rightComment, line: 2, end_line: 9, side: "LEFT", blob: "a".repeat(40),
+      source: {...prSource, key: "expanded-left"}}];
+  const boxes = comments.map(() => ({checked: false}));
+  const fields = element("#fields");
+  fields.querySelectorAll = selector => {
+    assert.equal(selector, 'input[name^="comment-"]:enabled');
+    return boxes;
+  };
+  await clickButton(commentPicker);
+  imports[0].finish({pull, comments});
+  await setImmediate();
+  const select = element("#select-comments");
+  select.checked = true;
+  select.listeners.get("change")();
+  assert.ok(boxes.every(box => box.checked));
+  await submitForm(Object.fromEntries(boxes.map((box, index) => [`comment-${index}`, box.checked])));
+  await renderView();
+  await clickButton({action: "review-code"});
+  await submitForm({decision: "approve", message: ""});
+  const [range, single, right, left] = codeReviews[0].comments;
+  assert.equal(range.general, true);
+  assert.equal(single.line, 10);
+  assert.deepEqual([right.side, right.line, right.end_line], ["revision", 2, 9]);
+  assert.deepEqual([left.side, left.line, left.end_line], ["base", 2, 9]);
+});
+
+test("editing cannot overwrite a replaced draft and an oversized UTF-8 review leaves comments intact", async () => {
+  const first = await reviewWorkspace();
+  await first.clickButton({reviewLine: "1"});
+  await first.submitForm({action: "review", message: "First"});
+  await first.renderView();
+  await first.clickButton({editComment: "0"});
+  const next = await reviewWorkspace({storage: first.storage});
+  await next.clickButton({editComment: "0"});
+  await next.submitForm({message: "Another edit"});
+  await first.submitForm({message: "Stale edit"});
+  assert.match(first.element("#form-error").textContent, /review changed/);
+  await next.renderView();
+  await next.clickButton({action: "review-code"});
+  await next.submitForm({decision: "approve", message: "é".repeat(524288)});
+  assert.match(next.element("#form-error").textContent, /1 MiB.*remove/s);
+  assert.equal(next.codeReviews.length, 0);
+  await next.submitForm({decision: "approve", message: "Shorter"});
+  assert.equal(next.codeReviews[0].comments[0].message, "Another edit");
+});
+
+test("a late review submission retains a different pending draft at the same target", async () => {
+  let resolve;
+  const reviewGate = new Promise(finish => { resolve = finish; });
+  const first = await reviewWorkspace({reviewGate});
+  await first.clickButton({reviewLine: "1"});
+  await first.submitForm({action: "review", message: "Submitted text"});
+  await first.renderView();
+  await first.clickButton({action: "review-code"});
+  const pending = first.submitForm({decision: "approve", message: ""});
+  const next = await reviewWorkspace({storage: first.storage});
+  await next.clickButton({editComment: "0"});
+  await next.submitForm({message: "Keep pending"});
+  resolve();
+  await pending;
+  await next.renderView();
+  assert.equal(first.codeReviews[0].comments[0].message, "Submitted text");
+  assert.match(next.element("#content").innerHTML, /Keep pending/);
+});
 
 test("bookmarked review editors survive Back and Forward with fresh documents in the same tab", async () => {
   const browser = browserHistory("http://localhost/?task=4&tab=overview");

@@ -743,10 +743,11 @@ function sourceRow(panel, before, after, kind, left, right, hunkLines, source) {
   let position;
   if (path && path !== "/dev/null") {
     const lines = hunkLines[side];
-    const location = {path, side, line: number, lines, offset: lines.length - 1};
+    const location = {path, side, line: number, blob: hunkLines.blobs[side], lines, offset: lines.length - 1};
     // Context defaults to the revision, but can also bound a range of removed lines.
     if (kind === "context" && before && before !== "/dev/null") {
-      location.base = {path: before, side: "base", line: left, lines: hunkLines.base, offset: hunkLines.base.length - 1};
+      location.base = {path: before, side: "base", line: left, blob: hunkLines.blobs.base,
+        lines: hunkLines.base, offset: hunkLines.base.length - 1};
     }
     position = panel.locations.push(location) - 1;
     control = `<button type="button" data-review-line="${position}" aria-label="Review ${side} line ${number}"
@@ -765,13 +766,13 @@ function diffFile(lines, panel, lineCounts, clipped) {
   let oldLine;
   let newLine;
   let hunkLines;
+  let blobs = {};
   const rows = [];
   let hunkStart;
-  let blob;
   function addGap(end, trailing = false) {
     const right = newLine ?? 1;
-    if (!lineCounts?.[blob] || end <= right) return;
-    const gap = {id: panel.gaps.length, blob, before, after, left: oldLine ?? 1, right, count: end - right,
+    if (!lineCounts?.[blobs.revision] || end <= right) return;
+    const gap = {id: panel.gaps.length, blobs, before, after, left: oldLine ?? 1, right, count: end - right,
       up: !trailing, down: Boolean(hunkLines), rows};
     panel.gaps.push(gap);
     rows.push(gap);
@@ -798,7 +799,7 @@ function diffFile(lines, panel, lineCounts, clipped) {
       addGap(next);
       oldLine = Number(hunk[1]) + (hunk[2] === "0" ? 1 : 0);
       newLine = next;
-      hunkLines = {base: [], revision: []};
+      hunkLines = {base: [], revision: [], blobs};
       hunkStart = rows.length;
       rows.push(`<div class="hunk">${escapeHTML(line)}</div>`);
       continue;
@@ -806,7 +807,8 @@ function diffFile(lines, panel, lineCounts, clipped) {
     if (oldLine === undefined) {
       // Git's full index identifies both blobs, including binary changes. Keep paths and modes too.
       metadata.push(line);
-      if (line.startsWith("index ")) blob = line.match(/^index [a-f0-9]+\.\.([a-f0-9]+)/)?.[1];
+      const index = line.match(/^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: |$)/);
+      if (index) blobs = {base: index[1], revision: index[2]};
       if (line.startsWith("--- ")) before = diffPath(line);
       else if (line.startsWith("+++ ")) after = diffPath(line);
       else if (line.startsWith("rename from ")) before = line.slice(12);
@@ -837,7 +839,7 @@ function diffFile(lines, panel, lineCounts, clipped) {
     else rows.push(meta);
   }
   finishHunk();
-  if (hunkLines && !clipped) addGap(lineCounts?.[blob] + 1, true);
+  if (hunkLines && !clipped) addGap(lineCounts?.[blobs.revision] + 1, true);
   const fallback = header.replace(/^diff --git a\/(.*) b\/\1$/, "$1");
   file.name = after && after !== "/dev/null" ? after : before || fallback;
   if (before && after && before !== after && before !== "/dev/null" && after !== "/dev/null") {
@@ -882,7 +884,7 @@ async function expandGap(panel, gap, direction) {
   if (gap.loading || !gap.count) return;
   const count = Math.min(contextStep, gap.count);
   const offset = direction === "up" ? gap.count - count : 0;
-  const context = {blob: gap.blob, start: gap.right + offset, count};
+  const context = {blob: gap.blobs.revision, start: gap.right + offset, count};
   const selector = `#diff-gap-${gap.id}`;
   gap.loading = true;
   gap.error = "";
@@ -904,7 +906,7 @@ async function expandGap(panel, gap, direction) {
     if (target) target.outerHTML = diffSeparator(gap);
     return;
   }
-  const hunk = {base: [], revision: []};
+  const hunk = {base: [], revision: [], blobs: gap.blobs};
   const highlighted = highlightLines(gap.after, lines);
   const added = lines.map((source, index) => {
     const row = sourceRow(panel, gap.before, gap.after, "context", gap.left + offset + index,
@@ -1131,7 +1133,7 @@ function comparisonKey({id, repository, base, revision}) {
 function committedChanges(task) {
   const {id, repository, base, revision} = task;
   const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
-  if (!base || !revision || base === revision) {
+  if (!base || !revision || (base === revision && !reviewTarget(task))) {
     taskDiff = null;
     if (base && base === revision) forgetAbsentViewedFiles(viewPrefix, []);
     return '<p class="hint">No committed changes yet.</p>';
@@ -1146,6 +1148,7 @@ function committedChanges(task) {
     api("task-diff", {task: id, base, revision, structured: true})
       .then(result => {
         if (taskDiff !== panel) return;
+        panel.hosted = result.hosted;
         prepareDiff(result, panel);
         panel.html = null;
       })
@@ -1191,13 +1194,26 @@ function reviewDraft(task) {
   return {key, target, stale, comments: saved?.comments ?? []};
 }
 
-function reviewComments(comments, removable) {
-  return comments.map(({path, side, line, end_line, message}, index) => {
+function commentActions(index, editable = true) {
+  return `<span>${editable ? `<button type="button" data-edit-comment="${index}">Edit</button>` : ""}
+    <button type="button" data-remove-comment="${index}">Remove</button></span>`;
+}
+
+function commentSource(source) {
+  if (!source) return "";
+  const label = escapeHTML(source.label);
+  if (!source.url.startsWith("https://")) return label;
+  return `<a class="meta" target="_blank" rel="noopener noreferrer" href="${escapeHTML(source.url)}">${label}</a>`;
+}
+
+function reviewComments(comments, removable, editable = true) {
+  return comments.map(({path, side, line, end_line, message, general, source}, index) => {
     const range = end_line ? `${line}–${end_line}` : line;
+    const location = general ? "General" : `${path}:${range} · ${side}`;
     return `<article class="entry"><div class="item-head">
-      <strong class="mono">${escapeHTML(path)}:${escapeHTML(range)} · ${escapeHTML(side)}</strong>
-      ${removable ? `<button type="button" data-remove-comment="${index}">Remove</button>` : ""}
-      </div><p class="prose">${escapeHTML(message)}</p></article>`;
+      <strong class="mono">${escapeHTML(location)}</strong>
+      ${removable ? commentActions(index, editable) : ""}
+      </div>${commentSource(source)}<p class="prose">${escapeHTML(message)}</p></article>`;
   }).join("");
 }
 
@@ -1216,6 +1232,7 @@ function paintReviewNotes(task) {
   for (const note of document.querySelectorAll(".review-note")) note.remove();
   if (stale) return;
   for (const [index, comment] of comments.entries()) {
+    if (comment.general) continue;
     const {path, side, line, end_line: end, message} = comment;
     const position = taskDiff.locations.findIndex(location => {
       const source = side === "base" && location.base ? location.base : location;
@@ -1226,7 +1243,7 @@ function paintReviewNotes(task) {
     const range = end ? `${line}–${end}` : line;
     row?.insertAdjacentHTML("beforeend", `<aside class="review-note">
       <div class="item-head"><strong>Pending · ${escapeHTML(side)} ${escapeHTML(range)}</strong>
-        <button type="button" data-remove-comment="${index}">Remove</button></div>
+        ${commentActions(index)}</div>${commentSource(comment.source)}
       <p class="prose">${escapeHTML(message)}</p></aside>`);
   }
 }
@@ -1237,9 +1254,10 @@ function reviewControls(task) {
   if (stale) return `<details class="review-popover" id="pending-review" data-popup>
     <summary class="error">${comments.length} outdated</summary>
     <div><p>These pending comments belong to an earlier review. Remove them before starting another.</p>
-    ${reviewComments(comments, true)}</div></details>`;
+    ${reviewComments(comments, true, false)}</div></details>`;
   if (!target) return "";
   return `<button type="button" class="primary" data-action="review-code" aria-label="Submit review (${comments.length})">Submit review</button>
+    ${taskDiff?.hosted ? action("import-comments", "Import PR comments") : ""}
     ${comments.length ? `<details class="review-popover" id="pending-review" data-popup>
       <summary>${comments.length} pending</summary>
       <div><h3>Pending in this tab</h3>${reviewComments(comments, true)}</div></details>` : ""}`;
@@ -3400,9 +3418,141 @@ function startReviewSelection(event) {
   update(event);
 }
 
+function currentDraft({key, target}) {
+  if (page !== "tasks" || taskRoute?.tab !== "code_review" || taskRoute.id !== target.task ||
+      !view.detail || reviewKey(view.detail) !== key || pendingReviews.has(key)) return null;
+  const draft = reviewDraft(view.detail);
+  return !draft.stale && sameReview(target, draft.target) ? draft : null;
+}
+
+function saveComments(draft, comments) {
+  const {key, target} = draft;
+  const current = currentDraft(draft);
+  if (!current || JSON.stringify(current.comments) !== JSON.stringify(draft.comments)) {
+    throw new Error("The review changed. Reopen the current diff.");
+  }
+  try {
+    sessionStorage.setItem(key, JSON.stringify({...target, comments}));
+  } catch {
+    throw new Error("Not enough storage in this tab. Try fewer or shorter comments.");
+  }
+}
+
+function editComment(index) {
+  const draft = reviewDraft(view.detail);
+  const comment = draft.comments[index];
+  if (!draft.target || draft.stale || !comment || pendingReviews.has(draft.key)) return;
+  modal("Edit pending comment", commentSource(comment.source) + field("message", "Comment", comment.message, "textarea", true),
+    "Save", form => {
+      const message = form.get("message").trim();
+      if (!message) throw new Error("Enter a comment.");
+      const comments = draft.comments.slice();
+      comments[index] = {...comment, message};
+      saveComments(draft, comments);
+    });
+  $("#fields textarea").focus();
+}
+
+function importedComment({source, message, path, side, line, end_line, blob}, locations) {
+  const general = {general: true, source, message};
+  if (!blob || !["LEFT", "RIGHT"].includes(side) || !Number.isSafeInteger(line) ||
+      !Number.isSafeInteger(end_line) || line < 1 || end_line < line) return general;
+  const target = side === "LEFT" ? "base" : "revision";
+  // A location's lines contain only its side of this hunk, including context.
+  const verified = locations.some(row => {
+    const start = target === "base" && row.base ? row.base : row;
+    return start.path === path && start.side === target && start.blob === blob && start.line === line &&
+      start.offset + end_line - line < start.lines.length;
+  });
+  if (!verified) return general;
+  const comment = {source, message, path, side: target, line};
+  if (end_line > line) comment.end_line = end_line;
+  return comment;
+}
+
+function importComments() {
+  const draft = reviewDraft(view.detail);
+  const panel = taskDiff;
+  if (!panel?.hosted || !draft.target || draft.stale || pendingReviews.has(draft.key)) return;
+  const existing = new Set(draft.comments.map(comment => comment.source?.key));
+  let choices = [];
+  function add(form) {
+    const selected = choices.filter((comment, index) =>
+      !existing.has(comment.source.key) && form.has(`comment-${index}`));
+    if (!selected.length) throw new Error("Select at least one new comment.");
+    saveComments(draft, [...draft.comments, ...selected]);
+  }
+  modal("Import PR comments", "", "Add to pending review", add);
+  const fields = $("#fields");
+  const save = $("#save");
+  async function load(pull) {
+    save.disabled = true;
+    fields.innerHTML = '<p role="status">Loading GitHub comments…</p>';
+    let result;
+    let failure;
+    try {
+      result = await api("review-pr-comments", {...draft.target, pull});
+    } catch (error) {
+      failure = error;
+    }
+    if (!$("#dialog").open || submitEditor !== add) return;
+    if (taskDiff !== panel || !currentDraft(draft)) {
+      fields.innerHTML = '<p role="alert">The review changed. Reopen the current diff.</p>';
+      return;
+    }
+    if (failure) {
+      fields.innerHTML = `<p class="error" role="alert">${escapeHTML(failure.message)}</p>
+        <button type="button" id="retry-comments">Retry</button>`;
+      $("#retry-comments").addEventListener("click", () => load());
+      return;
+    }
+    if (result.pulls) {
+      if (!result.pulls.length) {
+        fields.innerHTML = "<p>No matching open pull request.</p>";
+        return;
+      }
+      fields.innerHTML = `<label>Pull request<select id="choose-pr">
+        <option value="" disabled selected>Choose an open pull request…</option>
+        ${result.pulls.map(({number, title}, index) =>
+          `<option value="${index}">#${escapeHTML(number)} · ${escapeHTML(title)}</option>`).join("")}</select></label>`;
+      $("#choose-pr").addEventListener("change", event => load(result.pulls[event.target.value]));
+      return;
+    }
+    const heading = `<h3 class="prose">#${escapeHTML(result.pull.number)} · ${escapeHTML(result.pull.title)}</h3>`;
+    choices = result.comments.map(item => importedComment(item, panel.locations));
+    if (!choices.length) {
+      fields.innerHTML = heading + "<p>No comments on this pull request.</p>";
+      return;
+    }
+    const available = choices.some(comment => !existing.has(comment.source.key));
+    fields.innerHTML = heading + `<label class="check"><input type="checkbox" id="select-comments"
+      ${available ? "" : "disabled"}>Select all new comments</label><div class="pr-comments">` +
+      choices.map(({source, message, general}, index) => {
+        const imported = existing.has(source.key);
+        const type = general ? "General comment" : "Inline comment";
+        return `<article class="entry">${commentSource(source)}
+          <label class="check"><input type="checkbox" name="comment-${index}" ${imported ? "disabled" : ""}>
+            ${imported ? "Already imported" : type}</label>
+          <p class="prose">${escapeHTML(message)}</p></article>`;
+      }).join("") + "</div>";
+    save.disabled = !available;
+    const all = $("#select-comments");
+    const boxes = [...fields.querySelectorAll('input[name^="comment-"]:enabled')];
+    all.addEventListener("change", () => {
+      for (const box of boxes) box.checked = all.checked;
+    });
+    $(".pr-comments").addEventListener("change", () => {
+      all.checked = boxes.every(box => box.checked);
+      all.indeterminate = !all.checked && boxes.some(box => box.checked);
+    });
+  }
+  load();
+}
+
 function reviewLine({path, side, line, lines, offset}, through = line, button) {
   const {id, base, revision} = view.detail;
-  const {key, target, stale} = reviewDraft(view.detail);
+  const draft = reviewDraft(view.detail);
+  const {key, target, stale} = draft;
   const canAdd = target && !stale && !pendingReviews.has(key);
   const repository = selectedRepository;
   const active = view.detail.state === "active";
@@ -3428,11 +3578,8 @@ function reviewLine({path, side, line, lines, offset}, through = line, button) {
     if (!validEnd(end)) throw new Error("Choose a line in this hunk.");
     if (end > line) comment.end_line = end;
     if (action === "review") {
-      if (!canAdd || !view.detail || key !== reviewKey(view.detail) || !sameReview(target, reviewTarget(view.detail))) {
-        throw new Error("The review changed. Reopen the current diff.");
-      }
-      const {comments} = reviewDraft(view.detail);
-      sessionStorage.setItem(key, JSON.stringify({...target, comments: [...comments, comment]}));
+      if (!canAdd) throw new Error("The review changed. Reopen the current diff.");
+      saveComments(draft, [...draft.comments, comment]);
       return;
     }
     await api("review-line", {task: id, base, revision, ...comment, action});
@@ -3476,11 +3623,17 @@ function submitReview() {
     </fieldset>`;
   const messageKey = JSON.stringify([key, target.base, target.revision, reviewEditorVersion(target)]);
   reviewModal(messageKey, "Submit code review", fields, "Submit review", async (form, submitter, isCurrent) => {
+    const request = {...target, comments, ...Object.fromEntries(form)};
+    if (new TextEncoder().encode(JSON.stringify(request)).length > 1024 * 1024) {
+      throw new Error("Review exceeds 1 MiB. Shorten the summary or remove some pending comments and try again.");
+    }
     pendingReviews.add(key);
     try {
-      await api("review-code", {...target, comments, ...Object.fromEntries(form)});
+      await api("review-code", request);
       const saved = JSON.parse(sessionStorage.getItem(key));
-      if (saved && sameReview(saved, target)) sessionStorage.removeItem(key);
+      if (saved && sameReview(saved, target) && JSON.stringify(saved.comments) === JSON.stringify(comments)) {
+        sessionStorage.removeItem(key);
+      }
       if (isCurrent()) selectTasks(repository, target.task, "activity");
     } finally {
       pendingReviews.delete(key);
@@ -3979,6 +4132,7 @@ function handleAction(id) {
     return paint();
   }
   if (id === "review-code") return submitReview();
+  if (id === "import-comments") return importComments();
   if (id === "close") {
     discardReviewMessage(reviewMessageKey);
     return $("#dialog").close();
@@ -4267,6 +4421,7 @@ document.addEventListener("click", async event => {
     else if (data.jumpFile !== undefined) jumpToFile(data.jumpFile);
     else if (data.expandGap !== undefined) expandGap(taskDiff, taskDiff.gaps[data.expandGap], data.direction);
     else if (data.reviewLine !== undefined) reviewLine(taskDiff.locations[data.reviewLine], undefined, control);
+    else if (data.editComment !== undefined) editComment(Number(data.editComment));
     else if (data.removeComment !== undefined) {
       const key = reviewKey(view.detail);
       if (pendingReviews.has(key)) return;
