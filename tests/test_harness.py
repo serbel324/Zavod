@@ -7663,6 +7663,15 @@ signal.pause()
     def test_overview_keeps_unpinned_current_original_release_pull_after_task_merges(self):
         self.check_overview_keeps_unpinned_release_pull_after_task_merges(original_target=True)
 
+    def approve_reworked_revision(self, task_id, revision):
+        with self.store.db:
+            queued, = self.store.rows("SELECT id FROM jobs WHERE task=? AND stage='code_review' AND status='queued'",
+                                      task_id)
+            review = self.store.claim(1)
+            self.assertEqual((review["id"], review["revision"]), (queued["id"], revision))
+            self.store.finish(review, dict(action="approve", message="Approved"), revision)
+        self.assertEqual(self.store.task(task_id)["state"], "delivered")
+
     def test_overview_keeps_unpinned_release_pull_during_conflict_rework(self):
         task = self.submit("Keep the release PR visible during rework")
         self.service.start()
@@ -7714,11 +7723,7 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], before["pulls"])
 
             git(self.repo, "update-ref", f"refs/heads/{head}", reworked, approved)
-            review, = self.store.rows("SELECT id FROM jobs WHERE task=? AND stage='code_review' AND status='queued'",
-                                      task["id"])
-            with self.store.db:
-                self.store.finish(self.store.job(review["id"]), dict(action="approve", message="Approved"), reworked)
-            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.approve_reworked_revision(task["id"], reworked)
             after_approval = self.cmd("repository-status", repo="source")["pulls"]
             self.assertEqual(after_approval, before["pulls"])
             _, release = after_approval
@@ -8223,11 +8228,7 @@ signal.pause()
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
 
             git(self.repo, "update-ref", f"refs/heads/{head}", reworked, approved)
-            review, = self.store.rows("SELECT id FROM jobs WHERE task=? AND stage='code_review' AND status='queued'",
-                                      task["id"])
-            with self.store.db:
-                self.store.finish(self.store.job(review["id"]), dict(action="approve", message="Approved"), reworked)
-            self.assertEqual(self.store.task(task["id"])["state"], "delivered")
+            self.approve_reworked_revision(task["id"], reworked)
             self.assertEqual(self.cmd("repository-status", repo="source")["pulls"], [before])
 
             expected_after_advance = []
