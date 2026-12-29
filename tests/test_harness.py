@@ -32,11 +32,12 @@ from zavod.runner import Control, Runner, prompt, reported_model_settings
 from zavod.server import Handler
 from zavod.service import Service
 from zavod.store import DraftConflict, Store
-from zavod.workspace import Workspace, alternate_task_branch, git, registered_worktree
+from zavod.workspace import Workspace, alternate_task_branch, apfs_identity, git, pinned_directory, registered_worktree
 
 
 FAKE = str(Path(__file__).with_name("fake_codex.py").resolve())
 QUERY_OVERVIEW_PULLS = Repository.query_overview_pulls
+APFS_IDENTITY = ("1234567890abcdef" * 2, 1_700_000_000_123_456_789)
 
 
 def fixture_overview_pulls(repository, heads, numbers, deadline):
@@ -1725,6 +1726,180 @@ class Harness(unittest.TestCase):
         self.assertFalse(self.ws.task_worktree(task).exists())
         registrations = git(self.repo, "worktree", "list", "--porcelain").splitlines()
         self.assertNotIn(f"branch refs/heads/{task['branch']}", registrations)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin filesystem attributes")
+    def test_apfs_identity_survives_rename(self):
+        # Determine support independently so a broken decoder cannot skip the test.
+        device = subprocess.check_output(["df", "-P", self.root], text=True).splitlines()[-1].split()[0]
+        mounts = subprocess.check_output(["/sbin/mount"], text=True).splitlines()
+        mount, = (line for line in mounts if line.startswith(device + " on "))
+        options = mount.rsplit(" (", 1)[1].rstrip(")").split(", ")
+        if options[0] != "apfs" or "local" not in options:
+            self.skipTest("Temporary directory is not on local APFS")
+        path = self.root / "directory"
+        path.mkdir()
+        with pinned_directory(path) as directory:
+            uuid, created_ns = apfs_identity(directory)
+        self.assertRegex(uuid, "^[0-9a-f]{32}$")
+        self.assertNotEqual(int(uuid, 16), 0)
+        self.assertAlmostEqual(created_ns / 1_000_000_000, path.stat().st_birthtime, places=5)
+        moved = path.rename(self.root / "renamed")
+        with pinned_directory(moved) as directory:
+            self.assertEqual(apfs_identity(directory), (uuid, created_ns))
+
+    @patch("zavod.workspace.apfs_identity", return_value=APFS_IDENTITY)
+    def test_apfs_renumbering_across_restart_cleanup_and_restoration(self, identity):
+        task = self.start_paused_author()
+        self.cmd("halt")
+        self.wait(lambda: not self.service.active)
+        self.close_store()
+        path = self.ws.task_worktree(task)
+        record = self.ws.worktree_record(task)
+        fields = json.loads(record.read_text())
+        self.assertEqual((fields["volume_uuid"], fields["created_ns"]), APFS_IDENTITY)
+        fields["device"] += 1  # Only the persisted device changed relative to the live mount.
+        record.write_text(json.dumps(fields))
+        self.ws = Workspace(self.ws.state)
+        self.open_store()
+        self.service.start()
+        self.cmd("resume")
+        self.wait_idle()
+        self.assertEqual(git(path, "show", "HEAD:partial"), "saved")
+        self.assertEqual(json.loads(record.read_text()), fields)
+
+        git(self.repo, "merge", "--no-edit", task["branch"])
+        identity.return_value = ("f" * 32, fields["created_ns"])
+        with self.assertLogs("zavod.service", level="WARNING"):
+            self.cmd("repository-status", repo="source")
+            kept = self.cmd("cleanup-worktree", task=task["id"])
+        self.assertEqual(kept["outcome"], "kept")
+        self.assertIn("APFS", kept["reason"])
+        self.assertEqual((path / "partial").read_text(), "saved")
+        identity.return_value = APFS_IDENTITY
+
+        def late_save(checkout, base, **kwargs):
+            result = check_merge_checkout(checkout, base, **kwargs)
+            if checkout != path:
+                (checkout / "partial").write_text("late edit")
+            return result
+
+        with (patch("zavod.repositories.check_merge_checkout", late_save),
+              self.assertLogs("zavod.service", level="WARNING")):
+            self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "kept")
+        self.assertEqual((path / "partial").read_text(), "late edit")
+        self.assertEqual(registered_worktree(Path(fields["registration"])), path)
+        self.assertEqual(json.loads(record.read_text()), fields)
+        git(path, "restore", "partial")
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "removed")
+        self.assertFalse(path.exists())
+        self.assertFalse(Path(fields["registration"]).exists())
+        self.assertEqual(self.cmd("cleanup-worktree", task=task["id"])["outcome"], "absent")
+
+    def prepare_owned_worktree(self, identity):
+        task = self.submit("Verify ownership")
+        job = dict(stage="implement", revision=task["revision"], merge_target=None)
+        with patch("zavod.workspace.apfs_identity", return_value=identity):
+            path = self.ws.prepare(task, job, git)
+        (path / "notes").write_text("private")
+        return task, path, self.ws.worktree_record(task)
+
+    def test_apfs_rejects_missing_or_changed_identity_even_on_same_device(self):
+        task, path, record = self.prepare_owned_worktree(APFS_IDENTITY)
+        original = json.loads(record.read_text())
+        uuid, created_ns = APFS_IDENTITY
+        partial = original.copy()
+        del partial["created_ns"]
+        for fields, identity in (
+            (original, None), (original, ("f" * 32, created_ns)), (original, (uuid, created_ns + 1)),
+            (dict(original, inode=original["inode"] + 1), APFS_IDENTITY), (partial, APFS_IDENTITY),
+            (dict(original, volume_uuid=None, created_ns=None), APFS_IDENTITY),
+            (dict(original, created_ns=float(created_ns)), APFS_IDENTITY),
+        ):
+            with (self.subTest(fields=fields, identity=identity),
+                  patch("zavod.workspace.apfs_identity", return_value=identity)):
+                record.write_text(json.dumps(fields))
+                with self.assertRaises(Invalid) as failure:
+                    self.ws.worktree_owner(task, path, git)
+                self.assertIn(str(path), str(failure.exception))
+                self.assertIn("git worktree list --porcelain", str(failure.exception))
+                self.assertEqual(json.loads(record.read_text()), fields)
+                self.assertEqual((path / "notes").read_text(), "private")
+
+    def test_apfs_renumbering_still_requires_git_ownership(self):
+        task, path, record = self.prepare_owned_worktree(APFS_IDENTITY)
+        fields = json.loads(record.read_text())
+        fields["device"] += 1
+        record.write_text(json.dumps(fields))
+        registration = Path(fields["registration"])
+        for name, value in (("locked", "private"), ("zavod-owner", "other"), ("gitdir", str(self.root / "other/.git"))):
+            with self.subTest(name=name), patch("zavod.workspace.apfs_identity", return_value=APFS_IDENTITY):
+                evidence = registration / name
+                original = evidence.read_bytes() if evidence.exists() else None
+                evidence.write_text(value)
+                with self.assertRaises(Invalid):
+                    self.ws.worktree_owner(task, path, git)
+                self.assertEqual(evidence.read_text(), value)
+                self.assertEqual(json.loads(record.read_text()), fields)
+                self.assertEqual((path / "notes").read_text(), "private")
+                if original is None:
+                    evidence.unlink()
+                else:
+                    evidence.write_bytes(original)
+
+    def test_apfs_upgrade_requires_strict_legacy_match_and_preserves_token(self):
+        task, path, record = self.prepare_owned_worktree(None)
+        original = json.loads(record.read_text())
+        self.assertEqual(set(original), {"device", "inode", "registration", "token"})
+        registration = Path(original["registration"])
+        marker = registration / "zavod-owner"
+        record.write_text(json.dumps(dict(original, device=original["device"] + 1)))
+        mismatched = record.read_bytes()
+        for identity in (None, APFS_IDENTITY):
+            with patch("zavod.workspace.apfs_identity", return_value=identity), self.assertRaises(Invalid):
+                self.ws.worktree_owner(task, path, git)
+            self.assertEqual(record.read_bytes(), mismatched)
+        record.write_text(json.dumps(original))
+        with patch("zavod.workspace.apfs_identity", return_value=APFS_IDENTITY):
+            marker.write_text("another owner")
+            with self.assertRaises(Invalid):
+                self.ws.worktree_owner(task, path, git)
+            self.assertEqual(json.loads(record.read_text()), original)
+            marker.write_text(original["token"])
+            self.ws.worktree_owner(task, path, git)
+        self.assertEqual(json.loads(record.read_text()), dict(original, volume_uuid=APFS_IDENTITY[0],
+                                                              created_ns=APFS_IDENTITY[1]))
+        self.assertEqual(marker.read_text(), original["token"])
+        self.assertEqual((path / "notes").read_text(), "private")
+
+    def test_apfs_upgrade_rechecks_pinned_checkout_and_record_before_publication(self):
+        task, path, record = self.prepare_owned_worktree(None)
+        original = record.read_bytes()
+        registration = Path(json.loads(original)["registration"])
+        saved = self.root / "saved"
+
+        def replace_checkout(directory):
+            if (registration / "locked").exists():
+                path.rename(saved)
+                shutil.copytree(saved, path)
+            return APFS_IDENTITY
+
+        with patch("zavod.workspace.apfs_identity", replace_checkout), self.assertRaises(Invalid):
+            self.ws.worktree_owner(task, path, git)
+        self.assertEqual(record.read_bytes(), original)
+        self.assertEqual((saved / "notes").read_text(), "private")
+        path.rename(self.root / "replacement")
+        saved.rename(path)
+        changed = json.dumps(dict(json.loads(original), token="a" * 32))
+
+        def replace_record(directory):
+            if (registration / "locked").exists():
+                record.write_text(changed)
+            return APFS_IDENTITY
+
+        with patch("zavod.workspace.apfs_identity", replace_record), self.assertRaises(Invalid):
+            self.ws.worktree_owner(task, path, git)
+        self.assertEqual(record.read_text(), changed)
+        self.assertFalse((registration / "locked").exists())
 
     def test_retry_merged_cleanup_preserves_old_bytecode_until_cleared(self):
         self.add_python_module()
