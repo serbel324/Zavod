@@ -95,7 +95,7 @@ async function exercise(markup, width, eol = "\n") {
     check(control && !control.disabled, `Expected an available control ${selector}`);
     control.click();
   }
-  const discussionTab = '.tabs [data-tab="discussion"]';
+  const activityTab = '.tabs [data-tab="activity"]';
   const toggle = '[data-action="toggle-discussion"]';
   const reply = () => visible("[data-reply-task] textarea, [data-reply-task] input");
 
@@ -229,6 +229,9 @@ async function exercise(markup, width, eol = "\n") {
   checkSourceCopy();
   click(".review-note [data-remove-comment]");
   check(!visible(".review-note") && !visible("#pending-review"), "Removing a comment left a stale note");
+  click("#review-context > summary");
+  click("#review-context [data-all-activity]");
+  check(visible(".activity") && doc.activeElement === visible(activityTab), "Review context did not open Activity");
   click('[data-tab="overview"]');
 
   if (width === 1024) {
@@ -236,9 +239,9 @@ async function exercise(markup, width, eol = "\n") {
     const overview = visible('[data-tab="overview"]');
     check(panel && panel.getBoundingClientRect().left >= overview.getBoundingClientRect().right,
       "Discussion should appear beside the task");
-    check(!visible(discussionTab), "Open discussion panel should replace its tab");
+    check(visible(activityTab), "Activity should be available beside the discussion panel");
     click(toggle);
-    check(!visible(".discussion-panel") && visible(discussionTab), "Hiding the panel should restore the tab");
+    check(!visible(".discussion-panel") && visible(activityTab), "Activity should remain available with the panel hidden");
     click(toggle);
     check(visible(".discussion-panel") && reply(), "Reopened panel should offer an inline reply");
     const draft = "Unsent reply";
@@ -257,6 +260,10 @@ async function exercise(markup, width, eol = "\n") {
     click('[data-action="next-task"]');
     await refresh(11);
     check(reply()?.value === draft, "Returning to the task lost the draft");
+    click('.panel-title [data-action="open-discussion"]');
+    check(doc.activeElement === visible(activityTab) && !visible(".discussion-panel"), "Panel heading did not open Activity");
+    click('[data-tab="issues"]');
+    check(reply()?.value === draft, "Opening Activity and Issues lost the quick reply");
     const send = "[data-reply-task] button";
     click(send);
     check(replies.length === 1 && replies[0].request.task === 11 && replies[0].request.message === draft,
@@ -297,16 +304,16 @@ async function exercise(markup, width, eol = "\n") {
       "Refresh moved the reader when older messages left the preview");
     click('.preview-message[data-message="5"]');
     check(doc.activeElement.id === "message-5" && doc.activeElement.closest("details").open,
-      "A preview should open the original message in Discussion");
+      "A preview should open the original message in Activity");
     const addMessage = '.task-main [data-action="reply"]';
     visible(addMessage).focus();
     await refresh(11, messages);
     check(doc.activeElement === visible(addMessage), "Add message focus moved to the hidden task menu");
   } else {
     check(!visible(".discussion-panel"), "Discussion should not stack above or below the mobile overview");
-    click(discussionTab);
-    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "discussion",
-      "Mobile discussion should open the selected task's thread and update its link");
+    click(activityTab);
+    check(visible('[data-discussion-task="11"]') && new URLSearchParams(win.location.search).get("tab") === "activity",
+      "Mobile Activity should open the selected task's thread and update its link");
   }
 
   const footer = visible(".quota-footer");
@@ -367,8 +374,12 @@ async function exercise(markup, width, eol = "\n") {
   if (!queue.open) click("#task-queue > summary");
   click('.queue [data-task="4"]');
   await refresh(4);
-  for (const [view, choice] of [["Overview", 1], ["Task Turns", 0], ["Turns", 2]]) {
-    if (view === "Task Turns") click('[data-tab="turns"]');
+  for (const [view, choice] of [["Overview", 1], ["Activity", 0], ["Turns", 2]]) {
+    if (view === "Activity") {
+      click(activityTab);
+      click("#activity-waiting_input");
+      click("#discussion-turn-25");
+    }
     if (view === "Turns") {
       if (!visible('[data-page="turns"]')) click("#workspace-menu > summary");
       click('[data-page="turns"]');
@@ -383,12 +394,14 @@ async function exercise(markup, width, eol = "\n") {
     } else target.focus();
     check(doc.activeElement === target, `${view} did not focus the intended answer`);
     const scroll = win.scrollY;
+    const position = target.getBoundingClientRect().top;
     turns.reverse();
     const taskId = view === "Turns" ? null : 4;
     await refresh(taskId);
     await new Promise(resolve => win.requestAnimationFrame(resolve));
     check(doc.activeElement === buttons()[choice] && !target.isConnected, `${view} lost answer focus`);
-    check(scroll > 0 && Math.abs(win.scrollY - scroll) <= 1, `${view} jumped during refresh`);
+    const movement = view === "Activity" ? buttons()[choice].getBoundingClientRect().top - position : win.scrollY - scroll;
+    check(scroll > 0 && Math.abs(movement) <= 1, `${view} jumped during refresh`);
     check(doc.documentElement.scrollWidth <= doc.documentElement.clientWidth, `${view} overflowed horizontally`);
     const count = replies.length;
     if (keyboardCheck) await press("Enter", `${view} — press Enter to activate ${target.textContent}.`);

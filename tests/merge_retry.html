@@ -93,7 +93,13 @@ async function exercise(markup, width) {
 
   await refresh();
   await doc.fonts.ready;
-  find('[data-tab="turns"]').click();
+  find('[data-tab="activity"]').click();
+  await activate(find("#discussion-turn-6"), "Press Enter to open the queued merge in Activity.");
+  check(!find("#discussion-turn-6 time"), "A retry deadline is not a message timestamp");
+  checkDelay();
+  await refresh();
+  check(find("#discussion-turn-6").parentElement.open && doc.activeElement === find("#discussion-turn-6"),
+    "Activity lost its open merge or keyboard focus");
   checkDelay();
   find('[data-page="turns"]').click();
   await refresh();

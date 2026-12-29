@@ -148,11 +148,11 @@ async function exercise(markup, width) {
         check(dialog.open && !save.disabled && values() === entered, "Lost form values or controls");
         const message = alert.textContent;
         check(alert.role === "alert" && message.includes(detail) && !alert.querySelector("offline") &&
-          /may already be scheduled.*task #42.*Turns.*abcdef012345.*before submitting again/.test(message),
+          /may already be scheduled.*task #42.*Activity.*abcdef012345.*before submitting again/.test(message),
           `Missing ${target} recovery guidance or details`);
         check(/Repeating this YDB query can change persistent data again/.test(message) === ydb, "Wrong YDB warning");
-        check(link && link.target === "_blank" && link.search === "?task=42&tab=turns" &&
-          link.tabIndex === 0 && doc.activeElement === link, "Turns link missing or lost keyboard focus");
+        check(link && link.target === "_blank" && link.search === "?task=42&tab=activity&view=turns" &&
+          link.tabIndex === 0 && doc.activeElement === link, "Activity link missing or lost keyboard focus");
         const bounds = dialog.getBoundingClientRect();
         const rect = link.getBoundingClientRect();
         check(alert.getBoundingClientRect().top >= bounds.top && rect.bottom <= bounds.bottom &&
@@ -163,7 +163,7 @@ async function exercise(markup, width) {
       await refresh();
       checkRecovery();
       if (keyboard && detail === network) {
-        result.textContent = `Press Enter to check the ${target} Turns link at ${width} px.`;
+        result.textContent = `Press Enter to check the ${target} Activity link at ${width} px.`;
         result.scrollIntoView();
         await new Promise(resolve => link.addEventListener("click", event => {
           event.preventDefault();
@@ -203,7 +203,7 @@ async function exercise(markup, width) {
     check(dialog.open && !alert.textContent && doc.activeElement === focused && !save.disabled, "Changed a newer form");
     close();
     const late = find("#experiment-warnings [role=alert]");
-    check(late?.textContent.includes("Late failure") && late.querySelector("a").search === "?task=42&tab=turns",
+    check(late?.textContent.includes("Late failure") && late.querySelector("a").search === "?task=42&tab=activity&view=turns",
       "Lost the dismissed form's warning");
     late.querySelector("button").click();
     check(!late.isConnected && requests.length === actions, "Dismissal failed or repeated submission");

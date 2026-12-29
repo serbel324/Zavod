@@ -112,7 +112,7 @@ scripts/deploy-ydb.sh 12 "$revision" pair
 python3 -m zavod show 12
 ```
 
-The script queues `SELECT 1 AS ready;`. Its successful exit means the request was accepted. Check **Turns** for the assignment and **Discussion** for the binary SHA-256, readiness results, query output and verdict. A custom request can use `python3 -m zavod experiment` with `--deployment ydb --slice pair --revision "$revision"`.
+The script queues `SELECT 1 AS ready;`. Its successful exit means the request was accepted. Expand the experiment in **Activity** for the assignment, binary SHA-256, readiness results, query output and verdict. A custom request can use `python3 -m zavod experiment` with `--deployment ydb --slice pair --revision "$revision"`.
 
 Zavod runs `ydbd_slice update SLICE.yaml kikimr=bin dynamic_slots --binary /absolute/staged/ydbd` under the reservation. It omits `dynamic_slots` for static installations. Dynamic slot settings are regenerated from the description. Static configuration, drives and data stay in place. The controller replaces the tool's SSH options with strict host-key checks and disables agent forwarding. It sends each binary directly from the controller, verifies the machine and account in each SSH session, and checks the installed binary's digest. Use the supported tool version and test upgrades on a disposable slice. Unexpected SSH commands fail closed.
 
