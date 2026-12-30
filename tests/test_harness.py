@@ -4219,6 +4219,7 @@ class Harness(unittest.TestCase):
         self.assertIsNone(self.store.claim(1))
         notes.unlink()
         listed, = self.service.view({"repo": "source"})["tasks"]
+        self.assertEqual(listed["auto_merge"], 1)
         self.assertEqual((listed["state"], listed["turn_summary"]),
                          ("delivered", [{"stage": "auto_merge", "status": "queued", "count": 1}]))
         self.assertEqual(listed["deferred_auto_merge"], {"retry_at": pending["retry_at"], "reason": pending["error"]})
@@ -13855,6 +13856,30 @@ signal.pause()
         self.assertEqual([turn["stage"] for turn in turns], ["implement", "code_review", "implement"])
         self.assertEqual((turns[-1]["stage"], turns[-1]["status"]), ("implement", "queued"))
         self.assertEqual(self.store.task(task)["state"], "active")
+
+    def test_list_includes_saved_merge_modes_after_delivery(self):
+        manual = self.submit("Manual")
+        self.review_delivery(manual["id"], commits=0)
+        automatic = self.submit("Automatic")
+        self.cmd("enable-auto-merge", task=automatic["id"])
+        with self.store.db:
+            for action in ("submit", "approve"):
+                turn = self.store.claim(1)
+                self.store.finish(turn, {"action": action, "message": action}, turn["revision"])
+            self.store.finish_auto_merge(self.store.claim(1), "skipped")
+        self.cmd("add-repo", path=str(self.make_repo("other")))
+        self.cmd("draft", repo="other", title="Separate draft")
+
+        rows = self.cmd("list", repo="source")
+        self.assertEqual([(row["id"], row["state"], row["auto_merge"]) for row in rows], [
+            (manual["id"], "delivered", 0), (automatic["id"], "delivered", 1),
+        ])
+        with self.store.db:
+            self.store.mark_task_merged(manual["id"], manual["revision"])
+        self.assertEqual(self.cmd("list", repo="source"), [rows[1]])
+        merged, delivered = self.cmd("list", repo="source", include_merged=True)
+        self.assertEqual(merged, dict(rows[0], state="merged"))
+        self.assertEqual(delivered, rows[1])
 
     def test_list_pairs_earliest_queued_merge_deadline_with_its_reason(self):
         task = self.submit("Publish")

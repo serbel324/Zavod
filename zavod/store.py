@@ -743,7 +743,7 @@ class Store:
             conditions.append("repository=?")
             args.append(self.select_repository(selector))
         scope = " WHERE " + " AND ".join(conditions) if conditions else ""
-        tasks = self.rows(f"""SELECT id,title,state,priority,branch,revision,repository
+        tasks = self.rows(f"""SELECT id,title,state,priority,branch,revision,repository,auto_merge
                               FROM tasks{scope} ORDER BY id""", *args)
         if not tasks:
             return tasks

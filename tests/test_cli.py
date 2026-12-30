@@ -415,6 +415,28 @@ class CliTest(unittest.TestCase):
             self.run_cli("priority", "8", "1.5", responses=[])
         self.assertEqual(rejected.exception.code, 2)
 
+    def test_list_labels_only_deliveries_with_known_merge_modes(self):
+        legacy = {"id": 3, "state": "delivered", "priority": 0, "title": "Ship", "repository": "/api",
+                  "turn_summary": []}
+        manual = dict(legacy, id=1, auto_merge=0)
+        automatic = dict(legacy, id=2, auto_merge=1,
+                         turn_summary=[{"stage": "auto_merge", "status": "failed", "count": 1}])
+        tasks = [manual, automatic, legacy, dict(manual, id=4, state="merged")]
+        code, stdout, stderr, bodies = self.run_cli("list", "--include-merged", responses=[tasks], commands=["list"])
+        self.assertEqual((code, stderr, bodies), (0, "", [{"include_merged": True}]))
+        self.assertEqual(stdout.splitlines(), [
+            "#1  delivered   priority 0  Ship  (/api)  manual merge",
+            "#2  delivered   priority 0  Ship  (/api)  auto-merge enabled",
+            "#3  delivered   priority 0  Ship  (/api)",
+            "#4  merged      priority 0  Ship  (/api)",
+        ])
+        code, stdout, stderr, _ = self.run_cli(
+            "--json", "list", "--include-merged", responses=[tasks], commands=["list"])
+        self.assertEqual((code, json.loads(stdout), stderr), (0, tasks, ""))
+        code, stdout, stderr, _ = self.run_cli("list", "--needs-attention", responses=[tasks], commands=["list"])
+        self.assertEqual((code, stdout, stderr), (
+            0, "#2  delivered   priority 0  Ship  (/api)  auto-merge enabled  auto_merge failed ×1\n", ""))
+
     def test_list_needs_attention_shows_all_blockers_in_server_order(self):
         tasks = [
             {"id": 8, "state": "delivered", "priority": 0, "title": "Ship", "repository": "/api",
@@ -489,12 +511,12 @@ class CliTest(unittest.TestCase):
                 "turn_summary": [queued], "deferred_auto_merge": retry}
         blocked = dict(task, id=2, deferred_auto_merge={"retry_at": 1800000000, "reason": None},
                        turn_summary=[queued, {"stage": "help", "status": "failed", "count": 1}])
-        tasks = [task, blocked]
+        tasks = [dict(task, auto_merge=1), blocked]
         with patch("zavod.__main__.time", return_value=1800000000):
             code, stdout, stderr, bodies = self.run_cli("list", "--repo", "api", responses=[tasks], commands=["list"])
         self.assertEqual((code, stderr, bodies), (0, "", [{"repo": "api", "include_merged": False}]))
         self.assertEqual(stdout.splitlines(), [
-            "#1  delivered   priority 1  Ship  (/api)  auto-merge deferred, earliest retry "
+            "#1  delivered   priority 1  Ship  (/api)  auto-merge enabled, deferred, earliest retry "
             "2027-01-15 09:00:00 UTC (upcoming)  GitHub rate limit reached",
             "#2  delivered   priority 1  Ship  (/api)  auto-merge deferred, earliest retry "
             "2027-01-15 08:00:00 UTC (elapsed)",
