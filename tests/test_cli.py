@@ -63,6 +63,68 @@ class CliTest(unittest.TestCase):
                 self.assertEqual((code, json.loads(output), error, bodies), (0, expected, "", [expected]))
 
     @patch.dict("os.environ", clear=True)
+    def test_unconfirmed_build_requests_direct_to_builds_without_replaying(self):
+        revision = "a" * 40
+        url = "https://example.test:9876/team's"
+        with tempfile.TemporaryDirectory() as directory:
+            token_file = Path(directory) / "server's token"
+            token_file.write_text("test-token\n")
+            env = {"ZAVOD_URL": "https://other.test", "ZAVOD_TOKEN_FILE": str(Path(directory) / "missing")}
+            options = ["--url", url, "--token-file", str(token_file)]
+            for arguments, body in (
+                (["build", "/my repo", revision], {"repo": "/my repo", "revision": revision}),
+                (["retry-build", "8"], {"request": 8}),
+            ):
+                for mode in ([], ["--json"]):
+                    for response in (
+                        ConnectionResetError(), URLError(TimeoutError()),
+                        interrupted_response(IncompleteRead(b'{"request":')),
+                        BytesIO(b'{"request":'), BytesIO(b'\xff'), BytesIO(b'null'),
+                        HTTPError(url, 502, "Bad Gateway", {}, BytesIO(b"Bad Gateway")),
+                        HTTPError(url, 503, "Service Unavailable", {},
+                                  BytesIO(b'{"error":"Server is shutting down"}')),
+                        HTTPError(url, 504, "Gateway Timeout", {},
+                                  BytesIO(b'{"error":"Upstream timeout for Bearer test-token"}')),
+                    ):
+                        with self.subTest(arguments=arguments, mode=mode, response=response):
+                            code, stdout, stderr, bodies = self.run_http(
+                                *mode, *options, *arguments, responses=[response], commands=[arguments[0]],
+                                env=env, expected_url=url)
+                            self.assertEqual((code, stdout, bodies), (1, "", [body]))
+                            self.assertIn("build request may already exist", stderr)
+                            self.assertIn("before retrying", stderr)
+                            self.assertNotIn("test-token", stderr)
+                            recovery = shlex.split(stderr.splitlines()[-1])
+                            self.assertEqual(recovery, ["python3", "-m", "zavod", *options, "builds"])
+                            code, _, error, bodies = self.run_http(
+                                *recovery[3:], responses=[BytesIO(b'{"builds":[]}')], commands=["builds"],
+                                env=env, expected_url=url)
+                            self.assertEqual((code, error, bodies), (0, "", [{}]))
+
+    def test_build_submission_preserves_success_rejection_and_local_errors(self):
+        result = {"build": 4, "request": 9, "revision": "a" * 40, "profile": "ydbd-release", "version": 1}
+        for arguments in (["build", "/my repo", result["revision"]], ["retry-build", "8"]):
+            for mode in ([], ["--json"]):
+                with self.subTest(arguments=arguments, mode=mode):
+                    code, stdout, stderr, _ = self.run_cli(
+                        *mode, *arguments, responses=[result], commands=[arguments[0]])
+                    self.assertEqual((code, stderr), (0, ""))
+                    self.assertEqual(stdout, json.dumps(result, indent=None if mode else 2) + "\n")
+
+                    error = HTTPError("http://localhost", 400, "Bad Request", {},
+                                      BytesIO(b'{"error":"Enable Builder trust for this checkout first"}'))
+                    code, stdout, stderr, _ = self.run_http(
+                        *mode, *arguments, responses=[error], commands=[arguments[0]])
+                    self.assertEqual((code, stdout, stderr),
+                                     (1, "", "zavod: Enable Builder trust for this checkout first\n"))
+
+                    code, stdout, stderr, _ = self.run_http(
+                        *mode, "--url", "http:///host", *arguments, responses=[], commands=[])
+                    self.assertEqual((code, stdout), (1, ""))
+                    self.assertIn("Invalid server URL", stderr)
+                    self.assertNotIn("retrying", stderr)
+
+    @patch.dict("os.environ", clear=True)
     def test_draft_lost_confirmation_guides_recovery_without_replaying(self):
         for options in ([], ["--json"]):
             for response, repo, listing in [

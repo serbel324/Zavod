@@ -383,7 +383,7 @@ def display(command, result, *, needs_attention=False):
         print(json.dumps(result, indent=2, ensure_ascii=False))
 
 
-def experiment_response(response, task, revision):
+def submission_response(response, kind):
     def reject_constant(value):
         # A later duplicate key could hide this value before validation.
         raise ValueError(f"Invalid numeric constant {value}")
@@ -393,9 +393,14 @@ def experiment_response(response, task, revision):
         # Reject overflowing floats and escaped lone surrogates before either output mode prints.
         json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (ValueError, RecursionError) as error:
-        raise http.client.HTTPException(f"Invalid JSON in experiment response: {error}") from error
+        raise http.client.HTTPException(f"Invalid JSON in {kind} response: {error}") from error
     if not isinstance(result, dict):
-        raise http.client.HTTPException("Expected a JSON object in the experiment response")
+        raise http.client.HTTPException(f"Expected a JSON object in the {kind} response")
+    return result
+
+
+def experiment_response(response, task, revision):
+    result = submission_response(response, "experiment")
     if type(result.get("id")) is not int:
         raise http.client.HTTPException("Missing or invalid task ID in experiment response")
     if result["id"] != task:
@@ -433,7 +438,8 @@ def recovery_prefix(url, token_file):
 
 def request_json(url, command, token, body, *, token_file=None):
     experiment = command in ("experiment", "cluster-experiment")
-    if experiment:
+    build = command in ("build", "retry-build")
+    if experiment or build:
         server = urllib.parse.urlsplit(url)
         if server.scheme not in ("http", "https") or not server.hostname or server.port == 0:
             raise ValueError("Invalid server URL: expected an HTTP or HTTPS URL with a host and valid port")
@@ -443,6 +449,8 @@ def request_json(url, command, token, body, *, token_file=None):
         with urllib.request.urlopen(request, timeout=30) as response:
             if experiment:
                 return experiment_response(response, body["task"], body.get("revision"))
+            if build:
+                return submission_response(response, "build")
             return json.load(response)
     except (OSError, OverflowError, http.client.HTTPException) as error:
         if command == "draft":
@@ -460,18 +468,25 @@ def request_json(url, command, token, body, *, token_file=None):
             raise ValueError(f"Draft creation is unconfirmed because {reason}. The draft may already exist. "
                              f"Before retrying, check the same server with `{listing}` and inspect any match with "
                              f"`{prefix} show TASK_ID`.") from error
-        if not experiment or isinstance(error, http.client.InvalidURL):
+        if not (experiment or build) or isinstance(error, http.client.InvalidURL):
             raise
         detail = str(error) or type(error).__name__
         if isinstance(error, urllib.error.HTTPError):
-            # A gateway can lose the response or time out after Zavod commits the experiment.
-            if error.code not in (502, 504):
+            # A gateway can lose the response after commit. Shutdown can also interrupt
+            # the wait for source retention after Zavod records a build request.
+            if error.code not in (502, 504) and not (build and error.code == 503):
                 raise
             reason = http_error_detail(error)
             if reason != detail:
                 detail += f" ({reason})"
-        task = body["task"]
         prefix = recovery_prefix(url, token_file)
+        if build:
+            if token:
+                detail = detail.replace(token, "[redacted]")
+            raise ValueError(f"Could not confirm build submission: {detail}\n"
+                             "The build request may already exist. Check builds before retrying.\n"
+                             f"{prefix} builds") from error
+        task = body["task"]
         message = (f"Could not confirm experiment submission for task #{task}: {detail}\n"
                    "The server may already have scheduled the run. "
                    "Check the experiment turns before submitting again.\n"
