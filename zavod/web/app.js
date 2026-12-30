@@ -776,6 +776,7 @@ function diffFile(lines, panel, lineCounts, clipped) {
       up: !trailing, down: Boolean(hunkLines), rows};
     panel.gaps.push(gap);
     rows.push(gap);
+    return gap;
   }
   function finishHunk() {
     if (!hunkLines) return;
@@ -796,12 +797,15 @@ function diffFile(lines, panel, lineCounts, clipped) {
       finishHunk();
       // An empty side of a zero-context hunk names the line before the change.
       const next = Number(hunk[3]) + (hunk[4] === "0" ? 1 : 0);
-      addGap(next);
+      const gap = addGap(next);
+      const heading = `<div class="hunk">${escapeHTML(line)}</div>`;
+      // When two hunks meet, their separator disappears with the last hidden lines.
+      if (gap && hunkLines) gap.heading = heading;
+      else rows.push(heading);
       oldLine = Number(hunk[1]) + (hunk[2] === "0" ? 1 : 0);
       newLine = next;
       hunkLines = {base: [], revision: [], blobs};
       hunkStart = rows.length;
-      rows.push(`<div class="hunk">${escapeHTML(line)}</div>`);
       continue;
     }
     if (oldLine === undefined) {
@@ -875,9 +879,9 @@ function diffSeparator(gap) {
     if (gap.down) controls += button("down", `↓ Show ${contextStep} below`);
     if (gap.up) controls += button("up", `↑ Show ${contextStep} above`);
   }
-  return `<div class="diff-gap" id="diff-gap-${gap.id}">${controls}
+  return `<div id="diff-gap-${gap.id}"><div class="diff-gap">${controls}
     <span role="status">${gap.loading ? "Loading…" : `${gap.count} unchanged line${gap.count === 1 ? "" : "s"} hidden`}</span>
-    ${gap.error ? `<span class="error" role="alert">${escapeHTML(gap.error)}</span>` : ""}</div>`;
+    ${gap.error ? `<span class="error" role="alert">${escapeHTML(gap.error)}</span>` : ""}</div>${gap.heading ?? ""}</div>`;
 }
 
 async function expandGap(panel, gap, direction) {
