@@ -56,7 +56,7 @@ function mockWorkspace(repositories, tasks = [], {
   overview = {connection: "local", remotes: [], branches: []},
   mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog, hostError,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
-  browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]),
+  browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]), viewedStorage = {},
 } = {}) {
   const elements = new Map();
   const requests = [];
@@ -200,6 +200,7 @@ function mockWorkspace(repositories, tasks = [], {
       getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)},
     localStorage: {
+      ...viewedStorage,
       getItem(key) { return this[key] ?? null; },
       setItem(key, value) { this[key] = value; },
       removeItem(key) { delete this[key]; },
@@ -1881,6 +1882,205 @@ test("Unmatched patches show complete path totals without offering a production 
   }
 });
 
+function viewedComparison({legacy = [], current = []} = {}) {
+  const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
+  const scope = [null, task.repository, task.id];
+  const viewedStorage = {};
+  for (const [prefix, versions] of [[[...scope, task.base], legacy], [scope, current]]) {
+    for (const version of versions) {
+      const [header] = version.split("\n");
+      viewedStorage["zavod.viewed." + JSON.stringify(prefix) + header] = version.trimEnd();
+    }
+  }
+  const {renderView, clickButton, diffs, element} =
+    mockWorkspace(["/repo"], [task], {url: "http://localhost/?task=4&tab=code_review", viewedStorage});
+  const content = element("#content");
+  async function show(result, sectionCount = result.files?.length ?? result.diff.match(/^diff --git /gm)?.length ?? 0) {
+    await renderView();
+    diffs.at(-1).finish(result);
+    await setImmediate();
+    assert.equal(content.innerHTML.match(/data-viewed="/g)?.length ?? 0, sectionCount);
+    const checked = [...content.innerHTML.matchAll(/data-viewed="(\d+)"[^>]* checked>/g)].map(match => match[1]);
+    const collapsed = [...content.innerHTML.matchAll(/<details class="diff-file" id="diff-file-(\d+)">/g)];
+    assert.deepEqual(collapsed.map(match => match[1]), checked);
+    return checked;
+  }
+  async function revisit(result) {
+    await clickButton({tab: "overview"});
+    await clickButton({tab: "code_review"});
+    return show(result);
+  }
+  async function toggle(viewed, checked) {
+    await content.listeners.get("change")({target: {dataset: {viewed}, checked, closest: () => ({})}});
+  }
+  return {task, show, revisit, toggle};
+}
+
+test("Viewed marks survive conflict resolution independently for both sections of a type change", async () => {
+  const header = "diff --git a/file b/file";
+  const deletion = header + "\ndeleted file mode 100644\nindex aaa..000\nBinary files a/file and /dev/null differ\n";
+  const link = header + "\nnew file mode 120000\nindex 000..bbb\n--- /dev/null\n+++ b/file\n@@ -0,0 +1 @@\n+target\n";
+  const {task, show, toggle} = viewedComparison({legacy: [deletion]});
+  const patches = {diff: deletion + link, unclassified: true};
+  assert.deepEqual(await show(patches), ["0"]);
+  await toggle("0", false);
+  await toggle("0", true);
+  await toggle("1", true);
+  task.base = "c";
+  task.revision = "d";
+  assert.deepEqual(await show(patches), ["0", "1"]);
+  task.revision = "e";
+  const changed = link.replace("bbb", "ccc").replace("+target", "+other");
+  assert.deepEqual(await show({diff: deletion + changed, unclassified: true}), ["0"]);
+});
+
+test("Viewed survives conflict resolution when the next raw section starts on line 10,001", async () => {
+  const header = "diff --git a/file b/file\n";
+  const deletion = header + "deleted file mode 100644\nindex aaa..000\n--- a/file\n+++ /dev/null\n" +
+    "@@ -1,9994 +0,0 @@\n" + "-x\n".repeat(9994);
+  const link = header + "new file mode 120000\nindex 000..bbb\n--- /dev/null\n+++ b/file\n@@ -0,0 +1 @@\n+target\n";
+  const {task, show, toggle} = viewedComparison();
+  assert.deepEqual(await show({diff: link}), []);
+  await toggle("0", true);
+  task.base = "c";
+  const patches = {diff: deletion + link, unclassified: true};
+  assert.deepEqual(await show(patches, 1), []);
+  await toggle("0", true);
+  task.base = "d";
+  task.revision = "e";
+  assert.deepEqual(await show(patches, 1), ["0"]);
+  // An earlier change pushes the deletion's last lines out of view.
+  const mode = "diff --git a/bin b/bin\nold mode 100644\nnew mode 100755\n";
+  task.revision = "shifted";
+  assert.deepEqual(await show({diff: mode + deletion + link, unclassified: true}, 2), []);
+  // Even a server-truncated response can prove the deletion ended at the browser limit.
+  task.revision = "f";
+  assert.deepEqual(await show({diff: deletion + header, truncated: true}, 1), ["0"]);
+  task.base = "a";
+  assert.deepEqual(await show({diff: link}), ["0"]);
+});
+
+test("Viewed marks distinguish renames and copies with identical Git headers across base changes", async t => {
+  for (const operation of ["rename", "copy"]) {
+    await t.test(operation, async () => {
+      const header = "diff --git a/old b/dir b/new";
+      const patch = (from, to) => `${header}\nsimilarity index 100%\n${operation} from ${from}\n${operation} to ${to}\n`;
+      const first = patch("old", "dir b/new");
+      const second = patch("old b/dir", "new");
+      const {task, show, toggle} = viewedComparison({legacy: [first]});
+      const files = [first, second].map(diff => ({kind: "production", diff}));
+      assert.deepEqual(await show({files}), ["0"]);
+      await toggle("1", true);
+      task.base = "c";
+      task.revision = "d";
+      assert.deepEqual(await show({files}), ["0", "1"]);
+      await toggle("0", false);
+      task.revision = "e";
+      assert.deepEqual(await show({diff: second + first, unclassified: true}), ["0"]);
+    });
+  }
+});
+
+test("A clipped rename cannot erase or overwrite a complete Viewed mark with the same header", async t => {
+  const header = "diff --git a/x b/y b/x b/y";
+  const change = header + "\nindex aaa..bbb 100644\n--- a/x b/y\n+++ b/x b/y\n";
+  const rename = header + "\nsimilarity index 100%\nrename from x\nrename to y b/x b/y\n";
+  // 9,999 lines leave room for only the rename header in the browser.
+  const large = change + "@@ -1 +1,9993 @@\n-old\n" + "+x\n".repeat(9993);
+  const small = change + "@@ -1 +1 @@\n-old\n+new\n";
+  const structured = (diff, tail, clipped) => ({files: [
+    {kind: "production", diff}, {kind: "production", diff: tail, clipped},
+  ], truncated: clipped});
+  for (const [name, result] of [
+    ["browser line limit", structured(large, rename, false)],
+    ["server byte limit", structured(small, header, true)],
+    ["raw fallback", {diff: small + header, unclassified: true, truncated: true}],
+  ]) {
+    for (const both of [false, true]) {
+      await t.test(`${name}, mark ${both ? "both" : "only the complete file"}`, async () => {
+        const {task, show, revisit, toggle} = viewedComparison();
+        assert.deepEqual(await show(result), []);
+        await toggle("0", true);
+        if (both) {
+          await toggle("1", true);
+          assert.deepEqual(await revisit(result), ["0", "1"]);
+        }
+        task.base = "c";
+        task.revision = "d";
+        assert.deepEqual(await show(result), ["0"]);
+        assert.deepEqual(await revisit(result), ["0"]);
+        if (both) {
+          await toggle("1", true);
+          await toggle("1", false);
+          assert.deepEqual(await revisit(result), ["0"]);
+        }
+      });
+    }
+  }
+});
+
+test("Viewed previews track the visible extent and never replace a complete rename mark", async () => {
+  const rename = "diff --git a/old b/new\nsimilarity index 100%\nrename from old\nrename to new\n";
+  const complete = {files: [{kind: "production", diff: rename}]};
+  const clipped = {files: [{kind: "production", diff: rename.slice(0, -2), clipped: true}], truncated: true};
+  const {task, show, revisit, toggle} = viewedComparison();
+  assert.deepEqual(await show(clipped), []);
+  await toggle("0", true);
+  assert.deepEqual(await revisit(clipped), ["0"]);
+  assert.deepEqual(await revisit({diff: rename.slice(0, -3), truncated: true}), []);
+  await toggle("0", true);
+  assert.deepEqual(await revisit(complete), []);
+  await toggle("0", true);
+  // The paths are now visible, but even a cut just before the final LF is still partial.
+  const partial = {diff: rename.trimEnd(), truncated: true};
+  assert.deepEqual(await revisit(partial), []);
+  await toggle("0", true);
+  task.author_report = {revision: "b", turn: 8, checks: []};
+  assert.deepEqual(await show(partial), []);
+  await toggle("0", true);
+  assert.deepEqual(await revisit({diff: "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n" + partial.diff,
+    truncated: true}), []);
+  assert.deepEqual(await revisit(complete), ["0"]);
+});
+
+test("Viewed migration skips absent files in a complete nonempty comparison", async () => {
+  const added = "diff --git a/new b/new\nnew file mode 100644\nindex 000..abc\n";
+  const other = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const {task, show} = viewedComparison({legacy: [added, other]});
+  assert.deepEqual(await show({diff: other}), ["0"]);
+  task.revision = "c";
+  assert.deepEqual(await show({diff: added + other}), ["1"]);
+});
+
+test("Viewed migration restores only matching historical previews alongside complete marks", async () => {
+  const mode = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
+  const metadata = "diff --git a/x b/x\nindex aaa..bbb 100644\n--- a/x\n+++ b/x";
+  const preview = {diff: mode + metadata + "\n@@ -1 +1,2 @@\n-old\n+n", truncated: true};
+  for (const storage of [
+    {legacy: [mode, metadata + "\npartial b 7 2"]},
+    {current: [mode, metadata + "\npartial a b 7 2"]},
+  ]) {
+    const {show, revisit, toggle} = viewedComparison(storage);
+    assert.deepEqual(await show(preview), ["0", "1"]);
+    assert.deepEqual(await revisit(preview), ["0", "1"]);
+    assert.deepEqual(await revisit({...preview, diff: preview.diff + "e"}), ["0"]);
+    await toggle("1", true);
+    assert.deepEqual(await revisit({...preview, diff: preview.diff + "ew\n+ne"}), ["0"]);
+    assert.deepEqual(await revisit({diff: preview.diff + "ew\n+next\n"}), ["0"]);
+  }
+  const header = "diff --git a/x b/y b/x b/y";
+  const modification = header + "\nindex aaa..bbb 100644\n--- a/x b/y\n+++ b/x b/y";
+  const ambiguous = {diff: modification + "\n@@ -1 +1 @@\n-old\n+new\n" + header, truncated: true};
+  for (const storage of [
+    {current: [modification], legacy: [header + `\npartial b 1 ${header.length}`]},
+    {legacy: [modification], current: [header + `\npartial a b 1 ${header.length}`]},
+  ]) {
+    const {show, revisit} = viewedComparison(storage);
+    assert.deepEqual(await show(ambiguous), ["0"]);
+    assert.deepEqual(await revisit(ambiguous), ["0"]);
+  }
+});
+
 test("Syntax tokens respect each side of the hunk and leave escaped raw text for comments and fallback", async () => {
   const task = {id: 4, title: "Changes", repository: "/repo", state: "active", base: "a", revision: "b", turns: []};
   const {renderView, clickButton, diffs, element, document} =
@@ -2142,6 +2342,7 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   task.revision = "pending";
   await renderView();
   const pending = diffs.at(-1);
+  task.base = "new-base";
   task.revision = "c";
   await renderView();
   assert.deepEqual(await show(image("ccc") + mode), [unread, read]);
@@ -2172,10 +2373,28 @@ test("Viewed files follow their Git changes across iterations and tab visits", a
   await clickButton({tab: "code_review"});
   assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, read]);
   assert.match(content.innerHTML, /id="diff-file-1">\s*<summary[^>]*>.*?Counts may be incomplete.*?Viewed x" checked>/s);
+  task.base = "another-base";
+  await renderView();
+  assert.deepEqual(await show(image("ccc") + text.slice(0, -2), true), [read, unread]);
+  await toggle(1, true);
   task.revision = "e";
   await renderView();
   assert.deepEqual(await show(text), [unread]);
   assert.doesNotMatch(content.innerHTML, /Counts may be incomplete/);
+});
+
+test("Conflict resolution keeps Viewed only for unchanged file comparisons", async () => {
+  const file = (path, before, after) => ({kind: "production",
+    diff: `diff --git a/${path} b/${path}\nindex ${before}..${after} 100644\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-old\n+new\n`});
+  const unchanged = file("unchanged", "aaa", "bbb");
+  const {task, show, toggle} = viewedComparison({legacy: [unchanged.diff.split("\n@@")[0]]});
+  const files = [unchanged, file("resolved", "aaa", "bbb"), file("upstream", "aaa", "bbb")];
+  assert.deepEqual(await show({files}), ["0"]);
+  await toggle("1", true);
+  await toggle("2", true);
+  task.base = "c";
+  task.revision = "d";
+  assert.deepEqual(await show({files: [file("resolved", "aaa", "ccc"), unchanged, file("upstream", "ccc", "bbb")]}), ["1"]);
 });
 
 test("Viewed marks expire when a complete comparison omits a file", async t => {
@@ -2183,6 +2402,7 @@ test("Viewed marks expire when a complete comparison omits a file", async t => {
   const other = "diff --git a/run b/run\nold mode 100644\nnew mode 100755\n";
   for (const [name, result, keep] of [
     ["another file remains", {diff: other}, false],
+    ["missing diff data", {}, true],
     ["empty diff", {diff: ""}, false],
     ["back at base", null, false],
     ["server truncation", {diff: other, truncated: true}, true],
@@ -2199,12 +2419,14 @@ test("Viewed marks expire when a complete comparison omits a file", async t => {
       const [, viewed] = content.innerHTML.match(/data-viewed="(\d+)" aria-label="Viewed new"/);
       await content.listeners.get("change")({target: {dataset: {viewed}, checked: true, closest: () => ({})}});
 
+      task.base = "new-base";
       task.revision = result ? "c" : task.base;
       await renderView();
       if (result) {
         diffs.at(-1).finish(result);
         await setImmediate();
       }
+      task.base = "a";
       task.revision = "b";
       await renderView();
       diffs.at(-1).finish({diff: other + added});
