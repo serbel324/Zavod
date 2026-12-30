@@ -250,7 +250,7 @@ def merge_deferral(task, now):
     except (OverflowError, OSError, ValueError):
         return ""
     timing = "elapsed" if deadline <= now else "upcoming"
-    note = f"  auto-merge deferred, earliest retry {stamp} ({timing})"
+    note = f"deferred, earliest retry {stamp} ({timing})"
     reason = retry.get("reason")
     if isinstance(reason, str):
         # Diagnostics can include subprocess output, terminal controls and multiple lines.
@@ -325,11 +325,16 @@ def display(command, result, *, needs_attention=False):
         now = time()
         for row in result:
             line = f"#{row['id']}  {row['state']:10}  priority {row['priority']}  {row['title']}  ({row['repository']})"
+            auto_merge = row.get("auto_merge") if row["state"] == "delivered" else None
+            if auto_merge == 0:
+                line += "  manual merge"
+            elif auto_merge == 1:
+                line += "  auto-merge enabled"
             if needs_attention:
                 line += "  " + ", ".join(f"{group['stage']} {group['status']} ×{group['count']}"
                                          for group in attention_groups(row))
-            else:
-                line += merge_deferral(row, now)
+            elif deferral := merge_deferral(row, now):
+                line += (", " if auto_merge == 1 else "  auto-merge ") + deferral
             print(line)
     elif command == "model-catalog":
         if not result["models"]:
