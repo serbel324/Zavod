@@ -852,6 +852,10 @@ function diffFile(lines, panel, lineCounts, clipped) {
   file.rows = rows;
   file.headers = headers.join("\n");
   file.version = metadata.join("\n");
+  if (clipped) {
+    file.extent = [lines.length, lines.at(-1).length];
+    file.hasHunk = Boolean(hunkLines);
+  }
   return file;
 }
 
@@ -968,13 +972,79 @@ function diffStats({added, removed}) {
   return `<span class="diff-stats"><span>+${added}</span> <span>−${removed}</span></span>`;
 }
 
-function forgetAbsentViewedFiles(prefix, viewFiles) {
-  const present = new Set(viewFiles.map(file => file.key));
+function viewedFileKey(prefix, header, version) {
+  // An unquoted " b/" in either path makes the diff header ambiguous. Git lists each path separately.
+  const paths = version.match(/\n(?:rename|copy) (?:from|to) [^\n]*/g);
+  if (paths) return prefix + header + paths.join("");
+  // Git can split a type change into a deletion and an addition with the same header.
+  // Binary and empty deletions may have no +++ line.
+  const deleted = version.includes("\ndeleted file mode ") || version.includes("\n+++ /dev/null");
+  return prefix + header + (deleted ? "\ndeleted" : "");
+}
+
+function reconcileViewedFiles({viewScope, base, revision, submission}, files, complete) {
+  // Conflict resolution advances the base. Complete marks follow the file's own Git comparison.
+  const prefix = "zavod.viewed." + JSON.stringify(viewScope);
+  const legacy = "zavod.viewed." + JSON.stringify([...viewScope, base]);
+  // Both limits stop at the first clipped section. Its header alone may alias a complete file.
+  const previewKey = prefix + "\npreview";
+  let preview;
+  for (const [index, file] of files.entries()) {
+    if (file.clipped) {
+      const version = JSON.stringify([base, revision, submission, index, file.version, ...file.extent]);
+      file.mark = {key: previewKey, version, viewed: false};
+      preview = file;
+    } else {
+      file.mark = {key: viewedFileKey(prefix, file.header, file.version), version: file.version, viewed: false};
+    }
+  }
+
+  const present = new Set(files.map(file => file.mark.key));
+  // Older previews had no section position. Only import one with complete metadata and a unique header.
+  const identifiable = preview?.hasHunk &&
+    !files.some(file => file !== preview && file.header === preview.header);
   try {
+    const migrations = [];
     for (const key of Object.keys(localStorage)) {
-      if (key.startsWith(prefix) && !present.has(key)) localStorage.removeItem(key);
+      const fromLegacy = key.startsWith(legacy);
+      if (!fromLegacy && !key.startsWith(prefix)) continue;
+      if (complete && !files.length) {
+        localStorage.removeItem(key);
+        continue;
+      }
+      if (!fromLegacy && !present.has(key) && (complete || key === previewKey)) {
+        localStorage.removeItem(key);
+        continue;
+      }
+      const saved = localStorage.getItem(key);
+      if (!saved) continue;
+      if (saved.includes("\npartial ")) {
+        const comparison = fromLegacy ? revision : `${base} ${revision}`;
+        if (identifiable && saved === `${preview.version}\npartial ${comparison} ${preview.extent.join(" ")}` &&
+            localStorage.getItem(previewKey) === null) {
+          localStorage.setItem(previewKey, preview.mark.version);
+        }
+        localStorage.removeItem(key);
+      } else if (fromLegacy) {
+        migrations.push({key, saved, current: viewedFileKey(prefix, key.slice(legacy.length), saved)});
+      }
+    }
+    // A historical partial value may have occupied the destination before the scan.
+    for (const {key, saved, current} of migrations) {
+      if ((!complete || present.has(current)) && localStorage.getItem(current) === null) {
+        localStorage.setItem(current, saved);
+      }
+      localStorage.removeItem(key);
     }
   } catch { /* The diff remains usable when browser storage is blocked. */ }
+
+  for (const {mark} of files) {
+    try {
+      const saved = localStorage.getItem(mark.key);
+      mark.viewed = saved === mark.version;
+      if (saved && !mark.viewed) localStorage.removeItem(mark.key);
+    } catch { /* The diff remains usable when browser storage is blocked. */ }
+  }
 }
 
 function changedFiles(files, viewFiles, expanded) {
@@ -1046,25 +1116,20 @@ function prepareDiff(result, panel) {
       if (!groups.length || line.startsWith("diff --git ")) groups.push({lines: []});
       groups.at(-1).lines.push(line);
     }
-    groups.at(-1).clipped = result.truncated || lines.length > remaining;
+    // Keep the partial-diff warning, but a following Git header proves this section ended in full.
+    const last = groups.at(-1);
+    last.moreSections = lines[remaining]?.startsWith("diff --git ");
+    last.clipped = !last.moreSections && (result.truncated || lines.length > remaining);
   }
   panel.totals = result.totals;
   panel.unclassified = result.unclassified;
-  panel.allFiles = groups.map(({lines, kind, clipped}) => {
+  panel.allFiles = groups.map(({lines, kind, clipped, moreSections}) => {
     const file = diffFile(lines, panel, result.line_counts, clipped);
-    const key = panel.viewPrefix + file.header;
-    // A clipped file can expose more source when the reading order changes at the same commit.
-    const version = file.version + (clipped ? `\npartial ${panel.revision} ${lines.length} ${lines.at(-1).length}` : "");
-    let viewed = false;
-    try {
-      const saved = localStorage.getItem(key);
-      viewed = saved === version;
-      if (saved && !viewed) localStorage.removeItem(key);
-    } catch { /* The diff remains usable when browser storage is blocked. */ }
-    return {...file, kind, clipped, mark: {key, version, viewed}};
+    return {...file, kind, clipped, partial: clipped || moreSections};
   });
-  const complete = !result.truncated && !groups.at(-1)?.clipped && (!result.files || groups.length === result.files.length);
-  if (complete) forgetAbsentViewedFiles(panel.viewPrefix, panel.allFiles.map(file => file.mark));
+  const complete = !result.truncated && !panel.allFiles.at(-1)?.partial &&
+    (!result.files || groups.length === result.files.length);
+  if (result.files || typeof result.diff === "string") reconcileViewedFiles(panel, panel.allFiles, complete);
 }
 
 function diffScopes(panel) {
@@ -1084,7 +1149,7 @@ function diffMarkup(panel) {
   panel.files = files;
   panel.viewFiles = files.map(file => file.mark);
   const fileCount = panel.totals?.[panel.scope].files ?? files.length;
-  panel.partial = files.some(file => file.clipped) || (!panel.unclassified && files.length < fileCount);
+  panel.partial = files.some(file => file.partial) || (!panel.unclassified && files.length < fileCount);
   const {partial, locations, viewFiles} = panel;
   const totals = {added: 0, removed: 0};
   const warning = "Counts may be incomplete";
@@ -1092,15 +1157,15 @@ function diffMarkup(panel) {
   const sections = files.map((file, index) => {
     totals.added += file.added;
     totals.removed += file.removed;
-    const {clipped, mark: {viewed}} = file;
+    const {mark: {viewed}} = file;
     const category = {test: "Test", test_support: "Test support"}[file.kind];
     const name = escapeHTML(file.name);
-    const option = `<option value="${index}">${name} (+${file.added} −${file.removed}${clipped ? " shown" : ""})</option>`;
+    const option = `<option value="${index}">${name} (+${file.added} −${file.removed}${file.partial ? " shown" : ""})</option>`;
     // Keep the warning visible for long paths and the filename first for keyboard lookup.
-    options.push(clipped ? `<optgroup label="${warning}">${option}</optgroup>` : option);
+    options.push(file.partial ? `<optgroup label="${warning}">${option}</optgroup>` : option);
     return `<details class="diff-file" id="diff-file-${index}"${viewed ? "" : " open"}>
       <summary title="${escapeHTML(file.headers)}"><span class="mono">${name}</span>
-        ${category ? badge("test-file", category) : ""}${clipped ? badge("partial", warning) : ""}${diffStats(file)}
+        ${category ? badge("test-file", category) : ""}${file.partial ? badge("partial", warning) : ""}${diffStats(file)}
         <label class="check"><input type="checkbox" data-viewed="${index}" aria-label="Viewed ${name}"${viewed ? " checked" : ""}>Viewed</label>
       </summary>
       <div class="task-diff">${diffRows(file.rows)}</div></details>`;
@@ -1136,17 +1201,17 @@ function comparisonKey({id, repository, base, revision}) {
 
 function committedChanges(task) {
   const {id, repository, base, revision} = task;
-  const viewPrefix = "zavod.viewed." + JSON.stringify([view.config.instance, repository, id, base]);
+  const viewScope = [view.config.instance, repository, id];
   if (!base || !revision || (base === revision && !reviewTarget(task))) {
     taskDiff = null;
-    if (base && base === revision) forgetAbsentViewedFiles(viewPrefix, []);
+    if (base && base === revision) reconcileViewedFiles({viewScope, base}, [], true);
     return '<p class="hint">No committed changes yet.</p>';
   }
   if (!view.repositories.includes(repository)) return '<p class="hint">Add the repository again to view changes.</p>';
   const key = comparisonKey(task);
   const submission = task.author_report?.turn;
   if (taskDiff?.key !== key || (!taskDiff.redraw && taskDiff.submission !== submission)) {
-    const panel = {key, submission, task: id, base, revision, locations: [], gaps: [], viewPrefix, scope: "all",
+    const panel = {key, submission, task: id, base, revision, viewScope, locations: [], gaps: [], scope: "all",
       html: '<p class="meta" role="status">Loading changes…</p>'};
     taskDiff = panel;
     api("task-diff", {task: id, base, revision, structured: true})
