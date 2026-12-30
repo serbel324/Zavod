@@ -41,18 +41,27 @@ async function exercise(markup, width, eol = "\n") {
   let request;
   let respond;
   const replies = [];
+  const oldPath = "before/".repeat(100) + "main.py";
+  const newPath = "after/".repeat(115) + "main.py";
   const staleDelete = "The draft changed or was submitted. Close this dialog, review the current task, then choose Delete task again.";
   win.fetch = (path, options) => {
     if (path === "/api/provider-quotas") return Promise.resolve({ok: true, json: () => ({providers: [
       {name: "Codex", buckets: [{windows: [{kind: "primary", minutes: 300, used_percent: 36, resets_at: 1800000000}]}]},
     ]})});
     if (path === "/api/task-diff") {
-      const files = ["main.py", "tests/check.py"].map((path, index) => ({
-        kind: index ? "test" : "production",
-        diff: `diff --git a/${path} b/${path}\nindex ${"a".repeat(40)}..${"b".repeat(40)} 100644\n` +
-          `--- a/${path}\n+++ b/${path}\n@@ -1 +1,2 @@\n-return 1${eol}+return "<tag>"${eol}+  return 42${eol}`,
+      const files = [
+        {kind: "production", path: "main.py"},
+        {kind: "production", path: newPath, before: oldPath},
+        {kind: "test", path: "tests/check.py"},
+      ].map(({kind, path, before = path}) => ({
+        kind,
+        diff: `diff --git a/${before} b/${path}\n` +
+          (before === path ? "" : `rename from ${before}\nrename to ${path}\n`) +
+          `index ${"a".repeat(40)}..${"b".repeat(40)} 100644\n` +
+          `--- a/${before}\n+++ b/${path}\n@@ -1,61 +1,62 @@\n-return 1${eol}+return "<tag>"${eol}+  return 42${eol}` +
+          ` # unchanged${eol}`.repeat(60),
       }));
-      const totals = {all: {files: 2, added: 4, removed: 2}, production: {files: 1, added: 2, removed: 1}};
+      const totals = {all: {files: 3, added: 6, removed: 3}, production: {files: 2, added: 4, removed: 2}};
       return Promise.resolve({ok: true, json: () => ({files, totals, hosted: true})});
     }
     if (path === "/api/review-pr-comments") {
@@ -211,7 +220,7 @@ async function exercise(markup, width, eol = "\n") {
   comment.value = "Check <this> before merging";
   comment.dispatchEvent(new win.Event("input", {bubbles: true}));
   click('[data-action="diff-production"]');
-  check(visible("#fields textarea") === comment && doc.querySelectorAll(".diff-file").length === 1,
+  check(visible("#fields textarea") === comment && doc.querySelectorAll(".diff-file").length === 2,
     "Filtering lost the inline editor or left a test visible");
   checkSourceCopy();
   const layout = visible("#diff-layout");
@@ -238,9 +247,31 @@ async function exercise(markup, width, eol = "\n") {
   layout.dispatchEvent(new win.Event("change", {bubbles: true}));
   check(doc.querySelector("#dialog") === dialog, "A layout change detached the shared form");
   click('[data-action="diff-all"]');
-  check(doc.querySelectorAll(".diff-file").length === 2 && visible(".review-note"),
+  check(doc.querySelectorAll(".diff-file").length === 3 && visible(".review-note"),
     "Restoring test files lost a pending comment");
   checkSourceCopy();
+  await new Promise(resolve => win.requestAnimationFrame(() => win.requestAnimationFrame(resolve)));
+  for (const file of doc.querySelectorAll(".diff-file")) {
+    const source = file.querySelectorAll(".diff-row > span.context")[30];
+    win.scrollBy(0, source.getBoundingClientRect().top - win.innerHeight / 2);
+    const header = file.querySelector("summary").getBoundingClientRect();
+    const toolbar = visible(".diff-tools").getBoundingClientRect();
+    check(Math.abs(header.top - toolbar.bottom) <= 1, "File header did not stick below review controls");
+    const row = source.getBoundingClientRect();
+    check(row.top >= header.bottom && row.bottom <= win.innerHeight &&
+      source.contains(doc.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2)),
+      "Sticky header obscures the source");
+    const viewed = file.querySelector("[data-viewed]");
+    const box = viewed.getBoundingClientRect();
+    check(doc.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === viewed,
+      "Scrolled file's Viewed checkbox is covered");
+  }
+  const rename = doc.querySelector("#diff-file-1 summary .mono");
+  rename.scrollTop = rename.scrollHeight;
+  check(rename.textContent === `${oldPath} → ${newPath}` && rename.scrollTop > 0 &&
+    Math.abs(rename.scrollHeight - rename.clientHeight - rename.scrollTop) <= 1,
+    "Long rename paths should be readable by scrolling the filename");
+  win.scrollTo(0, 0);
   click(".review-note [data-remove-comment]");
   check(!visible(".review-note") && !visible("#pending-review"), "Removing a comment left a stale note");
   click('[data-action="import-comments"]');

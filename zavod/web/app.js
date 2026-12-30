@@ -1892,6 +1892,14 @@ function taskBoard(content) {
     const feed = content.querySelector(".recent-messages");
     if (feed) feed.scrollTop = feed.scrollHeight;
   }
+  const diff = content.querySelector(".branch-diff");
+  const tools = diff?.querySelector(".diff-tools");
+  if (tools) {
+    // Review actions and progress can wrap as the available width or pending review changes.
+    new ResizeObserver(([entry]) => {
+      diff.style.setProperty("--diff-tools-height", `${entry.borderBoxSize[0].blockSize}px`);
+    }).observe(tools, {box: "border-box"});
+  }
 }
 
 async function loadRepositoryStatus(panel, command) {
