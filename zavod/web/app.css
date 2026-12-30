@@ -499,15 +499,18 @@ label.check { display: flex; align-items: center; gap: 9px }
 .diff-stats { white-space: nowrap; font: 600 .8125rem var(--mono) }
 .diff-stats span:first-child { color: var(--green) }
 .diff-stats span:last-child { color: var(--red) }
-.diff-file { margin-top: 12px; border: 1px solid var(--divider); border-radius: 6px; scroll-margin-top: 64px }
-.diff-file summary { display: flex; align-items: center; gap: 10px; padding: 9px 12px; color: var(--ink);
+.diff-file { margin-top: 12px; border: 1px solid var(--divider); border-radius: 6px;
+  scroll-margin-top: calc(var(--diff-tools-height) + 12px) }
+.diff-file summary { position: sticky; top: var(--diff-tools-height); z-index: 1;
+  display: flex; align-items: center; gap: 10px; padding: 9px 12px; color: var(--ink);
   background: var(--base); border-radius: 6px; list-style: none }
 .diff-file summary::-webkit-details-marker { display: none }
 .diff-file summary::before { content: ""; flex: none; width: 6px; height: 6px; border: solid var(--dim);
   border-width: 0 2px 2px 0; transform: rotate(-45deg) }
 .diff-file[open] summary::before { transform: rotate(45deg) }
 .diff-file summary:hover { background: var(--soft) }
-.diff-file summary .mono { font-size: .8125rem; font-weight: 600; white-space: pre-wrap }
+.diff-file summary .mono { font-size: .8125rem; font-weight: 600; white-space: pre-wrap;
+  max-height: 3lh; overflow: auto }
 .diff-file .badge { flex: none }
 .diff-file .diff-stats { margin-left: auto }
 .diff-file .check { flex: none; margin: 0; gap: 5px; font-size: .8125rem; cursor: pointer }
@@ -570,7 +573,6 @@ label.check { display: flex; align-items: center; gap: 9px }
   #filter-files { scroll-margin-top: 102px }
   .diff-tools { gap: 4px }
   .diff-progress progress { display: none }
-  .diff-file { scroll-margin-top: 106px }
   .file-actions .meta { display: none }
 }
 @container task (max-width: 620px) {
@@ -584,7 +586,6 @@ label.check { display: flex; align-items: center; gap: 9px }
   .diff-tools .review-draft { gap: 2px }
   .diff-tools .review-draft button, .diff-tools .review-popover summary { padding-inline: 5px }
   .file-actions #diff-jump { flex-basis: 100%; max-width: none }
-  .diff-file { scroll-margin-top: 130px }
   .diff-file summary:has(.badge) { display: grid; grid-template-columns: auto 1fr auto auto }
   .diff-file summary .mono { grid-column: 2 / -1 }
   .diff-file .badge { grid-column: 1 / 3; justify-self: start }
