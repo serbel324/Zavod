@@ -333,6 +333,41 @@ class ProrabTest(unittest.TestCase):
         self.assertEqual(json.loads(result["auto_merge_destination"])["number"], 12)
         self.assert_release_events("merged", revision)
 
+    def test_batch_deadline_refreshes_after_discussion(self):
+        self.enable(submit=True, release_size=3, release_wait=60)
+        self.plan(answer("submit", finding=FINDING))
+        self.now = 1050
+        self.command("run")
+        self.plan(answer("submit", finding=FINDING | dict(priority=3)))
+
+        def view():
+            return self.service.view(dict(page="prorab", repo=self.repo))["prorab"]["findings"]
+
+        second, first = view()
+        self.assertEqual((first["release_due"], second["release_due"]), (1060, 1110))
+        self.assertEqual((first["batch_due"], second["batch_due"]), (1060, 1060))
+        self.command("message", investigation=first["investigation"], finding=first["id"],
+                     version=first["version"], message="Hold this finding")
+        second, first = view()
+        self.assertNotIn("batch_due", first)
+        self.assertEqual((second["release_due"], second["batch_due"]), (1110, 1110))
+        self.assertEqual(prorab.next_wake(self.store), 1110)
+
+    def test_batch_deadlines_follow_size_boundaries_while_capacity_is_blocked(self):
+        self.enable(submit=True, release_size=3, release_wait=60, max_tasks=0)
+        for arrival in (1000, 1010, 1020, 1030):
+            self.now = arrival
+            self.command("run")
+            self.plan(answer("submit", finding=FINDING))
+        # A shorter wait can give the newest member the earliest deadline in its batch.
+        self.command("config", settings=dict(release_wait=40))
+        self.now = 1040
+        self.command("run")
+        self.plan(answer("submit", finding=FINDING))
+        self.assertEqual([row["batch_due"] for row in self.command()["findings"]], [1080, 1080, 1060, 1060, 1060])
+        updated = self.command("reject", finding=1, version=1, message="Withdraw first")
+        self.assertEqual([row.get("batch_due") for row in updated["findings"]], [1080, 1070, 1070, 1070, None])
+
     def test_partial_release_deadline_survives_restart_capacity_and_permission_changes(self):
         self.enable(submit=True, auto_merge=True, release_size=3, release_wait=60)
         self.plan(answer("submit", finding=FINDING | dict(auto_merge=True)))
@@ -351,6 +386,7 @@ class ProrabTest(unittest.TestCase):
         self.assertIsNone(self.claim())
         self.command("config", settings=dict(max_tasks=1, submit=False))
         self.assertIsNone(self.claim())
+        self.assertEqual([row["batch_due"] for row in self.command()["findings"]], [1060, 1060])
         self.command("config", settings=dict(submit=True, auto_merge=False))
         self.assertIsNone(self.claim())
         self.assertFalse(self.store.list_tasks(None, True))
@@ -371,15 +407,21 @@ class ProrabTest(unittest.TestCase):
         git(self.repo, "clone", "-q", self.repo, other)
         self.store.register(other)
         self.command("config", repo=other, settings=dict(enabled=True, instructions="Other", submit=True, release_size=2))
+        self.now += 1
         self.plan(answer("submit", finding=FINDING))
         self.assertEqual(self.command(repo=other)["findings"][0]["status"], "batching")
         for setting in ("design", "human_design_review", "human_code_review", "experiments"):
+            self.now += 1
             self.command("run")
             self.plan(answer("submit", finding=FINDING | {setting: True}))
         git(self.repo, "commit", "--allow-empty", "-qm", "advance main")
+        self.now += 1
         self.command("run")
         self.plan(answer("submit", finding=FINDING))
         self.assertFalse(self.store.list_tasks(None, True))
+        for repo in (self.repo, other):
+            for row in self.command(repo=repo)["findings"]:
+                self.assertEqual(row["batch_due"], row["release_due"])
         self.command("schedule", finding=1, version=1)
         self.assertFalse(self.store.task(1)["autonomous"])
         self.assertEqual(self.store.task(1)["title"], FINDING["title"])

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Prorab batch deadline regression</title>
+<h1>Prorab batch deadline regression</h1>
+<p>Run <code>python3 -m http.server --bind 127.0.0.1</code> from the repository root and open <code>http://127.0.0.1:8000/tests/prorab_release.html</code>.</p>
+<pre id="result">Running…</pre>
+<script>
+async function exercise(markup, width) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 640;
+  frame.title = `Prorab at ${width} px`;
+  document.body.append(frame);
+  const win = frame.contentWindow;
+  const doc = win.document;
+  const repo = "/repo";
+  const first = {id: 1, investigation: 4, status: "batching", revision: "a".repeat(40), version: 3,
+    proposal: {title: "Empty list", impact: "Avoid a crash", evidence: "Test", description: "Handle it",
+      criteria: "Return an empty list", priority: 1}, release_due: 1060, batch_due: 1060};
+  const second = {...first, id: 2, investigation: 5, release_due: 1110};
+  let message;
+  let painted = Promise.withResolvers();
+  doc.open();
+  win.history.replaceState({page: "prorab", selectedRepository: repo}, "");
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  win.fetch = async (path, options) => {
+    if (path === "/api/provider-quotas") return {ok: true, json: () => ({providers: []})};
+    const request = JSON.parse(options.body);
+    if (path === "/api/prorab") {
+      message = request;
+      return {ok: true, json: () => ({})};
+    }
+    check(path === "/api/view" && request.page === "prorab" && request.repo === repo, "Unexpected view");
+    if (request.after) {
+      painted.resolve();
+      return new Promise(() => {});
+    }
+    const findings = message ? [{...second, batch_due: 1110}, {...first, status: "pending", release_due: null,
+      batch_due: null, version: 4}] : [second, first];
+    return {ok: true, json: () => ({version: message ? "2" : "1", repositories: [repo], tasks: [],
+      counts: {queued: 0, waiting: 0}, config: {parallelism: 1, prorab_limit: 1},
+      prorab: {repository: repo, policy: {enabled: true, submit: true, release_size: 3}, usage: {}, active: 0,
+        investigations: [], findings, turns: [], events: []}})};
+  };
+  doc.write(markup);
+  doc.close();
+  await painted.promise;
+  await doc.fonts.ready;
+  const find = selector => doc.querySelector(selector);
+  function checkDeadline(id, due) {
+    const card = find(`#finding-${id}`);
+    const hint = card.querySelector(".hint");
+    check(hint.innerText.includes(new Date(due * 1000).toLocaleString()), "Wrong batch deadline");
+    for (const element of [hint, card, card.parentElement, doc.documentElement]) {
+      check(element.clientWidth && element.scrollWidth <= element.clientWidth, "Horizontal overflow");
+    }
+  }
+  checkDeadline(1, 1060);
+  checkDeadline(2, 1060);
+  find('#finding-1 [data-prorab="message"]').click();
+  check(find("#dialog").open, "Discussion did not open");
+  find('#fields [name="message"]').value = "Hold this finding";
+  painted = Promise.withResolvers();
+  find("#save").click();
+  await painted.promise;
+  check(message.action === "message" && message.repo === repo && message.investigation === 4 &&
+    message.finding === 1 && message.version === 3, "Wrong discussion target");
+  check(!find("#finding-1 .hint"), "Withdrawn finding still has a deadline");
+  checkDeadline(2, 1110);
+  find('#finding-2 [data-prorab="reject"]').click();
+  check(find("#dialog").open && find("#dialog-title").textContent === "Finding #2", "Wrong decision target");
+  frame.remove();
+}
+
+const result = document.getElementById("result");
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for the workspace"; }, 15000);
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  if (!response.ok) throw Error(`Could not load the workspace (HTTP ${response.status})`);
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  await exercise(markup, 1280);
+  await exercise(markup, 360);
+  result.textContent = "PASS Prorab deadlines, discussion, refresh, decisions and layout";
+}
+run().catch(error => { result.textContent = `FAIL ${error.message}`; }).finally(() => clearTimeout(timer));
+</script>
+</html>
