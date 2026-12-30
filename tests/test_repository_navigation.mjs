@@ -5894,10 +5894,21 @@ test("Prorab configuration, direction, evidence and approvals keep their checkou
     evidence: proposal.evidence, impact: proposal.impact, priority: "1", human_code_review: "on"});
   assert.deepEqual(prorabWrites[3], {repo: repository, action: "schedule", finding: 8, version: 3,
     changes: {...proposal, title: task.title, human_code_review: true}});
-  await refresh({findings: [{...finding, release_due: 2000, status: "batching"}]});
-  assert.match(content.innerHTML, /Release deadline/);
+  const batching = {...finding, release_due: 1110, batch_due: 1060, status: "batching"};
+  await refresh({findings: [batching]});
+  assert.ok(content.innerHTML.includes(new Date(1060000).toLocaleString()));
+  assert.ok(!content.innerHTML.includes(new Date(1110000).toLocaleString()));
+  assert.match(content.innerHTML, /full batch can be scheduled sooner/i);
+  assert.match(content.innerHTML, /capacity and permissions/);
+  for (const action of ["investigate", "reject", "edit", "approve", "schedule"]) {
+    assert.ok(content.innerHTML.includes(`data-prorab="${action}" data-id="8"`));
+  }
+  await refresh({findings: [{...batching, batch_due: 1110}]});
+  assert.ok(content.innerHTML.includes(new Date(1110000).toLocaleString()));
+  assert.ok(!content.innerHTML.includes(new Date(1060000).toLocaleString()));
   await clickButton({prorab: "message", id: "2"});
   await refresh({findings: [{...finding, version: 4, status: "scheduled"}]});
+  assert.doesNotMatch(content.innerHTML, /Release deadline/);
   await submitForm({message: "Hold this finding"});
   assert.deepEqual(prorabWrites[4], {repo: repository, action: "message", investigation: 2,
     finding: 8, version: 3, message: "Hold this finding"});

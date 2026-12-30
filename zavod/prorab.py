@@ -275,19 +275,30 @@ def schedule(store, current, batch, autonomous):
         transition(store, finding["investigation"], "task", f"Waiting for task #{task}", waiting_task=task)
 
 
+def release_groups(rows, repository=None):
+    # Both scheduling and display rebuild groups in ascending finding ID order
+    # so a withdrawal can shift the boundaries of subsequent batches.
+    groups = {}
+    for finding in rows:
+        workflow = tuple(finding["proposal"][key] for key in WORKFLOW if key != "priority")
+        key = (repository or finding["repository"], finding["revision"], workflow)
+        groups.setdefault(key, []).append(finding)
+    return groups.values()
+
+
+def release_batches(members, size):
+    for offset in range(0, len(members), size):
+        batch = members[offset:offset + size]
+        yield batch, min(item["release_due"] for item in batch)
+
+
 def flush_releases(store, repository=None):
-    # Rebuild groups from still-pending findings on each wake. A human decision
-    # can withdraw a member, but a later arrival cannot postpone an older deadline.
     rows = store.rows("""SELECT f.*,i.repository FROM findings f JOIN investigations i ON i.id=f.investigation
                          JOIN repositories r ON r.path=i.repository WHERE f.status='batching' AND r.registered
                          AND (? IS NULL OR i.repository=?) ORDER BY f.id""", repository, repository)
-    groups = {}
     for finding in rows:
         finding["proposal"] = json.loads(finding["proposal"])
-        workflow = tuple(finding["proposal"][key] for key in WORKFLOW if key != "priority")
-        key = (finding["repository"], finding["revision"], workflow)
-        groups.setdefault(key, []).append(finding)
-    for members in groups.values():
+    for members in release_groups(rows):
         repo = members[0]["repository"]
         current = state(store, repo)
         policy = current["policy"]
@@ -296,9 +307,8 @@ def flush_releases(store, repository=None):
         except PermissionDenied:
             continue
         size = policy["release_size"]
-        for offset in range(0, len(members), size):
-            batch = members[offset:offset + size]
-            if len(batch) < size and min(item["release_due"] for item in batch) > time():
+        for batch, due in release_batches(members, size):
+            if len(batch) < size and due > time():
                 break
             if usage(store, repo)["tasks"] >= policy["max_tasks"]:
                 break
@@ -435,11 +445,16 @@ def history(store, repo, data):
                       repo, owner, owner, query, integer(data.get("before", 2**63-1), "before"))
 
 
-def findings(store, repo):
+def findings(store, repo, release_size):
     rows = store.rows("""SELECT f.*,t.state AS task_state FROM findings f JOIN investigations i ON i.id=f.investigation
                          LEFT JOIN tasks t ON t.id=f.task WHERE i.repository=? ORDER BY f.id DESC""", repo)
     for row in rows:
         row["proposal"] = WORKFLOW | json.loads(row["proposal"])
+    pending = (row for row in reversed(rows) if row["status"] == "batching")
+    for members in release_groups(pending, repo):
+        for batch, due in release_batches(members, release_size):
+            for finding in batch:
+                finding["batch_due"] = due
     return rows
 
 
@@ -450,7 +465,8 @@ def snapshot(store, repo, data=None):
         if item["status"] in ("ready", "sleep", "idle", "discussion"):
             item["next_wake"] = max(current["available"], item["due"])
     turns = store.turns(repository=repo, generated=True)
-    return dict(**current, usage=usage(store, repo), investigations=items, findings=findings(store, repo),
+    return dict(**current, usage=usage(store, repo), investigations=items,
+                findings=findings(store, repo, current["policy"]["release_size"]),
                 events=history(store, repo, data or {}), turns=turns)
 
 

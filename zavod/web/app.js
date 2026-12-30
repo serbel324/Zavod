@@ -3961,8 +3961,9 @@ function findingCard(item) {
     <h3>#${id} · ${escapeHTML(proposal.title)}</h3>${badge(status)}</div>
     <p class="meta">Investigation #${item.investigation} · ${escapeHTML(item.revision.slice(0, 12))} · Priority ${proposal.priority}
     ${workflow.join(" · ")}</p>
-    ${status === "batching" ? `<p class="hint">Release deadline ${new Date(item.release_due * 1000).toLocaleString()}.
-      Discussing or deciding on this finding removes it from the batch.</p>` : ""}
+    ${status === "batching" ? `<p class="hint">Release deadline for this batch · ${new Date((item.batch_due ?? item.release_due) * 1000).toLocaleString()}. ` +
+      "A full batch can be scheduled sooner. Scheduling requires available capacity and permissions. " +
+      "Discussing or deciding on this finding removes it from the batch.</p>" : ""}
     ${["impact", "evidence", "description", "criteria"].map(key =>
       `<p><strong>${findingFields[key]}</strong> · ${escapeHTML(proposal[key])}</p>`).join("")}
     <div class="actions">${related}${prorabButton("message", "Discuss", item.investigation)}${controls}</div></article>`;
