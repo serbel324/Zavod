@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Standalone build submission regression</title>
+<h1>Standalone build submission regression</h1>
+<p>Serve the repository with <code>python3 -m http.server --bind 127.0.0.1</code> and open
+  <code>/tests/build_submission.html</code>. For native keyboard activation, <a href="?keyboard">run the keyboard check</a>.</p>
+<pre id="result">Running…</pre>
+<script>
+const result = document.getElementById("result");
+const keyboard = new URLSearchParams(location.search).has("keyboard");
+
+async function exercise(markup, width) {
+  function check(condition, message) {
+    if (!condition) throw Error(`${width} px: ${message}`);
+  }
+  const frame = document.createElement("iframe");
+  frame.width = width;
+  frame.height = 600;
+  frame.title = `Builds at ${width} px`;
+  const ready = new Promise(resolve => frame.addEventListener("load", resolve, {once: true}));
+  frame.src = "blank.html";
+  document.body.append(frame);
+  await ready;
+  const win = frame.contentWindow;
+  const doc = win.document;
+  const find = selector => doc.querySelector(selector);
+  const repo = "/work/<selected>/" + "a".repeat(60);
+  const revision = "abcdef01".repeat(8);
+  const enteredRevision = revision + "\u0085";
+  const writes = [];
+  let submission;
+  let poll = Promise.withResolvers();
+  let version = 0;
+  doc.open();
+  win.history.replaceState({page: "builds"}, "");
+  Object.defineProperty(win, "sessionStorage", {value: {getItem: () => "fixture", setItem() {}}});
+  win.fetch = (path, options) => {
+    if (path === "/api/provider-quotas") return Response.json({providers: []});
+    if (path === "/api/view") {
+      const pending = Promise.withResolvers();
+      poll.resolve(pending.resolve);
+      return pending.promise;
+    }
+    writes.push({path, body: JSON.parse(options.body)});
+    return submission.promise;
+  };
+  async function refresh(trusted = ["/other", repo]) {
+    const respond = await poll.promise;
+    poll = Promise.withResolvers();
+    respond(Response.json({version: String(++version), repositories: trusted, tasks: [],
+      builder: {cache: {}, builds: [], trusted}, counts: {queued: 0, waiting: 0}, config: {parallelism: 1}}));
+    await poll.promise;
+  }
+  doc.write(markup);
+  doc.close();
+  await refresh();
+  await doc.fonts.ready;
+  check(win.innerWidth === width, "Wrong viewport width");
+  const dialog = find("#dialog");
+  const fields = find("#editor").elements;
+  const save = find("#save");
+  const alert = find("#form-error");
+  function start(target = save) {
+    find('[data-action="new-build"]').click();
+    fields.repo.value = repo;
+    fields.revision.value = enteredRevision;
+    submission = Promise.withResolvers();
+    save.focus();
+    save.click();
+    save.click();
+    check(save.disabled, "Build should be pending");
+    return new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        observer.disconnect();
+        resolve();
+      });
+      observer.observe(target, target === save ? {attributeFilter: ["disabled"]} : {childList: true});
+    });
+  }
+  function checkValues(count) {
+    check(dialog.open && !save.disabled && fields.repo.value === repo && fields.revision.value === enteredRevision,
+      "Lost checkout, revision or controls");
+    check(writes.length === count && writes.at(-1).path === "/api/build" &&
+      writes.at(-1).body.repo === repo && writes.at(-1).body.revision === enteredRevision, "Unexpected build command");
+  }
+  const lost = start();
+  await refresh(["/other"]);
+  submission.reject(new TypeError("Connection lost <offline> " + "x".repeat(600)));
+  await lost;
+  await refresh();
+  checkValues(1);
+  const link = alert.querySelector("a");
+  check(alert.role === "alert" && /may already exist.*Before retrying.*Operations → Builds.*this Zavod instance/.test(alert.innerText) &&
+    alert.innerText.includes(repo) && alert.innerText.includes(revision) && !alert.querySelector("selected, offline"),
+    "Missing recovery guidance or unsafe text");
+  check(link?.origin === location.origin && link.pathname === win.location.pathname && !link.search && !link.hash &&
+    link.target === "_blank" && link.rel === "opener" && link.tabIndex === 0 && doc.activeElement === link,
+    "Recovery link lost focus or points to a different instance");
+  const bounds = dialog.getBoundingClientRect();
+  const rect = link.getBoundingClientRect();
+  check(alert.getBoundingClientRect().top >= bounds.top && rect.bottom <= bounds.bottom && rect.width > 0 &&
+    dialog.scrollWidth <= dialog.clientWidth && bounds.left >= 0 && bounds.right <= width, "Guidance clipped or overflowing");
+  if (keyboard) {
+    result.textContent = `Press Enter to activate the recovery link at ${width} px.`;
+    result.scrollIntoView();
+    await new Promise(resolve => link.addEventListener("click", event => {
+      event.preventDefault();
+      if (event.isTrusted && event.detail === 0) resolve();
+    }));
+    checkValues(1);
+  }
+  find('.dialog-foot [data-action="close"]').click();
+
+  const rejected = start();
+  const rejection = "Enable Builder trust for this checkout first";
+  submission.resolve(Response.json({error: rejection}, {status: 400}));
+  await rejected;
+  checkValues(2);
+  check(alert.textContent === rejection && !alert.querySelector("a"), "Changed definitive rejection");
+  find('.dialog-foot [data-action="close"]').click();
+
+  const late = start(find("#submission-warnings"));
+  find('.dialog-foot [data-action="close"]').click();
+  find('[data-action="new-build"]').click();
+  const focused = doc.activeElement;
+  submission.reject(new TypeError("Late failure"));
+  await late;
+  await refresh();
+  const warning = find("#submission-warnings [role=alert]");
+  check(dialog.open && !alert.textContent && !save.disabled && doc.activeElement === focused &&
+    warning?.textContent.includes(repo) && warning.textContent.includes(revision), "Late warning lost or changed newer form");
+  find('.dialog-foot [data-action="close"]').click();
+  warning.querySelector("button").click();
+  check(!warning.isConnected && writes.length === 3, "Dismissal failed or repeated submission");
+
+  const accepted = start();
+  submission.resolve(Response.json({build: 6, request: 9, revision, profile: "ydbd-release", version: 1}));
+  await accepted;
+  check(!dialog.open && !alert.textContent && writes.length === 4, "Success did not close normally");
+  frame.remove();
+}
+
+async function run() {
+  const web = new URL("../zavod/web/", location.href);
+  const response = await fetch(new URL("index.html", web));
+  if (!response.ok) throw Error("Could not load workspace");
+  const markup = (await response.text()).replaceAll('="/', `="${web.href}`);
+  for (const width of [1280, 360]) await exercise(markup, width);
+  result.textContent = "PASS Standalone build submissions at 1280 and 360 px";
+}
+const timer = setTimeout(() => { result.textContent = "FAIL Timed out waiting for workspace"; }, keyboard ? 120000 : 15000);
+run().catch(error => { result.textContent = "FAIL " + error.message; }).finally(() => clearTimeout(timer));
+</script>
+</html>

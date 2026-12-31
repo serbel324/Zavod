@@ -54,7 +54,7 @@ function taskRow(html, id) {
 function mockWorkspace(repositories, tasks = [], {
   deferRepositoryStatus = false, repositoryApi, submitWarning, firstSubmitError, submissionGate, reviewGate,
   overview = {connection: "local", remotes: [], branches: []},
-  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog, hostError,
+  mergeResult, threads = new Map(), jobs = [], retryApi, prorabApi, modelCatalog, hostError, buildApi,
   url = "http://localhost/", storedToken = "test-token", legacyTaskLookup = false,
   browser = browserHistory(url), storage = new Map([["zavod.token", storedToken]]), viewedStorage = {},
 } = {}) {
@@ -239,7 +239,12 @@ function mockWorkspace(repositories, tasks = [], {
       if (path === "/api/model-catalog") {
         return Promise.resolve(modelCatalog ? response(modelCatalog) : failure("Catalog unavailable"));
       }
-      if (path.endsWith("-host") || ["/api/build", "/api/cancel-build", "/api/build-environment"].includes(path)) {
+      if (path === "/api/build" || path === "/api/retry-build") {
+        const request = JSON.parse(body);
+        hostWrites.push([path, request]);
+        return buildApi ? buildApi() : Response.json({build: 6, request: 9, revision: request.revision});
+      }
+      if (path.endsWith("-host") || ["/api/cancel-build", "/api/build-environment"].includes(path)) {
         const request = JSON.parse(body);
         hostWrites.push([path, request]);
         const error = hostError?.(request);
@@ -6032,4 +6037,63 @@ test("Builder forms keep the observed machine, pinned commit and selected consum
   await clickButton({action: "new-build"});
   await submitForm({repo: "/ydb", revision}, element("#save"));
   assert.deepEqual(hostWrites.pop(), ["/api/build", {repo: "/ydb", revision}]);
+  assert.equal(element("#dialog").open, false);
+});
+
+test("Standalone build recovery keeps the submitted checkout and commit across polls without replay", async () => {
+  const revision = "a".repeat(40);
+  const repo = "/selected";
+  const confirmation = {build: 6, request: 9, revision};
+  const build = {id: 6, repository: repo, revision, state: "failed", attempts: [], artifacts: [],
+    requests: [{id: 8, status: "failed"}]};
+  const builder = {cache: {}, builds: [build], trusted: ["/other", repo]};
+  let respond;
+  const {element, clickButton, submitForm, renderView, hostWrites, document} =
+    mockWorkspace(builder.trusted, [], {buildApi: () => new Promise(resolve => { respond = resolve; })});
+  const feedback = element("#form-error");
+  document.createElement = tag => element(tag);
+  feedback.append = child => {
+    if (typeof child === "string") feedback.textContent += child;
+    else feedback.link = child;
+  };
+  await renderView();
+  await clickButton({page: "builds"});
+  for (const retry of [false, true]) {
+    const values = retry ? {} : {repo, revision: ` \u001c${revision}\u0085 `};
+    const success = Response.json(confirmation);
+    const invalidUtf8 = new TextEncoder().encode(JSON.stringify({...confirmation, profile: "?"}));
+    invalidUtf8[invalidUtf8.indexOf("?".charCodeAt(0))] = 255;
+    for (const response of [
+      new TypeError("Connection lost"),
+      ...[502, 503, 504].map(status => Response.json({error: "Gateway lost Bearer test-token"}, {status})),
+      new Response('{"request":'), new Response(invalidUtf8),
+      Response.json(null), Response.json({...confirmation, request: null}),
+      Response.json({...confirmation, revision: "b".repeat(40)}),
+      Response.json({error: "Rejected"}, {status: 400}), success,
+    ]) {
+      await renderView(undefined, undefined, {builder});
+      await clickButton(retry ? {buildRequest: "8", operation: "retry"} : {action: "new-build"});
+      const submitted = submitForm(values, element("#save"));
+      await submitForm(values, element("#save"));
+      await renderView(undefined, undefined, {builder: {...builder, builds: [], trusted: ["/other"]}});
+      respond(response instanceof Error ? Promise.reject(response) : response);
+      await submitted;
+      assert.deepEqual(hostWrites.splice(0), [retry ? ["/api/retry-build", {request: 8}] : ["/api/build", values]]);
+      assert.equal(element("#save").disabled, false);
+      assert.equal(element("#dialog").open, response !== success);
+      if (response === success) {
+        assert.equal(feedback.textContent, "");
+      } else if (response.status === 400) {
+        assert.equal(feedback.textContent, "Rejected");
+      } else {
+        assert.match(feedback.textContent, /may already exist.*Before retrying.*Builds.*this Zavod instance/);
+        assert.ok(feedback.textContent.includes(`${repo} at revision ${revision}.`));
+        assert.doesNotMatch(feedback.textContent, /test-token/);
+        assert.equal(document.activeElement, feedback.link);
+        assert.equal(feedback.link.href, "http://localhost/");
+        assert.equal(feedback.link.target, "_blank");
+      }
+      element("#dialog").close();
+    }
+  }
 });

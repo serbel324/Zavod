@@ -198,11 +198,11 @@ async function exercise(markup, width) {
     open();
     const focused = doc.activeElement;
     submission.reject(new TypeError("Late failure"));
-    await settled(find("#experiment-warnings"));
+    await settled(find("#submission-warnings"));
     await refresh();
     check(dialog.open && !alert.textContent && doc.activeElement === focused && !save.disabled, "Changed a newer form");
     close();
-    const late = find("#experiment-warnings [role=alert]");
+    const late = find("#submission-warnings [role=alert]");
     check(late?.textContent.includes("Late failure") && late.querySelector("a").search === "?task=42&tab=activity&view=turns",
       "Lost the dismissed form's warning");
     late.querySelector("button").click();
