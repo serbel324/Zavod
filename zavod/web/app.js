@@ -81,6 +81,7 @@ function openLocation() {
     pendingRepositoryStatuses.clear();
     repositoryMessages.clear();
     $("#draft-recoveries").innerHTML = "";
+    $("#submission-warnings").textContent = "";
     clearReviewMessages();
     token = handoffToken;
   }
@@ -123,14 +124,14 @@ async function api(command, data, signal) {
     headers: {"Authorization": `Bearer ${token}`, "Content-Type": "application/json"},
     body: JSON.stringify(data),
   });
-  if (response.ok && ["draft", "experiment", "cluster-experiment"].includes(command)) {
+  if (response.ok && ["draft", "experiment", "cluster-experiment", "build", "retry-build"].includes(command)) {
     // Response.json() silently replaces malformed UTF-8, even in confirmation keys.
     const bytes = await response.arrayBuffer();
     let text;
     try {
       text = new TextDecoder("utf-8", {fatal: true}).decode(bytes);
     } catch (error) {
-      const kind = command === "draft" ? "draft" : "experiment";
+      const kind = command.split("-").at(-1);
       throw new Error(`Invalid UTF-8 in ${kind} response: ${error.message}`);
     }
     return JSON.parse(text);
@@ -195,7 +196,7 @@ function disconnect(message = "") {
   $("#shell").hidden = true;
   for (const popup of document.querySelectorAll("details[data-popup][open]")) popup.open = false;
   $("#content").innerHTML = "";
-  $("#experiment-warnings").textContent = "";
+  $("#submission-warnings").textContent = "";
   $("#connect").hidden = false;
   $("#connecting").hidden = true;
   $("#login").hidden = false;
@@ -2562,6 +2563,26 @@ function buildsPage() {
     </article>`).join("")}`;
 }
 
+async function submitBuild(repo, revision, request) {
+  // Match Python str.strip() in nonempty() when checking the server's revision.
+  const commit = revision.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "");
+  try {
+    const result = request == null ? await api("build", {repo, revision}) : await api("retry-build", {request});
+    if (!Number.isSafeInteger(result?.build) || result.build < 1 ||
+        !Number.isSafeInteger(result.request) || result.request < 1 || result.revision !== commit || result.error) {
+      throw new Error("The response did not confirm the build request and revision.");
+    }
+  } catch (error) {
+    // Shutdown can interrupt the wait for source retention after the request is recorded.
+    if (!isUncertainWrite(error) && error.status !== 503) throw error;
+    const warning = new Error(`The build request may already exist. Before retrying, choose Operations → Builds ` +
+      `on this Zavod instance. Look for a Standalone request for ${repo} at revision ${commit}.`);
+    warning.recoveryLink = {href: location.origin + location.pathname, label: "Open this Zavod instance in a new tab"};
+    warning.detail = token ? error.message.replaceAll(token, "[redacted]") : error.message;
+    throw warning;
+  }
+}
+
 function environmentForm(host) {
   const settings = host.environment;
   const fields = `<p>Run trusted ydbd-release builds on ${escapeHTML(hostDestination(host))}.</p>
@@ -3173,21 +3194,21 @@ async function scheduleExperiment(request) {
     const warning = new Error(`The experiment may already be scheduled for task #${request.task}. ` +
       `Check Activity for a matching experiment at revision ${request.revision.slice(0, 12)} before submitting again.` +
       (ydb ? " Repeating this YDB query can change persistent data again." : ""));
-    warning.experimentTask = request.task;
+    warning.recoveryLink = {href: taskUrl(request.task, "activity", "turns"), label: "Open Activity in a new tab"};
     warning.detail = error.message;
     throw warning;
   }
 }
 
-function showExperimentWarning(warning, current) {
+function showSubmissionWarning(warning, current) {
   // A dismissed form's response must survive polling without overwriting a newer dialog.
   const alert = current ? $("#form-error") : document.createElement("p");
   alert.textContent = warning.message + " ";
   const link = document.createElement("a");
-  link.href = taskUrl(warning.experimentTask, "activity", "turns");
+  link.href = warning.recoveryLink.href;
   link.target = "_blank";
   link.rel = "opener"; // Let this same-origin tab inherit the session without putting the token in the URL.
-  link.textContent = "Open Activity in a new tab";
+  link.textContent = warning.recoveryLink.label;
   alert.append(link);
   if (warning.detail) alert.append("\n" + warning.detail);
   if (current) {
@@ -3201,7 +3222,7 @@ function showExperimentWarning(warning, current) {
     dismiss.textContent = "Dismiss";
     dismiss.onclick = () => alert.remove();
     alert.append(" ", dismiss);
-    $("#experiment-warnings").append(alert);
+    $("#submission-warnings").append(alert);
   }
 }
 
@@ -4243,7 +4264,7 @@ function handleAction(id) {
     const options = view.builder.trusted.map(repo => `<option>${escapeHTML(repo)}</option>`).join("");
     return modal("New ydbd-release build", `<label>Trusted checkout<select name="repo" required>${options}</select></label>` +
       field("revision", "Full commit ID", "", "text", true), "Build",
-      form => api("build", {repo: form.get("repo"), revision: form.get("revision")}));
+      form => submitBuild(form.get("repo"), form.get("revision")));
   }
   if (id === "add-cluster") return clusterForm();
   if (id === "add-build-host") return hostForm("build");
@@ -4413,10 +4434,11 @@ document.addEventListener("click", async event => {
     else if (data.buildRequest) {
       const request = Number(data.buildRequest);
       const retry = data.operation === "retry";
+      const build = retry && view.builder.builds.find(item => item.requests.some(row => row.id === request));
       const title = retry ? "Retry binary only" : "Cancel request";
       modal(title + "?", `<p>Request #${request}. ${retry ? "This will not replay the experiment." :
         "Other consumers can continue. A waiting experiment will finish as inconclusive."}</p>`, title,
-        () => api(data.operation + "-build", {request}));
+        () => retry ? submitBuild(build.repository, build.revision, request) : api("cancel-build", {request}));
     }
     else if (data.clusterAction) {
       const cluster = view.clusters.find(item => item.id === Number(data.cluster));
@@ -4799,8 +4821,8 @@ $("#editor").addEventListener("submit", async event => {
     if (current) dialog.close();
     if (current || !isNewTask) refreshView();
   } catch (error) {
-    if (error.experimentTask) {
-      showExperimentWarning(error, isCurrent());
+    if (error.recoveryLink) {
+      if (sessionToken === token) showSubmissionWarning(error, isCurrent());
     } else if (isCurrent()) {
       showEditorError(error, isNewTask);
     } else if (error.draftForm) {
