@@ -134,8 +134,14 @@ def parser():
     build.add_argument("repo", help=repo_help)
     build.add_argument("revision", help="Full commit ID in the controller checkout")
     command("builds", "Inspect builds, dependencies, logs and cache usage").add_argument("build", type=int, nargs="?")
-    for operation in ("retry", "cancel"):
-        command(operation + "-build", operation.title() + " one build request").add_argument("request", type=int)
+    retry_build = command("retry-build", "Retry a request as a standalone build")
+    retry_build.description = (
+        "Create a new standalone build request for the same repository and revision. "
+        "The original experiment remains unchanged and does not restart when the build succeeds. "
+        "Use `builds` to inspect build requests. The `experiment` command schedules a new run. "
+        "If an experiment's status is uncertain, check `show TASK_ID` instead of scheduling another run.")
+    retry_build.add_argument("request", metavar="REQUEST_ID", type=int, help="ID of a failed or cancelled build request")
+    command("cancel-build", "Cancel one build request").add_argument("request", type=int)
     command("build-hosts", "Inspect Builder connections, observation keys and execution settings")
     environment = command("build-environment", "Enable or disable a verified Build Host for ydbd-release")
     environment.add_argument("host", type=int)
