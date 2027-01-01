@@ -46,6 +46,28 @@ class CliTest(unittest.TestCase):
         bodies = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
         return code, text, stderr.getvalue(), bodies
 
+    def cli_help(self, *args):
+        output = StringIO()
+        with (patch("zavod.__main__.read_token") as read_token,
+              patch("zavod.__main__.urllib.request.urlopen") as urlopen,
+              redirect_stdout(output), self.assertRaises(SystemExit) as exited):
+            main([*args, "--help"])
+        self.assertEqual(exited.exception.code, 0)
+        read_token.assert_not_called()
+        urlopen.assert_not_called()
+        return " ".join(output.getvalue().split())
+
+    def test_help_identifies_retry_build_as_standalone(self):
+        self.assertIn("retry-build Retry a request as a standalone build", self.cli_help())
+
+    def test_retry_build_help_distinguishes_build_requests_from_experiments(self):
+        text = self.cli_help("retry-build")
+        self.assertIn("new standalone build request for the same repository and revision", text)
+        self.assertIn("original experiment remains unchanged and does not restart", text)
+        self.assertIn("Use `builds` to inspect build requests", text)
+        self.assertIn("`experiment` command schedules a new run", text)
+        self.assertIn("check `show TASK_ID` instead of scheduling another run", text)
+
     def test_build_commands_preserve_revision_and_request_ids(self):
         revision = "a" * 40
         for arguments, expected in [
